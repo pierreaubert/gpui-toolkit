@@ -609,7 +609,14 @@ impl Select {
                 // Option IDs are precomputed when options change, so render no
                 // longer performs a per-option to_string allocation.
                 let option_id = self.option_ids[idx].clone();
-                let mut option_el = div().id(option_id).px_3().py(px(6.0)).cursor_pointer();
+                let mut option_el = div()
+                    .id(option_id)
+                    .role(gpui::Role::ListBoxOption)
+                    .aria_label(option.label.clone())
+                    .aria_selected(is_selected)
+                    .px_3()
+                    .py(px(6.0))
+                    .cursor_pointer();
 
                 // Apply text size
                 option_el = match self.size {
