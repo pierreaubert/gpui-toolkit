@@ -24,7 +24,8 @@ pub fn current_platform(headless: bool) -> std::rc::Rc<dyn gpui::Platform> {
 }
 
 #[cfg(target_os = "android")]
-pub use android::jni::run_android_app;
+#[doc(inline)]
+pub use android::jni::{run_android_app, run_android_app_with_assets};
 
 #[cfg(not(target_os = "android"))]
 pub fn current_platform(_headless: bool) -> std::rc::Rc<dyn gpui::Platform> {
@@ -63,6 +64,19 @@ pub fn set_system_chrome(style: &SystemChromeStyle) {
     #[cfg(not(target_os = "android"))]
     {
         let _ = style;
+    }
+}
+
+/// Blocks screenshots/screen recording (`FLAG_SECURE`) while
+/// protected content is displayed.
+pub fn set_window_secure(secure: bool) {
+    #[cfg(target_os = "android")]
+    {
+        android::jni::set_window_secure(secure);
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = secure;
     }
 }
 

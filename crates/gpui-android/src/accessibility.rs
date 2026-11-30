@@ -70,6 +70,9 @@ impl AccessibilityTree {
                     "value": node.value(),
                     "description": node.description(),
                     "disabled": node.is_disabled(),
+                    "selected": node.is_selected(),
+                    "row_count": node.row_count(),
+                    "row_index": node.row_index(),
                     "bounds": bounds,
                     "children": node.children().iter().map(|child| encode_node_id(*child)).collect::<Vec<_>>(),
                     "click": node.supports_action(Action::Click),
@@ -153,10 +156,13 @@ mod tests {
     fn snapshot_contains_gpui_nodes_actions_and_bounds() {
         let root_id = NodeId(1);
         let button_id = NodeId(2);
-        let mut root = Node::new(Role::Window);
+        let mut root = Node::new(Role::List);
         root.set_children(vec![button_id]);
+        root.set_row_count(100);
         let mut button = Node::new(Role::Button);
         button.set_label("Play");
+        button.set_selected(true);
+        button.set_row_index(42);
         button.set_bounds(Rect::new(10.0, 20.0, 110.0, 70.0));
         button.add_action(Action::Click);
 
@@ -171,15 +177,21 @@ mod tests {
 
         assert_eq!(snapshot["root"], "0000000000000001");
         assert_eq!(snapshot["focus"], "0000000000000002");
-        let button = snapshot["nodes"]
-            .as_array()
-            .unwrap()
+        let nodes = snapshot["nodes"].as_array().unwrap();
+        let list = nodes
+            .iter()
+            .find(|node| node["id"] == "0000000000000001")
+            .unwrap();
+        assert_eq!(list["row_count"], 100);
+        let button = nodes
             .iter()
             .find(|node| node["id"] == "0000000000000002")
             .unwrap();
+        assert_eq!(button["row_index"], 42);
         assert_eq!(button["label"], "Play");
         assert_eq!(button["bounds"], json!([10.0, 20.0, 110.0, 70.0]));
         assert_eq!(button["click"], true);
+        assert_eq!(button["selected"], true);
     }
 
     #[test]

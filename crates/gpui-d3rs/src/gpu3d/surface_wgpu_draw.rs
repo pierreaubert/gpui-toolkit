@@ -48,6 +48,7 @@ pub(crate) struct SurfaceWgpuDraw {
     configured_revision: Cell<u64>,
     composite: RefCell<Option<CompositePipeline>>,
     failed: Cell<bool>,
+    failure_handler: Cell<Option<Box<dyn FnOnce()>>>,
 }
 
 impl SurfaceWgpuDraw {
@@ -65,10 +66,27 @@ impl SurfaceWgpuDraw {
             configured_revision: Cell::new(u64::MAX),
             composite: RefCell::new(None),
             failed: Cell::new(false),
+            failure_handler: Cell::new(None),
         });
         let adapter: Rc<dyn CustomDraw> = Rc::new(WgpuCustomDrawAdapter(draw.clone()));
         let id = gpui::register_custom_draw(adapter);
         Rc::new(SurfaceWgpuRegistration { id, draw })
+    }
+
+    pub(crate) fn failed(&self) -> bool {
+        self.failed.get()
+    }
+
+    pub(crate) fn set_failure_handler(&self, handler: impl FnOnce() + 'static) {
+        self.failure_handler.set(Some(Box::new(handler)));
+    }
+
+    pub(crate) fn report_failure(&self) {
+        if !self.failed.replace(true)
+            && let Some(handler) = self.failure_handler.take()
+        {
+            handler();
+        }
     }
 
     pub(crate) fn update(
@@ -142,7 +160,7 @@ impl WgpuCustomDraw for SurfaceWgpuDraw {
             return;
         };
         if self.initialize_renderer(ctx, &frame).is_none() {
-            self.failed.set(true);
+            self.report_failure();
             return;
         }
 
@@ -163,6 +181,7 @@ impl WgpuCustomDraw for SurfaceWgpuDraw {
         if self.uploaded_mesh_revision.get() != frame.mesh_revision {
             let mesh = self.mesh.borrow();
             let Some(mesh) = mesh.as_ref() else {
+                self.report_failure();
                 return;
             };
             renderer.set_mesh(mesh);
@@ -182,6 +201,7 @@ impl WgpuCustomDraw for SurfaceWgpuDraw {
             },
             &labels,
         ) else {
+            self.report_failure();
             return;
         };
 

@@ -44,7 +44,7 @@ impl Uniforms {
             isoline_color_r: config.isoline_color[0],
             isoline_color_g: config.isoline_color[1],
             isoline_color_b: config.isoline_color[2],
-            _padding0: 0.0,
+            color_bands: config.color_bands,
             _padding1: 0.0,
         }
     }

@@ -2,146 +2,108 @@
 
 use glam::Vec3;
 
-// Python spinorama CONTOUR_COLORSCALE, shared by the CPU colorbar and WGSL.
-pub(super) const SPINORAMA_COLORS: [u32; 11] = [
-    0x0000a8, 0x0000c8, 0x004aff, 0x0098ff, 0x4affa1, 0xa1ff4a, 0xffff00, 0xea9f00, 0xff4a00,
-    0xde4a00, 0xfd0e0d,
-];
-
-/// Available colormaps for surface visualization
+/// Available colormaps for surface visualization.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Colormap {
-    /// Viridis (perceptually uniform, colorblind-friendly)
+    /// Viridis sequential palette.
     #[default]
     Viridis,
-    /// Plasma (perceptually uniform, warm colors)
+    /// Plasma sequential palette.
     Plasma,
-    /// Inferno (perceptually uniform, hot colors)
+    /// Inferno sequential palette.
     Inferno,
-    /// Turbo (Google's improved rainbow)
+    /// Turbo rainbow palette.
     Turbo,
-    /// Cool-Warm diverging colormap
+    /// Coolwarm diverging palette.
     CoolWarm,
     /// Spinorama contour palette, from blue at low SPL to red at high SPL.
     Spinorama,
+    /// Magma sequential palette.
+    Magma,
+    /// Blue-white-red diverging palette.
+    Heat,
 }
 
 impl Colormap {
-    /// Get colormap index for shader
-    pub fn shader_index(&self) -> u32 {
+    pub(super) const ALL: [Self; 8] = [
+        Self::Viridis,
+        Self::Plasma,
+        Self::Inferno,
+        Self::Turbo,
+        Self::CoolWarm,
+        Self::Spinorama,
+        Self::Magma,
+        Self::Heat,
+    ];
+
+    /// Return the shared CPU and shader color stops.
+    pub(super) fn stops(self) -> Option<&'static [u32]> {
         match self {
-            Colormap::Viridis => 0,
-            Colormap::Plasma => 1,
-            Colormap::Inferno => 2,
-            Colormap::Turbo => 3,
-            Colormap::CoolWarm => 4,
-            Colormap::Spinorama => 5,
+            Self::Viridis => Some(&[
+                0x440154, 0x482878, 0x3e4a89, 0x31688e, 0x26838f, 0x1f9e89, 0x35b779, 0x6ece58,
+                0xb5de2b, 0xfde725,
+            ]),
+            Self::Plasma => Some(&[
+                0x0d0887, 0x46039f, 0x7201a8, 0x9c179e, 0xbd3786, 0xd8576b, 0xed7953, 0xfb9f3a,
+                0xfdca26, 0xf0f921,
+            ]),
+            Self::Inferno => Some(&[
+                0x000004, 0x1b0c41, 0x4a0c6b, 0x781c6d, 0xa52c60, 0xcf4446, 0xed6925, 0xfb9b06,
+                0xf7d13d, 0xfcffa4,
+            ]),
+            Self::CoolWarm => Some(&[
+                0x3b4cc0, 0x6688ee, 0x99bbff, 0xc9d8ef, 0xf7f7f7, 0xf6cdc4, 0xee9977, 0xd6604d,
+                0xb40426,
+            ]),
+            Self::Spinorama => Some(&[
+                0x0000a8, 0x0000c8, 0x004aff, 0x0098ff, 0x4affa1, 0xa1ff4a, 0xffff00, 0xea9f00,
+                0xff4a00, 0xde4a00, 0xfd0e0d,
+            ]),
+            Self::Magma => Some(&[
+                0x000004, 0x180f3d, 0x440f76, 0x721f81, 0x9e2f7f, 0xcd4071, 0xf1605d, 0xfd9668,
+                0xfeca8d, 0xfcfdbf,
+            ]),
+            Self::Heat => Some(&[0x0571b0, 0xf7f7f7, 0xca0020]),
+            Self::Turbo => None,
         }
     }
 
-    /// Get RGB color at position t (0.0 to 1.0) for colorbar rendering
-    /// Uses the same polynomial approximations as the GPU shader for consistency
+    /// Return the palette identifier used by the shader.
+    pub fn shader_index(&self) -> u32 {
+        match self {
+            Self::Viridis => 0,
+            Self::Plasma => 1,
+            Self::Inferno => 2,
+            Self::Turbo => 3,
+            Self::CoolWarm => 4,
+            Self::Spinorama => 5,
+            Self::Magma => 6,
+            Self::Heat => 7,
+        }
+    }
+
+    /// Return the RGB color at a normalized position.
     pub fn color_at(&self, t: f32) -> (f32, f32, f32) {
         let t = t.clamp(0.0, 1.0);
-        match self {
-            Colormap::Spinorama => {
-                let colors = SPINORAMA_COLORS.map(crate::color::D3Color::from_hex);
-                let position = t * (colors.len() - 1) as f32;
-                let index = (position as usize).min(colors.len() - 2);
-                let color = colors[index].interpolate(&colors[index + 1], position - index as f32);
-                (color.r, color.g, color.b)
-            }
-            Colormap::Viridis => {
-                // Polynomial approximation matching shader
-                let t2 = t * t;
-                let t3 = t2 * t;
-                let t4 = t3 * t;
-                let t5 = t4 * t;
-                let t6 = t5 * t;
-
-                let r =
-                    (0.2777 + 0.1050 * t - 0.3308 * t2 - 4.6342 * t3 + 6.2282 * t4 + 4.7763 * t5
-                        - 5.4354 * t6)
-                        .clamp(0.0, 1.0);
-                let g = (0.0054 + 0.6387 * t + 0.3143 * t2 - 5.7991 * t3 + 14.1799 * t4
-                    - 13.7451 * t5
-                    + 4.6456 * t6)
-                    .clamp(0.0, 1.0);
-                let b = (0.3340 + 0.2383 * t + 0.5287 * t2 - 19.3324 * t3 + 56.6905 * t4
-                    - 65.3530 * t5
-                    + 26.3124 * t6)
-                    .clamp(0.0, 1.0);
-                (r, g, b)
-            }
-            Colormap::Plasma => {
-                // Polynomial approximation matching shader
-                let t2 = t * t;
-                let t3 = t2 * t;
-                let t4 = t3 * t;
-                let t5 = t4 * t;
-
-                let r = (0.0504 + 1.3656 * t + 0.4324 * t2 - 6.8475 * t3 + 5.5523 * t4
-                    - 0.5571 * t5)
-                    .clamp(0.0, 1.0);
-                let g = (0.0298 + 0.0099 * t + 2.2891 * t2 - 6.4044 * t3 + 5.4343 * t4
-                    - 1.3609 * t5)
-                    .clamp(0.0, 1.0);
-                let b = (0.5280 + 1.8654 * t - 6.4178 * t2 + 10.0276 * t3 - 6.5861 * t4
-                    + 1.5724 * t5)
-                    .clamp(0.0, 1.0);
-                (r, g, b)
-            }
-            Colormap::Inferno => {
-                // Polynomial approximation matching shader
-                let t2 = t * t;
-                let t3 = t2 * t;
-                let t4 = t3 * t;
-                let t5 = t4 * t;
-
-                let r = (0.0002 + 0.4366 * t + 4.1934 * t2 - 13.6829 * t3 + 16.1821 * t4
-                    - 6.1307 * t5)
-                    .clamp(0.0, 1.0);
-                let g = (0.0003 + 0.0888 * t + 3.5044 * t2 - 8.7954 * t3 + 8.4731 * t4
-                    - 2.2655 * t5)
-                    .clamp(0.0, 1.0);
-                let b = (0.0139 + 2.0252 * t - 6.4560 * t2 + 10.8598 * t3 - 9.6524 * t4
-                    + 3.2059 * t5)
-                    .clamp(0.0, 1.0);
-                (r, g, b)
-            }
-            Colormap::Turbo => {
-                // Polynomial approximation matching shader
-                let r = (0.13572
-                    + t * (4.6153
-                        + t * (-42.6592 + t * (138.5676 + t * (-152.3494 + t * 59.2859)))))
-                    .clamp(0.0, 1.0);
-                let g = (0.09140
-                    + t * (2.2537 + t * (0.6487 + t * (-23.3910 + t * (38.3522 - t * 18.0858)))))
-                    .clamp(0.0, 1.0);
-                let b = (0.10667
-                    + t * (12.5925
-                        + t * (-60.5820 + t * (109.7316 + t * (-88.2949 + t * 26.7236)))))
-                    .clamp(0.0, 1.0);
-                (r, g, b)
-            }
-            Colormap::CoolWarm => {
-                // Matching shader implementation
-                let mid = 0.5;
-                if t < mid {
-                    let s = t / mid;
-                    let r = 0.23 + (0.87 - 0.23) * s;
-                    let g = 0.30 + (0.87 - 0.30) * s;
-                    let b = 0.75 + (0.87 - 0.75) * s;
-                    (r, g, b)
-                } else {
-                    let s = (t - mid) / (1.0 - mid);
-                    let r = 0.87 + (0.71 - 0.87) * s;
-                    let g = 0.87 + (0.02 - 0.87) * s;
-                    let b = 0.87 + (0.15 - 0.87) * s;
-                    (r, g, b)
-                }
-            }
+        if let Some(stops) = self.stops() {
+            let position = t * (stops.len() - 1) as f32;
+            let index = (position as usize).min(stops.len() - 2);
+            let left = crate::color::D3Color::from_hex(stops[index]);
+            let right = crate::color::D3Color::from_hex(stops[index + 1]);
+            let color = left.interpolate(&right, position - index as f32);
+            return (color.r, color.g, color.b);
         }
+        // Turbo uses the same polynomial as the GPU shader.
+        let r = (0.13572
+            + t * (4.6153 + t * (-42.6592 + t * (138.5676 + t * (-152.3494 + t * 59.2859)))))
+            .clamp(0.0, 1.0);
+        let g = (0.09140
+            + t * (2.2537 + t * (0.6487 + t * (-23.3910 + t * (38.3522 - t * 18.0858)))))
+            .clamp(0.0, 1.0);
+        let b = (0.10667
+            + t * (12.5925 + t * (-60.5820 + t * (109.7316 + t * (-88.2949 + t * 26.7236)))))
+            .clamp(0.0, 1.0);
+        (r, g, b)
     }
 }
 
@@ -160,6 +122,8 @@ pub enum SurfacePlotType {
 pub struct Surface3DConfig {
     /// Colormap for surface coloring
     pub colormap: Colormap,
+    /// Number of equal-width color bands. Zero or one uses a continuous scale.
+    pub color_bands: u32,
     /// Show wireframe overlay
     pub wireframe: bool,
     /// Wireframe color (RGB)
@@ -182,6 +146,8 @@ pub struct Surface3DConfig {
     pub camera_elevation: f32,
     /// Show axis labels
     pub show_axes: bool,
+    /// Multiplier for axis title and tick text sizes. Defaults to 1.0.
+    pub axis_text_scale: f32,
     /// Show colorbar legend
     pub show_colorbar: bool,
     /// Render axis tick labels and titles as world-anchored SDF billboards
@@ -213,6 +179,7 @@ impl Default for Surface3DConfig {
     fn default() -> Self {
         Self {
             colormap: Colormap::Viridis,
+            color_bands: 0,
             wireframe: false,
             wireframe_color: [0.2, 0.2, 0.2],
             background_color: [0.1, 0.1, 0.12],
@@ -224,6 +191,7 @@ impl Default for Surface3DConfig {
             camera_azimuth: 45.0,
             camera_elevation: 30.0,
             show_axes: true,
+            axis_text_scale: 1.0,
             show_colorbar: true,
             billboard_labels: false,
             opacity: 1.0,
@@ -257,6 +225,12 @@ impl Surface3DConfig {
     /// Set the colormap
     pub fn colormap(mut self, colormap: Colormap) -> Self {
         self.colormap = colormap;
+        self
+    }
+
+    /// Set the number of color bands without changing the surface geometry.
+    pub fn color_bands(mut self, count: u32) -> Self {
+        self.color_bands = count;
         self
     }
 
@@ -317,6 +291,20 @@ impl Surface3DConfig {
     pub fn show_axes(mut self, enabled: bool) -> Self {
         self.show_axes = enabled;
         self
+    }
+
+    /// Scales axis text in the projected label and billboard renderers.
+    pub fn axis_text_scale(mut self, scale: f32) -> Self {
+        self.axis_text_scale = scale;
+        self
+    }
+
+    pub(super) fn effective_axis_text_scale(&self) -> f32 {
+        if self.axis_text_scale.is_finite() && self.axis_text_scale > 0.0 {
+            self.axis_text_scale
+        } else {
+            1.0
+        }
     }
 
     /// Show colorbar legend

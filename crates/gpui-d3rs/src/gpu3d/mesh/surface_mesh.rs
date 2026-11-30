@@ -1,7 +1,9 @@
 use super::super::config::SurfacePlotType;
 use super::super::data::SurfaceData;
 use super::GpuVertex;
+use super::generate::generate_wireframe_indices;
 use glam::Vec3;
+use std::collections::HashSet;
 
 /// Surface mesh containing GPU-ready vertex and index data
 #[derive(Debug)]
@@ -21,7 +23,9 @@ pub struct SurfaceMesh {
 }
 
 impl SurfaceMesh {
-    /// Generate a surface mesh from surface data
+    /// Generate a surface mesh from measured triangles.
+    ///
+    /// A missing or nonfinite sample leaves a gap in the mesh.
     pub fn from_data(data: &SurfaceData, plot_type: SurfacePlotType) -> Self {
         let x_count = data.x_count();
         let y_count = data.y_count();
@@ -37,12 +41,13 @@ impl SurfaceMesh {
             for xi in 0..x_count {
                 let x = data.x_values[xi];
                 let y = data.y_values[yi];
-                let z = data.z_values[yi][xi];
-
                 // Normalize to [-1, 1] range for x and y, and scale z appropriately
                 let nx = data.normalize_x(x);
                 let ny = data.normalize_y(y);
-                let nz = data.normalize_z(z);
+                let nz = data
+                    .z_at(xi, yi)
+                    .filter(|z| z.is_finite())
+                    .map_or(f32::NAN, |z| data.normalize_z(z));
 
                 let position = match plot_type {
                     SurfacePlotType::Cartesian => {
@@ -72,17 +77,13 @@ impl SurfaceMesh {
                     }
                 };
 
-                let value = nz;
-
-                // Placeholder normal - will be computed after
+                let value = if position.is_finite() { nz } else { f32::NAN };
                 vertices.push(GpuVertex::new(position, Vec3::Y, value));
             }
         }
 
-        // Compute normals using central differences
-        Self::compute_normals(&mut vertices, x_count, y_count);
-
-        // Generate triangle indices (two triangles per grid cell)
+        let has_gaps = vertices.iter().any(|vertex| !vertex.value.is_finite());
+        let measured = |index| vertices[index as usize].value.is_finite();
         let mut indices = Vec::with_capacity((x_count - 1) * (y_count - 1) * 6);
 
         for yi in 0..(y_count - 1) {
@@ -92,16 +93,24 @@ impl SurfaceMesh {
                 let i01 = ((yi + 1) * x_count + xi) as u32;
                 let i11 = ((yi + 1) * x_count + xi + 1) as u32;
 
-                // First triangle
-                indices.push(i00);
-                indices.push(i10);
-                indices.push(i01);
-
-                // Second triangle
-                indices.push(i10);
-                indices.push(i11);
-                indices.push(i01);
+                // If the default diagonal touches a gap, try the other diagonal.
+                let triangles = if has_gaps && (!measured(i10) || !measured(i01)) {
+                    [[i00, i10, i11], [i00, i11, i01]]
+                } else {
+                    [[i00, i10, i01], [i10, i11, i01]]
+                };
+                for triangle in triangles {
+                    if !has_gaps || triangle.into_iter().all(measured) {
+                        indices.extend(triangle);
+                    }
+                }
             }
+        }
+
+        if has_gaps {
+            compute_gap_normals(&mut vertices, &indices, plot_type);
+        } else {
+            Self::compute_normals(&mut vertices, x_count, y_count);
         }
 
         Self {
@@ -178,8 +187,90 @@ impl SurfaceMesh {
         bytemuck::cast_slice(&self.indices)
     }
 
-    /// Check if mesh is empty
+    pub(in crate::gpu3d) fn has_gaps(&self) -> bool {
+        self.indices.len() < self.x_count.saturating_sub(1) * self.y_count.saturating_sub(1) * 6
+    }
+
+    pub(in crate::gpu3d) fn wireframe_indices(&self) -> Vec<u32> {
+        if !self.has_gaps() {
+            return generate_wireframe_indices(self.x_count, self.y_count);
+        }
+        let width = self.x_count as u32;
+        let mut seen = HashSet::new();
+        let mut lines = Vec::new();
+        for &[a, b, c] in self.indices.as_chunks::<3>().0 {
+            for (a, b) in [(a, b), (b, c), (c, a)] {
+                let [left, right] = [a.min(b), a.max(b)];
+                let span = right - left;
+                let grid_edge = span == width || (span == 1 && left / width == right / width);
+                if grid_edge && seen.insert([left, right]) {
+                    lines.extend([left, right]);
+                }
+            }
+        }
+        lines
+    }
+
+    pub(in crate::gpu3d) fn isoline_segments<'a>(
+        &'a self,
+        levels: &'a [f64],
+    ) -> impl Iterator<Item = (Vec3, Vec3)> + 'a {
+        self.indices
+            .as_chunks::<3>()
+            .0
+            .iter()
+            .flat_map(move |triangle| {
+                let vertices = triangle.map(|index| self.vertices[index as usize]);
+                levels
+                    .iter()
+                    .filter_map(move |&level| triangle_isoline(vertices, level as f32))
+            })
+    }
+
+    /// Return whether there are any drawable triangles.
     pub fn is_empty(&self) -> bool {
-        self.vertices.is_empty()
+        self.indices.is_empty()
+    }
+}
+
+fn triangle_isoline([a, b, c]: [GpuVertex; 3], level: f32) -> Option<(Vec3, Vec3)> {
+    let edges = [(a, b), (b, c), (c, a)];
+    let mut crossing = edges.into_iter().filter_map(|(a, b)| {
+        if (a.value < level) == (b.value < level) {
+            return None;
+        }
+        let fraction = (level - a.value) / (b.value - a.value);
+        Some(Vec3::from_array(a.position).lerp(Vec3::from_array(b.position), fraction))
+    });
+    let start = crossing.next()?;
+    let end = crossing.next()?;
+    (start != end).then_some((start, end))
+}
+
+fn compute_gap_normals(vertices: &mut [GpuVertex], indices: &[u32], plot_type: SurfacePlotType) {
+    for vertex in vertices.iter_mut() {
+        vertex.normal = [0.0; 3];
+    }
+    for triangle in indices.as_chunks::<3>().0 {
+        let [a, b, c] = triangle.map(|index| Vec3::from_array(vertices[index as usize].position));
+        let normal = (c - a).cross(b - a);
+        let outward = match plot_type {
+            SurfacePlotType::Cartesian => Vec3::Y,
+            SurfacePlotType::Spherical => a + b + c,
+        };
+        let normal = if normal.dot(outward) < 0.0 {
+            -normal
+        } else {
+            normal
+        };
+        for &index in triangle {
+            let vertex = &mut vertices[index as usize];
+            vertex.normal = (Vec3::from_array(vertex.normal) + normal).to_array();
+        }
+    }
+    for vertex in vertices {
+        vertex.normal = Vec3::from_array(vertex.normal)
+            .normalize_or(Vec3::Y)
+            .to_array();
     }
 }

@@ -7,6 +7,7 @@ use super::super::renderer::Surface3DRenderer;
 use super::super::surface_wgpu_draw::{SurfaceWgpuDraw, SurfaceWgpuRegistration};
 use super::cartesian::cartesian_grid_lines;
 use super::consts::{MAX_SURFACE_RENDER_DIMENSION, MAX_SURFACE_RENDER_PIXELS};
+use super::image_frame::surface_image_frame;
 use super::misc::project_world_to_screen;
 use super::paint::paint_depth_clipped_stroke_segment;
 use super::paint::paint_stroke_segment;
@@ -18,10 +19,12 @@ use crate::color::D3Color;
 use crate::contour::ContourGenerator;
 use crate::gputext::billboard::WorldLabel;
 use crate::shape::contour_smoothing::StrokePoint;
-use crate::text::{GlyphTextConfig, HorizontalTextAnchor, VerticalTextAnchor, paint_chart_text_at};
-use glam::Vec3;
+use crate::text::{
+    GlyphTextConfig, HorizontalTextAnchor, VerticalTextAnchor, measure_glyph_text,
+    paint_chart_text_at,
+};
+use glam::{Vec2, Vec3};
 use gpui::*;
-use super::image_frame::surface_image_frame;
 use std::cell::RefCell;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
@@ -133,6 +136,11 @@ impl Surface3DElement {
         if surface_render_config_changed(&self.config, &config) {
             *self.surface_cache.borrow_mut() = None;
             self.config_revision = self.config_revision.wrapping_add(1);
+        } else if self.config.colormap != config.colormap
+            || self.config.color_bands != config.color_bands
+        {
+            // The GPU reads these from uniforms, so it can keep the mesh and pipeline.
+            *self.surface_cache.borrow_mut() = None;
         }
         // Isoline / label settings may change independently; invalidate geometry cache.
         *self.geometry_cache.borrow_mut() = None;
@@ -151,6 +159,20 @@ impl Surface3DElement {
     pub fn with_state(mut self, state: Rc<RefCell<Surface3DState>>) -> Self {
         self.state = state;
         self
+    }
+
+    /// Run a callback when this surface can no longer draw.
+    ///
+    /// Register before the first paint. The callback runs once during paint
+    /// or GPU command encoding. Defer any updates to the owning view.
+    pub fn with_failure_handler(self, handler: impl FnOnce() + 'static) -> Self {
+        self.gpu_draw.draw.set_failure_handler(handler);
+        self
+    }
+
+    /// Return whether painting or encoding this surface failed.
+    pub fn render_failed(&self) -> bool {
+        self.gpu_draw.draw.failed()
     }
 
     pub(super) fn ensure_renderer(&self) -> bool {
@@ -210,6 +232,7 @@ impl Surface3DElement {
 
         // Render-relevant config
         (self.config.colormap as i32).hash(&mut hasher);
+        self.config.color_bands.hash(&mut hasher);
         self.config.wireframe.hash(&mut hasher);
         self.config.wireframe_color[0].to_bits().hash(&mut hasher);
         self.config.wireframe_color[1].to_bits().hash(&mut hasher);
@@ -309,26 +332,39 @@ impl Surface3DElement {
             && self.data.y_count() >= 2
         {
             let levels = self.isoline_levels();
-            let values = self.normalized_z_grid();
-            let contour_segments = ContourGenerator::new(self.data.x_count(), self.data.y_count())
-                .x_values(self.data.x_values.clone())
-                .y_values(self.data.y_values.clone())
-                .x_log_interpolation(self.data.x_log)
-                .y_log_interpolation(self.data.y_log)
-                .upsample_factor(self.config.isoline_upsample_factor)
-                .contour_segments(&values, &levels);
-
-            let mut segments = Vec::with_capacity(contour_segments.len());
-            for segment in contour_segments {
-                let start_world =
-                    self.isoline_world_position(segment.start.x, segment.start.y, segment.value);
-                let end_world =
-                    self.isoline_world_position(segment.end.x, segment.end.y, segment.value);
+            let mut segments = Vec::new();
+            let mut project = |start_world, end_world| {
                 if let (Some(start), Some(end)) = (
                     project_world_to_screen(view_projection, start_world, width, height),
                     project_world_to_screen(view_projection, end_world, width, height),
                 ) {
                     segments.push((start, end));
+                }
+            };
+            self.ensure_mesh();
+            let mesh = self.mesh.borrow();
+            if let Some(mesh) = mesh.as_ref().filter(|mesh| mesh.has_gaps()) {
+                // Only draw isolines on triangles backed by measured samples.
+                for (start, end) in mesh.isoline_segments(&levels) {
+                    project(start, end);
+                }
+            } else {
+                let values = self.normalized_z_grid();
+                let generator = ContourGenerator::new(self.data.x_count(), self.data.y_count())
+                    .x_values(self.data.x_values.clone())
+                    .y_values(self.data.y_values.clone())
+                    .x_log_interpolation(self.data.x_log)
+                    .y_log_interpolation(self.data.y_log)
+                    .upsample_factor(self.config.isoline_upsample_factor);
+                for segment in generator.contour_segments(&values, &levels) {
+                    project(
+                        self.isoline_world_position(
+                            segment.start.x,
+                            segment.start.y,
+                            segment.value,
+                        ),
+                        self.isoline_world_position(segment.end.x, segment.end.y, segment.value),
+                    );
                 }
             }
             segments
@@ -598,7 +634,7 @@ impl Surface3DElement {
         scale_factor: f32,
         camera: &Camera3D,
         window: &mut Window,
-    ) {
+    ) -> bool {
         let key = self.compute_surface_cache_key(&bounds, scale_factor, camera);
 
         // Reuse the cached image if the key and dimensions match.
@@ -609,63 +645,62 @@ impl Surface3DElement {
                 && cache.width == width_u32
                 && cache.height == height_u32
             {
-                let _ = window.paint_image(
-                    bounds,
-                    bounds,
-                    Corners::default(),
-                    cache.render_image.clone(),
-                    0,
-                    false,
-                );
-                return;
+                return window
+                    .paint_image(
+                        bounds,
+                        bounds,
+                        Corners::default(),
+                        cache.render_image.clone(),
+                        0,
+                        false,
+                    )
+                    .is_ok();
             }
         }
 
         // Render to texture and cache the result.
         if !self.ensure_renderer() {
-            return;
+            return false;
         }
         self.ensure_mesh();
 
-        if let Some(renderer) = self.renderer.borrow_mut().as_mut() {
-            renderer.resize(width_u32, height_u32);
-            // Upload the mesh: the live custom-draw path tracks this per
-            // revision, but the blit path has no upload tracking, so a cache
-            // miss re-uploads (correct; misses are already full renders).
-            {
-                let mesh = self.mesh.borrow();
-                if let Some(mesh) = mesh.as_ref() {
-                    renderer.set_mesh(mesh);
-                }
-            }
-
-            let log_settings = self.data.x_log.then(|| {
-                let min_x = self.data.x_min as f32;
-                let max_x = self.data.x_max as f32;
-                (min_x, max_x)
-            });
-
-            if let Some(pixels) = renderer.render_transparent(camera, log_settings)
-                && let Some(frame) = surface_image_frame(width_u32, height_u32, pixels)
-            {
-                let render_image = Arc::new(RenderImage::new(vec![frame]));
-                *self.surface_cache.borrow_mut() = Some(SurfaceTextureCache {
-                    key,
-                    width: width_u32,
-                    height: height_u32,
-                    render_image: render_image.clone(),
-                });
-                let _ =
-                    window.paint_image(bounds, bounds, Corners::default(), render_image, 0, false);
-            }
+        let mut renderer = self.renderer.borrow_mut();
+        let Some(renderer) = renderer.as_mut() else {
+            return false;
+        };
+        renderer.resize(width_u32, height_u32);
+        // The readback path uploads the mesh on each texture cache miss.
+        if let Some(mesh) = self.mesh.borrow().as_ref() {
+            renderer.set_mesh(mesh);
         }
+
+        let log_settings = self
+            .data
+            .x_log
+            .then_some((self.data.x_min as f32, self.data.x_max as f32));
+
+        let Some(frame) = renderer
+            .render_transparent(camera, log_settings)
+            .and_then(|pixels| surface_image_frame(width_u32, height_u32, pixels))
+        else {
+            return false;
+        };
+        let render_image = Arc::new(RenderImage::new(vec![frame]));
+        *self.surface_cache.borrow_mut() = Some(SurfaceTextureCache {
+            key,
+            width: width_u32,
+            height: height_u32,
+            render_image: render_image.clone(),
+        });
+        window
+            .paint_image(bounds, bounds, Corners::default(), render_image, 0, false)
+            .is_ok()
     }
 }
 
 /// Returns `true` if a configuration change should invalidate the cached surface texture.
 fn surface_render_config_changed(old: &Surface3DConfig, new: &Surface3DConfig) -> bool {
-    old.colormap != new.colormap
-        || old.wireframe != new.wireframe
+    old.wireframe != new.wireframe
         || old.wireframe_color != new.wireframe_color
         || old.ambient.to_bits() != new.ambient.to_bits()
         || old.diffuse.to_bits() != new.diffuse.to_bits()
@@ -743,37 +778,36 @@ impl Surface3DElement {
     }
 
     /// Stage 2 of `paint`: scaled offscreen surface submitted to the frame.
-    /// Returns the scale factor used, for the overlay stages.
+    /// Returns the window scale and the number of texture pixels per logical pixel.
     pub(super) fn paint_surface_image(
         &self,
         bounds: Bounds<Pixels>,
         width: f32,
         height: f32,
         window: &mut Window,
-    ) -> f32 {
+    ) -> (f32, f32) {
         let scale_factor = window.scale_factor().clamp(1.0, 3.0);
         let (width_u32, height_u32) = clamp_render_dimensions(width, height, scale_factor);
 
-        if width_u32 > 0 && height_u32 > 0 {
+        if width > 0.0 && height > 0.0 && !self.render_failed() {
             let camera = self.state.borrow().camera.clone();
             if super::super::gpu_custom_draw_available() {
                 self.paint_gpu_surface(bounds, &camera, [width_u32, height_u32], window);
-            } else if !cfg!(target_arch = "wasm32") {
-                // No wgpu dispatch (Metal): blocking offscreen render plus
-                // image blit. Never on wasm — stalling the browser event
-                // loop on a readback is worse than no surface.
-                self.paint_cached_surface(
+            } else if !cfg!(target_arch = "wasm32")
+                && !self.paint_cached_surface(
                     bounds,
                     width_u32,
                     height_u32,
                     scale_factor,
                     &camera,
                     window,
-                );
+                )
+            {
+                self.gpu_draw.draw.report_failure();
             }
         }
 
-        scale_factor
+        (scale_factor, width_u32 as f32 / width.max(1.0))
     }
 
     /// Collect a world-anchored label for the wgpu billboard pass. Returns
@@ -857,56 +891,93 @@ impl Surface3DElement {
         camera: &Camera3D,
         cache: &SurfaceGeometryCache,
         overlay_color: Rgba,
+        texture_scale: f32,
         window: &mut Window,
         cx: &mut App,
     ) {
-        // Helper to draw text at 3D position
+        let text_scale = self.config.effective_axis_text_scale();
+        let title_size = 10.0 * text_scale;
+        let tick_size = 8.0 * text_scale;
+        let viewport = Vec2::new(width, height);
+        let occupied = RefCell::new(Vec::<Bounds<f32>>::new());
+        let reserve = |at: Vec2, text: &str, font_size: f32, keep_inside: bool| {
+            let metrics = measure_glyph_text(text, font_size);
+            let half = Vec2::new(metrics.width, metrics.height) * 0.5 + Vec2::splat(1.0);
+            let end = viewport - half;
+            if text.is_empty() || !half.cmple(end).all() {
+                return None;
+            }
+            let at = if keep_inside { at.clamp(half, end) } else { at };
+            if !at.cmpge(half).all() || !at.cmple(end).all() {
+                return None;
+            }
+            let candidate = Bounds {
+                origin: point(at.x - half.x, at.y - half.y),
+                size: size(2.0 * half.x, 2.0 * half.y),
+            };
+            let mut occupied = occupied.borrow_mut();
+            if occupied.iter().any(|placed| placed.intersects(&candidate)) {
+                return None;
+            }
+            occupied.push(candidate);
+            Some(at)
+        };
+
+        let to_screen = |pos: Vec3| {
+            let p = camera.project_to_screen(pos, width, height)?;
+            (0.0..=1.0).contains(&p.z).then_some(p)
+        };
         let draw_label = |window: &mut Window,
-                          text: String,
-                          pos: glam::Vec3,
-                          horizontal_anchor: HorizontalTextAnchor,
-                          vertical_anchor: VerticalTextAnchor| {
+                          text: &str,
+                          anchor: Vec3,
+                          projected: Vec2,
+                          at: Vec2,
+                          font_size: f32| {
+            let offset = (at - projected) * texture_scale;
             if self.collect_billboard_label(
                 camera,
                 width,
                 height,
                 overlay_color,
-                &text,
-                pos,
-                10.0,
-                horizontal_anchor,
-                vertical_anchor,
-                [0.0, 0.0],
+                text,
+                anchor,
+                font_size * texture_scale,
+                HorizontalTextAnchor::Middle,
+                VerticalTextAnchor::Middle,
+                offset.to_array(),
             ) {
                 return;
             }
-            if let Some(screen_pos) = camera.project_to_screen(pos, width, height) {
-                // Check if point is within reasonable bounds (not clipped)
-                if screen_pos.z >= 0.0 && screen_pos.z <= 1.0 {
-                    let font_size = 10.0;
-                    let text_config = GlyphTextConfig::rotated(
-                        font_size,
-                        overlay_color,
-                        Self::billboard_rotation_angle(camera, pos, width, height),
-                    );
-                    paint_chart_text_at(
-                        window,
-                        cx,
-                        &text,
-                        screen_pos.x + f32::from(bounds.origin.x),
-                        screen_pos.y + f32::from(bounds.origin.y),
-                        &text_config,
-                        horizontal_anchor,
-                        vertical_anchor,
-                    );
-                }
-            }
+            let text_config = GlyphTextConfig::rotated(
+                font_size,
+                overlay_color,
+                Self::billboard_rotation_angle(camera, anchor, width, height),
+            );
+            paint_chart_text_at(
+                window,
+                cx,
+                text,
+                at.x + f32::from(bounds.origin.x),
+                at.y + f32::from(bounds.origin.y),
+                &text_config,
+                HorizontalTextAnchor::Middle,
+                VerticalTextAnchor::Middle,
+            );
         };
 
-        // Helper to get screen position of a 3D point
-        let to_screen = |pos: glam::Vec3| -> Option<glam::Vec3> {
-            let p = camera.project_to_screen(pos, width, height)?;
-            (p.z >= 0.0 && p.z <= 1.0).then_some(p)
+        let draw_title = |window: &mut Window, text: &str, pos: Vec3, edge: Vec3| {
+            let (Some(screen), Some(edge)) = (to_screen(pos), to_screen(edge)) else {
+                return;
+            };
+            let screen = screen.truncate();
+            // Short viewports compress the world-space gap between a title and its ticks.
+            let extra = (screen - edge.truncate()).normalize_or_zero() * title_size;
+            if let Some(at) = [1.25, 0.5, 0.0]
+                .into_iter()
+                .find_map(|step| reserve(screen + extra * step, text, title_size, true))
+            {
+                draw_label(window, text, pos, screen, at, title_size);
+            }
         };
 
         // Shared helper to draw a single tick and its label
@@ -937,8 +1008,6 @@ impl Surface3DElement {
                 if let (Some(tick_start_screen), Some(tick_end_screen), Some(label_screen)) =
                     (to_screen(pos), to_screen(tick_end), to_screen(label_pos_3d))
                 {
-                    let font_size = 8.0;
-
                     // Compute tick direction in screen space
                     let tick_dx = tick_end_screen.x - tick_start_screen.x;
                     let tick_dy = tick_end_screen.y - tick_start_screen.y;
@@ -951,7 +1020,7 @@ impl Surface3DElement {
                         let perp_x = -tick_dy / tick_len;
                         let perp_y = tick_dx / tick_len;
                         // Choose direction that moves label down/right (more readable)
-                        let offset_amount = font_size * 0.8;
+                        let offset_amount = tick_size * 0.8;
                         if perp_y >= 0.0 {
                             (perp_x * offset_amount, perp_y * offset_amount)
                         } else {
@@ -959,39 +1028,17 @@ impl Surface3DElement {
                         }
                     } else {
                         // Tick is very short in screen space, just offset down
-                        (0.0, font_size * 0.8)
+                        (0.0, tick_size * 0.8)
                     };
 
-                    if self.collect_billboard_label(
-                        camera,
-                        width,
-                        height,
-                        overlay_color,
-                        label,
-                        label_pos_3d,
-                        font_size,
-                        HorizontalTextAnchor::Middle,
-                        VerticalTextAnchor::Middle,
-                        [offset_x, offset_y],
-                    ) {
-                        return;
+                    let screen = label_screen.truncate();
+                    let offset = Vec2::new(offset_x, offset_y);
+                    if let Some(at) = [1.0, 1.8]
+                        .into_iter()
+                        .find_map(|step| reserve(screen + offset * step, label, tick_size, false))
+                    {
+                        draw_label(window, label, label_pos_3d, screen, at, tick_size);
                     }
-
-                    let text_config = GlyphTextConfig::rotated(
-                        font_size,
-                        overlay_color,
-                        Self::billboard_rotation_angle(camera, label_pos_3d, width, height),
-                    );
-                    paint_chart_text_at(
-                        window,
-                        cx,
-                        label,
-                        label_screen.x + f32::from(bounds.origin.x) + offset_x,
-                        label_screen.y + f32::from(bounds.origin.y) + offset_y,
-                        &text_config,
-                        HorizontalTextAnchor::Middle,
-                        VerticalTextAnchor::Middle,
-                    );
                 }
             };
 
@@ -1014,35 +1061,16 @@ impl Surface3DElement {
             }
         }
 
-        // X axis tick labels (positions share the cache's tick plan)
-        let x_ticks = cartesian_tick_plan(&self.data).x_ticks;
-        for (i, &tick) in x_ticks.iter().enumerate() {
-            let x = self.data.normalize_x(tick);
-            let pos = glam::Vec3::new(x, -0.5, best_x_z_val);
-            let tick_dir_z = if best_x_z_val > 0.0 { 1.0 } else { -1.0 };
-            let tick_vec = glam::Vec3::new(0.0, 0.0, 0.1 * tick_dir_z);
-
-            let label = cache
-                .x_labels
-                .get(i)
-                .map_or("", std::string::String::as_str);
-            draw_tick_and_label(window, pos, tick_vec, label);
-        }
-
         // X Axis Title
-        draw_label(
+        draw_title(
             window,
-            self.data
-                .x_label
-                .clone()
-                .unwrap_or("Freq. (Hz)".to_string()),
+            self.data.x_label.as_deref().unwrap_or("Freq. (Hz)"),
             glam::Vec3::new(
                 0.0,
                 -0.5,
                 best_x_z_val + 0.4 * (if best_x_z_val > 0.0 { 1.0 } else { -1.0 }),
             ),
-            HorizontalTextAnchor::Middle,
-            VerticalTextAnchor::Middle,
+            Vec3::new(0.0, -0.5, best_x_z_val),
         );
 
         // Dynamic Z Axis (Angle)
@@ -1063,32 +1091,16 @@ impl Surface3DElement {
             }
         }
 
-        // Y axis tick labels (positions share the cache's tick plan)
-        let y_ticks = cartesian_tick_plan(&self.data).y_ticks;
-
-        for (i, &tick) in y_ticks.iter().enumerate() {
-            let z = self.data.normalize_y(tick);
-            let pos = glam::Vec3::new(best_z_x_val, -0.5, z);
-            let tick_dir_x = if best_z_x_val > 0.0 { 1.0 } else { -1.0 };
-            let tick_vec = glam::Vec3::new(0.1 * tick_dir_x, 0.0, 0.0);
-
-            let label = cache
-                .y_labels
-                .get(i)
-                .map_or("", std::string::String::as_str);
-            draw_tick_and_label(window, pos, tick_vec, label);
-        }
         // Angle Axis Title
-        draw_label(
+        draw_title(
             window,
-            self.data.y_label.clone().unwrap_or("Angle".to_string()),
+            self.data.y_label.as_deref().unwrap_or("Angle"),
             glam::Vec3::new(
                 best_z_x_val + 0.3 * (if best_z_x_val > 0.0 { 1.0 } else { -1.0 }),
                 -0.5,
                 0.0,
             ),
-            HorizontalTextAnchor::Middle,
-            VerticalTextAnchor::Middle,
+            Vec3::new(best_z_x_val, -0.5, 0.0),
         );
 
         // Dynamic Y Axis (SPL)
@@ -1113,10 +1125,45 @@ impl Surface3DElement {
             }
         }
 
+        draw_title(
+            window,
+            self.data.z_label.as_deref().unwrap_or("SPL"),
+            glam::Vec3::new(best_y_x * 1.4, 0.0, best_y_z * 1.4),
+            Vec3::new(best_y_x, 0.0, best_y_z),
+        );
+
+        let ticks = cartesian_tick_plan(&self.data);
+        // X axis tick labels (positions share the cache's tick plan)
+        for (i, &tick) in ticks.x_ticks.iter().enumerate() {
+            let x = self.data.normalize_x(tick);
+            let pos = glam::Vec3::new(x, -0.5, best_x_z_val);
+            let tick_dir_z = if best_x_z_val > 0.0 { 1.0 } else { -1.0 };
+            let tick_vec = glam::Vec3::new(0.0, 0.0, 0.1 * tick_dir_z);
+
+            let label = cache
+                .x_labels
+                .get(i)
+                .map_or("", std::string::String::as_str);
+            draw_tick_and_label(window, pos, tick_vec, label);
+        }
+
+        // Y axis tick labels (positions share the cache's tick plan)
+        for (i, &tick) in ticks.y_ticks.iter().enumerate() {
+            let z = self.data.normalize_y(tick);
+            let pos = glam::Vec3::new(best_z_x_val, -0.5, z);
+            let tick_dir_x = if best_z_x_val > 0.0 { 1.0 } else { -1.0 };
+            let tick_vec = glam::Vec3::new(0.1 * tick_dir_x, 0.0, 0.0);
+
+            let label = cache
+                .y_labels
+                .get(i)
+                .map_or("", std::string::String::as_str);
+            draw_tick_and_label(window, pos, tick_vec, label);
+        }
+
         // Z axis tick labels (positions share the cache's tick plan)
         // Generate dynamic ticks based on actual data range
-        let z_ticks = cartesian_tick_plan(&self.data).z_ticks;
-        for (i, &tick) in z_ticks.iter().enumerate() {
+        for (i, &tick) in ticks.z_ticks.iter().enumerate() {
             let y = self.data.normalize_z(tick) - 0.5;
             let pos = glam::Vec3::new(best_y_x, y, best_y_z);
             let tick_vec = glam::Vec3::new(best_y_x * 0.1, 0.0, best_y_z * 0.1);
@@ -1128,13 +1175,6 @@ impl Surface3DElement {
             draw_tick_and_label(window, pos, tick_vec, label);
         }
         // SPL Axis Title
-        draw_label(
-            window,
-            self.data.z_label.clone().unwrap_or("SPL".to_string()),
-            glam::Vec3::new(best_y_x * 1.4, 0.0, best_y_z * 1.4),
-            HorizontalTextAnchor::Middle,
-            VerticalTextAnchor::Middle,
-        );
     }
 
     /// Stage 4b of `paint`: spherical (azimuth/elevation) labels.
@@ -1150,6 +1190,7 @@ impl Surface3DElement {
         camera: &Camera3D,
         cache: &SurfaceGeometryCache,
         overlay_color: Rgba,
+        texture_scale: f32,
         window: &mut Window,
         cx: &mut App,
     ) {
@@ -1188,7 +1229,7 @@ impl Surface3DElement {
                 if let (Some(tick_start_screen), Some(tick_end_screen), Some(label_screen)) =
                     (to_screen(pos), to_screen(tick_end), to_screen(label_pos_3d))
                 {
-                    let font_size = 8.0;
+                    let font_size = 8.0 * self.config.effective_axis_text_scale();
 
                     // Compute tick direction in screen space
                     let tick_dx = tick_end_screen.x - tick_start_screen.x;
@@ -1216,10 +1257,10 @@ impl Surface3DElement {
                         overlay_color,
                         label,
                         label_pos_3d,
-                        font_size,
+                        font_size * texture_scale,
                         HorizontalTextAnchor::Middle,
                         VerticalTextAnchor::Middle,
-                        [offset_x, offset_y],
+                        [offset_x * texture_scale, offset_y * texture_scale],
                     ) {
                         return;
                     }
@@ -1326,7 +1367,8 @@ impl Surface3DElement {
         let colorbar_height: f32 = height * 0.6;
         let colorbar_x = f32::from(bounds.origin.x) + width - colorbar_width - 50.0;
         let colorbar_y = f32::from(bounds.origin.y) + (height - colorbar_height) / 2.0;
-        let num_segments = 50;
+        let banded = self.config.color_bands > 1;
+        let num_segments = if banded { self.config.color_bands } else { 50 };
 
         // Draw colorbar segments
         for i in 0..num_segments {
@@ -1336,7 +1378,12 @@ impl Surface3DElement {
                 colorbar_y + colorbar_height - (t + 1.0 / num_segments as f32) * colorbar_height;
 
             // Get color from colormap
-            let color = self.config.colormap.color_at(t);
+            let sample = if banded {
+                (i as f32 + 0.5) / num_segments as f32
+            } else {
+                t
+            };
+            let color = self.config.colormap.color_at(sample);
             let rgba = gpui::rgba(
                 ((color.0 * 255.0) as u32) << 24
                     | ((color.1 * 255.0) as u32) << 16
@@ -1507,7 +1554,7 @@ impl Element for Surface3DElement {
         self.paint_background_and_grid(bounds, width, height, overlay_color, window);
 
         // Stage 2 (surface submit): scaled offscreen surface drawn into the frame.
-        let scale_factor = self.paint_surface_image(bounds, width, height, window);
+        let (scale_factor, texture_scale) = self.paint_surface_image(bounds, width, height, window);
 
         // Projected isolines are depth-tested strokes drawn over the surface.
         self.paint_projected_isolines(bounds, width, height, scale_factor, &camera, window);
@@ -1531,6 +1578,7 @@ impl Element for Surface3DElement {
                 &camera,
                 cache,
                 overlay_color,
+                texture_scale,
                 window,
                 cx,
             );
@@ -1542,6 +1590,7 @@ impl Element for Surface3DElement {
                 &camera,
                 cache,
                 overlay_color,
+                texture_scale,
                 window,
                 cx,
             );

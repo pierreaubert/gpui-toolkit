@@ -34,6 +34,6 @@ struct Uniforms {
     isoline_color_r: f32,
     isoline_color_g: f32,
     isoline_color_b: f32,
-    _padding0: f32,
+    color_bands: u32,
     _padding1: f32,
 }

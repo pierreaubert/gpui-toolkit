@@ -1437,9 +1437,20 @@ pub fn run_android_app(
     app: AndroidApp,
     on_finish_launching: impl FnOnce(&mut gpui::App) + 'static,
 ) {
+    run_android_app_with_assets(app, (), on_finish_launching);
+}
+
+/// Runs one Android activity generation with the host's assets.
+pub fn run_android_app_with_assets(
+    app: AndroidApp,
+    assets: impl gpui::AssetSource,
+    on_finish_launching: impl FnOnce(&mut gpui::App) + 'static,
+) {
     init_platform(&app);
     let shared = shared_platform().expect("platform was just initialised");
-    gpui::Application::with_platform(shared.into_rc()).run(on_finish_launching);
+    gpui::Application::with_platform(shared.into_rc())
+        .with_assets(assets)
+        .run(on_finish_launching);
     shutdown_platform();
 }
 
@@ -1598,6 +1609,63 @@ pub fn set_system_chrome(style: &crate::SystemChromeStyle) {
         style.navigation_bar_color,
         style.status_bar_style
     );
+}
+
+/// Cached last-applied `FLAG_SECURE` state (same rationale as
+/// `LAST_CHROME_STYLE`: callers may invoke this on every frame).
+static LAST_WINDOW_SECURE: std::sync::Mutex<Option<bool>> = std::sync::Mutex::new(None);
+
+/// Blocks screenshots and screen recording of the activity window
+/// (`WindowManager.LayoutParams.FLAG_SECURE`) while protected content
+/// is on screen. Must be called from the main (native) thread.
+pub fn set_window_secure(secure: bool) {
+    {
+        let mut last = LAST_WINDOW_SECURE.lock().unwrap();
+        if *last == Some(secure) {
+            return;
+        }
+        *last = Some(secure);
+    }
+    // WindowManager.LayoutParams.FLAG_SECURE.
+    const FLAG_SECURE: i32 = 0x0000_2000;
+    let result = with_env(|env| {
+        let activity_obj = activity(env)?;
+        let window = env
+            .call_method(
+                &activity_obj,
+                jni::jni_str!("getWindow"),
+                jni::jni_sig!("()Landroid/view/Window;"),
+                &[],
+            )
+            .and_then(|v: jni::objects::JValueOwned| v.l())
+            .map_err(|e| {
+                env.exception_clear();
+                e.to_string()
+            })?;
+        let called = if secure {
+            env.call_method(
+                &window,
+                jni::jni_str!("addFlags"),
+                jni::jni_sig!("(I)V"),
+                &[JValue::Int(FLAG_SECURE)],
+            )
+        } else {
+            env.call_method(
+                &window,
+                jni::jni_str!("clearFlags"),
+                jni::jni_sig!("(I)V"),
+                &[JValue::Int(FLAG_SECURE)],
+            )
+        };
+        called.map_err(|e| {
+            env.exception_clear();
+            e.to_string()
+        })?;
+        Ok(())
+    });
+    if let Err(e) = result {
+        log::warn!("set_window_secure: {e}");
+    }
 }
 
 // ── software keyboard (IME) control ───────────────────────────────────────────

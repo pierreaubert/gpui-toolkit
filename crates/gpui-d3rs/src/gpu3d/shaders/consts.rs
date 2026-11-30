@@ -19,7 +19,7 @@ struct Uniforms {
     isoline_color_r: f32,
     isoline_color_g: f32,
     isoline_color_b: f32,
-    _padding0: f32,
+    color_bands: u32,
     _padding1: f32,
 }
 
@@ -67,101 +67,12 @@ fn vs_main(in: VertexInput) -> VertexOutput {
 /// Fragment shader for surface rendering with colormap
 pub const SURFACE_FRAGMENT_SHADER: &str = r"
 
-// Viridis colormap approximation
-fn viridis(t: f32) -> vec3<f32> {
-    // Match the CPU ColorScale palette and its piecewise RGB interpolation.
-    let colors = array<vec3<f32>, 10>(
-        vec3<f32>(68.0, 1.0, 84.0) / 255.0,
-        vec3<f32>(72.0, 40.0, 120.0) / 255.0,
-        vec3<f32>(62.0, 74.0, 137.0) / 255.0,
-        vec3<f32>(49.0, 104.0, 142.0) / 255.0,
-        vec3<f32>(38.0, 131.0, 143.0) / 255.0,
-        vec3<f32>(31.0, 158.0, 137.0) / 255.0,
-        vec3<f32>(53.0, 183.0, 121.0) / 255.0,
-        vec3<f32>(110.0, 206.0, 88.0) / 255.0,
-        vec3<f32>(181.0, 222.0, 43.0) / 255.0,
-        vec3<f32>(253.0, 231.0, 37.0) / 255.0
-    );
-    let position = clamp(t, 0.0, 1.0) * 9.0;
-    let index = min(u32(position), 8u);
-    return mix(colors[index], colors[index + 1u], position - f32(index));
-}
-
-// Plasma colormap approximation
-fn plasma(t: f32) -> vec3<f32> {
-    // Match the CPU ColorScale palette and its piecewise RGB interpolation.
-    let colors = array<vec3<f32>, 10>(
-        vec3<f32>(13.0, 8.0, 135.0) / 255.0,
-        vec3<f32>(70.0, 3.0, 159.0) / 255.0,
-        vec3<f32>(114.0, 1.0, 168.0) / 255.0,
-        vec3<f32>(156.0, 23.0, 158.0) / 255.0,
-        vec3<f32>(189.0, 55.0, 134.0) / 255.0,
-        vec3<f32>(216.0, 87.0, 107.0) / 255.0,
-        vec3<f32>(237.0, 121.0, 83.0) / 255.0,
-        vec3<f32>(251.0, 159.0, 58.0) / 255.0,
-        vec3<f32>(253.0, 202.0, 38.0) / 255.0,
-        vec3<f32>(240.0, 249.0, 33.0) / 255.0
-    );
-    let position = clamp(t, 0.0, 1.0) * 9.0;
-    let index = min(u32(position), 8u);
-    return mix(colors[index], colors[index + 1u], position - f32(index));
-}
-
-// Inferno colormap approximation
-fn inferno(t: f32) -> vec3<f32> {
-    // Match the CPU ColorScale palette and its piecewise RGB interpolation.
-    let colors = array<vec3<f32>, 10>(
-        vec3<f32>(0.0, 0.0, 4.0) / 255.0,
-        vec3<f32>(27.0, 12.0, 65.0) / 255.0,
-        vec3<f32>(74.0, 12.0, 107.0) / 255.0,
-        vec3<f32>(120.0, 28.0, 109.0) / 255.0,
-        vec3<f32>(165.0, 44.0, 96.0) / 255.0,
-        vec3<f32>(207.0, 68.0, 70.0) / 255.0,
-        vec3<f32>(237.0, 105.0, 37.0) / 255.0,
-        vec3<f32>(251.0, 155.0, 6.0) / 255.0,
-        vec3<f32>(247.0, 209.0, 61.0) / 255.0,
-        vec3<f32>(252.0, 255.0, 164.0) / 255.0
-    );
-    let position = clamp(t, 0.0, 1.0) * 9.0;
-    let index = min(u32(position), 8u);
-    return mix(colors[index], colors[index + 1u], position - f32(index));
-}
-
 // Turbo colormap (Google's improved rainbow)
 fn turbo(t: f32) -> vec3<f32> {
     let r = clamp(0.13572 + t * (4.6153 + t * (-42.6592 + t * (138.5676 + t * (-152.3494 + t * 59.2859)))), 0.0, 1.0);
     let g = clamp(0.09140 + t * (2.2537 + t * (0.6487 + t * (-23.3910 + t * (38.3522 - t * 18.0858)))), 0.0, 1.0);
     let b = clamp(0.10667 + t * (12.5925 + t * (-60.5820 + t * (109.7316 + t * (-88.2949 + t * 26.7236)))), 0.0, 1.0);
     return vec3<f32>(r, g, b);
-}
-
-// Cool-warm diverging colormap
-fn coolwarm(t: f32) -> vec3<f32> {
-    // Blue (cool) to red (warm) through white
-    let mid = 0.5;
-    if (t < mid) {
-        let s = t / mid;
-        return mix(vec3<f32>(0.23, 0.30, 0.75), vec3<f32>(0.87, 0.87, 0.87), s);
-    } else {
-        let s = (t - mid) / (1.0 - mid);
-        return mix(vec3<f32>(0.87, 0.87, 0.87), vec3<f32>(0.71, 0.02, 0.15), s);
-    }
-}
-
-fn get_color(t: f32, map_id: f32) -> vec3<f32> {
-    if (map_id < 0.5) {
-        return viridis(t);
-    } else if (map_id < 1.5) {
-        return plasma(t);
-    } else if (map_id < 2.5) {
-        return inferno(t);
-    } else if (map_id < 3.5) {
-        return turbo(t);
-    } else if (map_id < 4.5) {
-        return coolwarm(t);
-    } else {
-        return spinorama(t);
-    }
 }
 
 fn isoline_color() -> vec3<f32> {
@@ -534,35 +445,64 @@ fn fs_grid(in: VertexOutput) -> @location(0) vec4<f32> {
 }
 ";
 
-/// Combined shader source
+/// Combine the shared palette stops with the surface shaders.
 pub fn combined_shader() -> String {
-    let stops = super::super::config::SPINORAMA_COLORS;
-    let colors = stops
-        .iter()
-        .map(|hex| {
-            format!(
-                "vec3<f32>({}.0, {}.0, {}.0) / 255.0",
-                (hex >> 16) & 255,
-                (hex >> 8) & 255,
-                hex & 255
-            )
-        })
-        .collect::<Vec<_>>()
-        .join(",\n");
-    let intervals = stops.len() - 1;
-    let last_index = intervals - 1;
-    let spinorama = format!(
-        r"
-fn spinorama(t: f32) -> vec3<f32> {{
+    use super::super::config::Colormap;
+    use std::fmt::Write as _;
+
+    let mut palettes = String::new();
+    let mut cases = String::new();
+    for palette in Colormap::ALL {
+        let Some(stops) = palette.stops() else {
+            continue;
+        };
+        let id = palette.shader_index();
+        let colors = stops
+            .iter()
+            .map(|hex| {
+                format!(
+                    "vec3<f32>({}.0, {}.0, {}.0) / 255.0",
+                    (hex >> 16) & 255,
+                    (hex >> 8) & 255,
+                    hex & 255
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(",\n");
+        let intervals = stops.len() - 1;
+        let last_index = intervals - 1;
+        let _ = writeln!(
+            palettes,
+            r"
+fn palette_{id}(t: f32) -> vec3<f32> {{
     let colors = array<vec3<f32>, {count}>({colors});
-    let position = clamp(t, 0.0, 1.0) * {intervals}.0;
+    let position = t * {intervals}.0;
     let index = min(u32(position), {last_index}u);
     return mix(colors[index], colors[index + 1u], position - f32(index));
 }}
 ",
-        count = stops.len()
+            count = stops.len()
+        );
+        let _ = writeln!(cases, "case {id}u: {{ return palette_{id}(t); }}");
+    }
+    let lookup = format!(
+        r"
+fn get_color(value: f32, map_id: f32) -> vec3<f32> {{
+    var t = clamp(value, 0.0, 1.0);
+    let bands = f32(uniforms.color_bands);
+    if bands > 1.0 {{
+        // Quantize the color after interpolation. Vertex heights keep their original values.
+        let index = min(floor(t * bands), bands - 1.0);
+        t = (index + 0.5) / bands;
+    }}
+    switch u32(map_id) {{
+        {cases}
+        default: {{ return turbo(t); }}
+    }}
+}}
+"
     );
     format!(
-        "{COMMON_DEFINITIONS}\n{SURFACE_VERTEX_SHADER}\n{spinorama}\n{SURFACE_FRAGMENT_SHADER}\n{WIREFRAME_FRAGMENT_SHADER}\n{PROJECTION_VERTEX_SHADER}\n{PROJECTION_FRAGMENT_SHADER}\n{GRID_FRAGMENT_SHADER}"
+        "{COMMON_DEFINITIONS}\n{SURFACE_VERTEX_SHADER}\n{palettes}\n{lookup}\n{SURFACE_FRAGMENT_SHADER}\n{WIREFRAME_FRAGMENT_SHADER}\n{PROJECTION_VERTEX_SHADER}\n{PROJECTION_FRAGMENT_SHADER}\n{GRID_FRAGMENT_SHADER}"
     )
 }

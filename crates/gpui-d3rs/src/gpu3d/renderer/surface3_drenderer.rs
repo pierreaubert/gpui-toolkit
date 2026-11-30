@@ -384,6 +384,8 @@ impl Surface3DRenderer {
 
     /// Upload mesh data to GPU
     pub fn set_mesh(&mut self, mesh: &SurfaceMesh) {
+        self.wireframe_index_buffer = None;
+        self.wireframe_index_count = 0;
         if mesh.is_empty() {
             self.vertex_buffer = None;
             self.index_buffer = None;
@@ -411,17 +413,17 @@ impl Surface3DRenderer {
 
         // Create wireframe indices if needed
         if self.config.wireframe && mesh.x_count >= 2 && mesh.y_count >= 2 {
-            let wireframe_indices =
-                super::super::mesh::generate_wireframe_indices(mesh.x_count, mesh.y_count);
-
-            self.wireframe_index_buffer = Some(self.device.create_buffer_init(
-                &wgpu::util::BufferInitDescriptor {
-                    label: Some("Wireframe Index Buffer"),
-                    contents: bytemuck::cast_slice(&wireframe_indices),
-                    usage: wgpu::BufferUsages::INDEX,
-                },
-            ));
-            self.wireframe_index_count = wireframe_indices.len() as u32;
+            let wireframe_indices = mesh.wireframe_indices();
+            if !wireframe_indices.is_empty() {
+                self.wireframe_index_buffer = Some(self.device.create_buffer_init(
+                    &wgpu::util::BufferInitDescriptor {
+                        label: Some("Wireframe Index Buffer"),
+                        contents: bytemuck::cast_slice(&wireframe_indices),
+                        usage: wgpu::BufferUsages::INDEX,
+                    },
+                ));
+                self.wireframe_index_count = wireframe_indices.len() as u32;
+            }
         }
     }
 
