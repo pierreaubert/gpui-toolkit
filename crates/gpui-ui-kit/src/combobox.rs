@@ -366,18 +366,11 @@ impl Combobox {
             .or_else(|| self.label.clone())
             .or_else(|| self.placeholder.clone())
             .unwrap_or_default();
-        let value_label = self.selected.as_ref().and_then(|selected| {
+        let value_label = self.selected.as_ref().map(|selected| {
             self.options
                 .iter()
                 .find(|option| &option.value == selected)
-                .map(|option| option.label.clone())
-                .or_else(|| {
-                    if self.query.is_empty() {
-                        None
-                    } else {
-                        Some(self.query.clone())
-                    }
-                })
+                .map_or_else(|| selected.clone(), |option| option.label.clone())
         });
         let effective_label = match value_label {
             Some(value) if !base_label.is_empty() && value != base_label => {
@@ -662,18 +655,11 @@ impl RenderOnce for Combobox {
             .or_else(|| self.label.clone())
             .or_else(|| self.placeholder.clone())
             .unwrap_or_default();
-        let value_label = self.selected.as_ref().and_then(|selected| {
+        let value_label = self.selected.as_ref().map(|selected| {
             self.options
                 .iter()
                 .find(|option| &option.value == selected)
-                .map(|option| option.label.clone())
-                .or_else(|| {
-                    if self.query.is_empty() {
-                        None
-                    } else {
-                        Some(self.query.clone())
-                    }
-                })
+                .map_or_else(|| selected.clone(), |option| option.label.clone())
         });
         let effective_label = match value_label {
             Some(value) if !base_label.is_empty() && value != base_label => {
