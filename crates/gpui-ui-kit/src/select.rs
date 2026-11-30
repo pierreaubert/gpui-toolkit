@@ -272,12 +272,21 @@ impl Select {
 
     /// Build into element
     fn build(self, theme: &SelectTheme, window: &mut Window, cx: &mut App) -> Div {
-        let native_label = self
-            .aria_label
-            .clone()
-            .or_else(|| self.label.clone())
-            .or_else(|| self.placeholder.clone())
-            .unwrap_or_default();
+        let native_label = {
+            let base = self
+                .aria_label
+                .clone()
+                .or_else(|| self.label.clone())
+                .or_else(|| self.placeholder.clone())
+                .unwrap_or_default();
+            // Native comboboxes expose their value in the accessible name.
+            match &self.selected_label {
+                Some(selected) if !base.is_empty() => {
+                    SharedString::from(format!("{base}: {selected}"))
+                }
+                _ => base,
+            }
+        };
         let native_props = AriaProps::with_role(self.aria_role.unwrap_or(AriaRole::Combobox))
             .state(AriaState::Expanded(self.is_open))
             .maybe_state(self.disabled, AriaState::Disabled);
