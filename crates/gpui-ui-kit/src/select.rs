@@ -741,6 +741,21 @@ impl RenderOnce for Select {
                 .maybe_state(self.disabled, AriaState::Disabled),
         });
 
+        // Expose the open menu's options to assistive technology
+        // (and to a11y tree snapshots in tests), one node per option.
+        if self.is_open {
+            for (idx, option) in self.options.iter().enumerate() {
+                let is_selected = self.selected.as_ref() == Some(&option.value);
+                cx.register_accessible(AccessibilityNode {
+                    element_id: SharedString::from(format!("{:?}-option-{idx}", self.id)).into(),
+                    label: option.label.clone(),
+                    props: AriaProps::with_role(AriaRole::Option)
+                        .state(AriaState::Selected(is_selected))
+                        .maybe_state(option.disabled, AriaState::Disabled),
+                });
+            }
+        }
+
         let theme = self
             .theme
             .clone()
