@@ -747,7 +747,7 @@ impl RenderOnce for Select {
             for (idx, option) in self.options.iter().enumerate() {
                 let is_selected = self.selected.as_ref() == Some(&option.value);
                 cx.register_accessible(AccessibilityNode {
-                    element_id: SharedString::from(format!("{:?}-option-{idx}", self.id)).into(),
+                    element_id: self.option_ids[idx].clone(),
                     label: option.label.clone(),
                     props: AriaProps::with_role(AriaRole::Option)
                         .state(AriaState::Selected(is_selected))
