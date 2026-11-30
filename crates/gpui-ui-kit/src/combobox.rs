@@ -358,12 +358,33 @@ impl Combobox {
         theme: &ComboboxTheme,
         design: &DesignSystem,
     ) -> Stateful<Div> {
-        let effective_label = self
+        // The accessible name carries the current value like a
+        // native combobox ("Reference speaker: KEF R3").
+        let base_label = self
             .aria_label
             .clone()
             .or_else(|| self.label.clone())
             .or_else(|| self.placeholder.clone())
             .unwrap_or_default();
+        let value_label = self.selected.as_ref().and_then(|selected| {
+            self.options
+                .iter()
+                .find(|option| &option.value == selected)
+                .map(|option| option.label.clone())
+                .or_else(|| {
+                    if self.query.is_empty() {
+                        None
+                    } else {
+                        Some(self.query.clone())
+                    }
+                })
+        });
+        let effective_label = match value_label {
+            Some(value) if !base_label.is_empty() && value != base_label => {
+                SharedString::from(format!("{base_label}: {value}"))
+            }
+            _ => base_label,
+        };
         let native_props = AriaProps::with_role(self.aria_role.unwrap_or(AriaRole::Combobox))
             .state(AriaState::Expanded(self.is_open))
             .maybe_state(self.disabled, AriaState::Disabled);
@@ -633,12 +654,33 @@ impl Combobox {
 
 impl RenderOnce for Combobox {
     fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let effective_label = self
+        // The accessible name carries the current value like a
+        // native combobox ("Reference speaker: KEF R3").
+        let base_label = self
             .aria_label
             .clone()
             .or_else(|| self.label.clone())
             .or_else(|| self.placeholder.clone())
             .unwrap_or_default();
+        let value_label = self.selected.as_ref().and_then(|selected| {
+            self.options
+                .iter()
+                .find(|option| &option.value == selected)
+                .map(|option| option.label.clone())
+                .or_else(|| {
+                    if self.query.is_empty() {
+                        None
+                    } else {
+                        Some(self.query.clone())
+                    }
+                })
+        });
+        let effective_label = match value_label {
+            Some(value) if !base_label.is_empty() && value != base_label => {
+                SharedString::from(format!("{base_label}: {value}"))
+            }
+            _ => base_label,
+        };
         cx.register_accessible(AccessibilityNode {
             element_id: self.id.clone(),
             label: effective_label,
