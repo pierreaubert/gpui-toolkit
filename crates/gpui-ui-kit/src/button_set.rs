@@ -357,7 +357,17 @@ impl ButtonSet {
             }
 
             // Add label
-            button = button.child(option.label);
+            button = button.child(option.label.clone());
+
+            // Native accessibility for the segment (the bridge-only
+            // registration above does not reach GPUI's own tree).
+            let button = crate::accessibility::apply_native_accessibility(
+                button,
+                option.label.clone(),
+                &AriaProps::with_role(AriaRole::Radio)
+                    .state(AriaState::Checked(is_selected))
+                    .maybe_state(is_disabled, AriaState::Disabled),
+            );
 
             container = container.child(if let Some(wrapper) = &self.option_wrapper {
                 wrapper(idx, button)

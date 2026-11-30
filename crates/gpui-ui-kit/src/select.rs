@@ -733,13 +733,20 @@ impl Select {
 
 impl RenderOnce for Select {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
-        // Register in accessibility tree
-        let effective_label = self
+        // Register in accessibility tree. The accessible name carries
+        // the current value ("Speaker: KEF R3") like a native combobox.
+        let base_label = self
             .aria_label
             .clone()
             .or_else(|| self.label.clone())
             .or_else(|| self.placeholder.clone())
             .unwrap_or_default();
+        let effective_label = match &self.selected_label {
+            Some(selected) if !base_label.is_empty() => {
+                SharedString::from(format!("{base_label}: {selected}"))
+            }
+            _ => base_label,
+        };
         cx.register_accessible(AccessibilityNode {
             element_id: self.id.clone(),
             label: effective_label,
