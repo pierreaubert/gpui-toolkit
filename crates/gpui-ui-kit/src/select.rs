@@ -130,11 +130,13 @@ impl Select {
 
     /// Refresh the cached selected label from the current value and options.
     fn refresh_selected_label(&mut self) {
-        self.selected_label = self.selected.as_ref().and_then(|val| {
+        // Fall back to the value itself so lazily built option lists
+        // still expose the current value (display and a11y name).
+        self.selected_label = self.selected.as_ref().map(|val| {
             self.options
                 .iter()
                 .find(|o| &o.value == val)
-                .map(|o| o.label.clone())
+                .map_or_else(|| val.clone(), |o| o.label.clone())
         });
     }
 
