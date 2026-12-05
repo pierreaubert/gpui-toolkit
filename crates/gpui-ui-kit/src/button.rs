@@ -381,13 +381,14 @@ impl RenderOnce for Button {
         if let Some(expanded) = self.expanded {
             access_props = access_props.state(AriaState::Expanded(expanded));
         }
+        let native_label = self
+            .aria_label
+            .clone()
+            .unwrap_or_else(|| self.label.clone());
         cx.register_accessible(AccessibilityNode {
             element_id: self.id.clone(),
-            label: self
-                .aria_label
-                .clone()
-                .unwrap_or_else(|| self.label.clone()),
-            props: access_props,
+            label: native_label.clone(),
+            props: access_props.clone(),
         });
 
         // Resolve design and focus handle first, before borrowing the theme,
@@ -510,7 +511,7 @@ impl RenderOnce for Button {
             el = el.child(icon);
         }
 
-        el
+        apply_native_accessibility(el, native_label, &access_props)
     }
 }
 

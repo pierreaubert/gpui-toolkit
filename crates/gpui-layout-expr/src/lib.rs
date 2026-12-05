@@ -75,6 +75,22 @@ pub struct LayoutAttr {
     pub value: Option<String>,
 }
 
+/// Collect explicit IDs so emitters can avoid them when assigning automatic IDs.
+#[must_use]
+pub fn explicit_layout_ids(nodes: &[LayoutNode]) -> std::collections::HashSet<String> {
+    fn collect(nodes: &[LayoutNode], ids: &mut std::collections::HashSet<String>) {
+        for node in nodes {
+            if let Some(id) = &node.id {
+                ids.insert(id.clone());
+            }
+            collect(&node.children, ids);
+        }
+    }
+    let mut ids = std::collections::HashSet::new();
+    collect(nodes, &mut ids);
+    ids
+}
+
 /// Normative grammar reference printed by `layout grammar`.
 pub const GRAMMAR: &str = "\
 layout expressions — one line describes a component tree

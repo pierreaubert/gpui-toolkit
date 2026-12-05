@@ -334,6 +334,7 @@ fn escape_rust_string(text: &str) -> String {
 #[derive(Default)]
 struct Emitter {
     next_id: usize,
+    reserved_ids: std::collections::HashSet<String>,
     button: bool,
     variant: bool,
     input: bool,
@@ -353,15 +354,22 @@ impl Emitter {
         if let Some(id) = id {
             return id.clone();
         }
-        let id = format!("layout-{}", self.next_id);
-        self.next_id += 1;
-        id
+        loop {
+            let id = format!("layout-{}", self.next_id);
+            self.next_id += 1;
+            if !self.reserved_ids.contains(&id) {
+                return id;
+            }
+        }
     }
 }
 
 /// Renders the complete compilable unit for one root.
 fn render_unit(root: &LayoutNode, name: &str) -> String {
-    let mut emitter = Emitter::default();
+    let mut emitter = Emitter {
+        reserved_ids: gpui_layout_expr::explicit_layout_ids(std::slice::from_ref(root)),
+        ..Default::default()
+    };
     let mut instances = Vec::new();
     emit_instances(root, &mut emitter, &mut instances);
     let body = instances.into_iter().next().unwrap_or_default();

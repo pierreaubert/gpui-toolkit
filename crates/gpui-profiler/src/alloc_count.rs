@@ -3,6 +3,7 @@
 //! This module is always compiled. When the `global-allocator` feature is
 //! enabled it reads from the counting global allocator; otherwise it returns
 //! zeros so instrumented callers do not need conditional compilation.
+//! Budget checks fail closed when the counting allocator is disabled.
 //!
 //! `AllocProbe::sample` returns the delta since the last sample/reset; it does
 //! not print anything. Callers are expected to surface the delta in their own
@@ -70,14 +71,24 @@ impl AllocationBudget {
         }
     }
 
-    /// Return whether a measured allocation delta is within this budget.
+    /// Return whether an instrumented allocation delta is within this budget.
+    ///
+    /// Returns false when `global-allocator` is disabled because a zero
+    /// snapshot then does not represent a measurement.
     pub const fn contains(self, measured: AllocSnapshot) -> bool {
-        measured.count <= self.max_count && measured.bytes <= self.max_bytes
+        cfg!(feature = "global-allocator")
+            && measured.count <= self.max_count
+            && measured.bytes <= self.max_bytes
     }
 
     /// Assert that a measured allocation delta is within this budget.
     #[track_caller]
     pub fn assert_contains(self, measured: AllocSnapshot) {
+        assert!(
+            cfg!(feature = "global-allocator"),
+            "allocation budget '{}' cannot be checked: enable the global-allocator feature",
+            self.operation
+        );
         assert!(
             self.contains(measured),
             "allocation budget '{}' exceeded: measured {} calls/{} bytes, allowed {} calls/{} bytes",
@@ -599,6 +610,7 @@ mod tests {
         assert_eq!(snapshot.allocs(), 3);
     }
 
+    #[cfg(feature = "global-allocator")]
     #[test]
     fn allocation_budget_accepts_values_at_or_below_limits() {
         let _guard = test_lock();
@@ -631,6 +643,7 @@ mod tests {
         }));
     }
 
+    #[cfg(feature = "global-allocator")]
     #[test]
     #[should_panic(expected = "allocation budget 'steady-state' exceeded")]
     fn allocation_budget_assertion_names_the_operation() {
@@ -640,6 +653,31 @@ mod tests {
             bytes: 8,
             reallocs: 0,
         });
+    }
+
+    #[cfg(not(feature = "global-allocator"))]
+    #[test]
+    fn disabled_allocation_counter_cannot_pass_a_budget() {
+        assert!(!AllocationBudget::zero("render").contains(AllocSnapshot::now()));
+    }
+
+    #[cfg(not(feature = "global-allocator"))]
+    #[test]
+    #[should_panic(expected = "cannot be checked: enable the global-allocator feature")]
+    fn disabled_counter_reports_missing_instrumentation() {
+        AllocationBudget::zero("render").assert_contains(AllocSnapshot::now());
+    }
+
+    #[cfg(feature = "global-allocator")]
+    #[test]
+    fn allocation_budget_observes_positive_control() {
+        let _guard = test_lock();
+        let start = AllocSnapshot::now();
+        let allocated = std::hint::black_box(vec![0_u8; 4096]);
+        let delta = AllocSnapshot::delta_since(start);
+        assert!(!AllocationBudget::zero("positive control").contains(delta));
+        assert!(delta.count >= 1 && delta.bytes >= 4096);
+        std::hint::black_box(allocated);
     }
 
     #[cfg(feature = "global-allocator")]

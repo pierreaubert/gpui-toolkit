@@ -388,7 +388,8 @@ pub extern "C" fn gpui_win_request_frame(context: *mut WinContext) {
 ///
 /// Bounds track the newest host size immediately; only the surface
 /// reconfigure (`SetWindowPos` → swapchain resize) is debounced (§5).
-/// Non-finite input or a bad scale ignores the call.
+/// A negative extent, non-finite input, or non-positive scale leaves the
+/// most recent valid geometry in effect.
 #[unsafe(no_mangle)]
 pub extern "C" fn gpui_win_resize(context: *mut WinContext, width: f32, height: f32, scale: f32) {
     ffi_boundary((), || {

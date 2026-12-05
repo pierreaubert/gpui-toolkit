@@ -59,14 +59,14 @@ pub struct ForeignGeometry {
 /// `width`/`height` are logical pixels and `scale` is the backing scale;
 /// the physical size is `round(logical × scale)` per axis, clamped to
 /// `i32` with a minimum of 1 — a zero host size never produces a zero
-/// drawable (contract §5). Returns `None` when any input is non-finite
-/// or the scale is non-positive.
+/// drawable (contract §5). Returns `None` for a negative extent, a
+/// non-positive scale, or a non-finite input.
 #[must_use]
 pub fn validate_geometry(width: f32, height: f32, scale: f32) -> Option<ForeignGeometry> {
     if !width.is_finite() || !height.is_finite() || !scale.is_finite() {
         return None;
     }
-    if scale <= 0.0 {
+    if width < 0.0 || height < 0.0 || scale <= 0.0 {
         return None;
     }
     let (physical_width, physical_height) = drawable_size(width, height, scale);
@@ -166,9 +166,18 @@ mod tests {
     }
 
     #[test]
-    fn zero_or_negative_sizes_clamp_to_one_pixel() {
-        let geometry = validate_geometry(0.0, -50.0, 1.0).expect("clamped, not rejected");
-        assert_eq!((geometry.width, geometry.height), (1, 1));
+    fn zero_size_keeps_a_drawable_on_each_minimized_axis() {
+        let geometry = validate_geometry(0.0, 50.0, 1.5).expect("zero width is valid");
+        assert_eq!((geometry.width, geometry.height), (1, 75));
+        let geometry = validate_geometry(50.0, 0.0, 1.5).expect("zero height is valid");
+        assert_eq!((geometry.width, geometry.height), (75, 1));
+    }
+
+    #[test]
+    fn negative_logical_extents_are_invalid_even_if_they_round_to_zero() {
+        assert_eq!(validate_geometry(-0.1, 50.0, 1.0), None);
+        assert_eq!(validate_geometry(50.0, -0.1, 1.0), None);
+        assert_eq!(validate_geometry(-1.0, -1.0, 2.0), None);
     }
 
     #[test]

@@ -65,7 +65,10 @@ fn run_layout(input: TokenStream2) -> syn::Result<TokenStream2> {
             .unwrap_or_else(Span::call_site);
         return Err(syn::Error::new(span, "root must not repeat"));
     }
-    let mut emitter = MacroEmitter::default();
+    let mut emitter = MacroEmitter {
+        reserved_ids: gpui_layout_expr::explicit_layout_ids(&nodes),
+        ..Default::default()
+    };
     let body = emit_single(root, &mut emitter);
     if emitter.uses_div {
         Ok(quote! {{
@@ -246,6 +249,7 @@ impl ForestBuilder {
 struct MacroEmitter {
     next_id: usize,
     uses_div: bool,
+    reserved_ids: std::collections::HashSet<String>,
 }
 
 impl MacroEmitter {
@@ -254,9 +258,13 @@ impl MacroEmitter {
         if let Some(id) = id {
             return id.clone();
         }
-        let id = format!("layout-{}", self.next_id);
-        self.next_id += 1;
-        id
+        loop {
+            let id = format!("layout-{}", self.next_id);
+            self.next_id += 1;
+            if !self.reserved_ids.contains(&id) {
+                return id;
+            }
+        }
     }
 }
 
@@ -372,4 +380,35 @@ fn emit_single(node: &LayoutNode, emitter: &mut MacroEmitter) -> TokenStream2 {
         expr.extend(quote! { .child(#child) });
     }
     expr
+}
+
+#[cfg(test)]
+mod identity_tests {
+    use super::run_layout;
+
+    #[test]
+    fn duplicate_and_repeated_nested_ids_fail_before_emission() {
+        assert!(
+            run_layout("V { B \"one\" #same, I #same }".parse().unwrap())
+                .unwrap_err()
+                .to_string()
+                .contains("duplicate explicit id")
+        );
+        assert!(
+            run_layout("V { H * 2 { B \"one\" #same } }".parse().unwrap())
+                .unwrap_err()
+                .to_string()
+                .contains("cannot repeat")
+        );
+    }
+
+    #[test]
+    fn emitted_repeated_controls_have_distinct_ids() {
+        let output = run_layout("V { B \"one\" * 2, I #named }".parse().unwrap())
+            .unwrap()
+            .to_string();
+        assert!(output.contains("\"layout-0\""));
+        assert!(output.contains("\"layout-1\""));
+        assert!(output.contains("\"named\""));
+    }
 }

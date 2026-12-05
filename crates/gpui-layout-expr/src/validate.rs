@@ -9,6 +9,7 @@
 // Rust guideline compliant 2026-02-21
 
 use super::LayoutNode;
+use std::collections::HashMap;
 use std::fmt::{Display, Formatter};
 
 /// Registry failure with the offending node offset.
@@ -305,14 +306,19 @@ const HEADING_ATTRS: &[&str] = &["level"];
 /// assert!(validate_layout(&parse_layout("V > X\"?\"").unwrap()).is_err());
 /// ```
 pub fn validate_layout(nodes: &[LayoutNode]) -> Result<(), ValidationError> {
+    let mut ids = HashMap::new();
     for node in nodes {
-        validate_node(node)?;
+        validate_node(node, &mut ids, false)?;
     }
     Ok(())
 }
 
 /// Validates one node and its children.
-fn validate_node(node: &LayoutNode) -> Result<(), ValidationError> {
+fn validate_node<'a>(
+    node: &'a LayoutNode,
+    ids: &mut HashMap<&'a str, usize>,
+    repeated_ancestor: bool,
+) -> Result<(), ValidationError> {
     let fail = |message: String| ValidationError {
         offset: node.offset,
         message,
@@ -325,10 +331,17 @@ fn validate_node(node: &LayoutNode) -> Result<(), ValidationError> {
             node.name
         )));
     }
-    if node.repeat > 1 && node.id.is_some() {
+    if (node.repeat > 1 || repeated_ancestor) && node.id.is_some() {
         return Err(fail(format!(
             "explicit id '#{}' cannot repeat",
             node.id.as_deref().unwrap_or_default()
+        )));
+    }
+    if let Some(id) = node.id.as_deref()
+        && let Some(first_offset) = ids.insert(id, node.offset)
+    {
+        return Err(fail(format!(
+            "duplicate explicit id '#{id}' (first declared at offset {first_offset})"
         )));
     }
     if !node.children.is_empty() {
@@ -488,7 +501,7 @@ fn validate_node(node: &LayoutNode) -> Result<(), ValidationError> {
         }
     }
     for child in &node.children {
-        validate_node(child)?;
+        validate_node(child, ids, repeated_ancestor || node.repeat > 1)?;
     }
     Ok(())
 }
@@ -557,6 +570,31 @@ mod tests {
     #[test]
     fn rejects_repeated_explicit_ids() {
         assert!(check("B#x\"Go\"*2").unwrap_err().contains("cannot repeat"));
+    }
+
+    #[test]
+    fn rejects_duplicate_ids_across_roots_siblings_and_repeated_ancestors() {
+        for text in ["B#x\"a\" + I#x", "V > (B#x\"a\" + I#x)"] {
+            let error = validate_layout(&parse_layout(text).unwrap()).unwrap_err();
+            assert_eq!(error.offset, text.find("I#x").unwrap());
+            assert!(error.message.contains("duplicate explicit id '#x'"));
+            assert!(
+                error
+                    .message
+                    .contains(&format!("offset {}", text.find("B#x").unwrap()))
+            );
+        }
+        assert!(
+            check("V*2 > B#x\"a\"")
+                .unwrap_err()
+                .contains("cannot repeat")
+        );
+        assert!(
+            check("(V > B#x\"a\")*2")
+                .unwrap_err()
+                .contains("duplicate explicit id")
+        );
+        check("V*2 > B\"a\"").unwrap();
     }
 
     #[test]

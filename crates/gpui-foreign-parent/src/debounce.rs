@@ -6,7 +6,7 @@
 //! applied from the next drawn frame, so the surface always converges
 //! to the latest host size.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::time::Duration;
 use web_time::Instant;
 
@@ -27,7 +27,7 @@ pub const DEFAULT_RESIZE_DEBOUNCE_INTERVAL: Duration = Duration::from_millis(16)
 #[derive(Debug)]
 pub struct ResizeDebounce<S: Copy> {
     interval: Duration,
-    last_apply: Cell<Option<Instant>>,
+    last_apply: RefCell<Option<Instant>>,
     pending: Cell<Option<S>>,
 }
 
@@ -37,7 +37,7 @@ impl<S: Copy> ResizeDebounce<S> {
     pub fn new(interval: Duration) -> Self {
         Self {
             interval,
-            last_apply: Cell::new(None),
+            last_apply: RefCell::new(None),
             pending: Cell::new(None),
         }
     }
@@ -46,40 +46,29 @@ impl<S: Copy> ResizeDebounce<S> {
     /// the debounce window or the apply fails, in which case it is
     /// stashed as pending.
     pub fn submit(&self, size: S, apply: impl FnOnce(S) -> bool) {
-        let now = Instant::now();
-        if self
-            .last_apply
-            .get()
-            .is_some_and(|last| now.duration_since(last) < self.interval)
-        {
-            self.pending.set(Some(size));
-            return;
-        }
-        if apply(size) {
-            self.last_apply.set(Some(now));
-        } else {
-            self.pending.set(Some(size));
-        }
+        self.pending.set(Some(size));
+        self.poll(apply);
     }
 
     /// Apply a stashed size ahead of drawing, when the debounce window
     /// has elapsed. A no-op without a pending size.
     pub fn poll(&self, apply: impl FnOnce(S) -> bool) {
-        let Some(size) = self.pending.take() else {
+        // A native resize can synchronously deliver a newer host size.
+        // Leave it queued until the current apply returns.
+        let Ok(mut last_apply) = self.last_apply.try_borrow_mut() else {
+            return;
+        };
+        let Some(size) = self.pending.get() else {
             return;
         };
         let now = Instant::now();
-        if self
-            .last_apply
-            .get()
-            .is_some_and(|last| now.duration_since(last) < self.interval)
-        {
-            self.pending.set(Some(size));
+        if last_apply.is_some_and(|last| now.duration_since(last) < self.interval) {
             return;
         }
+        self.pending.set(None);
         if apply(size) {
-            self.last_apply.set(Some(now));
-        } else {
+            *last_apply = Some(now);
+        } else if self.pending.get().is_none() {
             self.pending.set(Some(size));
         }
     }
@@ -152,5 +141,39 @@ mod tests {
         debounce.poll(|_| {
             unreachable!("must not apply without a pending size");
         });
+    }
+
+    #[test]
+    fn newer_success_supersedes_a_failed_resize() {
+        let debounce = ResizeDebounce::new(Duration::ZERO);
+        let applied = Cell::new(0);
+        debounce.submit(200, |_| false);
+        debounce.submit(300, |size| {
+            applied.set(size);
+            true
+        });
+        debounce.poll(|size| {
+            applied.set(size);
+            true
+        });
+        assert_eq!(applied.get(), 300);
+    }
+
+    #[test]
+    fn newer_resize_during_a_failed_apply_survives() {
+        let debounce = ResizeDebounce::new(Duration::ZERO);
+        let applied = Cell::new(0);
+        debounce.submit(200, |_| {
+            debounce.submit(300, |size| {
+                applied.set(size);
+                true
+            });
+            false
+        });
+        debounce.poll(|size| {
+            applied.set(size);
+            true
+        });
+        assert_eq!(applied.get(), 300);
     }
 }

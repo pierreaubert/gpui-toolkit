@@ -176,6 +176,11 @@ Warm caches and reserve buffers before `probe.reset()`; only then sample the ste
 Use `AllocationBudget` to turn a warmed-up hot-path expectation into an
 executable contract:
 
+Enable `global-allocator` for budget checks. Without it, `contains` returns
+false and `assert_contains` reports that instrumentation is unavailable. Run
+a positive-control allocation before measurement and confirm the counter
+increases. Counters cover the process, including concurrent threads.
+
 ```rust
 use gpui_profiler::{AllocProbe, AllocationBudget};
 

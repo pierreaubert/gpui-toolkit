@@ -116,6 +116,8 @@ only that:
   surface converges within the debounce window (§6 constants).
 - Drawable size is `max(1, round(logical × scale))` per axis; a zero
   host size must never produce a zero drawable.
+  The Windows binding rejects a negative logical width or height on
+  attach. On resize it keeps the last accepted geometry.
 - The guest queries host appearance (light/dark) defensively at draw
   time with a static fallback; appearance is best-effort, never fatal.
 

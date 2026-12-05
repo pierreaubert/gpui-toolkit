@@ -581,6 +581,16 @@ fn layout_check_expand_and_errors() {
     assert!(unit.contains("VStack::new()"));
     assert!(unit.contains("Button::new(\"layout-0\", \"Hi\")"));
 
+    let unique = layout_expand(
+        "V > (B\"Auto\" + B#layout-0\"Explicit\" + B\"Next\")",
+        None,
+        &builtin,
+    )
+    .unwrap();
+    assert!(unique.contains("Button::new(\"layout-1\", \"Auto\")"));
+    assert!(unique.contains("Button::new(\"layout-0\", \"Explicit\")"));
+    assert!(unique.contains("Button::new(\"layout-2\", \"Next\")"));
+    assert!(layout_expand("V > (B#same\"A\" + I#same)", None, &builtin).is_err());
     let named = layout_expand("B\"Hi\"", Some("hero"), &builtin).unwrap();
     assert!(named.contains("pub fn hero()"));
 

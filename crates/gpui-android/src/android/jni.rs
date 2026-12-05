@@ -337,6 +337,22 @@ pub fn invalidate_app_class_cache(class_name: &str) {
 /// GPUI platform/`App` on its own glue thread (see `run_android_app`).
 static ANDROID_APP: RwLock<Option<AndroidApp>> = RwLock::new(None);
 
+// Java can deliver the launch intent before the native platform exists.
+static PENDING_OPEN_URLS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+fn deliver_pending_open_urls() {
+    let Some(platform) = PLATFORM.get() else {
+        return;
+    };
+    if !platform.has_open_urls_callback() {
+        return;
+    }
+    let urls = std::mem::take(&mut *PENDING_OPEN_URLS.lock().unwrap());
+    if !urls.is_empty() {
+        platform.deliver_open_urls(urls);
+    }
+}
+
 /// `APP_CMD_DESTROY` was delivered for the current activity generation.
 static DESTROY_REQUESTED: AtomicBool = AtomicBool::new(false);
 
@@ -1054,6 +1070,7 @@ pub fn run_event_loop(app: &AndroidApp) {
                 break;
             }
             platform.tick();
+            deliver_pending_open_urls();
         } else if DESTROY_REQUESTED.load(Ordering::Relaxed) {
             log::info!("run_event_loop: destroyed before platform init");
             break;
@@ -1333,6 +1350,7 @@ pub fn poll_events(timeout_ms: i32) -> bool {
             return true;
         }
         platform.tick();
+        deliver_pending_open_urls();
     }
 
     let app = match current_android_app() {
@@ -1787,28 +1805,30 @@ pub unsafe extern "C" fn Java_dev_gpui_mobile_GpuiActivity_nativeIsInitialized(
 /// Must only be called from the JVM on a valid JNI thread with a valid `url` jobject.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn Java_dev_gpui_mobile_GpuiActivity_nativeOnDeepLink(
-    _env: *mut std::ffi::c_void,
+    env: *mut std::ffi::c_void,
     _class: *mut std::ffi::c_void,
     url: *mut std::ffi::c_void,
 ) {
-    // We already have a JVM attached on this thread (UI thread).
-    // Use with_env to get a properly wrapped Env handle.
     let url_raw = url as jni::sys::jobject;
-    let _ = with_env(|env| {
+    let mut env = unsafe { jni::EnvUnowned::from_raw(env.cast()) };
+    env.with_env(|env| -> jni::errors::Result<()> {
         let url_obj = unsafe { JObject::from_raw(env, url_raw) };
         let url_string = get_string(env, &url_obj);
-        // Don't let the JObject be dropped (it's owned by the JNI call frame).
         if url_string.is_empty() {
             return Ok(());
         }
-        log::info!("nativeOnDeepLink: {}", url_string);
 
         #[cfg(feature = "deeplink")]
         {
             crate::packages::deeplink::notify_deep_link(&url_string);
         }
+        PENDING_OPEN_URLS.lock().unwrap().push(url_string);
+        if let Some(app) = current_android_app() {
+            app.create_waker().wake();
+        }
         Ok(())
-    });
+    })
+    .resolve::<jni::errors::ThrowRuntimeExAndDefault>();
 }
 
 fn enqueue_string_ime_event(

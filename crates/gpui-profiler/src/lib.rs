@@ -5,7 +5,7 @@
 //! Enable the `global-allocator` feature to count every heap allocation during
 //! a profiling session. When the feature is disabled, the snapshot/probe API is
 //! still available but reports zeros, so instrumented code compiles and runs
-//! with no overhead.
+//! with no overhead. [`AllocationBudget`] refuses to pass without instrumentation.
 //!
 //! # Example
 //!

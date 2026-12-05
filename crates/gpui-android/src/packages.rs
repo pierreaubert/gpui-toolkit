@@ -40,8 +40,7 @@ pub mod deeplink {
     /// Deliver an inbound deep-link URL to the registered handler.
     ///
     /// Empty URLs are ignored (the JNI bridge already filters them, this is a
-    /// second layer of defence). With no handler registered the URL is logged
-    /// at debug level and dropped.
+    /// second layer of defence). With no handler registered the URL is dropped.
     pub fn notify_deep_link(url: &str) {
         if url.is_empty() {
             return;
@@ -49,7 +48,7 @@ pub mod deeplink {
         if let Some(handler) = HANDLER.lock().unwrap().as_ref() {
             handler(url.to_string());
         } else {
-            log::debug!("deeplink: no handler registered, dropping {url:?}");
+            log::debug!("deeplink: no handler registered");
         }
     }
 

@@ -922,6 +922,10 @@ impl AndroidPlatform {
         });
     }
 
+    pub(crate) fn has_open_urls_callback(&self) -> bool {
+        self.with_callbacks(|callbacks| callbacks.open_urls.is_some())
+    }
+
     /// Notify the platform that the keyboard layout has changed.
     pub fn notify_keyboard_layout_change(&self) {
         self.with_callbacks(|callbacks| {
@@ -1524,9 +1528,60 @@ impl Platform for AndroidPlatform {
     }
 
     fn open_url(&self, url: &str) {
-        // A full implementation would call startActivity with an ACTION_VIEW
-        // Intent via JNI.  For now, log the request.
-        log::info!("AndroidPlatform::open_url({url}) — Intent launch not yet implemented");
+        #[cfg(target_os = "android")]
+        {
+            use crate::android::jni::{self as jni_helpers, JniExt};
+            use jni::objects::JValue;
+
+            let result = jni_helpers::with_env(|env| {
+                let result = (|| {
+                    let activity = jni_helpers::activity(env)?;
+                    let url = env.new_string(url).e()?;
+                    let uri = env
+                        .call_static_method(
+                            jni::jni_str!("android/net/Uri"),
+                            jni::jni_str!("parse"),
+                            jni::jni_sig!("(Ljava/lang/String;)Landroid/net/Uri;"),
+                            &[JValue::Object(&url)],
+                        )
+                        .and_then(|value| value.l())
+                        .e()?;
+                    let action = env.new_string("android.intent.action.VIEW").e()?;
+                    let intent = env
+                        .new_object(
+                            jni::jni_str!("android/content/Intent"),
+                            jni::jni_sig!("(Ljava/lang/String;Landroid/net/Uri;)V"),
+                            &[JValue::Object(&action), JValue::Object(&uri)],
+                        )
+                        .e()?;
+                    let category = env.new_string("android.intent.category.BROWSABLE").e()?;
+                    env.call_method(
+                        &intent,
+                        jni::jni_str!("addCategory"),
+                        jni::jni_sig!("(Ljava/lang/String;)Landroid/content/Intent;"),
+                        &[JValue::Object(&category)],
+                    )
+                    .e()?;
+                    env.call_method(
+                        &activity,
+                        jni::jni_str!("startActivity"),
+                        jni::jni_sig!("(Landroid/content/Intent;)V"),
+                        &[JValue::Object(&intent)],
+                    )
+                    .e()?;
+                    Ok(())
+                })();
+                if result.is_err() {
+                    env.exception_clear();
+                }
+                result
+            });
+            if result.is_err() {
+                log::warn!("AndroidPlatform::open_url could not launch an activity");
+            }
+        }
+        #[cfg(not(target_os = "android"))]
+        let _ = url;
     }
 
     fn on_open_urls(&self, callback: Box<dyn FnMut(Vec<String>)>) {
@@ -1536,7 +1591,9 @@ impl Platform for AndroidPlatform {
     }
 
     fn register_url_scheme(&self, _url: &str) -> Task<Result<()>> {
-        Task::ready(Ok(()))
+        Task::ready(Err(anyhow::anyhow!(
+            "Android URL schemes must be declared in the application's manifest"
+        )))
     }
 
     fn prompt_for_paths(
@@ -2243,6 +2300,13 @@ mod tests {
     }
 
     // ── open-URLs callback ────────────────────────────────────────────────────
+
+    #[test]
+    fn registration_reports_manifest_requirement() {
+        let platform = headless();
+        let result = futures::executor::block_on(platform.register_url_scheme("gpui"));
+        assert!(result.unwrap_err().to_string().contains("manifest"));
+    }
 
     #[test]
     fn open_urls_callback_fires() {
