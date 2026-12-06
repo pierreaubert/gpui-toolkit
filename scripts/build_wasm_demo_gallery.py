@@ -62,11 +62,14 @@ def run_manifest(command: list[str]) -> dict:
     result = subprocess.run(
         command,
         cwd=REPO_ROOT,
-        check=True,
         text=True,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
     )
+    if result.returncode != 0:
+        raise RuntimeError(
+            f"manifest command failed (exit {result.returncode}): {' '.join(command)}\n{result.stderr}"
+        )
     try:
         return json.loads(result.stdout)
     except json.JSONDecodeError as exc:
