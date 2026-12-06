@@ -31,6 +31,9 @@ pub struct LineConfig {
     pub renderer_2d: Renderer2D,
     /// Vello raster backend when `renderer_2d` is [`Renderer2D::Vello`].
     pub vello_backend: VelloBackend,
+    /// Optional explicit element identity for multi-series Vello retention.
+    #[cfg(feature = "gpui")]
+    pub id: Option<gpui::ElementId>,
 }
 
 impl Default for LineConfig {
@@ -47,6 +50,8 @@ impl Default for LineConfig {
             dash_array: None,
             renderer_2d: Renderer2D::default(),
             vello_backend: VelloBackend::default(),
+            #[cfg(feature = "gpui")]
+            id: None,
         }
     }
 }
@@ -144,6 +149,13 @@ impl LineConfig {
     /// - `StrokeDashArray::Custom(vec![on, off, ...])` - custom pattern
     pub fn dash_array(mut self, pattern: StrokeDashArray) -> Self {
         self.dash_array = Some(pattern);
+        self
+    }
+
+    /// Set an explicit GPUI element identity for multi-series Vello rendering.
+    #[cfg(feature = "gpui")]
+    pub fn id(mut self, id: impl Into<gpui::ElementId>) -> Self {
+        self.id = Some(id.into());
         self
     }
 }

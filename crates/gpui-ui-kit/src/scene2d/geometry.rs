@@ -144,7 +144,7 @@ fn find_hit_id(nodes: &[Scene2DNode], point: ScenePoint) -> Option<&str> {
 }
 
 fn find_node_hit_id(node: &Scene2DNode, point: ScenePoint) -> Option<&str> {
-    let local = inverse_transform_point(node, point);
+    let local = inverse_transform_point(node, point)?;
     if let Some(clip) = node.clip
         && !clip.contains(local)
     {
@@ -336,17 +336,20 @@ fn node_contains_local(node: &Scene2DNode, local: ScenePoint) -> bool {
     }
 }
 
-fn inverse_transform_point(node: &Scene2DNode, point: ScenePoint) -> ScenePoint {
+fn inverse_transform_point(node: &Scene2DNode, point: ScenePoint) -> Option<ScenePoint> {
     let transformed = ScenePoint::new(
         point.x - node.transform.translate_x,
         point.y - node.transform.translate_y,
     );
     let [a, b, c, d] = node.transform.linear();
     let determinant = a * d - b * c;
-    ScenePoint::new(
+    if !determinant.is_finite() || determinant.abs() <= 1e-12 {
+        return None;
+    }
+    Some(ScenePoint::new(
         (d * transformed.x - b * transformed.y) / determinant,
         (-c * transformed.x + a * transformed.y) / determinant,
-    )
+    ))
 }
 
 fn distance_squared(left: ScenePoint, right: ScenePoint) -> f32 {
@@ -366,7 +369,7 @@ fn distance_to_segment(point: ScenePoint, start: ScenePoint, end: ScenePoint) ->
     distance_squared(point, closest).sqrt()
 }
 
-fn path_bounds(commands: &[super::types::Scene2DPathCommand]) -> Option<SceneRect> {
+pub(super) fn path_bounds(commands: &[super::types::Scene2DPathCommand]) -> Option<SceneRect> {
     use super::types::Scene2DPathCommand as Command;
     let mut min_x = f32::INFINITY;
     let mut min_y = f32::INFINITY;

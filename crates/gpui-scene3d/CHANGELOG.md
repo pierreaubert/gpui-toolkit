@@ -1,5 +1,25 @@
 # Unreleased
 
+# 0.11.3
+
+## Fixed
+
+- Called `window.drop_image` via eviction callback in `SceneElement`
+  whenever retained images are replaced or invalidated to stop GPU texture
+  leaks across orbits and resizes.
+- Guarded `tet_inverse` in `volume.rs` against non-finite determinants and
+  cofactor overflow.
+
+## Performance
+
+- Eliminated the duplicate `try_for_each_surface_chunk_with_limits` pass
+  in `prepare.rs` (single-pass chunk extraction + `GlobalNormals` +
+  pre-split `point_id` provenance) and passed per-chunk `bounds` to
+  `classify_bounds` in `raster.rs`.
+- Precomputed a 256-entry `opacity_lut`, added `last_tet` ray-marching
+  hints (`sample_with_hint`), and parallelized native scanlines via
+  `std::thread::scope` in `volume.rs`.
+
 # 0.11.1
 
 ## Added

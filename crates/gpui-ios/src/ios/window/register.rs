@@ -47,7 +47,8 @@ unsafe impl Encode for ObjcRange {
 
 #[cfg(target_os = "ios")]
 pub(super) fn input_diag_enabled() -> bool {
-    std::env::var_os("GPUI_IOS_INPUT_DIAG").is_some()
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("GPUI_IOS_INPUT_DIAG").is_some())
 }
 
 #[cfg(target_os = "ios")]
@@ -133,17 +134,9 @@ pub(super) fn register_view_controller_class() -> &'static Class {
             }
 
             // Notify all registered GPUI windows about the layout change.
-            if let Some(wrapper) = super::super::ffi::IOS_WINDOW_LIST.get() {
-                unsafe {
-                    let windows = &*wrapper.0.get();
-                    for &window_ptr in windows.iter() {
-                        if !window_ptr.is_null() {
-                            let window = &*window_ptr;
-                            window.handle_layout_change();
-                        }
-                    }
-                }
-            }
+            super::super::ffi::for_each_registered_window(|window| {
+                window.handle_layout_change();
+            });
         }
 
         unsafe {

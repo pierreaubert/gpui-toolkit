@@ -55,6 +55,13 @@ enum PaintSource {
 }
 
 impl ElementState {
+    fn clear_image(&mut self, evict: &mut impl FnMut(Arc<RenderImage>)) {
+        if let Some((_, old_image)) = self.image.take() {
+            evict(old_image);
+        }
+    }
+
+    #[cfg(test)]
     fn prepare(
         &mut self,
         scene: &Scene,
@@ -62,8 +69,19 @@ impl ElementState {
         size: [u32; 2],
         gpu_available: bool,
     ) -> Result<PaintSource, crate::SceneError> {
+        self.prepare_with_evict(scene, camera, size, gpu_available, |_| {})
+    }
+
+    fn prepare_with_evict(
+        &mut self,
+        scene: &Scene,
+        camera: Camera,
+        size: [u32; 2],
+        gpu_available: bool,
+        mut evict: impl FnMut(Arc<RenderImage>),
+    ) -> Result<PaintSource, crate::SceneError> {
         if let Err(error) = crate::RenderLimits::default().pixel_count(size[0], size[1], 8) {
-            self.image = None;
+            self.clear_image(&mut evict);
             #[cfg(feature = "gpui-gpu")]
             drop(self.gpu.take());
             return Err(error);
@@ -75,12 +93,13 @@ impl ElementState {
                 .get_or_insert_with(crate::gpu_element::RegisteredSceneDraw::new);
             match draw.update(scene, camera, size) {
                 Ok(true) => {
-                    self.image = None;
-                    return Ok(PaintSource::Custom(draw.id()));
+                    let draw_id = draw.id();
+                    self.clear_image(&mut evict);
+                    return Ok(PaintSource::Custom(draw_id));
                 }
                 Ok(false) => {}
                 Err(error) => {
-                    self.image = None;
+                    self.clear_image(&mut evict);
                     drop(self.gpu.take());
                     return Err(error);
                 }
@@ -90,27 +109,39 @@ impl ElementState {
         }
         #[cfg(not(feature = "gpui-gpu"))]
         let _ = gpu_available;
-        self.image(scene, camera, size).map(PaintSource::Image)
+        self.image_with_evict(scene, camera, size, &mut evict)
+            .map(PaintSource::Image)
     }
 
+    #[cfg(test)]
     fn image(
         &mut self,
         scene: &Scene,
         camera: Camera,
         size: [u32; 2],
     ) -> Result<Arc<RenderImage>, crate::SceneError> {
+        self.image_with_evict(scene, camera, size, &mut |_| {})
+    }
+
+    fn image_with_evict(
+        &mut self,
+        scene: &Scene,
+        camera: Camera,
+        size: [u32; 2],
+        evict: &mut impl FnMut(Arc<RenderImage>),
+    ) -> Result<Arc<RenderImage>, crate::SceneError> {
         if let Some((key, image)) = &self.image {
             match key.matches(scene, camera, size) {
                 Ok(true) => return Ok(image.clone()),
                 Ok(false) => {}
                 Err(error) => {
-                    self.image = None;
+                    self.clear_image(evict);
                     return Err(error);
                 }
             }
         }
-        // Drop the previous frame before allocating a replacement.
-        self.image = None;
+        // Drop and evict the previous frame from the window GPU atlas before allocating a replacement.
+        self.clear_image(evict);
         let key = RenderKey::new(scene, camera, size)?;
         let frame = render(scene, &camera, size[0], size[1])?;
         let rgba_image = RgbaImage::from_raw(frame.width, frame.height, frame.rgba)
@@ -153,6 +184,9 @@ impl SceneElement {
             f32::from(bounds.size.height),
             window.scale_factor(),
         ) else {
+            if let Some((_, old_image)) = state.image.take() {
+                let _ = window.drop_image(old_image);
+            }
             return;
         };
         let camera = *self.camera.borrow();
@@ -163,7 +197,9 @@ impl SceneElement {
             let _ = retained;
             false
         };
-        match state.prepare(&self.scene, camera, size, gpu_available) {
+        match state.prepare_with_evict(&self.scene, camera, size, gpu_available, |old_image| {
+            let _ = window.drop_image(old_image);
+        }) {
             Ok(PaintSource::Image(image)) => {
                 let _ = window.paint_image(bounds, bounds, Corners::default(), image, 0, false);
             }
@@ -380,6 +416,73 @@ mod tests {
             &state.image(&scene, camera, [48, 48]).unwrap()
         ));
         assert_eq!(scene.preparation_stats().geometry_builds, 1);
+    }
+
+    #[test]
+    fn eviction_callback_releases_replaced_and_invalidated_images() {
+        let mut scene = Scene::new().with_actor(Actor::new(
+            DataSet::structured_grid("evict", [2; 3], [0.0; 3], [1.0; 3]).unwrap(),
+        ));
+        let mut camera = Camera::fitted(scene.bounds().unwrap());
+        let mut state = ElementState::default();
+        let mut evicted: Vec<Arc<RenderImage>> = Vec::new();
+
+        // Initial render: nothing to evict.
+        let PaintSource::Image(img1) = state
+            .prepare_with_evict(&scene, camera, [24, 24], false, |old| evicted.push(old))
+            .unwrap()
+        else {
+            panic!("expected software image");
+        };
+        assert!(evicted.is_empty());
+
+        // Cache hit: must NOT evict the active image.
+        let PaintSource::Image(img1_hit) = state
+            .prepare_with_evict(&scene, camera, [24, 24], false, |old| evicted.push(old))
+            .unwrap()
+        else {
+            panic!("expected software image");
+        };
+        assert!(Arc::ptr_eq(&img1, &img1_hit));
+        assert!(evicted.is_empty());
+
+        // Camera orbit replaces frame: img1 must be evicted exactly once.
+        camera.orbit(0.2, 0.1);
+        let PaintSource::Image(img2) = state
+            .prepare_with_evict(&scene, camera, [24, 24], false, |old| evicted.push(old))
+            .unwrap()
+        else {
+            panic!("expected software image");
+        };
+        assert_eq!(evicted.len(), 1);
+        assert!(Arc::ptr_eq(&evicted[0], &img1));
+
+        // Oversized viewport error invalidates cached image: img2 must be evicted.
+        assert!(
+            state
+                .prepare_with_evict(&scene, camera, [u32::MAX, u32::MAX], false, |old| {
+                    evicted.push(old);
+                })
+                .is_err()
+        );
+        assert_eq!(evicted.len(), 2);
+        assert!(Arc::ptr_eq(&evicted[1], &img2));
+
+        // Re-create image, then trigger material validation error: img3 must be evicted.
+        let PaintSource::Image(img3) = state
+            .prepare_with_evict(&scene, camera, [24, 24], false, |old| evicted.push(old))
+            .unwrap()
+        else {
+            panic!("expected software image");
+        };
+        scene.background = [f32::NAN; 4];
+        assert!(
+            state
+                .prepare_with_evict(&scene, camera, [24, 24], false, |old| evicted.push(old))
+                .is_err()
+        );
+        assert_eq!(evicted.len(), 3);
+        assert!(Arc::ptr_eq(&evicted[2], &img3));
     }
 
     #[test]

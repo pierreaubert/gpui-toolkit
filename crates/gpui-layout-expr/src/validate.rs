@@ -310,6 +310,17 @@ pub fn validate_layout(nodes: &[LayoutNode]) -> Result<(), ValidationError> {
     for node in nodes {
         validate_node(node, &mut ids, false)?;
     }
+    if super::canonical::checked_layout_node_count(nodes)
+        .is_none_or(|n| n > super::MAX_EXPANDED_NODES)
+    {
+        return Err(ValidationError {
+            offset: nodes.first().map_or(0, |n| n.offset),
+            message: format!(
+                "expanded layout exceeds maximum of {} nodes",
+                super::MAX_EXPANDED_NODES
+            ),
+        });
+    }
     Ok(())
 }
 
@@ -664,5 +675,14 @@ mod tests {
                 .contains("twice")
         );
         assert!(check("D[g2] > Tx\"x\"").unwrap_err().contains("no attrs"));
+    }
+
+    #[test]
+    fn validate_rejects_oversized_programmatic_repeat_trees() {
+        let mut nodes = parse_layout("V > B\"x\"").unwrap();
+        nodes[0].repeat = 100;
+        nodes[0].children[0].repeat = 100;
+        let err = validate_layout(&nodes).unwrap_err();
+        assert!(err.message.contains("exceeds maximum"));
     }
 }

@@ -179,6 +179,8 @@ pub use d3rs::gpu3d::{Colormap, Surface3DState};
 pub use d3rs::shape::{CurveType, StrokeDashArray};
 pub use error::ChartError;
 #[cfg(feature = "gpui")]
+pub use express::*;
+#[cfg(feature = "gpui")]
 pub use heatmap::{HeatmapChart, heatmap};
 #[cfg(feature = "gpui")]
 pub use isoline::{IsolineChart, isoline};
@@ -210,6 +212,8 @@ pub mod colorbar;
 #[cfg(feature = "gpui")]
 mod contour;
 mod error;
+#[cfg(feature = "gpui")]
+pub mod express;
 #[cfg(feature = "gpui")]
 mod heatmap;
 pub mod interaction;

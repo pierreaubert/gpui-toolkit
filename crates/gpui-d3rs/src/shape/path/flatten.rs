@@ -111,6 +111,19 @@ pub(super) fn elliptical_arc_center(
     })
 }
 
+const MAX_FLATTEN_DEPTH: u8 = 16;
+const DEFAULT_FLATTEN_TOLERANCE: f64 = 1e-3;
+const MAX_ARC_SEGMENTS: usize = 65_536;
+
+#[inline]
+pub(super) fn sanitize_tolerance(tolerance: f64) -> f64 {
+    if tolerance.is_finite() && tolerance > 0.0 {
+        tolerance.max(1e-9)
+    } else {
+        DEFAULT_FLATTEN_TOLERANCE
+    }
+}
+
 /// Flatten a quadratic Bezier curve into line segments.
 pub(super) fn flatten_quadratic(
     p0: &Point,
@@ -119,20 +132,33 @@ pub(super) fn flatten_quadratic(
     tolerance: f64,
     points: &mut Vec<Point>,
 ) {
-    // Check if the curve is flat enough
+    flatten_quadratic_bounded(p0, p1, p2, sanitize_tolerance(tolerance), 0, points);
+}
+
+fn flatten_quadratic_bounded(
+    p0: &Point,
+    p1: &Point,
+    p2: &Point,
+    tolerance: f64,
+    depth: u8,
+    points: &mut Vec<Point>,
+) {
+    if depth >= MAX_FLATTEN_DEPTH {
+        points.push(*p2);
+        return;
+    }
     let mid = p0.lerp(p2, 0.5);
     let control_dist = mid.distance(p1);
 
-    if control_dist < tolerance {
+    if !control_dist.is_finite() || control_dist < tolerance {
         points.push(*p2);
     } else {
-        // Subdivide
         let p01 = p0.lerp(p1, 0.5);
         let p12 = p1.lerp(p2, 0.5);
         let p012 = p01.lerp(&p12, 0.5);
 
-        flatten_quadratic(p0, &p01, &p012, tolerance, points);
-        flatten_quadratic(&p012, &p12, p2, tolerance, points);
+        flatten_quadratic_bounded(p0, &p01, &p012, tolerance, depth + 1, points);
+        flatten_quadratic_bounded(&p012, &p12, p2, tolerance, depth + 1, points);
     }
 }
 
@@ -145,14 +171,29 @@ pub(super) fn flatten_cubic(
     tolerance: f64,
     points: &mut Vec<Point>,
 ) {
-    // Check if the curve is flat enough using de Casteljau subdivision
+    flatten_cubic_bounded(p0, p1, p2, p3, sanitize_tolerance(tolerance), 0, points);
+}
+
+fn flatten_cubic_bounded(
+    p0: &Point,
+    p1: &Point,
+    p2: &Point,
+    p3: &Point,
+    tolerance: f64,
+    depth: u8,
+    points: &mut Vec<Point>,
+) {
+    if depth >= MAX_FLATTEN_DEPTH {
+        points.push(*p3);
+        return;
+    }
     let d1 = distance_to_line(p1, p0, p3);
     let d2 = distance_to_line(p2, p0, p3);
+    let err = d1 + d2;
 
-    if d1 + d2 < tolerance {
+    if !err.is_finite() || err < tolerance {
         points.push(*p3);
     } else {
-        // Subdivide
         let p01 = p0.lerp(p1, 0.5);
         let p12 = p1.lerp(p2, 0.5);
         let p23 = p2.lerp(p3, 0.5);
@@ -160,8 +201,8 @@ pub(super) fn flatten_cubic(
         let p123 = p12.lerp(&p23, 0.5);
         let p0123 = p012.lerp(&p123, 0.5);
 
-        flatten_cubic(p0, &p01, &p012, &p0123, tolerance, points);
-        flatten_cubic(&p0123, &p123, &p23, p3, tolerance, points);
+        flatten_cubic_bounded(p0, &p01, &p012, &p0123, tolerance, depth + 1, points);
+        flatten_cubic_bounded(&p0123, &p123, &p23, p3, tolerance, depth + 1, points);
     }
 }
 
@@ -180,7 +221,11 @@ pub(super) fn flatten_arc(
     tolerance: f64,
     points: &mut Vec<Point>,
 ) {
-    // Calculate number of segments needed
+    if !radius.is_finite() || radius <= 0.0 {
+        points.push(Point::new(cx, cy));
+        return;
+    }
+    let tol = sanitize_tolerance(tolerance);
     let mut delta = end_angle - start_angle;
 
     if anticlockwise {
@@ -191,7 +236,12 @@ pub(super) fn flatten_arc(
         delta += 2.0 * PI;
     }
 
-    let n = ((delta.abs() * radius / tolerance).sqrt().ceil() as usize).max(1);
+    let raw_n = (delta.abs() * radius / tol).sqrt().ceil();
+    let n = if raw_n.is_finite() && raw_n >= 1.0 {
+        (raw_n as usize).min(MAX_ARC_SEGMENTS)
+    } else {
+        1
+    };
 
     for i in 1..=n {
         let t = i as f64 / n as f64;

@@ -1831,24 +1831,28 @@ pub unsafe extern "C" fn Java_dev_gpui_mobile_GpuiActivity_nativeOnDeepLink(
     .resolve::<jni::errors::ThrowRuntimeExAndDefault>();
 }
 
+/// Wake the Android native event loop when an asynchronous JNI/IME callback
+/// enqueues work from the UI thread while the native looper is idle.
+pub(crate) fn wake_main_thread() {
+    if let Some(platform) = PLATFORM.get() {
+        platform
+            .foreground_executor()
+            .dispatch_on_main_thread(|| {});
+    } else if let Some(app) = current_android_app() {
+        app.create_waker().wake();
+    }
+}
+
 fn enqueue_string_ime_event(
     value: *mut std::ffi::c_void,
     make_event: impl FnOnce(String) -> crate::ImeEvent,
 ) {
     let value_raw = value as jni::sys::jobject;
-    let queued = with_env(|env| {
+    let _ = with_env(|env| {
         let value = unsafe { JObject::from_raw(env, value_raw) };
         crate::enqueue_ime_event(make_event(get_string(env, &value)));
         Ok(())
-    })
-    .is_ok();
-    if queued && let Some(platform) = PLATFORM.get() {
-        // IME callbacks can arrive while the native loop is idle. Wake its
-        // registered looper pipe so the next frame drains the queued event.
-        platform
-            .foreground_executor()
-            .dispatch_on_main_thread(|| {});
-    }
+    });
 }
 
 /// Commit finalized text from Android's `InputConnection`.

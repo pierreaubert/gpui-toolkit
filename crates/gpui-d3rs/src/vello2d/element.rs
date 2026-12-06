@@ -1,7 +1,7 @@
 //! GPUI element that paints a [`ChartScene`] via vello (GPU) or `vello_cpu`.
 
 #[cfg(all(target_os = "macos", feature = "vello-metal"))]
-use crate::vello2d::snapshot_scene_gpu;
+use crate::vello2d::snapshot_scene_gpu_bgra;
 use crate::vello2d::wgpu_draw::{SharedScene, WgpuVelloDraw};
 use crate::vello2d::{ChartScene, CpuRasterizer};
 use gpui::{
@@ -514,20 +514,20 @@ fn paint_metal_snapshot(
         }
         return true;
     }
-    let mut pixels = match snapshot_scene_gpu(scene, u32::from(w), u32::from(h), scale_factor) {
-        Ok(pixels) => pixels,
+    let pixels = match snapshot_scene_gpu_bgra(scene, u32::from(w), u32::from(h), scale_factor) {
+        Ok(Some(pixels)) => pixels,
+        Ok(None) => {
+            if let Some(old) = image.take() {
+                let _ = window.drop_image(old);
+            }
+            *rendered = None;
+            return true;
+        }
         Err(err) => {
             log::warn!("vello2d: GPU snapshot failed ({err}); falling back to CPU");
             return false;
         }
     };
-    if !swizzle_rgba_to_bgra(&mut pixels) {
-        if let Some(old) = image.take() {
-            let _ = window.drop_image(old);
-        }
-        *rendered = None;
-        return true;
-    }
     if let Some(rgba) = RgbaImage::from_raw(u32::from(w), u32::from(h), pixels) {
         if let Some(old) = image.take() {
             let _ = window.drop_image(old);

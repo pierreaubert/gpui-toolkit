@@ -14,10 +14,24 @@ struct AccessibilityTree {
     nodes: HashMap<NodeId, Node>,
     root: Option<NodeId>,
     focus: Option<NodeId>,
+    #[cfg(test)]
+    prune_passes: usize,
 }
 
 fn encode_node_id(id: NodeId) -> String {
     format!("{:016x}", id.0)
+}
+
+fn child_list_lost_member(old_children: &[NodeId], new_children: &[NodeId]) -> bool {
+    if old_children.is_empty() || old_children == new_children {
+        return false;
+    }
+    if new_children.len() < old_children.len() {
+        return true;
+    }
+    old_children
+        .iter()
+        .any(|old_child| !new_children.contains(old_child))
 }
 
 impl AccessibilityTree {
@@ -25,19 +39,41 @@ impl AccessibilityTree {
         if update.tree_id != TreeId::ROOT {
             return;
         }
+        let prev_root = self.root;
         if let Some(tree) = update.tree {
             self.root = Some(tree.root);
         }
+        let root_replaced = prev_root.is_some() && self.root != prev_root;
+        let mut child_removed = false;
+        for (id, new_node) in update.nodes {
+            if !child_removed
+                && let Some(old_node) = self.nodes.get(&id)
+                && child_list_lost_member(old_node.children(), new_node.children())
+            {
+                child_removed = true;
+            }
+            self.nodes.insert(id, new_node);
+        }
         self.focus = Some(update.focus);
-        self.nodes.extend(update.nodes);
-        self.retain_reachable_nodes();
+        if root_replaced || child_removed {
+            self.retain_reachable_nodes();
+        }
     }
 
+    #[cfg(test)]
+    fn record_prune_pass(&mut self) {
+        self.prune_passes += 1;
+    }
+
+    #[cfg(not(test))]
+    fn record_prune_pass(&mut self) {}
+
     /// Tree updates are incremental, so removed nodes are absent from an
-    /// update. Prune nodes no longer reachable from the current root after
-    /// applying the update rather than retaining stale accessibility objects
-    /// forever.
+    /// update. Prune nodes no longer reachable from the current root when a
+    /// child list shrank/replaced a child or the root changed, avoiding full
+    /// graph walks on purely additive or property-only updates.
     fn retain_reachable_nodes(&mut self) {
+        self.record_prune_pass();
         let Some(root) = self.root else {
             return;
         };
@@ -270,5 +306,59 @@ mod tests {
         assert_eq!(cell["bounds"], json!([20.0, 30.0, 50.0, 60.0]));
         assert_eq!(cell["click"], true);
         assert_eq!(root["children"][0], encode_node_id(cell_id));
+    }
+
+    #[test]
+    fn incremental_updates_skip_reachability_prune_when_no_child_removed() {
+        let root_id = NodeId(1);
+        let child_a = NodeId(2);
+        let child_b = NodeId(3);
+
+        let mut root = Node::new(Role::Window);
+        root.set_children(vec![child_a]);
+        let mut tree = AccessibilityTree::default();
+        tree.apply(TreeUpdate {
+            nodes: vec![(root_id, root), (child_a, Node::new(Role::Button))],
+            tree: Some(TreeInfo::new(root_id)),
+            tree_id: TreeId::ROOT,
+            focus: child_a,
+        });
+        assert_eq!(tree.prune_passes, 0);
+
+        // Property-only update on leaf node: no child list shrank.
+        let mut updated_a = Node::new(Role::Button);
+        updated_a.set_label("Updated");
+        tree.apply(TreeUpdate {
+            nodes: vec![(child_a, updated_a)],
+            tree: None,
+            tree_id: TreeId::ROOT,
+            focus: child_a,
+        });
+        assert_eq!(tree.prune_passes, 0);
+
+        // Purely additive child update `[2] -> [2, 3]`: no child removed.
+        let mut grown_root = Node::new(Role::Window);
+        grown_root.set_children(vec![child_a, child_b]);
+        tree.apply(TreeUpdate {
+            nodes: vec![(root_id, grown_root), (child_b, Node::new(Role::Button))],
+            tree: None,
+            tree_id: TreeId::ROOT,
+            focus: child_b,
+        });
+        assert_eq!(tree.prune_passes, 0);
+        assert_eq!(tree.nodes.len(), 3);
+
+        // Shrinking child list `[2, 3] -> [3]` triggers exactly one prune pass.
+        let mut shrunk_root = Node::new(Role::Window);
+        shrunk_root.set_children(vec![child_b]);
+        tree.apply(TreeUpdate {
+            nodes: vec![(root_id, shrunk_root)],
+            tree: None,
+            tree_id: TreeId::ROOT,
+            focus: child_b,
+        });
+        assert_eq!(tree.prune_passes, 1);
+        assert_eq!(tree.nodes.len(), 2);
+        assert!(!tree.nodes.contains_key(&child_a));
     }
 }

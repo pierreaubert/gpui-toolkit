@@ -1,4 +1,17 @@
 #[cfg(feature = "gpui")]
+use d3rs::axis::{AxisConfig, AxisOrientation, AxisTheme, render_axis};
+#[cfg(feature = "gpui")]
+use d3rs::scale::Scale;
+#[cfg(feature = "gpui")]
+use d3rs::text::{
+    GlyphTextConfig, HorizontalTextAnchor, VerticalTextAnchor, render_glyph_text,
+    render_glyph_text_anchored,
+};
+#[cfg(feature = "gpui")]
+use gpui::prelude::*;
+#[cfg(feature = "gpui")]
+use gpui::{AnyElement, PathBuilder, Rgba, canvas, div, point, px, relative};
+#[cfg(feature = "gpui")]
 use std::sync::Arc;
 
 #[cfg(feature = "gpui")]
@@ -7,15 +20,6 @@ pub(crate) fn default_design() -> Arc<gpui_design::DesignSystem> {
 }
 
 /// Calculate extent (min, max) with padding from an iterator.
-///
-/// Returns `(min - padding, max + padding)` where padding is calculated
-/// as `range * padding_fraction`.
-///
-/// ## Special Case: Constant Values
-///
-/// When all values are identical (range ≈ 0), uses a **hardcoded padding of 1.0**
-/// to ensure a meaningful range for visualization. This prevents collapsed
-/// axes and ensures the constant value is visible in the chart.
 #[cfg(any(feature = "gpui", test))]
 pub(crate) fn extent_padded_iter(
     iter: impl Iterator<Item = f64>,
@@ -27,7 +31,7 @@ pub(crate) fn extent_padded_iter(
 
     let range = max - min;
     let padding = if range.abs() < f64::EPSILON {
-        1.0 // Default padding for constant values
+        1.0
     } else {
         range * padding_fraction
     };
@@ -47,19 +51,317 @@ pub(crate) fn extent_log_padded_iter(
     (min / padding_factor, max * padding_factor)
 }
 
+/// Calculate padded domain appropriate for `scale_type` (multiplicative when `requires_positive()`).
+#[cfg(any(feature = "gpui", test))]
+pub(crate) fn auto_domain_for_scale(
+    scale_type: crate::ScaleType,
+    iter: impl Iterator<Item = f64>,
+    padding_fraction: f64,
+) -> (f64, f64) {
+    if scale_type.requires_positive() {
+        extent_log_padded_iter(iter, padding_fraction)
+    } else {
+        extent_padded_iter(iter, padding_fraction)
+    }
+}
+
 /// Calculate extent (min, max) with padding.
-///
-/// Returns `(min - padding, max + padding)` where padding is calculated
-/// as `range * padding_fraction`.
-///
-/// ## Special Case: Constant Values
-///
-/// When all values are identical (range ≈ 0), uses a **hardcoded padding of 1.0**
-/// to ensure a meaningful range for visualization. This prevents collapsed
-/// axes and ensures the constant value is visible in the chart.
-///
-/// For example, `[5.0, 5.0, 5.0]` returns `(4.0, 6.0)` instead of `(5.0, 5.0)`.
 #[cfg(any(feature = "gpui", test))]
 pub(crate) fn extent_padded(values: &[f64], padding_fraction: f64) -> (f64, f64) {
     extent_padded_iter(values.iter().copied(), padding_fraction)
+}
+
+/// Generate explicit `(domain_value, formatted_label)` ticks when a custom
+/// [`crate::TickFormatter`] or [`crate::ScaleType::Time`] formatting is active.
+#[cfg(feature = "gpui")]
+pub(crate) fn axis_ticks_for_scale(
+    scale: &crate::PxScale,
+    scale_type: crate::ScaleType,
+    tick_count: usize,
+    formatter: Option<&crate::TickFormatter>,
+) -> Option<Vec<(f64, String)>> {
+    if let Some(fmt) = formatter {
+        return Some(
+            scale
+                .ticks(tick_count)
+                .into_iter()
+                .map(|v| (v, fmt.format(v)))
+                .collect(),
+        );
+    }
+    if scale_type == crate::ScaleType::Time {
+        return Some(
+            scale
+                .ticks(tick_count)
+                .into_iter()
+                .map(|v| (v, scale_type.format_tick(v)))
+                .collect(),
+        );
+    }
+    None
+}
+
+/// Render an axis supporting either `d3rs::axis::render_axis` or explicit `(domain_pos, label)`
+/// ticks (e.g. `BandScale` category strings or closure-based [`crate::TickFormatter`]s).
+#[cfg(feature = "gpui")]
+pub(crate) fn render_px_axis<S, T>(
+    scale: &S,
+    config: &AxisConfig,
+    size: f32,
+    theme: &T,
+    custom_ticks: Option<&[(f64, String)]>,
+) -> AnyElement
+where
+    S: Scale<f64, f64>,
+    T: AxisTheme,
+{
+    let Some(labeled_ticks) = custom_ticks else {
+        return render_axis(scale, config, size, theme);
+    };
+
+    let (range_min, range_max) = scale.range();
+    let range_span = range_max - range_min;
+    let total_size = config.total_size();
+    let angle_rad = config.label_angle * std::f32::consts::PI / 180.0;
+    let font_config = GlyphTextConfig {
+        font_size: config.label_font_size,
+        color: theme.axis_label_color(),
+        rotation: angle_rad,
+        letter_spacing: 0.1,
+    };
+    let half_tick = config.domain_line_width * 0.5;
+
+    match config.orientation {
+        AxisOrientation::Bottom | AxisOrientation::Top => {
+            let is_bottom = config.orientation == AxisOrientation::Bottom;
+            let tick_top = if is_bottom {
+                config.domain_line_width
+            } else {
+                total_size - config.domain_line_width - config.tick_size
+            };
+            let label_top = if is_bottom {
+                tick_top + config.tick_size + config.tick_padding
+            } else {
+                (tick_top - config.tick_padding - config.label_font_size).max(0.0)
+            };
+            let h_anchor = if config.label_angle.abs() > 0.1 {
+                HorizontalTextAnchor::End
+            } else {
+                HorizontalTextAnchor::Middle
+            };
+
+            let mut root = div().w(px(size)).h(px(total_size)).relative();
+            if config.show_domain_line {
+                let line = div()
+                    .absolute()
+                    .left_0()
+                    .right_0()
+                    .h(px(config.domain_line_width))
+                    .bg(theme.axis_line_color());
+                root = root.child(if is_bottom {
+                    line.top_0()
+                } else {
+                    line.bottom_0()
+                });
+            }
+
+            for (pos, label) in labeled_ticks {
+                let frac = if range_span.abs() <= f64::EPSILON {
+                    0.5
+                } else {
+                    (scale.scale(*pos) - range_min) / range_span
+                };
+                if !(-0.01..=1.01).contains(&frac) {
+                    continue;
+                }
+                root = root
+                    .child(
+                        div()
+                            .absolute()
+                            .left(relative(frac as f32))
+                            .ml(px(-half_tick))
+                            .top(px(tick_top))
+                            .w(px(config.domain_line_width))
+                            .h(px(config.tick_size))
+                            .bg(theme.axis_line_color()),
+                    )
+                    .child(
+                        div()
+                            .absolute()
+                            .left(relative(frac as f32))
+                            .top(px(label_top))
+                            .child(render_glyph_text_anchored(
+                                label,
+                                &font_config,
+                                h_anchor,
+                                VerticalTextAnchor::Top,
+                            )),
+                    );
+            }
+
+            if let Some(title) = &config.title {
+                let title_cfg =
+                    GlyphTextConfig::horizontal(config.title_font_size, theme.axis_label_color());
+                root = root.child(
+                    div()
+                        .absolute()
+                        .left_0()
+                        .right_0()
+                        .bottom(px(2.0))
+                        .flex()
+                        .justify_center()
+                        .child(render_glyph_text(title, &title_cfg)),
+                );
+            }
+            root.into_any_element()
+        }
+        AxisOrientation::Left | AxisOrientation::Right => {
+            let is_left = config.orientation == AxisOrientation::Left;
+            let mut root = div().w(px(total_size)).h(px(size)).relative();
+            if config.show_domain_line {
+                let line = div()
+                    .absolute()
+                    .top_0()
+                    .bottom_0()
+                    .w(px(config.domain_line_width))
+                    .bg(theme.axis_line_color());
+                root = root.child(if is_left {
+                    line.right_0()
+                } else {
+                    line.left_0()
+                });
+            }
+
+            for (pos, label) in labeled_ticks {
+                let raw = if range_span.abs() <= f64::EPSILON {
+                    0.5
+                } else {
+                    (scale.scale(*pos) - range_min) / range_span
+                };
+                // Note: Y scales commonly invert range (plot_height -> 0.0), so
+                // `scale(pos)` is already in top-down pixel coordinates `[0, size]`.
+                let y_px = if range_min > range_max {
+                    scale.scale(*pos) as f32
+                } else {
+                    (raw as f32) * size
+                };
+                if y_px < -1.0 || y_px > size + 1.0 {
+                    continue;
+                }
+                let tick_left = if is_left {
+                    total_size - config.domain_line_width - config.tick_size
+                } else {
+                    config.domain_line_width
+                };
+                let label_x = if is_left {
+                    (tick_left - config.tick_padding).max(0.0)
+                } else {
+                    tick_left + config.tick_size + config.tick_padding
+                };
+                let anchor = if is_left {
+                    HorizontalTextAnchor::End
+                } else {
+                    HorizontalTextAnchor::Start
+                };
+                root = root
+                    .child(
+                        div()
+                            .absolute()
+                            .left(px(tick_left))
+                            .top(px(y_px - half_tick))
+                            .w(px(config.tick_size))
+                            .h(px(config.domain_line_width))
+                            .bg(theme.axis_line_color()),
+                    )
+                    .child(
+                        div()
+                            .absolute()
+                            .left(px(label_x))
+                            .top(px(y_px))
+                            .child(render_glyph_text_anchored(
+                                label,
+                                &font_config,
+                                anchor,
+                                VerticalTextAnchor::Middle,
+                            )),
+                    );
+            }
+
+            if let Some(title) = &config.title {
+                let title_cfg = GlyphTextConfig {
+                    font_size: config.title_font_size,
+                    color: theme.axis_label_color(),
+                    rotation: -std::f32::consts::FRAC_PI_2,
+                    letter_spacing: 0.1,
+                };
+                let title_x = if is_left { 10.0 } else { total_size - 10.0 };
+                root = root.child(
+                    div()
+                        .absolute()
+                        .left(px(title_x))
+                        .top(px(size * 0.5))
+                        .child(render_glyph_text_anchored(
+                            title,
+                            &title_cfg,
+                            HorizontalTextAnchor::Middle,
+                            VerticalTextAnchor::Middle,
+                        )),
+                );
+            }
+            root.into_any_element()
+        }
+    }
+}
+
+/// Batched X/Y error-bar segment in plot-local pixel coordinates.
+#[cfg(feature = "gpui")]
+#[derive(Clone, Copy)]
+pub(crate) struct ErrorBarQuad {
+    pub x0: f32,
+    pub y0: f32,
+    pub x1: f32,
+    pub y1: f32,
+    pub cap_dx: f32,
+    pub cap_dy: f32,
+}
+
+/// Render batched error-bar whiskers with end-caps inside a GPUI plot area.
+#[cfg(feature = "gpui")]
+pub(crate) fn render_error_bars_gpui(
+    bars: Vec<ErrorBarQuad>,
+    color: Rgba,
+    stroke_width: f32,
+) -> Option<AnyElement> {
+    if bars.is_empty() {
+        return None;
+    }
+    let bars: Arc<[ErrorBarQuad]> = bars.into();
+    let sw = stroke_width.max(1.0);
+    Some(
+        canvas(
+            move |_bounds, _window, _cx| Arc::clone(&bars),
+            move |bounds, bars, window, _cx| {
+                let ox: f32 = bounds.origin.x.into();
+                let oy: f32 = bounds.origin.y.into();
+                let mut builder = PathBuilder::stroke(px(sw));
+                for eb in bars.iter() {
+                    builder.move_to(point(px(ox + eb.x0), px(oy + eb.y0)));
+                    builder.line_to(point(px(ox + eb.x1), px(oy + eb.y1)));
+                    if eb.cap_dx > 0.0 || eb.cap_dy > 0.0 {
+                        builder.move_to(point(px(ox + eb.x0 - eb.cap_dx), px(oy + eb.y0 - eb.cap_dy)));
+                        builder.line_to(point(px(ox + eb.x0 + eb.cap_dx), px(oy + eb.y0 + eb.cap_dy)));
+                        builder.move_to(point(px(ox + eb.x1 - eb.cap_dx), px(oy + eb.y1 - eb.cap_dy)));
+                        builder.line_to(point(px(ox + eb.x1 + eb.cap_dx), px(oy + eb.y1 + eb.cap_dy)));
+                    }
+                }
+                if let Ok(path) = builder.build() {
+                    window.paint_path(path, color);
+                }
+            },
+        )
+        .absolute()
+        .inset_0()
+        .size_full()
+        .into_any_element(),
+    )
 }

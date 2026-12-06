@@ -2,6 +2,7 @@
 //!
 //! Provides density estimation using kernel functions.
 
+use super::marching_squares::{Contour, ContourGenerator};
 use std::f64::consts::PI;
 
 /// Recoverable density-estimator configuration error.
@@ -201,53 +202,14 @@ impl DensityEstimator {
 
     fn estimate_validated(&self, points: &[(f64, f64)]) -> Vec<f64> {
         let mut grid = vec![0.0; self.width * self.height];
-
         if points.is_empty() || self.width <= 1 || self.height <= 1 {
             return grid;
         }
-
-        let dx = (self.x1 - self.x0) / (self.width - 1) as f64;
-        let dy = (self.y1 - self.y0) / (self.height - 1) as f64;
-
-        // For each point, add its contribution to nearby grid cells
-        for &(px, py) in points {
-            // Convert to grid coordinates
-            let gx = ((px - self.x0) / dx) as isize;
-            let gy = ((py - self.y0) / dy) as isize;
-
-            // Determine the radius of influence (3 sigma for Gaussian)
-            let radius = (3.0 * self.bandwidth / dx.min(dy)).ceil() as isize;
-
-            for j in (-radius)..=radius {
-                let grid_y = gy + j;
-                if grid_y < 0 || grid_y >= self.height as isize {
-                    continue;
-                }
-
-                let cell_y = self.y0 + (grid_y as f64) * dy;
-                let ky = self.kernel_value((py - cell_y) / dy);
-
-                for i in (-radius)..=radius {
-                    let grid_x = gx + i;
-                    if grid_x < 0 || grid_x >= self.width as isize {
-                        continue;
-                    }
-
-                    let cell_x = self.x0 + (grid_x as f64) * dx;
-                    let kx = self.kernel_value((px - cell_x) / dx);
-
-                    let idx = (grid_y as usize) * self.width + (grid_x as usize);
-                    grid[idx] += kx * ky;
-                }
-            }
-        }
-
-        // Normalize by the number of points
-        let n = points.len() as f64;
-        for val in &mut grid {
-            *val /= n;
-        }
-
+        self.estimate_core(
+            points.iter().map(|&(x, y)| (x, y, 1.0)),
+            points.len(),
+            &mut grid,
+        );
         grid
     }
 
@@ -270,63 +232,283 @@ impl DensityEstimator {
 
     fn estimate_weighted_validated(&self, points: &[(f64, f64, f64)]) -> Vec<f64> {
         let mut grid = vec![0.0; self.width * self.height];
-
         if points.is_empty() || self.width <= 1 || self.height <= 1 {
             return grid;
         }
-
-        let dx = (self.x1 - self.x0) / (self.width - 1) as f64;
-        let dy = (self.y1 - self.y0) / (self.height - 1) as f64;
-
-        let mut total_weight = 0.0;
-
-        for &(px, py, weight) in points {
-            total_weight += weight;
-
-            let gx = ((px - self.x0) / dx) as isize;
-            let gy = ((py - self.y0) / dy) as isize;
-
-            let radius = (3.0 * self.bandwidth / dx.min(dy)).ceil() as isize;
-
-            for j in (-radius)..=radius {
-                let grid_y = gy + j;
-                if grid_y < 0 || grid_y >= self.height as isize {
-                    continue;
-                }
-
-                let cell_y = self.y0 + (grid_y as f64) * dy;
-                let ky = self.kernel_value((py - cell_y) / dy);
-
-                for i in (-radius)..=radius {
-                    let grid_x = gx + i;
-                    if grid_x < 0 || grid_x >= self.width as isize {
-                        continue;
-                    }
-
-                    let cell_x = self.x0 + (grid_x as f64) * dx;
-                    let kx = self.kernel_value((px - cell_x) / dx);
-
-                    let idx = (grid_y as usize) * self.width + (grid_x as usize);
-                    grid[idx] += weight * kx * ky;
-                }
-            }
-        }
-
-        // Normalize by total weight
-        if total_weight > 0.0 {
-            for val in &mut grid {
-                *val /= total_weight;
-            }
-        }
-
+        self.estimate_core(points.iter().copied(), points.len(), &mut grid);
         grid
     }
 
-    /// Evaluate the kernel at a distance.
+    /// Estimate 2D KDE density and extract Marching-Squares `Contour`s directly
+    /// (`d3.contourDensity` parity).
+    pub fn contours(&self, points: &[(f64, f64)], thresholds: &[f64]) -> Vec<Contour> {
+        let grid = self.estimate(points);
+        self.contours_from_grid(&grid, thresholds)
+    }
+
+    /// Estimate weighted 2D KDE density and extract Marching-Squares `Contour`s.
+    pub fn contours_weighted(
+        &self,
+        points: &[(f64, f64, f64)],
+        thresholds: &[f64],
+    ) -> Vec<Contour> {
+        let grid = self.estimate_weighted(points);
+        self.contours_from_grid(&grid, thresholds)
+    }
+
+    /// Extract Marching-Squares `Contour`s from a pre-estimated density grid
+    /// using this estimator's dimensions and `(x0..x1, y0..y1)` domain.
+    pub fn contours_from_grid(&self, grid: &[f64], thresholds: &[f64]) -> Vec<Contour> {
+        if self.width < 2 || self.height < 2 || grid.len() < self.width * self.height {
+            return thresholds.iter().map(|&t| Contour::new(t)).collect();
+        }
+        ContourGenerator::new(self.width, self.height)
+            .x(self.x0, self.x1)
+            .y(self.y0, self.y1)
+            .contours(grid, thresholds)
+    }
+
+    fn estimate_core<I>(&self, points: I, hint_len: usize, grid: &mut [f64])
+    where
+        I: Iterator<Item = (f64, f64, f64)>,
+    {
+        let dx = (self.x1 - self.x0) / (self.width - 1) as f64;
+        let dy = (self.y1 - self.y0) / (self.height - 1) as f64;
+        let sigma_x = self.bandwidth / dx;
+        let sigma_y = self.bandwidth / dy;
+
+        // Fast O(N + W*H) path for Gaussian KDE when grid resolution resolves the kernel:
+        // bilinear histogram binning into a padded buffer + 3-pass separable 1D fractional box blur.
+        if self.kernel == KernelType::Gaussian
+            && sigma_x >= 1.25
+            && sigma_y >= 1.25
+            && hint_len >= 8
+        {
+            let pad_x = (3.0 * sigma_x).ceil().min(64.0) as usize;
+            let pad_y = (3.0 * sigma_y).ceil().min(64.0) as usize;
+            let pw = self.width + 2 * pad_x;
+            let ph = self.height + 2 * pad_y;
+            let mut padded = vec![0.0_f64; pw * ph];
+            let mut scratch = vec![0.0_f64; pw.max(ph)];
+            let mut total_weight = 0.0_f64;
+
+            let max_fx = (pw - 1) as f64;
+            let max_fy = (ph - 1) as f64;
+            for (px, py, weight) in points {
+                if !(px.is_finite() && py.is_finite() && weight.is_finite()) || weight <= 0.0 {
+                    continue;
+                }
+                total_weight += weight;
+                let fx = (px - self.x0) / dx + pad_x as f64;
+                let fy = (py - self.y0) / dy + pad_y as f64;
+                if fx < 0.0 || fx > max_fx || fy < 0.0 || fy > max_fy {
+                    continue;
+                }
+                let ix = (fx.floor() as usize).min(pw - 2);
+                let iy = (fy.floor() as usize).min(ph - 2);
+                let tx = (fx - ix as f64).clamp(0.0, 1.0);
+                let ty = (fy - iy as f64).clamp(0.0, 1.0);
+
+                let row0 = iy * pw + ix;
+                let row1 = row0 + pw;
+                padded[row0] += weight * (1.0 - tx) * (1.0 - ty);
+                padded[row0 + 1] += weight * tx * (1.0 - ty);
+                padded[row1] += weight * (1.0 - tx) * ty;
+                padded[row1 + 1] += weight * tx * ty;
+            }
+
+            if total_weight <= 0.0 {
+                return;
+            }
+
+            // Compensate for bilinear binning variance (~1/12..1/6) so total variance = sigma^2.
+            let target_var_x = (sigma_x * sigma_x - 1.0 / 12.0).max(0.05);
+            let target_var_y = (sigma_y * sigma_y - 1.0 / 12.0).max(0.05);
+
+            for _ in 0..4 {
+                blur_rows_zero_pad(&mut padded, pw, ph, target_var_x / 4.0, &mut scratch);
+            }
+            for _ in 0..4 {
+                blur_cols_zero_pad(&mut padded, pw, ph, target_var_y / 4.0, &mut scratch);
+            }
+
+            let inv_norm = 1.0 / (total_weight * dx * dy);
+            for y in 0..self.height {
+                let src = (y + pad_y) * pw + pad_x;
+                let dst = y * self.width;
+                for x in 0..self.width {
+                    grid[dst + x] = (padded[src + x] * inv_norm).max(0.0);
+                }
+            }
+            return;
+        }
+
+        // Exact separable kernel evaluation using true domain distances (px - cell_x),
+        // with index range clamping so extreme coordinates never overflow `isize`.
+        let support_mult = match self.kernel {
+            KernelType::Gaussian => 4.0,
+            KernelType::Epanechnikov => 1.0,
+        };
+        let rx_domain = support_mult * self.bandwidth;
+        let ry_domain = support_mult * self.bandwidth;
+        let mut kx_buf = Vec::new();
+        let mut total_weight = 0.0_f64;
+
+        for (px, py, weight) in points {
+            if !(px.is_finite() && py.is_finite() && weight.is_finite()) || weight <= 0.0 {
+                continue;
+            }
+            total_weight += weight;
+
+            let min_gx_f = ((px - rx_domain - self.x0) / dx).ceil();
+            let max_gx_f = ((px + rx_domain - self.x0) / dx).floor();
+            let min_gy_f = ((py - ry_domain - self.y0) / dy).ceil();
+            let max_gy_f = ((py + ry_domain - self.y0) / dy).floor();
+
+            if max_gx_f < 0.0
+                || min_gx_f >= self.width as f64
+                || max_gy_f < 0.0
+                || min_gy_f >= self.height as f64
+            {
+                continue;
+            }
+
+            let ix0 = (min_gx_f.max(0.0) as usize).min(self.width - 1);
+            let ix1 = (max_gx_f.min((self.width - 1) as f64) as usize).min(self.width - 1);
+            let iy0 = (min_gy_f.max(0.0) as usize).min(self.height - 1);
+            let iy1 = (max_gy_f.min((self.height - 1) as f64) as usize).min(self.height - 1);
+            if ix0 > ix1 || iy0 > iy1 {
+                continue;
+            }
+
+            kx_buf.clear();
+            kx_buf.reserve(ix1 - ix0 + 1);
+            for gx in ix0..=ix1 {
+                let cell_x = self.x0 + gx as f64 * dx;
+                kx_buf.push(self.kernel_value(px - cell_x));
+            }
+
+            for gy in iy0..=iy1 {
+                let cell_y = self.y0 + gy as f64 * dy;
+                let wy = weight * self.kernel_value(py - cell_y);
+                if wy == 0.0 {
+                    continue;
+                }
+                let row = &mut grid[gy * self.width + ix0..=gy * self.width + ix1];
+                for (dst, &kx) in row.iter_mut().zip(kx_buf.iter()) {
+                    *dst += wy * kx;
+                }
+            }
+        }
+
+        if total_weight > 0.0 {
+            let inv = 1.0 / total_weight;
+            for val in grid.iter_mut() {
+                *val *= inv;
+            }
+        }
+    }
+
+    /// Evaluate the kernel at a domain distance.
     fn kernel_value(&self, x: f64) -> f64 {
         match self.kernel {
             KernelType::Gaussian => gaussian_kernel(x, self.bandwidth),
             KernelType::Epanechnikov => epanechnikov_kernel(x, self.bandwidth),
+        }
+    }
+}
+
+/// Compute integer core radius `r0` and fractional wing weight `alpha` whose
+/// single-pass variance equals `pass_var`.
+#[inline]
+fn fractional_box_params(pass_var: f64) -> (usize, f64, f64) {
+    let target_3 = 3.0 * pass_var.max(0.0);
+    let r0_f = (((4.0 * target_3 + 1.0).sqrt() - 1.0) * 0.5).floor().max(0.0);
+    let r0 = r0_f as usize;
+    let base = (r0 * (r0 + 1)) as f64;
+    let denom = 2.0 * (3.0 * ((r0 + 1) * (r0 + 1)) as f64 - target_3);
+    let alpha = if denom > 1e-12 {
+        (((2 * r0 + 1) as f64 * (target_3 - base)) / denom).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let inv_norm = 1.0 / ((2 * r0 + 1) as f64 + 2.0 * alpha);
+    (r0, alpha, inv_norm)
+}
+
+fn blur_rows_zero_pad(
+    data: &mut [f64],
+    width: usize,
+    height: usize,
+    pass_var: f64,
+    scratch: &mut [f64],
+) {
+    let (r0, alpha, inv_norm) = fractional_box_params(pass_var);
+    if r0 == 0 && alpha <= 1e-12 {
+        return;
+    }
+    let row_tmp = &mut scratch[..width];
+    for y in 0..height {
+        let row = &mut data[y * width..(y + 1) * width];
+        row_tmp.copy_from_slice(row);
+        // O(width) sliding core sum over [x - r0 ..= x + r0] with zero outside [0, width).
+        let mut core_sum = 0.0_f64;
+        for item in row_tmp.iter().take((r0 + 1).min(width)) {
+            core_sum += *item;
+        }
+        for x in 0..width {
+            let left_wing = if x > r0 { row_tmp[x - r0 - 1] } else { 0.0 };
+            let right_wing = if x + r0 + 1 < width {
+                row_tmp[x + r0 + 1]
+            } else {
+                0.0
+            };
+            row[x] = (core_sum + alpha * (left_wing + right_wing)) * inv_norm;
+            // Slide core window from x to x + 1: drop `x - r0`, add `x + r0 + 1`.
+            if x >= r0 {
+                core_sum -= row_tmp[x - r0];
+            }
+            if x + r0 + 1 < width {
+                core_sum += row_tmp[x + r0 + 1];
+            }
+        }
+    }
+}
+
+fn blur_cols_zero_pad(
+    data: &mut [f64],
+    width: usize,
+    height: usize,
+    pass_var: f64,
+    scratch: &mut [f64],
+) {
+    let (r0, alpha, inv_norm) = fractional_box_params(pass_var);
+    if r0 == 0 && alpha <= 1e-12 {
+        return;
+    }
+    let col_tmp = &mut scratch[..height];
+    for x in 0..width {
+        for (y, slot) in col_tmp.iter_mut().enumerate() {
+            *slot = data[y * width + x];
+        }
+        let mut core_sum = 0.0_f64;
+        for item in col_tmp.iter().take((r0 + 1).min(height)) {
+            core_sum += *item;
+        }
+        for y in 0..height {
+            let top_wing = if y > r0 { col_tmp[y - r0 - 1] } else { 0.0 };
+            let bot_wing = if y + r0 + 1 < height {
+                col_tmp[y + r0 + 1]
+            } else {
+                0.0
+            };
+            data[y * width + x] = (core_sum + alpha * (top_wing + bot_wing)) * inv_norm;
+            if y >= r0 {
+                core_sum -= col_tmp[y - r0];
+            }
+            if y + r0 + 1 < height {
+                core_sum += col_tmp[y + r0 + 1];
+            }
         }
     }
 }
@@ -489,5 +671,29 @@ mod tests {
         let grid = estimator.estimate(&points);
         assert_eq!(grid.len(), 1);
         assert_eq!(grid[0], 0.0);
+    }
+
+    #[test]
+    fn test_density_bandwidth_independent_of_grid_resolution_and_contours() {
+        let pts = vec![(0.5, 0.5); 20];
+        let g21 = DensityEstimator::new().bandwidth(0.2).size(21, 21).estimate(&pts);
+        let g101 = DensityEstimator::new().bandwidth(0.2).size(101, 101).estimate(&pts);
+        let center_21 = g21[10 * 21 + 10];
+        let center_101 = g101[50 * 101 + 50];
+        let exact_peak = 1.0 / (2.0 * PI * 0.2 * 0.2);
+        assert!(
+            (center_21 - exact_peak).abs() / exact_peak < 0.08,
+            "21x21 center {center_21} vs {exact_peak}"
+        );
+        assert!(
+            (center_101 - exact_peak).abs() / exact_peak < 0.08,
+            "101x101 center {center_101} vs {exact_peak}"
+        );
+        let contours = DensityEstimator::new()
+            .bandwidth(0.2)
+            .size(31, 31)
+            .contours(&pts, &[1.0, 2.0]);
+        assert_eq!(contours.len(), 2);
+        assert!(!contours[0].coordinates.is_empty());
     }
 }

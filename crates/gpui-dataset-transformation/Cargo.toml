@@ -1,6 +1,6 @@
 [package]
 name = "gpui-dataset-transformation"
-version.workspace = true
+version = "0.11.3"
 edition.workspace = true
 rust-version.workspace = true
 repository.workspace = true
@@ -31,6 +31,7 @@ gpui-mesh = { workspace = true }
 flate2 = "1"
 delaunator = { workspace = true }
 pollster = { workspace = true, optional = true }
+smallvec = { workspace = true }
 thiserror = { workspace = true }
 wgpu = { workspace = true, optional = true }
 

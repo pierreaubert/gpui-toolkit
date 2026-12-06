@@ -132,111 +132,144 @@ pub(super) fn tile_binary(
     rects
 }
 
-/// Squarify tiling - creates rectangles with aspect ratios close to 1.
+/// Squarify tiling — $O(N)$ Bruls–Huizing–van Wijk area-scaled squarification.
+///
+/// Scales positive child values to total pixel area `width * height` and
+/// evaluates worst aspect ratio `max((w^2 * r+) / s^2, s^2 / (w^2 * r-))` in
+/// $O(1)$ per step along the shorter side `w = min(rect.w, rect.h)`.
 pub(super) fn tile_squarify(
     children: &[TreemapNode],
     x0: f64,
     y0: f64,
     x1: f64,
     y1: f64,
-    total: f64,
+    _total: f64,
 ) -> Vec<(f64, f64, f64, f64)> {
-    // Work with indices to avoid allocating temporary (node, value) vectors.
-    // Filter out zero-value children to avoid division by zero.
+    let width = x1 - x0;
+    let height = y1 - y0;
+    if width <= 0.0 || height <= 0.0 || !width.is_finite() || !height.is_finite() {
+        return vec![(x0, y0, x0, y0); children.len()];
+    }
+
     let mut indices: Vec<usize> = (0..children.len())
-        .filter(|&i| children[i].total_value() > 0.0)
+        .filter(|&i| {
+            let v = children[i].total_value();
+            v.is_finite() && v > 0.0
+        })
         .collect();
     if indices.is_empty() {
         return vec![(x0, y0, x0, y0); children.len()];
     }
 
-    let width = x1 - x0;
-    let height = y1 - y0;
-
-    // Sort by value descending for better packing
+    // Sort positive-valued children descending so each row tracks r_max and
+    // r_min in O(1).
     indices.sort_by(|&a, &b| {
         children[b]
             .total_value()
             .total_cmp(&children[a].total_value())
     });
 
-    // Keep output in declaration order. Squarify must sort by value to pack
-    // well, but callers associate each returned rectangle with the child at
-    // the matching declaration index.
+    let positive_sum: f64 = indices.iter().map(|&i| children[i].total_value()).sum();
+    if positive_sum <= 0.0 || !positive_sum.is_finite() {
+        return vec![(x0, y0, x0, y0); children.len()];
+    }
+
+    let total_area = width * height;
+    let area_scale = total_area / positive_sum;
+    let areas: Vec<f64> = indices
+        .iter()
+        .map(|&i| children[i].total_value() * area_scale)
+        .collect();
+
+    #[inline]
+    fn worst_aspect(row_sum: f64, r_min: f64, r_max: f64, short_side: f64) -> f64 {
+        let s2 = row_sum * row_sum;
+        let w2 = short_side * short_side;
+        if s2 <= 0.0 || w2 <= 0.0 || r_min <= 0.0 {
+            return f64::INFINITY;
+        }
+        ((w2 * r_max) / s2).max(s2 / (w2 * r_min))
+    }
+
+    // Keep output in declaration order.
     let mut rects = vec![(x0, y0, x0, y0); children.len()];
-    let mut remaining_start = 0;
+    let mut row_start = 0usize;
     let mut x = x0;
     let mut y = y0;
     let mut w = width;
     let mut h = height;
-    let mut remaining_value = total;
 
-    while remaining_start < indices.len() {
-        let remaining = &indices[remaining_start..];
-
-        // Try to find best row
-        let mut best_row_len = 1;
-        let mut best_worst_ratio = f64::INFINITY;
-
-        for row_len in 1..=remaining.len() {
-            let row = &remaining[..row_len];
-            let row_sum: f64 = row.iter().map(|&i| children[i].total_value()).sum();
-
-            let short_side = w.min(h);
-            let long_side = w.max(h);
-
-            // Calculate worst aspect ratio in this row
-            let mut worst_ratio: f64 = 0.0;
-            for &i in row {
-                let value = children[i].total_value();
-                let rect_area =
-                    (value / row_sum) * (short_side * long_side / (w.max(h) / short_side));
-                let rect_short = rect_area / long_side;
-                let ratio = rect_short.max(long_side / rect_short);
-                worst_ratio = worst_ratio.max(ratio);
+    while row_start < areas.len() {
+        let short_side = w.min(h);
+        if short_side <= 0.0 {
+            // Degenerate remaining strip: collapse remaining items along current edge.
+            for &orig_idx in &indices[row_start..] {
+                rects[orig_idx] = (x, y, x1, y1);
             }
+            break;
+        }
 
-            if worst_ratio < best_worst_ratio {
-                best_worst_ratio = worst_ratio;
-                best_row_len = row_len;
+        let mut row_end = row_start;
+        let mut row_sum = areas[row_start];
+        let r_max = areas[row_start];
+        let mut best_worst = worst_aspect(row_sum, r_max, r_max, short_side);
+
+        while row_end + 1 < areas.len() {
+            let candidate = areas[row_end + 1];
+            let next_sum = row_sum + candidate;
+            let next_worst = worst_aspect(next_sum, candidate, r_max, short_side);
+            if next_worst <= best_worst {
+                row_end += 1;
+                row_sum = next_sum;
+                best_worst = next_worst;
             } else {
-                break; // Aspect ratios getting worse
+                break;
             }
         }
 
-        // Layout the best row
-        let row = &remaining[..best_row_len];
-        let row_sum: f64 = row.iter().map(|&i| children[i].total_value()).sum();
-
-        let use_width = w <= h;
-        if use_width {
-            // Layout horizontally
-            let row_height = (row_sum / remaining_value) * h;
+        if w <= h {
+            // Lay out row horizontally across width `w`
+            let row_height = if w > 0.0 {
+                (row_sum / w).min(h)
+            } else {
+                0.0
+            };
             let mut rx = x;
-            for &i in row {
-                let value = children[i].total_value();
-                let rw = (value / row_sum) * w;
-                rects[i] = (rx, y, rx + rw, y + row_height);
-                rx += rw;
+            for k in row_start..=row_end {
+                let rw = if row_sum > 0.0 {
+                    (areas[k] / row_sum) * w
+                } else {
+                    0.0
+                };
+                let next_rx = if k == row_end { x + w } else { rx + rw };
+                rects[indices[k]] = (rx, y, next_rx, y + row_height);
+                rx = next_rx;
             }
             y += row_height;
-            h -= row_height;
+            h = (y1 - y).max(0.0);
         } else {
-            // Layout vertically
-            let row_width = (row_sum / remaining_value) * w;
+            // Lay out column vertically across height `h`
+            let row_width = if h > 0.0 {
+                (row_sum / h).min(w)
+            } else {
+                0.0
+            };
             let mut ry = y;
-            for &i in row {
-                let value = children[i].total_value();
-                let rh = (value / row_sum) * h;
-                rects[i] = (x, ry, x + row_width, ry + rh);
-                ry += rh;
+            for k in row_start..=row_end {
+                let rh = if row_sum > 0.0 {
+                    (areas[k] / row_sum) * h
+                } else {
+                    0.0
+                };
+                let next_ry = if k == row_end { y + h } else { ry + rh };
+                rects[indices[k]] = (x, ry, x + row_width, next_ry);
+                ry = next_ry;
             }
             x += row_width;
-            w -= row_width;
+            w = (x1 - x).max(0.0);
         }
 
-        remaining_value -= row_sum;
-        remaining_start += best_row_len;
+        row_start = row_end + 1;
     }
 
     rects

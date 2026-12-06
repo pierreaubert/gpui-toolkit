@@ -27,8 +27,9 @@ pub use cpu::CpuRasterizer;
 pub use gpu_scene::to_vello_scene;
 #[cfg(all(feature = "vello", feature = "gpu-2d", not(target_family = "wasm")))]
 pub use gpu_snapshot::{
-    PixelDiff, SnapshotError, compare_rgba, compare_rgba_downsampled2, diff_image_rgba,
-    snapshot_scene_gpu,
+    GpuSceneSnapshotter, PixelDiff, SnapshotError, compare_rgba, compare_rgba_downsampled2,
+    diff_image_rgba, premultiply_and_swizzle_rgba_to_bgra_in_place, snapshot_scene_gpu,
+    snapshot_scene_gpu_bgra,
 };
 pub use scene::{ChartCmd, ChartScene, TextRun};
 

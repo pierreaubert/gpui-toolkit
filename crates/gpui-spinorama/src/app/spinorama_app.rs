@@ -34,14 +34,27 @@ use std::sync::Arc;
 
 /// Expensive marching-squares output retained independently from GPUI element
 /// construction. Elements are rebuilt on ordinary invalidations; contour
-/// geometry only changes when the fetched data or selected render mode does.
+/// geometry only changes when the fetched data, render mode, or heatmap dimensions do.
 #[derive(Clone)]
 pub(super) struct ContourGeometryCache {
     pub(super) data_revision: u64,
     pub(super) mode: ContourRenderMode,
-    pub(super) contours: Option<Vec<d3rs::contour::Contour>>,
-    pub(super) bands: Option<Vec<d3rs::contour::ContourBand>>,
-    pub(super) heatmap: Option<d3rs::shape::HeatmapData>,
+    pub(super) heatmap_dims: Option<(usize, usize)>,
+    pub(super) contours: Option<Arc<[d3rs::contour::Contour]>>,
+    pub(super) bands: Option<Arc<[d3rs::contour::ContourBand]>>,
+    pub(super) heatmap: Option<Arc<d3rs::shape::HeatmapData>>,
+}
+
+/// Cached contour/band/heatmap geometry for the directivity-curves contour plot.
+#[derive(Clone)]
+pub(super) struct DirectivityGeometryCache {
+    pub(super) data_revision: u64,
+    pub(super) mode: ContourRenderMode,
+    pub(super) spl_range: (f64, f64),
+    pub(super) angle_range: (f64, f64),
+    pub(super) contours: Option<Arc<[d3rs::contour::Contour]>>,
+    pub(super) bands: Option<Arc<[d3rs::contour::ContourBand]>>,
+    pub(super) heatmap: Option<Arc<d3rs::shape::HeatmapData>>,
 }
 
 /// Whether the API-key popup may appear in this host context.
@@ -91,6 +104,7 @@ pub struct SpinoramaApp {
     pub contour_data: Option<ContourPlotData>,
     pub(super) contour_data_revision: u64,
     pub(super) contour_geometry_cache: Rc<RefCell<Option<ContourGeometryCache>>>,
+    pub(super) directivity_geometry_cache: Rc<RefCell<Option<DirectivityGeometryCache>>>,
     pub data_load_state: LoadState,
     // UI state
     pub current_section: PlotSection,
@@ -442,6 +456,7 @@ impl SpinoramaApp {
             contour_data: None,
             contour_data_revision: 0,
             contour_geometry_cache: Rc::new(RefCell::new(None)),
+            directivity_geometry_cache: Rc::new(RefCell::new(None)),
             data_load_state: LoadState::Idle,
             current_section: crate::spinorama_section::initial_section(),
             speaker_dropdown_open: false,
@@ -520,6 +535,8 @@ impl SpinoramaApp {
     pub fn set_contour_data(&mut self, data: ContourPlotData) {
         self.contour_data = Some(data);
         self.contour_data_revision = self.contour_data_revision.wrapping_add(1);
+        self.contour_geometry_cache.borrow_mut().take();
+        self.directivity_geometry_cache.borrow_mut().take();
     }
 
     pub(super) fn load_speakers(&mut self, cx: &mut Context<Self>) {
@@ -655,7 +672,11 @@ impl SpinoramaApp {
                         app.contour_data_revision = app.contour_data_revision.wrapping_add(1);
                         app.contour_geometry_cache.borrow_mut().take();
                     }
-                    Ok(Loaded::Directivity(data)) => app.directivity_data = Some(data),
+                    Ok(Loaded::Directivity(data)) => {
+                        app.directivity_data = Some(data);
+                        app.contour_data_revision = app.contour_data_revision.wrapping_add(1);
+                        app.directivity_geometry_cache.borrow_mut().take();
+                    }
                     Err(e) => {
                         if is_auth_error(&e) && app.api_key.is_some() {
                             app.generic_load_state = LoadState::Idle;
@@ -826,6 +847,7 @@ impl SpinoramaApp {
                         app.contour_data = contour_result;
                         app.contour_data_revision = app.contour_data_revision.wrapping_add(1);
                         app.contour_geometry_cache.borrow_mut().take();
+                        app.directivity_geometry_cache.borrow_mut().take();
                         app.data_load_state = LoadState::Loaded;
                         if app.is_generic_section() {
                             app.load_generic_data(cx);

@@ -13,7 +13,8 @@
 //! non-goal for this state machine; renderers that shape bidirectional
 //! text must map visual directions to logical movement themselves.
 
-use unicode_segmentation::UnicodeSegmentation;
+use std::collections::VecDeque;
+use unicode_segmentation::GraphemeCursor;
 
 /// An internal point-in-time text state for undo/redo.
 #[derive(Clone)]
@@ -43,9 +44,13 @@ pub struct EditState {
     pub(super) marked_range: Option<(usize, usize)>,
     /// Whether currently dragging to select
     pub(super) is_dragging: bool,
+    /// Cursor index right after the previous coalesced single-char insertion.
+    /// Consecutive non-whitespace character insertions at this exact cursor
+    /// coalesce into a single undo snapshot.
+    coalesce_insert_cursor: Option<usize>,
     /// Previous text states. This is intentionally not exposed through Debug:
     /// password inputs may retain their own undo history here.
-    undo_stack: Vec<EditSnapshot>,
+    undo_stack: VecDeque<EditSnapshot>,
     /// States reverted by undo that may be restored by redo.
     redo_stack: Vec<EditSnapshot>,
 }
@@ -64,6 +69,7 @@ impl std::fmt::Debug for EditState {
             .field("selection_anchor", &self.selection_anchor)
             .field("marked_range", &self.marked_range)
             .field("is_dragging", &self.is_dragging)
+            .field("coalesce_insert_cursor", &self.coalesce_insert_cursor)
             .field("undo_depth", &self.undo_stack.len())
             .field("redo_depth", &self.redo_stack.len())
             .finish()
@@ -79,9 +85,19 @@ impl EditState {
         if previous != current && self.editing && self.text != current {
             current.clone_into(&mut self.text);
             current.clone_into(&mut self.initial_text);
-            self.cursor = self.cursor.min(self.text.chars().count());
+            self.cursor = self.cursor.min(self.char_count());
             self.marked_range = None;
+            self.coalesce_insert_cursor = None;
             self.clear_selection();
+        }
+    }
+
+    #[inline]
+    fn char_count(&self) -> usize {
+        if self.text.is_ascii() {
+            self.text.len()
+        } else {
+            self.text.chars().count()
         }
     }
 
@@ -99,30 +115,36 @@ impl EditState {
         self.selection_anchor = snapshot.selection_anchor;
         self.marked_range = None;
         self.is_dragging = false;
+        self.coalesce_insert_cursor = None;
     }
 
     /// Start a single undoable text mutation. Cursor-only operations must not
     /// call this, so undo returns to the previous text edit rather than a
     /// navigation position.
     pub(super) fn begin_text_edit(&mut self) {
+        self.coalesce_insert_cursor = None;
+        self.push_undo_snapshot();
+    }
+
+    fn push_undo_snapshot(&mut self) {
         if self.undo_stack.len() == Self::MAX_UNDO_HISTORY {
-            // Recycle the evicted snapshot's text allocation. Once the
-            // bounded history is warm, routine edits must not allocate just
-            // to preserve undo state.
-            let mut snapshot = self.undo_stack.remove(0);
-            snapshot.text.clear();
-            snapshot.text.push_str(&self.text);
-            snapshot.cursor = self.cursor;
-            snapshot.selection_anchor = self.selection_anchor;
-            self.undo_stack.push(snapshot);
+            // Recycle the evicted snapshot's text allocation in O(1) via VecDeque.
+            // Once the bounded history is warm, routine edits do not allocate.
+            if let Some(mut snapshot) = self.undo_stack.pop_front() {
+                snapshot.text.clear();
+                snapshot.text.push_str(&self.text);
+                snapshot.cursor = self.cursor;
+                snapshot.selection_anchor = self.selection_anchor;
+                self.undo_stack.push_back(snapshot);
+            }
         } else {
-            self.undo_stack.push(self.snapshot());
+            self.undo_stack.push_back(self.snapshot());
         }
         self.redo_stack.clear();
     }
 
     pub fn undo(&mut self) -> bool {
-        let Some(previous) = self.undo_stack.pop() else {
+        let Some(previous) = self.undo_stack.pop_back() else {
             return false;
         };
         self.redo_stack.push(self.snapshot());
@@ -134,7 +156,10 @@ impl EditState {
         let Some(next) = self.redo_stack.pop() else {
             return false;
         };
-        self.undo_stack.push(self.snapshot());
+        if self.undo_stack.len() == Self::MAX_UNDO_HISTORY {
+            let _ = self.undo_stack.pop_front();
+        }
+        self.undo_stack.push_back(self.snapshot());
         self.restore_snapshot(next);
         true
     }
@@ -148,6 +173,7 @@ impl EditState {
         self.marked_range = None;
         self.clear_selection();
         self.is_dragging = false;
+        self.coalesce_insert_cursor = None;
         self.undo_stack.clear();
         self.redo_stack.clear();
         self.cursor = 0;
@@ -161,13 +187,18 @@ impl EditState {
         self.marked_range = None;
         self.clear_selection();
         self.is_dragging = false;
+        self.coalesce_insert_cursor = None;
         self.undo_stack.clear();
         self.redo_stack.clear();
         self.cursor = 0;
         self.text.clear();
     }
     pub fn new(value: &str) -> Self {
-        let len = value.chars().count();
+        let len = if value.is_ascii() {
+            value.len()
+        } else {
+            value.chars().count()
+        };
         Self {
             editing: true,
             text: value.to_string(),
@@ -176,76 +207,135 @@ impl EditState {
             selection_anchor: Some(0), // Select all by default
             marked_range: None,
             is_dragging: false,
-            undo_stack: Vec::new(),
+            coalesce_insert_cursor: None,
+            undo_stack: VecDeque::new(),
             redo_stack: Vec::new(),
         }
     }
 
+    /// Convert a character index to `(clamped_char_idx, byte_idx)`.
+    #[inline]
+    fn char_index_to_clamped_char_and_byte(&self, char_idx: usize) -> (usize, usize) {
+        if self.text.is_ascii() {
+            let c = char_idx.min(self.text.len());
+            return (c, c);
+        }
+        let mut count = 0usize;
+        for (byte_idx, _) in self.text.char_indices() {
+            if count == char_idx {
+                return (char_idx, byte_idx);
+            }
+            count += 1;
+        }
+        (count, self.text.len())
+    }
+
     /// Convert a character index to the byte index of the start of that character.
     /// Returns `self.text.len()` if `char_idx` is past the end of the text.
+    #[inline]
     fn char_index_to_byte(&self, char_idx: usize) -> usize {
-        self.text
-            .char_indices()
-            .nth(char_idx)
-            .map_or(self.text.len(), |(i, _)| i)
+        self.char_index_to_clamped_char_and_byte(char_idx).1
     }
 
-    /// Convert a byte index to a character index (single pass).
+    /// Convert a byte index to a character index.
+    #[inline]
     fn byte_to_char_index(&self, byte_idx: usize) -> usize {
-        self.text[..byte_idx.min(self.text.len())].chars().count()
-    }
-
-    /// Grapheme boundaries (character indices) around `char_idx`:
-    /// `(previous, next)` cluster boundaries on either side.
-    ///
-    /// One pass over the text with the extended-grapheme iterator; no
-    /// allocation. `previous` is the start of the cluster ending at or
-    /// containing `char_idx`; `next` is the end of the cluster starting
-    /// at or containing it. Both clamp to the text ends.
-    fn grapheme_around(&self, char_idx: usize) -> (usize, usize) {
-        let byte = self.char_index_to_byte(char_idx);
-        let mut char_pos = 0usize;
-        let mut previous_start = 0usize;
-        for (grapheme_byte, grapheme) in self.text.grapheme_indices(true) {
-            let grapheme_chars = grapheme.chars().count();
-            if grapheme_byte == byte {
-                // Exactly on this cluster's start: previous is the prior
-                // cluster's start, next is this cluster's end.
-                return (previous_start, char_pos + grapheme_chars);
-            }
-            if grapheme_byte + grapheme.len() > byte {
-                // char_idx sits inside this cluster.
-                return (char_pos, char_pos + grapheme_chars);
-            }
-            previous_start = char_pos;
-            char_pos += grapheme_chars;
+        let clamped = byte_idx.min(self.text.len());
+        if self.text.is_ascii() {
+            clamped
+        } else {
+            self.text[..clamped].chars().count()
         }
-        (previous_start, char_pos)
     }
 
     /// Start of the grapheme cluster at or before `char_idx`.
     ///
-    /// A `char_idx` already on a cluster boundary returns itself.
+    /// Uses O(1) ASCII fast-path (handling CRLF) and local `GraphemeCursor`
+    /// boundary stepping for Unicode.
     pub(super) fn snap_to_grapheme(&self, char_idx: usize) -> usize {
-        let byte = self.char_index_to_byte(char_idx);
-        let mut char_pos = 0usize;
-        for (grapheme_byte, grapheme) in self.text.grapheme_indices(true) {
-            if grapheme_byte + grapheme.len() > byte {
-                return char_pos;
+        if self.text.is_ascii() {
+            let bytes = self.text.as_bytes();
+            let b = char_idx.min(bytes.len());
+            if b > 0 && b < bytes.len() && bytes[b - 1] == b'\r' && bytes[b] == b'\n' {
+                return b - 1;
             }
-            char_pos += grapheme.chars().count();
+            return b;
         }
-        char_pos
+        let (clamped_char, byte) = self.char_index_to_clamped_char_and_byte(char_idx);
+        if byte == 0 || byte >= self.text.len() {
+            return clamped_char;
+        }
+        let mut gc = GraphemeCursor::new(byte, self.text.len(), true);
+        if gc.is_boundary(&self.text, 0).unwrap_or(true) {
+            clamped_char
+        } else {
+            let start_byte = gc.prev_boundary(&self.text, 0).ok().flatten().unwrap_or(0);
+            clamped_char - self.text[start_byte..byte].chars().count()
+        }
+    }
+
+    /// Step to the next extended grapheme cluster boundary, returning `(new_char_idx, start_byte, next_byte)`.
+    fn step_next_grapheme(&self, char_idx: usize) -> (usize, usize, usize) {
+        if self.text.is_ascii() {
+            let bytes = self.text.as_bytes();
+            let b = char_idx.min(bytes.len());
+            if b >= bytes.len() {
+                return (bytes.len(), bytes.len(), bytes.len());
+            }
+            let next = if bytes[b] == b'\r' && b + 1 < bytes.len() && bytes[b + 1] == b'\n' {
+                b + 2
+            } else {
+                b + 1
+            };
+            return (next, b, next);
+        }
+        let (clamped_char, byte) = self.char_index_to_clamped_char_and_byte(char_idx);
+        if byte >= self.text.len() {
+            return (clamped_char, byte, byte);
+        }
+        let mut gc = GraphemeCursor::new(byte, self.text.len(), true);
+        let next_byte = gc
+            .next_boundary(&self.text, 0)
+            .ok()
+            .flatten()
+            .unwrap_or(self.text.len());
+        let delta_chars = self.text[byte..next_byte].chars().count();
+        (clamped_char + delta_chars, byte, next_byte)
+    }
+
+    /// Step to the previous extended grapheme cluster boundary, returning `(new_char_idx, prev_byte, end_byte)`.
+    fn step_prev_grapheme(&self, char_idx: usize) -> (usize, usize, usize) {
+        if self.text.is_ascii() {
+            let bytes = self.text.as_bytes();
+            let b = char_idx.min(bytes.len());
+            if b == 0 {
+                return (0, 0, 0);
+            }
+            let prev = if b >= 2 && bytes[b - 2] == b'\r' && bytes[b - 1] == b'\n' {
+                b - 2
+            } else {
+                b - 1
+            };
+            return (prev, prev, b);
+        }
+        let (clamped_char, byte) = self.char_index_to_clamped_char_and_byte(char_idx);
+        if byte == 0 {
+            return (0, 0, 0);
+        }
+        let mut gc = GraphemeCursor::new(byte, self.text.len(), true);
+        let prev_byte = gc.prev_boundary(&self.text, 0).ok().flatten().unwrap_or(0);
+        let delta_chars = self.text[prev_byte..byte].chars().count();
+        (clamped_char - delta_chars, prev_byte, byte)
     }
 
     /// Character index one grapheme cluster after `char_idx`.
     fn next_grapheme(&self, char_idx: usize) -> usize {
-        self.grapheme_around(char_idx).1
+        self.step_next_grapheme(char_idx).0
     }
 
     /// Character index one grapheme cluster before `char_idx`.
     fn prev_grapheme(&self, char_idx: usize) -> usize {
-        self.grapheme_around(char_idx).0
+        self.step_prev_grapheme(char_idx).0
     }
 
     /// Set the IME marked (composition) range, clamped and grapheme-snapped.
@@ -303,7 +393,7 @@ impl EditState {
     #[allow(dead_code)]
     pub fn is_all_selected(&self) -> bool {
         if let Some((start, end)) = self.selection_range() {
-            start == 0 && end == self.text.chars().count()
+            start == 0 && end == self.char_count()
         } else {
             false
         }
@@ -326,28 +416,33 @@ impl EditState {
     }
 
     pub fn move_to_start(&mut self) {
+        self.coalesce_insert_cursor = None;
         self.cursor = 0;
         self.clear_selection();
     }
 
     pub fn move_to_end(&mut self) {
-        self.cursor = self.text.chars().count();
+        self.coalesce_insert_cursor = None;
+        self.cursor = self.char_count();
         self.clear_selection();
     }
 
     pub fn move_forward(&mut self) {
+        self.coalesce_insert_cursor = None;
         self.cursor = self.next_grapheme(self.cursor);
         self.clear_selection();
     }
 
     pub fn move_backward(&mut self) {
+        self.coalesce_insert_cursor = None;
         self.cursor = self.prev_grapheme(self.cursor);
         self.clear_selection();
     }
 
     pub fn select_all(&mut self) {
+        self.coalesce_insert_cursor = None;
         self.selection_anchor = Some(0);
-        self.cursor = self.text.chars().count();
+        self.cursor = self.char_count();
     }
 
     pub fn kill_to_end(&mut self) {
@@ -388,10 +483,7 @@ impl EditState {
     }
 
     pub fn word_start_backward(&self) -> usize {
-        let len = self.text.chars().count();
-        let cursor = self.cursor.min(len);
-        let mut byte_pos = self.char_index_to_byte(cursor);
-        let mut char_pos = cursor;
+        let (mut char_pos, mut byte_pos) = self.char_index_to_clamped_char_and_byte(self.cursor);
 
         // Skip trailing whitespace
         while let Some((prev_byte, ch)) = self.char_before_byte(byte_pos) {
@@ -413,10 +505,7 @@ impl EditState {
     }
 
     pub fn word_end_forward(&self) -> usize {
-        let len = self.text.chars().count();
-        let cursor = self.cursor.min(len);
-        let mut byte_pos = self.char_index_to_byte(cursor);
-        let mut char_pos = cursor;
+        let (mut char_pos, mut byte_pos) = self.char_index_to_clamped_char_and_byte(self.cursor);
 
         // Skip leading whitespace
         while let Some((next_byte, ch)) = self.char_after_byte(byte_pos) {
@@ -438,16 +527,19 @@ impl EditState {
     }
 
     pub fn move_word_backward(&mut self) {
+        self.coalesce_insert_cursor = None;
         self.cursor = self.word_start_backward();
         self.clear_selection();
     }
 
     pub fn move_word_forward(&mut self) {
+        self.coalesce_insert_cursor = None;
         self.cursor = self.word_end_forward();
         self.clear_selection();
     }
 
     pub fn extend_selection_to(&mut self, new_cursor: usize) {
+        self.coalesce_insert_cursor = None;
         if self.selection_anchor.is_none() {
             self.selection_anchor = Some(self.cursor);
         }
@@ -469,7 +561,7 @@ impl EditState {
     }
 
     pub fn extend_to_end(&mut self) {
-        self.extend_selection_to(self.text.chars().count());
+        self.extend_selection_to(self.char_count());
     }
 
     pub fn extend_word_backward(&mut self) {
@@ -519,13 +611,12 @@ impl EditState {
             return;
         }
         if self.cursor > 0 {
-            self.begin_text_edit();
-            // Delete the whole grapheme cluster before the cursor.
-            let start = self.prev_grapheme(self.cursor);
-            let start_byte = self.char_index_to_byte(start);
-            let end_byte = self.char_index_to_byte(self.cursor);
-            self.text.replace_range(start_byte..end_byte, "");
-            self.cursor = start;
+            let (new_char, start_byte, end_byte) = self.step_prev_grapheme(self.cursor);
+            if start_byte < end_byte {
+                self.begin_text_edit();
+                self.text.replace_range(start_byte..end_byte, "");
+                self.cursor = new_char;
+            }
         }
     }
 
@@ -538,13 +629,9 @@ impl EditState {
             self.delete_selection_inner();
             return;
         }
-        let len = self.text.chars().count();
-        if self.cursor < len {
+        let (_, start_byte, end_byte) = self.step_next_grapheme(self.cursor);
+        if start_byte < end_byte {
             self.begin_text_edit();
-            // Delete the whole grapheme cluster at the cursor.
-            let end = self.next_grapheme(self.cursor);
-            let start_byte = self.char_index_to_byte(self.cursor);
-            let end_byte = self.char_index_to_byte(end);
             self.text.replace_range(start_byte..end_byte, "");
         }
     }
@@ -552,32 +639,48 @@ impl EditState {
     pub fn insert_text(&mut self, char_text: &str) {
         self.begin_text_edit();
         self.delete_selection_inner();
-        // Find byte position for insertion
-        let byte_pos = self
-            .text
-            .char_indices()
-            .nth(self.cursor)
-            .map_or(self.text.len(), |(i, _)| i);
+        let (clamped_cursor, byte_pos) = self.char_index_to_clamped_char_and_byte(self.cursor);
         self.text.insert_str(byte_pos, char_text);
-        self.cursor += char_text.chars().count();
+        let added = if char_text.is_ascii() {
+            char_text.len()
+        } else {
+            char_text.chars().count()
+        };
+        self.cursor = clamped_cursor + added;
     }
 
     /// Insert a single character without allocating a temporary `String`.
+    /// Consecutive non-whitespace character insertions at the advancing cursor
+    /// coalesce into one undo snapshot (word-level typing undo).
     pub fn insert_char(&mut self, ch: char) {
-        self.begin_text_edit();
+        let has_sel = self
+            .selection_range()
+            .is_some_and(|(start, end)| start != end);
+        let can_coalesce = !has_sel
+            && !ch.is_whitespace()
+            && self.coalesce_insert_cursor == Some(self.cursor)
+            && !self.undo_stack.is_empty();
+
+        if can_coalesce {
+            self.redo_stack.clear();
+        } else {
+            self.push_undo_snapshot();
+        }
         self.delete_selection_inner();
-        // Find byte position for insertion
-        let byte_pos = self
-            .text
-            .char_indices()
-            .nth(self.cursor)
-            .map_or(self.text.len(), |(i, _)| i);
+        let (clamped_cursor, byte_pos) = self.char_index_to_clamped_char_and_byte(self.cursor);
         self.text.insert(byte_pos, ch);
-        self.cursor += 1;
+        let next_cursor = clamped_cursor + 1;
+        self.cursor = next_cursor;
+        self.coalesce_insert_cursor = if ch.is_whitespace() {
+            None
+        } else {
+            Some(next_cursor)
+        };
     }
 
     /// Start a selection at the given position
     pub fn start_selection(&mut self, pos: usize) {
+        self.coalesce_insert_cursor = None;
         let pos = self.snap_to_grapheme(pos);
         self.cursor = pos;
         self.selection_anchor = Some(pos);
@@ -1010,7 +1113,7 @@ mod password_history_tests {
         let mut state = EditState::new("");
 
         for _ in 0..(EditState::MAX_UNDO_HISTORY + 5) {
-            state.insert_char('x');
+            state.insert_text("x ");
         }
 
         assert_eq!(state.undo_stack.len(), EditState::MAX_UNDO_HISTORY);
@@ -1018,6 +1121,32 @@ mod password_history_tests {
             assert!(state.undo());
         }
         assert!(!state.undo());
+    }
+
+    #[test]
+    fn consecutive_char_insertions_coalesce_undo_entries() {
+        let mut state = EditState::new("");
+        state.clear_selection();
+        for ch in "hello".chars() {
+            state.insert_char(ch);
+        }
+        assert_eq!(state.text, "hello");
+        assert_eq!(state.undo_stack.len(), 1);
+
+        // Space starts a new undo group, and the next word coalesces into a second group.
+        state.insert_char(' ');
+        for ch in "world".chars() {
+            state.insert_char(ch);
+        }
+        assert_eq!(state.text, "hello world");
+        assert_eq!(state.undo_stack.len(), 3);
+
+        assert!(state.undo());
+        assert_eq!(state.text, "hello ");
+        assert!(state.undo());
+        assert_eq!(state.text, "hello");
+        assert!(state.undo());
+        assert_eq!(state.text, "");
     }
 
     #[test]

@@ -4,10 +4,43 @@
 
 use crate::TransformError;
 use crate::interp::{Weights, interpolate_point_fields};
-use gpui_mesh::{Association, CellType, Cells, DataSet};
+use gpui_mesh::{Association, Cells, DataSet};
 use std::collections::HashMap;
 
 use gpui_mesh::tetrahedra as tetrahedralize;
+
+/// Canonical 6-edge vertex-pair table for a right-handed tetrahedron `[0, 1, 2, 3]`
+/// with `det([p1 - p0, p2 - p0, p3 - p0]) > 0`.
+const TET_EDGES: [[u8; 2]; 6] = [
+    [0, 1], // 0: E01
+    [0, 2], // 1: E02
+    [0, 3], // 2: E03
+    [1, 2], // 3: E12
+    [1, 3], // 4: E13
+    [2, 3], // 5: E23
+];
+
+/// Canonical 16-case Marching-Tetrahedra triangle table indexed by
+/// `b0 | (b1 << 1) | (b2 << 2) | (b3 << 3)` where `b_i = 1` iff `scalar[i] >= value`.
+/// Every emitted triangle has outward normal pointing toward `{scalar < value}`.
+const MT_TRIANGLES: [([u8; 3], [u8; 3], u8); 16] = [
+    ([0; 3], [0; 3], 0),       // 0000 (0)
+    ([0, 1, 2], [0; 3], 1),    // 0001 (1):  +0
+    ([0, 4, 3], [0; 3], 1),    // 0010 (2):  +1
+    ([1, 2, 4], [1, 4, 3], 2), // 0011 (3):  +0,+1
+    ([1, 3, 5], [0; 3], 1),    // 0100 (4):  +2
+    ([0, 3, 5], [0, 5, 2], 2), // 0101 (5):  +0,+2
+    ([0, 5, 1], [0, 4, 5], 2), // 0110 (6):  +1,+2
+    ([2, 4, 5], [0; 3], 1),    // 0111 (7):  -3
+    ([2, 5, 4], [0; 3], 1),    // 1000 (8):  +3
+    ([0, 1, 5], [0, 5, 4], 2), // 1001 (9):  +0,+3
+    ([0, 5, 3], [0, 2, 5], 2), // 1010 (10): +1,+3
+    ([1, 5, 3], [0; 3], 1),    // 1011 (11): -2
+    ([1, 4, 2], [1, 3, 4], 2), // 1100 (12): +2,+3
+    ([0, 3, 4], [0; 3], 1),    // 1101 (13): -1
+    ([0, 2, 1], [0; 3], 1),    // 1110 (14): -0
+    ([0; 3], [0; 3], 0),       // 1111 (15)
+];
 
 struct IsoBuilder<'a> {
     dataset: &'a DataSet,
@@ -23,7 +56,8 @@ struct IsoBuilder<'a> {
 
 impl IsoBuilder<'_> {
     fn point(&mut self, a: u32, b: u32) -> u32 {
-        let key = (a.min(b), a.max(b));
+        let (a, b) = (a.min(b), a.max(b));
+        let key = (a, b);
         if let Some(id) = self.edge_points.get(&key) {
             return *id;
         }
@@ -55,49 +89,51 @@ impl IsoBuilder<'_> {
         });
         let id = self.positions.len() as u32;
         self.positions.push(p);
-        self.weights.push(vec![(a, 1.0 - t), (b, t)]);
+        self.weights.push(smallvec::smallvec![(a, 1.0 - t), (b, t)]);
         self.edge_points.insert(key, id);
         self.point_edges.push(key);
         id
     }
 
-    fn march_tet(&mut self, tet: [u32; 4]) {
-        let inside: Vec<usize> = (0..4)
-            .filter(|&i| self.scalars[tet[i] as usize] >= self.value)
-            .collect();
-        match inside.len() {
-            0 | 4 => {}
-            1 => {
-                let i = inside[0];
-                let o: Vec<usize> = (0..4).filter(|&j| j != i).collect();
-                let tri = [
-                    self.point(tet[i], tet[o[0]]),
-                    self.point(tet[i], tet[o[1]]),
-                    self.point(tet[i], tet[o[2]]),
-                ];
-                self.triangles.push(tri);
-            }
-            3 => {
-                let outside = (0..4).find(|&j| !inside.contains(&j)).unwrap_or(0);
-                let tri = [
-                    self.point(tet[outside], tet[inside[0]]),
-                    self.point(tet[outside], tet[inside[1]]),
-                    self.point(tet[outside], tet[inside[2]]),
-                ];
-                self.triangles.push(tri);
-            }
-            2 => {
-                let outside: Vec<usize> = (0..4).filter(|&j| !inside.contains(&j)).collect();
-                let (i0, i1) = (inside[0], inside[1]);
-                let (o0, o1) = (outside[0], outside[1]);
-                let a = self.point(tet[i0], tet[o0]);
-                let b = self.point(tet[i0], tet[o1]);
-                let c = self.point(tet[i1], tet[o1]);
-                let d = self.point(tet[i1], tet[o0]);
-                self.triangles.push([a, b, c]);
-                self.triangles.push([a, c, d]);
-            }
-            _ => {}
+    fn march_tet(&mut self, mut tet: [u32; 4]) {
+        let p0 = self.dataset.positions[tet[0] as usize];
+        let p1 = self.dataset.positions[tet[1] as usize];
+        let p2 = self.dataset.positions[tet[2] as usize];
+        let p3 = self.dataset.positions[tet[3] as usize];
+        let e1 = [p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]];
+        let e2 = [p2[0] - p0[0], p2[1] - p0[1], p2[2] - p0[2]];
+        let e3 = [p3[0] - p0[0], p3[1] - p0[1], p3[2] - p0[2]];
+        let det = e1[0] * (e2[1] * e3[2] - e2[2] * e3[1])
+            - e1[1] * (e2[0] * e3[2] - e2[2] * e3[0])
+            + e1[2] * (e2[0] * e3[1] - e2[1] * e3[0]);
+        if det < 0.0 {
+            tet.swap(2, 3);
+        }
+        let b0 = u8::from(self.scalars[tet[0] as usize] >= self.value);
+        let b1 = u8::from(self.scalars[tet[1] as usize] >= self.value);
+        let b2 = u8::from(self.scalars[tet[2] as usize] >= self.value);
+        let b3 = u8::from(self.scalars[tet[3] as usize] >= self.value);
+        let mask = b0 | (b1 << 1) | (b2 << 2) | (b3 << 3);
+        let (tri0, tri1, count) = MT_TRIANGLES[mask as usize];
+        if count >= 1 {
+            let [e0, e1, e2] = tri0;
+            let [a0, b0] = TET_EDGES[e0 as usize];
+            let [a1, b1] = TET_EDGES[e1 as usize];
+            let [a2, b2] = TET_EDGES[e2 as usize];
+            let v0 = self.point(tet[a0 as usize], tet[b0 as usize]);
+            let v1 = self.point(tet[a1 as usize], tet[b1 as usize]);
+            let v2 = self.point(tet[a2 as usize], tet[b2 as usize]);
+            self.triangles.push([v0, v1, v2]);
+        }
+        if count == 2 {
+            let [e0, e1, e2] = tri1;
+            let [a0, b0] = TET_EDGES[e0 as usize];
+            let [a1, b1] = TET_EDGES[e1 as usize];
+            let [a2, b2] = TET_EDGES[e2 as usize];
+            let v0 = self.point(tet[a0 as usize], tet[b0 as usize]);
+            let v1 = self.point(tet[a1 as usize], tet[b1 as usize]);
+            let v2 = self.point(tet[a2 as usize], tet[b2 as usize]);
+            self.triangles.push([v0, v1, v2]);
         }
     }
 }
@@ -202,17 +238,9 @@ pub fn isosurface(
             "dataset holds no volume cells".into(),
         ));
     }
-    let tri_refs: Vec<(CellType, &[u32])> = builder
-        .triangles
-        .iter()
-        .map(|t| (CellType::Triangle, t.as_slice()))
-        .collect();
     let fields = interpolate_point_fields(dataset, &builder.weights);
-    let mut result = DataSet::new(
-        format!("{}-iso-{value}", dataset.id),
-        builder.positions,
-        Cells::from_cells(&tri_refs),
-    );
+    let cells = Cells::triangles(&builder.triangles);
+    let mut result = DataSet::new(format!("{}-iso-{value}", dataset.id), builder.positions, cells);
     result.point_data = fields;
     Ok(result)
 }
@@ -220,10 +248,60 @@ pub fn isosurface(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gpui_mesh::Field;
+    use gpui_mesh::{CellType, Field};
+    use std::collections::HashSet;
 
     #[test]
-    fn sphere_isosurface_is_closed_and_nonempty() {
+    fn all_14_active_masks_emit_consistent_outward_normals_toward_lower_scalar() {
+        let positions = vec![
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [0.0, 0.0, 1.0],
+        ];
+        // Test both right-handed [0, 1, 2, 3] and inverted left-handed [0, 1, 3, 2] tets.
+        for conn in [[0u32, 1, 2, 3], [0u32, 1, 3, 2]] {
+            for mask in 1u8..=14 {
+                let s: Vec<f64> = (0..4)
+                    .map(|bit| if (mask >> bit) & 1 == 1 { 1.0 } else { 0.0 })
+                    .collect();
+                // On the reference tet [0,1,2,3], linear field s(x,y,z) = s0 + (s1-s0)x + (s2-s0)y + (s3-s0)z
+                // has gradient (s1-s0, s2-s0, s3-s0), so outward direction toward {scalar < value} is -grad(s).
+                let neg_grad = [s[0] - s[1], s[0] - s[2], s[0] - s[3]];
+                let ds = DataSet::new(
+                    "tet",
+                    positions.clone(),
+                    Cells::from_cells(&[(CellType::Tetra, conn.as_slice())]),
+                )
+                .with_field(Field::scalar("s", s));
+                let iso = isosurface(&ds, "s", 0.5).unwrap();
+                let expected = if mask.count_ones() == 2 { 2 } else { 1 };
+                assert_eq!(iso.cell_count(), expected, "mask {mask:#06b}");
+                for cell in 0..iso.cell_count() {
+                    let tri = iso.cells.cell(cell).unwrap();
+                    let a = iso.positions[tri[0] as usize];
+                    let b = iso.positions[tri[1] as usize];
+                    let c = iso.positions[tri[2] as usize];
+                    let ab = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+                    let ac = [c[0] - a[0], c[1] - a[1], c[2] - a[2]];
+                    let normal = [
+                        ab[1] * ac[2] - ab[2] * ac[1],
+                        ab[2] * ac[0] - ab[0] * ac[2],
+                        ab[0] * ac[1] - ab[1] * ac[0],
+                    ];
+                    let dot =
+                        normal[0] * neg_grad[0] + normal[1] * neg_grad[1] + normal[2] * neg_grad[2];
+                    assert!(
+                        dot > 0.0,
+                        "mask {mask:#06b} conn {conn:?} cell {cell}: dot={dot}, normal={normal:?}, neg_grad={neg_grad:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn sphere_isosurface_is_closed_and_consistently_oriented() {
         let mut ds = DataSet::structured_grid("grid", [6, 6, 6], [-1.0; 3], [0.4; 3]).unwrap();
         let values: Vec<f64> = ds
             .positions
@@ -235,15 +313,44 @@ mod tests {
         let iso = isosurface(&ds, "radius", 0.8).unwrap();
         assert!(iso.cell_count() > 20, "got {} triangles", iso.cell_count());
         assert_eq!(iso.validate(), Ok(()));
-        let mut edge_count: HashMap<(u32, u32), usize> = HashMap::new();
+        let mut half_edges: HashSet<(u32, u32)> = HashSet::new();
         for cell in 0..iso.cell_count() {
             let tri = iso.cells.cell(cell).unwrap();
             for i in 0..3 {
                 let a = tri[i];
                 let b = tri[(i + 1) % 3];
-                *edge_count.entry((a.min(b), a.max(b))).or_default() += 1;
+                assert!(
+                    half_edges.insert((a, b)),
+                    "duplicate directed half-edge ({a}, {b}) indicates flipped adjacent triangle!"
+                );
             }
+            // For radius = ||x||, {scalar < 0.8} is the origin, so every triangle normal
+            // must point inward toward the origin (dot(normal, centroid) < 0).
+            let p0 = iso.positions[tri[0] as usize];
+            let p1 = iso.positions[tri[1] as usize];
+            let p2 = iso.positions[tri[2] as usize];
+            let centroid = [
+                (p0[0] + p1[0] + p2[0]) / 3.0,
+                (p0[1] + p1[1] + p2[1]) / 3.0,
+                (p0[2] + p1[2] + p2[2]) / 3.0,
+            ];
+            let ab = [p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]];
+            let ac = [p2[0] - p0[0], p2[1] - p0[1], p2[2] - p0[2]];
+            let normal = [
+                ab[1] * ac[2] - ab[2] * ac[1],
+                ab[2] * ac[0] - ab[0] * ac[2],
+                ab[0] * ac[1] - ab[1] * ac[0],
+            ];
+            let dot =
+                normal[0] * centroid[0] + normal[1] * centroid[1] + normal[2] * centroid[2];
+            assert!(dot < 0.0, "expected inward normal toward {{radius < 0.8}}, got dot={dot}");
         }
-        assert!(edge_count.values().all(|&c| c == 2));
+        // Every directed half-edge (a, b) must have its opposite twin (b, a).
+        for &(a, b) in &half_edges {
+            assert!(
+                half_edges.contains(&(b, a)),
+                "open boundary edge ({a}, {b})"
+            );
+        }
     }
 }

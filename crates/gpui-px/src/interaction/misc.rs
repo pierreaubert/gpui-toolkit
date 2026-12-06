@@ -23,7 +23,7 @@ pub(super) mod gpui_render {
     use d3rs::brush::{BrushConfig, BrushSelection};
     use d3rs::zoom::ZoomState;
     use gpui::prelude::*;
-    use gpui::{IntoElement, div, hsla, px};
+    use gpui::{IntoElement, Rgba, div, hsla, px};
 
     /// Render a brush selection overlay.
     ///
@@ -32,12 +32,25 @@ pub(super) mod gpui_render {
         selection: &BrushSelection,
         config: &BrushConfig,
     ) -> impl IntoElement {
-        let x = selection.x0 as f32;
-        let y = selection.y0 as f32;
+        let x = selection.x0.min(selection.x1) as f32;
+        let y = selection.y0.min(selection.y1) as f32;
         let width = selection.width() as f32;
         let height = selection.height() as f32;
 
-        let (_r, _g, _b, a) = config.fill_color;
+        let (r, g, b, a) = config.fill_color;
+        let (sr, sg, sb) = config.stroke_color;
+        let fill = Rgba {
+            r: f32::from(r) / 255.0,
+            g: f32::from(g) / 255.0,
+            b: f32::from(b) / 255.0,
+            a: f32::from(a) / 255.0,
+        };
+        let stroke = Rgba {
+            r: f32::from(sr) / 255.0,
+            g: f32::from(sg) / 255.0,
+            b: f32::from(sb) / 255.0,
+            a: 0.9,
+        };
 
         div()
             .absolute()
@@ -45,9 +58,9 @@ pub(super) mod gpui_render {
             .top(px(y))
             .w(px(width))
             .h(px(height))
-            .bg(hsla(210.0 / 360.0, 0.5, 0.6, f32::from(a) / 255.0))
+            .bg(fill)
             .border_1()
-            .border_color(hsla(210.0 / 360.0, 0.5, 0.4, 1.0))
+            .border_color(stroke)
     }
 
     /// Render a zoom indicator showing the current zoom level.
@@ -121,6 +134,40 @@ pub(super) mod gpui_render {
                     .h_px()
                     .bg(hsla(0.0, 0.0, 0.5, 0.5)),
             )
+    }
+
+    /// Render a floating hover tooltip clamped inside the plot area.
+    pub fn render_hover_tooltip(
+        x: f32,
+        y: f32,
+        plot_width: f32,
+        plot_height: f32,
+        label: &str,
+    ) -> impl IntoElement {
+        let est_w = (label.len() as f32 * 6.5 + 16.0).min(plot_width.max(40.0));
+        let est_h = 22.0_f32;
+        let left = if x + 10.0 + est_w <= plot_width {
+            (x + 10.0).max(2.0)
+        } else {
+            (x - est_w - 8.0).max(2.0)
+        };
+        let top = if y - est_h - 6.0 >= 0.0 {
+            y - est_h - 6.0
+        } else {
+            (y + 8.0).min((plot_height - est_h).max(0.0))
+        };
+
+        div()
+            .absolute()
+            .left(px(left))
+            .top(px(top))
+            .px_2()
+            .py_0p5()
+            .bg(hsla(0.0, 0.0, 0.12, 0.88))
+            .rounded_sm()
+            .text_xs()
+            .text_color(hsla(0.0, 0.0, 1.0, 0.96))
+            .child(label.to_string())
     }
 }
 

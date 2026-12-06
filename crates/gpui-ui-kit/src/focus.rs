@@ -406,15 +406,19 @@ impl FocusGroup {
             FocusMove::GridUp(columns) => match current_index {
                 Some(index) if index >= columns => Some(index - columns),
                 Some(index) if wraparound => {
-                    let last_row_start = (target_count - 1) / columns * columns;
-                    Some(last_row_start + index.min(target_count - last_row_start - 1))
+                    let col = index % columns;
+                    let mut candidate = (target_count - 1) / columns * columns + col;
+                    if candidate >= target_count {
+                        candidate = candidate.saturating_sub(columns);
+                    }
+                    Some(candidate.min(target_count - 1))
                 }
                 None => Some(target_count - 1),
                 _ => None,
             },
             FocusMove::GridDown(columns) => match current_index {
                 Some(index) if index + columns < target_count => Some(index + columns),
-                Some(index) if wraparound => Some(index % columns),
+                Some(index) if wraparound => Some((index % columns).min(target_count - 1)),
                 None => Some(0),
                 _ => None,
             },
@@ -446,8 +450,16 @@ impl RenderOnce for FocusGroup {
         let gap = self.gap;
         let focus_targets = self.focus_targets;
 
-        // Create or use provided focus handle
-        let focus_handle = self.focus_handle.unwrap_or_else(|| cx.focus_handle());
+        // Persist fallback focus handle across redraws via `window.use_keyed_state`
+        let focus_handle = match self.focus_handle {
+            Some(handle) => handle,
+            None => window
+                .use_keyed_state((self.id.clone(), "focus-group"), cx, |_, cx| {
+                    cx.focus_handle()
+                })
+                .read(cx)
+                .clone(),
+        };
 
         let mut container = div()
             .id(self.id)
@@ -476,8 +488,10 @@ impl RenderOnce for FocusGroup {
         }
 
         if !focus_targets.is_empty() {
+            // Capture phase so Tab is handled before child controls (`Button` / `Input`)
+            // intercept Tab and stop propagation.
             container =
-                container.on_key_down(move |event: &KeyDownEvent, window: &mut Window, cx| {
+                container.capture_key_down(move |event: &KeyDownEvent, window: &mut Window, cx| {
                     let Some(movement) = FocusGroup::navigation_delta(
                         direction,
                         event.keystroke.key.as_str(),
@@ -599,10 +613,18 @@ impl FocusTrap {
 }
 
 impl RenderOnce for FocusTrap {
-    fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let focus_targets = self.focus_targets;
 
-        let focus_handle = self.focus_handle.unwrap_or_else(|| cx.focus_handle());
+        let focus_handle = match self.focus_handle {
+            Some(handle) => handle,
+            None => window
+                .use_keyed_state((self.id.clone(), "focus-trap"), cx, |_, cx| {
+                    cx.focus_handle()
+                })
+                .read(cx)
+                .clone(),
+        };
 
         let mut container = div().id(self.id).track_focus(&focus_handle).focusable();
 

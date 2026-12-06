@@ -1,6 +1,6 @@
 [package]
 name = "gpui-ui-kit"
-version = "0.11.2"
+version = "0.11.3"
 authors.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -20,6 +20,10 @@ gpui = { workspace = true }
 gpui-builder = { workspace = true }
 gpui-design = { workspace = true, features = ["gpui"] }
 gpui-d3rs = { workspace = true, default-features = false, features = ["gpui"] }
+gpui-pretext = { workspace = true }
+regex = { workspace = true }
+rustc-hash = { workspace = true }
+smallvec = { workspace = true }
 
 # Serialization for Color type
 serde = { workspace = true }

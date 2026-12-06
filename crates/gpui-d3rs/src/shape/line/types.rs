@@ -455,10 +455,67 @@ pub fn line_chart_scene(
     scene
 }
 
+#[cfg(feature = "vello-gpui")]
+fn line_scene_cache_key(geometry: &LineSceneGeometry, config: &LineConfig) -> u64 {
+    let mut key = crate::vello2d::SceneCacheKey::new();
+    key.add(geometry.points.len())
+        .add(geometry.segments.len())
+        .add_f32(config.stroke_width)
+        .add_f32(config.opacity)
+        .add_f32(config.stroke_color.r)
+        .add_f32(config.stroke_color.g)
+        .add_f32(config.stroke_color.b)
+        .add_f32(config.stroke_color.a)
+        .add(std::mem::discriminant(&config.curve))
+        .add(config.show_points)
+        .add_f32(config.point_radius)
+        .add(config.point_symbol);
+    match config.point_fill_color {
+        Some(fill) => {
+            key.add(1_u8)
+                .add_f32(fill.r)
+                .add_f32(fill.g)
+                .add_f32(fill.b)
+                .add_f32(fill.a);
+        }
+        None => {
+            key.add(0_u8);
+        }
+    }
+    match &config.dash_array {
+        None => {
+            key.add(0_u8);
+        }
+        Some(StrokeDashArray::Solid) => {
+            key.add(1_u8);
+        }
+        Some(StrokeDashArray::Dotted) => {
+            key.add(2_u8);
+        }
+        Some(StrokeDashArray::Dashed) => {
+            key.add(3_u8);
+        }
+        Some(StrokeDashArray::DashDot) => {
+            key.add(4_u8);
+        }
+        Some(StrokeDashArray::Custom(vals)) => {
+            key.add(5_u8).add(vals.len());
+            for &v in vals {
+                key.add_f32(v);
+            }
+        }
+    }
+    for &(x, y) in geometry.points.iter() {
+        key.add_f32(x).add_f32(y);
+    }
+    key.finish()
+}
+
 /// Render a line through the Vello scene painter. The normalized geometry is
 /// built once, while element-size-dependent scene coordinates are rebuilt on
 /// resize.
 #[cfg(feature = "vello-gpui")]
+#[track_caller]
 pub fn render_line_vello<XS, YS>(
     x_scale: &XS,
     y_scale: &YS,
@@ -471,16 +528,24 @@ where
     YS: Scale<f64, f64> + 'static,
 {
     let geometry = line_scene_geometry(x_scale, y_scale, data, config);
+    let cache_key = line_scene_cache_key(&geometry, config);
+    let explicit_id = config.id.clone();
     let config = config.clone();
-    crate::vello2d::VelloChartElement::with_builder(move |width, height| {
+    let mut element = crate::vello2d::VelloChartElement::with_builder(move |width, height| {
         line_chart_scene(&geometry, &config, width, height)
     })
+    .cache_key(cache_key)
     .backend(backend)
-    .absolute()
+    .absolute();
+    if let Some(id) = explicit_id {
+        element = element.id(id);
+    }
+    element
 }
 
 /// Dispatch a line through the renderer selected on [`LineConfig`].
 #[cfg(feature = "gpui")]
+#[track_caller]
 pub fn render_line_selected<XS, YS>(
     x_scale: &XS,
     y_scale: &YS,
@@ -506,6 +571,7 @@ where
 /// for every series, so retained backend state collides and only one series
 /// paints. The canvas (`PathBuilder`) path needs no id.
 #[cfg(feature = "vello-gpui")]
+#[track_caller]
 pub fn render_line_vello_with_id<XS, YS, ID>(
     x_scale: &XS,
     y_scale: &YS,
@@ -520,11 +586,13 @@ where
     ID: Into<ElementId>,
 {
     let geometry = line_scene_geometry(x_scale, y_scale, data, config);
+    let cache_key = line_scene_cache_key(&geometry, config);
     let config = config.clone();
     crate::vello2d::VelloChartElement::with_builder(move |width, height| {
         line_chart_scene(&geometry, &config, width, height)
     })
     .id(id)
+    .cache_key(cache_key)
     .backend(backend)
     .absolute()
 }
@@ -532,6 +600,7 @@ where
 /// Dispatch a line through the renderer selected on [`LineConfig`], with an
 /// explicit element id for the Vello path. See [`render_line_vello_with_id`].
 #[cfg(feature = "gpui")]
+#[track_caller]
 pub fn render_line_selected_with_id<XS, YS>(
     x_scale: &XS,
     y_scale: &YS,

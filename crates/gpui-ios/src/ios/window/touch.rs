@@ -300,7 +300,7 @@ impl IosWindow {
                                         button: gpui::MouseButton::Left,
                                         position: start_pos,
                                         modifiers,
-                                        click_count: 1,
+                                        click_count: 0,
                                     }));
                                     ts = TouchState::Scrolling {
                                         prev_x: logical_x,

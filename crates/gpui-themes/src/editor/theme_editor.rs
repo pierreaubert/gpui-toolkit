@@ -77,6 +77,8 @@ pub struct ThemeEditor {
     /// Theme Arc that `cached_export_content` corresponds to
     /// Set by edits; export content is regenerated only when it is viewed or used.
     export_cache_dirty: bool,
+    /// Cached WCAG AA badge string, refreshed whenever `self.theme` changes.
+    cached_accessibility_badge: SharedString,
     /// Cached hex strings for color fields, keyed by field name
     hex_cache: HashMap<&'static str, SharedString>,
     color_detail_cache: HashMap<&'static str, ColorDetailText>,
@@ -167,6 +169,7 @@ impl ThemeEditor {
             SharedString::from(theme.to_json().unwrap_or_else(|e| format!("Error: {e}")));
         let cached_export_filename =
             SharedString::from(format!("{}_theme.json", slugify_theme_name(&theme.name)));
+        let cached_accessibility_badge = SharedString::from(theme.accessibility_badge());
 
         Self {
             theme: theme.clone(),
@@ -185,6 +188,7 @@ impl ThemeEditor {
             cached_export_filename,
             export_status: None,
             export_cache_dirty: false,
+            cached_accessibility_badge,
             hex_cache,
             color_detail_cache,
         }
@@ -276,10 +280,11 @@ impl ThemeEditor {
         }
     }
 
-    /// One-line WCAG AA badge for the export tab, backed by
-    /// [`EditorTheme::accessibility_issues`](crate::theme::EditorTheme::accessibility_issues).
+    /// One-line WCAG AA badge for the export tab, backed by a cached
+    /// [`EditorTheme::accessibility_badge`](crate::theme::EditorTheme::accessibility_badge)
+    /// snapshot refreshed only when the theme changes.
     pub fn accessibility_badge(&self) -> SharedString {
-        SharedString::from(self.theme.accessibility_badge())
+        self.cached_accessibility_badge.clone()
     }
 
     /// Update a color and sync to showcase
@@ -292,6 +297,7 @@ impl ThemeEditor {
         let mut theme = (*self.theme).clone();
         (field.setter)(&mut theme, color);
         self.theme = Arc::new(theme);
+        self.cached_accessibility_badge = SharedString::from(self.theme.accessibility_badge());
         // Refresh cached hex for the changed field
         self.export_cache_dirty = true;
         let updated_color = (field.getter)(&self.theme);
@@ -319,6 +325,7 @@ impl ThemeEditor {
                 .unwrap_or_default()
                 .to_theme(),
         );
+        self.cached_accessibility_badge = SharedString::from(self.theme.accessibility_badge());
         // Rebuild the hex cache for the new preset theme
         self.hex_cache = Self::build_hex_cache(&self.theme);
         self.color_detail_cache = Self::build_color_detail_cache(&self.theme);

@@ -94,12 +94,14 @@ pub use line::{
 #[cfg(feature = "gpui")]
 pub use line::{render_line, render_line_selected, render_line_selected_with_id, try_render_line};
 #[cfg(feature = "vello-gpui")]
-pub use scatter::render_scatter_vello;
+pub use scatter::{render_scatter_vello, render_scatter_vello_with_id};
 #[cfg(feature = "vello")]
 pub use scatter::scatter_chart_scene;
 pub use scatter::{ScatterConfig, ScatterPoint, ScatterRenderError, validate_scatter_inputs};
 #[cfg(feature = "gpui")]
-pub use scatter::{render_scatter, render_scatter_selected, try_render_scatter};
+pub use scatter::{
+    render_scatter, render_scatter_selected, render_scatter_selected_with_id, try_render_scatter,
+};
 
 // Re-export new shape utilities (no GPUI dependency)
 pub use arc::{Arc, ArcDatum, ArcGenerationError, arc_points, try_arc_points};

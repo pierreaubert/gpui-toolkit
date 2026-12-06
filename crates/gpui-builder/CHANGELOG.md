@@ -1,5 +1,19 @@
 # Unreleased
 
+# 0.11.2
+
+## Fixed
+
+- Replaced two-pass fractional/flex scaling in `distribute_remaining` with
+  an iterative CSS-Flexbox-style freeze loop (`FreezeMask` inline `u64`
+  bitset) so clamped min/max constraints redistribute remaining space
+  accurately across all siblings.
+
+## Performance
+
+- Replaced `HashMap::keys().next()` eviction in `TextMeasureCache` with a
+  deterministic Second-Chance FIFO `ClockMap`.
+
 # 0.11.1
 
 ## Added

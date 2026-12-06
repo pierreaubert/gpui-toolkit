@@ -171,6 +171,22 @@ impl Checkbox {
         self
     }
 
+    fn compute_aria(&self) -> (SharedString, AriaProps) {
+        let effective_label = self
+            .aria_label
+            .clone()
+            .or_else(|| self.label.clone())
+            .unwrap_or_default();
+        let mut props = AriaProps::with_role(self.aria_role.unwrap_or(AriaRole::Checkbox))
+            .maybe_state(self.disabled, AriaState::Disabled);
+        props = if self.indeterminate {
+            props.state(AriaState::Mixed)
+        } else {
+            props.state(AriaState::Checked(self.checked))
+        };
+        (effective_label, props)
+    }
+
     /// Build into element with theme
     pub fn build_with_theme(self, theme: &CheckboxTheme) -> Stateful<Div> {
         let design = self
@@ -186,18 +202,16 @@ impl Checkbox {
         theme: &CheckboxTheme,
         design: &DesignSystem,
     ) -> Stateful<Div> {
-        let effective_label = self
-            .aria_label
-            .clone()
-            .or_else(|| self.label.clone())
-            .unwrap_or_default();
-        let mut native_props = AriaProps::with_role(self.aria_role.unwrap_or(AriaRole::Checkbox))
-            .maybe_state(self.disabled, AriaState::Disabled);
-        native_props = if self.indeterminate {
-            native_props.state(AriaState::Mixed)
-        } else {
-            native_props.state(AriaState::Checked(self.checked))
-        };
+        let aria = self.compute_aria();
+        self.build_inner(theme, design, aria)
+    }
+
+    fn build_inner(
+        self,
+        theme: &CheckboxTheme,
+        design: &DesignSystem,
+        (effective_label, native_props): (SharedString, AriaProps),
+    ) -> Stateful<Div> {
         let size = self.size.size_with_design(design);
         let checked = self.checked;
         let indeterminate = self.indeterminate;
@@ -343,28 +357,17 @@ impl RenderOnce for Checkbox {
             );
             self.focus_handle = Some(state.read(cx).clone());
         }
-        // Register in accessibility tree
-        let effective_label = self
-            .aria_label
-            .clone()
-            .or_else(|| self.label.clone())
-            .unwrap_or_default();
-        let role = self.aria_role.unwrap_or(AriaRole::Checkbox);
-        let mut props = AriaProps::with_role(role).maybe_state(self.disabled, AriaState::Disabled);
-        if self.indeterminate {
-            props = props.state(AriaState::Mixed);
-        } else {
-            props = props.state(AriaState::Checked(self.checked));
-        }
+        // Build AriaProps once and share across AccessibilityTree + native AccessKit
+        let (effective_label, props) = self.compute_aria();
         cx.register_accessible(AccessibilityNode {
             element_id: self.id.clone(),
-            label: effective_label,
-            props,
+            label: effective_label.clone(),
+            props: props.clone(),
         });
 
         let global_theme = cx.theme();
         let checkbox_theme = CheckboxTheme::from(global_theme);
         let design = crate::design::resolve_design(self.design.clone(), cx);
-        self.build_with_theme_and_design(&checkbox_theme, &design)
+        self.build_inner(&checkbox_theme, &design, (effective_label, props))
     }
 }

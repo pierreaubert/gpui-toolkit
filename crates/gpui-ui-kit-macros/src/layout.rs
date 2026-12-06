@@ -248,6 +248,7 @@ impl ForestBuilder {
 #[derive(Default)]
 struct MacroEmitter {
     next_id: usize,
+    next_stack_id: usize,
     uses_div: bool,
     reserved_ids: std::collections::HashSet<String>,
 }
@@ -264,6 +265,23 @@ impl MacroEmitter {
             if !self.reserved_ids.contains(&id) {
                 return id;
             }
+        }
+    }
+
+    /// Resolves an explicit stack id or emits a zero-allocation compile-time
+    /// `concat!("layout-stack-", line!(), "-", column!(), ...)` `&'static str`.
+    fn resolve_stack_id(&mut self, id: Option<&String>) -> TokenStream2 {
+        if let Some(id) = id {
+            let lit = LitStr::new(id, Span::call_site());
+            return quote! { #lit };
+        }
+        let seq = self.next_stack_id;
+        self.next_stack_id += 1;
+        if seq == 0 {
+            quote! { ::core::concat!("layout-stack-", ::core::line!(), "-", ::core::column!()) }
+        } else {
+            let suffix = LitStr::new(&format!("-{seq}"), Span::call_site());
+            quote! { ::core::concat!("layout-stack-", ::core::line!(), "-", ::core::column!(), #suffix) }
         }
     }
 }
@@ -284,7 +302,8 @@ fn emit_single(node: &LayoutNode, emitter: &mut MacroEmitter) -> TokenStream2 {
     }
     let mut expr = match kind {
         gpui_layout_expr::ComponentKind::VStack => {
-            let mut expr = quote! { ::gpui_ui_kit::VStack::new() };
+            let stack_id = emitter.resolve_stack_id(node.id.as_ref());
+            let mut expr = quote! { ::gpui_ui_kit::VStack::new().id(#stack_id) };
             if let Some(spacing) = stack_spacing_of(node) {
                 let spacing = Ident::new(spacing, Span::call_site());
                 expr.extend(quote! { .spacing(::gpui_ui_kit::StackSpacing::#spacing) });
@@ -292,7 +311,8 @@ fn emit_single(node: &LayoutNode, emitter: &mut MacroEmitter) -> TokenStream2 {
             expr
         }
         gpui_layout_expr::ComponentKind::HStack => {
-            let mut expr = quote! { ::gpui_ui_kit::HStack::new() };
+            let stack_id = emitter.resolve_stack_id(node.id.as_ref());
+            let mut expr = quote! { ::gpui_ui_kit::HStack::new().id(#stack_id) };
             if let Some(spacing) = stack_spacing_of(node) {
                 let spacing = Ident::new(spacing, Span::call_site());
                 expr.extend(quote! { .spacing(::gpui_ui_kit::StackSpacing::#spacing) });
@@ -376,8 +396,10 @@ fn emit_single(node: &LayoutNode, emitter: &mut MacroEmitter) -> TokenStream2 {
             expr
         }
     };
-    for child in children {
-        expr.extend(quote! { .child(#child) });
+    if !children.is_empty() {
+        expr.extend(quote! {
+            .children([#( ::gpui::prelude::IntoElement::into_any_element(#children) ),*])
+        });
     }
     expr
 }
@@ -410,5 +432,7 @@ mod identity_tests {
         assert!(output.contains("\"layout-0\""));
         assert!(output.contains("\"layout-1\""));
         assert!(output.contains("\"named\""));
+        assert!(output.contains("layout-stack-"));
+        assert!(output.contains(". children ("));
     }
 }

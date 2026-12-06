@@ -69,10 +69,10 @@ use gpui::{
     AnyElement, App, AppContext, Bounds, ClipboardItem, Context, DispatchPhase, Element, ElementId,
     ElementInputHandler, Entity, EntityInputHandler, FocusHandle, FontWeight, GlobalElementId,
     InspectorElementId, KeyDownEvent, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, Pixels, Render, Rgba, SharedString, Subscription, UTF16Selection, WeakEntity,
-    Window, div, px,
+    MouseUpEvent, Pixels, Render, Rgba, ShapedLine, SharedString, Subscription, UTF16Selection,
+    WeakEntity, Window, WindowId, div, px,
 };
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::ops::Range;
 use std::rc::Rc;
@@ -87,7 +87,7 @@ thread_local! {
     static TEXT_ORIGINS: RefCell<HashMap<ElementId, f32>> = RefCell::new(HashMap::new());
 }
 thread_local! {
-    static FOCUS_SUBS: RefCell<HashMap<ElementId, Subscription>> = RefCell::new(HashMap::new());
+    static FOCUS_SUBS: RefCell<HashMap<ElementId, (WindowId, Subscription)>> = RefCell::new(HashMap::new());
 }
 thread_local! {
     // Cached render entities so repeated renders reuse the same GPUI entity.
@@ -608,6 +608,125 @@ impl InputEntity {
         window.refresh();
     }
 
+    fn single_line_font_size(&self, window: &Window) -> Pixels {
+        let rem = window.rem_size();
+        match self.props.size {
+            InputSize::Xs | InputSize::Sm => gpui::rems(0.75).to_pixels(rem),
+            InputSize::Md => gpui::rems(0.875).to_pixels(rem),
+            InputSize::Lg => gpui::rems(1.0).to_pixels(rem),
+        }
+    }
+
+    fn text_origin_x(&self, fallback_bounds: Option<Bounds<Pixels>>, window: &Window) -> f32 {
+        if let Some(origin) = self.last_text_origin_x.get() {
+            return origin;
+        }
+        if let Some(origin) = TEXT_ORIGINS.with(|o| o.borrow().get(&self.props.id).copied()) {
+            return origin;
+        }
+        if let Some(bounds) = fallback_bounds {
+            let rem = window.rem_size();
+            let h_pad = self
+                .props
+                .horizontal_padding
+                .unwrap_or(gpui::rems(0.75))
+                .to_pixels(rem);
+            let border = if matches!(self.props.variant, InputVariant::Flushed) {
+                0.0
+            } else {
+                1.0
+            };
+            let icon_offset = if self.props.icon_left.is_some() {
+                f32::from(gpui::rems(1.5).to_pixels(rem))
+            } else {
+                0.0
+            };
+            return f32::from(bounds.origin.x) + border + f32::from(h_pad) + icon_offset;
+        }
+        0.0
+    }
+
+    fn shaped_single_line(&mut self, text: &str, window: &Window, cx: &App) -> ShapedLine {
+        let display_str: SharedString = if self.props.password {
+            Self::cached_password_mask(&self.display_password_mask, text)
+        } else {
+            SharedString::from(text.to_string())
+        };
+        let font_size = self.single_line_font_size(window);
+        let size_bits = f32::from(font_size).to_bits();
+        if let Some((cached_text, cached_bits, cached_line)) = &self.single_line_cache
+            && *cached_bits == size_bits
+            && cached_text.as_ref() == display_str.as_ref()
+        {
+            return cached_line.clone();
+        }
+        let mut style = window.text_style();
+        style.font_family = cx.theme().font_family.clone();
+        let run = style.to_run(display_str.len());
+        let shaped = window
+            .text_system()
+            .shape_line(display_str.clone(), font_size, &[run], None);
+        self.single_line_cache = Some((display_str, size_bits, shaped.clone()));
+        shaped
+    }
+
+    fn single_line_char_for_local_x(
+        &mut self,
+        text: &str,
+        local_x: Pixels,
+        window: &Window,
+        cx: &App,
+    ) -> usize {
+        if text.is_empty() {
+            return 0;
+        }
+        let char_count = if text.is_ascii() {
+            text.len()
+        } else {
+            text.chars().count()
+        };
+        let shaped = self.shaped_single_line(text, window, cx);
+        if shaped.width() <= px(0.0) {
+            return ((f32::from(local_x).max(0.0) / 8.0).round() as usize).min(char_count);
+        }
+        let clamped_x = local_x.max(px(0.0));
+        let byte_in_shaped = shaped.closest_index_for_x(clamped_x);
+        if self.props.password {
+            // Each masked bullet "•" is 3 UTF-8 bytes and corresponds to 1 character.
+            let bullet_len = "•".len();
+            (byte_in_shaped / bullet_len).min(char_count)
+        } else {
+            let clamped_byte = byte_in_shaped.min(text.len());
+            if text.is_ascii() {
+                clamped_byte
+            } else {
+                text[..clamped_byte].chars().count()
+            }
+        }
+    }
+
+    fn single_line_x_for_char(
+        &mut self,
+        text: &str,
+        char_idx: usize,
+        window: &Window,
+        cx: &App,
+    ) -> Pixels {
+        if text.is_empty() || char_idx == 0 {
+            return px(0.0);
+        }
+        let shaped = self.shaped_single_line(text, window, cx);
+        if shaped.width() <= px(0.0) {
+            return px(char_idx as f32 * 8.0);
+        }
+        let byte_in_shaped = if self.props.password {
+            char_idx.saturating_mul("•".len()).min(shaped.len())
+        } else {
+            Self::char_range_byte_offsets(text, char_idx, char_idx).0
+        };
+        shaped.x_for_index(byte_in_shaped)
+    }
+
     fn handle_mouse_down(
         &mut self,
         event: &MouseDownEvent,
@@ -634,22 +753,18 @@ impl InputEntity {
             return;
         }
 
-        // Calculate cursor position from click.
+        // Calculate cursor position from element-local click + shaped glyph metrics.
         let edit_text = state.text.clone();
-        let text_len = edit_text.chars().count();
-        let char_width = 8.0_f32;
-        let click_x: f32 = event.position.x.into();
-        let id = self.props.id.clone();
+        let text_len = if edit_text.is_ascii() {
+            edit_text.len()
+        } else {
+            edit_text.chars().count()
+        };
+        let was_editing = state.editing;
+        drop(state);
 
-        let stored_origin = TEXT_ORIGINS.with(|o| o.borrow().get(&id).copied());
-        let char_pos_f = click_x / char_width;
-        let origin = stored_origin.unwrap_or_else(|| {
-            let cp = char_pos_f.round().min(text_len as f32);
-            (click_x - cp * char_width).max(0.0)
-        });
-        TEXT_ORIGINS.with(|o| {
-            o.borrow_mut().insert(id, origin);
-        });
+        let origin = self.text_origin_x(None, window);
+        let local_x = px(f32::from(event.position.x) - origin);
 
         let char_pos = if self.props.multiline {
             self.multiline_layout.as_ref().map_or(text_len, |layout| {
@@ -660,10 +775,10 @@ impl InputEntity {
                 edit_text[..byte].chars().count()
             })
         } else {
-            (((click_x - origin) / char_width).round() as usize).min(text_len)
+            self.single_line_char_for_local_x(&edit_text, local_x, window, cx)
         };
 
-        let was_editing = state.editing;
+        let mut state = self.edit_state.borrow_mut();
         state.editing = true;
         state.start_selection(char_pos);
         let selection = Self::selection_from_state(&state);
@@ -682,14 +797,18 @@ impl InputEntity {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let mut state = self.edit_state.borrow_mut();
+        let state = self.edit_state.borrow();
         if state.is_dragging && state.editing {
             let edit_text = state.text.clone();
-            let text_len = edit_text.chars().count();
-            let char_width = 8.0_f32;
-            let move_x: f32 = event.position.x.into();
-            let id = self.props.id.clone();
-            let origin = TEXT_ORIGINS.with(|o| o.borrow().get(&id).copied().unwrap_or(0.0));
+            let text_len = if edit_text.is_ascii() {
+                edit_text.len()
+            } else {
+                edit_text.chars().count()
+            };
+            drop(state);
+
+            let origin = self.text_origin_x(None, window);
+            let local_x = px(f32::from(event.position.x) - origin);
             let char_pos = if self.props.multiline {
                 self.multiline_layout.as_ref().map_or(text_len, |layout| {
                     let byte = layout
@@ -699,8 +818,10 @@ impl InputEntity {
                     edit_text[..byte].chars().count()
                 })
             } else {
-                (((move_x - origin) / char_width).round() as usize).min(text_len)
+                self.single_line_char_for_local_x(&edit_text, local_x, window, cx)
             };
+
+            let mut state = self.edit_state.borrow_mut();
             state.update_selection(char_pos);
             let selection = Self::selection_from_state(&state);
             drop(state);
@@ -1327,16 +1448,20 @@ impl EntityInputHandler for InputEntity {
         // at the cursor replace_text_in_range left behind.
         let end = self.edit_state.borrow().cursor;
         let inserted = new_text.chars().count();
+        let marked_start = end.saturating_sub(inserted);
         self.edit_state
             .borrow_mut()
-            .set_marked_range(Some((end.saturating_sub(inserted), end)));
+            .set_marked_range(Some((marked_start, end)));
         if let Some(selected_range) = new_selected_range {
+            // Platform IME `new_selected_range` is in UTF-16 code units relative
+            // to the marked composition `new_text`, NOT buffer-absolute!
+            let rel_start = Self::utf16_to_char(new_text, selected_range.start);
+            let rel_end = Self::utf16_to_char(new_text, selected_range.end).max(rel_start);
             let mut state = self.edit_state.borrow_mut();
-            let start =
-                state.snap_to_grapheme(Self::utf16_to_char(&state.text, selected_range.start));
-            let end = state.snap_to_grapheme(Self::utf16_to_char(&state.text, selected_range.end));
+            let start = state.snap_to_grapheme(marked_start + rel_start);
+            let end_sel = state.snap_to_grapheme(marked_start + rel_end).max(start);
             state.selection_anchor = Some(start);
-            state.cursor = end;
+            state.cursor = end_sel;
             let selection = Self::selection_from_state(&state);
             drop(state);
             self.emit_selection_change(selection, window, cx);
@@ -1347,16 +1472,16 @@ impl EntityInputHandler for InputEntity {
         &mut self,
         range_utf16: Range<usize>,
         element_bounds: Bounds<Pixels>,
-        _window: &mut Window,
-        _cx: &mut Context<Self>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
     ) -> Option<Bounds<Pixels>> {
-        let state = self.edit_state.borrow();
-        let start = Self::utf16_to_char(&state.text, range_utf16.start);
-        let end = Self::utf16_to_char(&state.text, range_utf16.end).max(start);
+        let text = self.edit_state.borrow().text.clone();
+        let start = Self::utf16_to_char(&text, range_utf16.start);
+        let end = Self::utf16_to_char(&text, range_utf16.end).max(start);
         if self.props.multiline
             && let Some(layout) = &self.multiline_layout
         {
-            let (start, end) = Self::char_range_byte_offsets(&state.text, start, end);
+            let (start, end) = Self::char_range_byte_offsets(&text, start, end);
             let origin = layout.position_for_index(start)?;
             let finish = layout.position_for_index(end).unwrap_or(origin);
             return Some(Bounds::new(
@@ -1364,14 +1489,13 @@ impl EntityInputHandler for InputEntity {
                 gpui::size((finish.x - origin.x).max(px(1.5)), px(20.0)),
             ));
         }
-        let char_width = 8.0_f32;
+        let origin_x = px(self.text_origin_x(Some(element_bounds), window));
+        let start_x = self.single_line_x_for_char(&text, start, window, cx);
+        let end_x = self.single_line_x_for_char(&text, end, window, cx);
         Some(Bounds {
-            origin: gpui::point(
-                element_bounds.origin.x + px(start as f32 * char_width),
-                element_bounds.origin.y,
-            ),
+            origin: gpui::point(origin_x + start_x, element_bounds.origin.y),
             size: gpui::size(
-                px((end - start).max(1) as f32 * char_width),
+                (end_x - start_x).max(px(1.5)),
                 element_bounds.size.height,
             ),
         })
@@ -1380,22 +1504,23 @@ impl EntityInputHandler for InputEntity {
     fn character_index_for_point(
         &mut self,
         point: gpui::Point<Pixels>,
-        _window: &mut Window,
-        _cx: &mut Context<Self>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
     ) -> Option<usize> {
-        let state = self.edit_state.borrow();
+        let text = self.edit_state.borrow().text.clone();
         if self.props.multiline
             && let Some(layout) = &self.multiline_layout
         {
             let byte = layout
                 .index_for_position(point)
                 .unwrap_or_else(|i| i)
-                .min(state.text.len());
-            return Some(state.text[..byte].encode_utf16().count());
+                .min(text.len());
+            return Some(text[..byte].encode_utf16().count());
         }
-        let char_width = 8.0_f32;
-        let x: f32 = point.x.into();
-        Some(((x / char_width).round().max(0.0) as usize).min(state.text.chars().count()))
+        let origin_x = self.text_origin_x(None, window);
+        let local_x = px((f32::from(point.x) - origin_x).max(0.0));
+        let char_idx = self.single_line_char_for_local_x(&text, local_x, window, cx);
+        Some(Self::char_to_utf16(&text, char_idx))
     }
 
     fn accepts_text_input(&self, _window: &mut Window, _cx: &mut Context<Self>) -> bool {
@@ -1454,18 +1579,47 @@ impl Element for InputElement {
         window: &mut Window,
         cx: &mut App,
     ) {
-        let entity = self.entity.clone();
-        let focus_handle = self.focus_handle.clone();
-        window.on_mouse_event(move |event: &MouseDownEvent, phase, window, cx| {
-            if phase == DispatchPhase::Capture
-                && focus_handle.is_focused(window)
-                && !bounds.contains(&event.position)
-            {
-                entity.update(cx, |model, cx| {
-                    model.commit_edit(window, cx);
-                });
-            }
-        });
+        let is_editing = {
+            let model = self.entity.read(cx);
+            let rem = window.rem_size();
+            let h_pad = model
+                .props
+                .horizontal_padding
+                .unwrap_or(gpui::rems(0.75))
+                .to_pixels(rem);
+            let border = if matches!(model.props.variant, InputVariant::Flushed) {
+                0.0
+            } else {
+                1.0
+            };
+            let icon_offset = if model.props.icon_left.is_some() {
+                f32::from(gpui::rems(1.5).to_pixels(rem))
+            } else {
+                0.0
+            };
+            let origin_x = f32::from(bounds.origin.x) + border + f32::from(h_pad) + icon_offset;
+            model.last_text_origin_x.set(Some(origin_x));
+            let id = model.props.id.clone();
+            TEXT_ORIGINS.with(|o| {
+                o.borrow_mut().insert(id, origin_x);
+            });
+            model.edit_state.borrow().editing
+        };
+
+        if self.focus_handle.is_focused(window) || is_editing {
+            let entity = self.entity.clone();
+            let focus_handle = self.focus_handle.clone();
+            window.on_mouse_event(move |event: &MouseDownEvent, phase, window, cx| {
+                if phase == DispatchPhase::Capture
+                    && focus_handle.is_focused(window)
+                    && !bounds.contains(&event.position)
+                {
+                    entity.update(cx, |model, cx| {
+                        model.commit_edit(window, cx);
+                    });
+                }
+            });
+        }
         window.handle_input(
             &self.focus_handle,
             ElementInputHandler::new(bounds, self.entity.clone()),
@@ -1827,6 +1981,8 @@ impl Render for InputEntity {
 /// Internal entity that renders an [`Input`] with stable identity across frames.
 pub struct InputEntity {
     multiline_layout: Option<gpui::TextLayout>,
+    single_line_cache: Option<(SharedString, u32, ShapedLine)>,
+    last_text_origin_x: Cell<Option<f32>>,
     props: Input,
     focus_handle: FocusHandle,
     edit_state: Rc<RefCell<EditState>>,
@@ -1864,6 +2020,8 @@ impl RenderOnce for Input {
             }
             let entity = cx.new(|_cx| InputEntity {
                 multiline_layout: None,
+                single_line_cache: None,
+                last_text_origin_x: Cell::new(None),
                 props: Input::new(id.clone()),
                 focus_handle: focus_handle.clone(),
                 edit_state: edit_state.clone(),
@@ -1875,9 +2033,13 @@ impl RenderOnce for Input {
             entity
         });
 
+        let window_id = window.window_handle().window_id();
         FOCUS_SUBS.with(|subs| {
             let mut subs = subs.borrow_mut();
-            if !subs.contains_key(&id) {
+            let needs_sub = subs
+                .get(&id)
+                .is_none_or(|(stored_wid, _)| *stored_wid != window_id);
+            if needs_sub {
                 let entity_weak = entity.downgrade();
                 let sub = window.on_focus_out(&focus_handle, cx, move |_event, window, cx| {
                     if let Some(entity) = entity_weak.upgrade() {
@@ -1886,7 +2048,7 @@ impl RenderOnce for Input {
                         });
                     }
                 });
-                subs.insert(id.clone(), sub);
+                subs.insert(id.clone(), (window_id, sub));
             }
         });
 

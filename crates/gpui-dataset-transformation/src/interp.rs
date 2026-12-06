@@ -5,11 +5,11 @@
 use gpui_mesh::{DataSet, Field, FieldData};
 
 /// Sparse interpolation weights for one output point.
-pub(crate) type Weights = Vec<(u32, f64)>;
+pub(crate) type Weights = smallvec::SmallVec<[(u32, f64); 4]>;
 
 /// Single-source weights for an unmodified dataset point.
 pub(crate) fn single(point: u32) -> Weights {
-    vec![(point, 1.0)]
+    smallvec::smallvec![(point, 1.0)]
 }
 
 /// Blends two weight sets at factor `t` (0 = `a`, 1 = `b`).
@@ -132,10 +132,10 @@ mod tests {
         let fields = interpolate_point_fields(
             &dataset,
             &[
-                vec![(0, 1.0), (1, 0.0)],
-                vec![(0, 0.5), (1, 0.5)],
-                vec![(1, 1.0)],
-                vec![],
+                smallvec::smallvec![(0, 1.0), (1, 0.0)],
+                smallvec::smallvec![(0, 0.5), (1, 0.5)],
+                smallvec::smallvec![(1, 1.0)],
+                smallvec::smallvec![],
             ],
         );
         let mut output = DataSet::new("out", vec![[0.0; 3]; 4], Cells::from_cells(&[]));

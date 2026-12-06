@@ -5,7 +5,7 @@
 
 #![allow(dead_code, unused_imports)]
 
-mod clip;
+pub(crate) mod clip;
 mod geo_path;
 mod geo_path_config;
 mod preclip;

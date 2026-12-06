@@ -229,6 +229,100 @@ pub fn bisect_right_f64(data: &[f64], x: f64) -> usize {
     lo
 }
 
+/// Finds the index of the value in a sorted `f64` slice that is closest to `x` (`d3.bisectCenter`).
+pub fn bisect_center(data: &[f64], x: f64) -> Option<usize> {
+    least_index(data, x)
+}
+
+/// Returns the minimum element according to `compare` (`d3.least`).
+pub fn least<T, F>(data: &[T], compare: F) -> Option<&T>
+where
+    F: Fn(&T, &T) -> Ordering,
+{
+    let idx = least_index_by(data, compare)?;
+    Some(&data[idx])
+}
+
+/// Returns the element with the smallest key (`d3.least(data, accessor)`).
+pub fn least_by_key<T, K: PartialOrd, F: Fn(&T) -> K>(data: &[T], key: F) -> Option<&T> {
+    let mut best: Option<(usize, K)> = None;
+    for (idx, item) in data.iter().enumerate() {
+        let k = key(item);
+        if best
+            .as_ref()
+            .is_none_or(|(_, bk)| k.partial_cmp(bk) == Some(Ordering::Less))
+            && k.partial_cmp(&k).is_some()
+        {
+            best = Some((idx, k));
+        }
+    }
+    best.map(|(idx, _)| &data[idx])
+}
+
+/// Returns the index of the minimum element according to `compare` (`d3.leastIndex`).
+pub fn least_index_by<T, F>(data: &[T], compare: F) -> Option<usize>
+where
+    F: Fn(&T, &T) -> Ordering,
+{
+    if data.is_empty() {
+        return None;
+    }
+    let mut best = 0usize;
+    for i in 1..data.len() {
+        if compare(&data[i], &data[best]) == Ordering::Less {
+            best = i;
+        }
+    }
+    Some(best)
+}
+
+/// Returns the maximum element according to `compare` (`d3.greatest`).
+pub fn greatest<T, F>(data: &[T], compare: F) -> Option<&T>
+where
+    F: Fn(&T, &T) -> Ordering,
+{
+    let idx = greatest_index_by(data, compare)?;
+    Some(&data[idx])
+}
+
+/// Returns the element with the largest key (`d3.greatest(data, accessor)`).
+pub fn greatest_by_key<T, K: PartialOrd, F: Fn(&T) -> K>(data: &[T], key: F) -> Option<&T> {
+    let mut best: Option<(usize, K)> = None;
+    for (idx, item) in data.iter().enumerate() {
+        let k = key(item);
+        if best
+            .as_ref()
+            .is_none_or(|(_, bk)| k.partial_cmp(bk) == Some(Ordering::Greater))
+            && k.partial_cmp(&k).is_some()
+        {
+            best = Some((idx, k));
+        }
+    }
+    best.map(|(idx, _)| &data[idx])
+}
+
+/// Returns the index of the maximum element in an `Ord` slice (`d3.greatestIndex`).
+pub fn greatest_index<T: Ord>(data: &[T]) -> Option<usize> {
+    greatest_index_by(data, Ord::cmp)
+}
+
+/// Returns the index of the maximum element according to `compare` (`d3.greatestIndex`).
+pub fn greatest_index_by<T, F>(data: &[T], compare: F) -> Option<usize>
+where
+    F: Fn(&T, &T) -> Ordering,
+{
+    if data.is_empty() {
+        return None;
+    }
+    let mut best = 0usize;
+    for i in 1..data.len() {
+        if compare(&data[i], &data[best]) == Ordering::Greater {
+            best = i;
+        }
+    }
+    Some(best)
+}
+
 /// Returns the index of the value in a sorted slice that equals `x`,
 /// or `None` if not found.
 ///

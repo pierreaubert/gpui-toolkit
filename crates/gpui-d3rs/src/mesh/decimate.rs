@@ -1,6 +1,6 @@
 //! Deterministic vertex-clustering decimation for interactive mesh LOD.
 
-use std::{collections::BTreeMap, sync::Arc};
+use std::{collections::HashMap, sync::Arc};
 
 use super::{MeshTopology, MeshValidationError, ScalarAssociation, ScalarField, TriangleMesh};
 
@@ -156,7 +156,8 @@ fn cluster_mesh(
     resolution: [usize; 3],
 ) -> MeshDecimation {
     let mut cluster_indices = vec![0usize; mesh.positions.len()];
-    let mut clusters = BTreeMap::<(u8, usize, usize, usize), usize>::new();
+    let mut clusters =
+        HashMap::<(u8, usize, usize, usize), usize>::with_capacity(mesh.positions.len() / 4 + 16);
 
     for (vertex_index, &position) in mesh.positions.iter().enumerate() {
         let key = if boundary_vertices[vertex_index] {

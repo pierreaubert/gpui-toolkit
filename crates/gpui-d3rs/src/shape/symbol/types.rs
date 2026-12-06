@@ -11,7 +11,7 @@ use std::f64::consts::PI;
 /// let path = circle.generate();
 /// assert!(!path.is_empty());
 /// ```
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum SymbolType {
     /// Circle symbol
     #[default]

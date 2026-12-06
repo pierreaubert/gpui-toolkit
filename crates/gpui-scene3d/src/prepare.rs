@@ -17,6 +17,8 @@ pub const DEFAULT_MAX_TRIANGLES: usize = 1_000_000;
 /// matrix. Indices are chunk-local `u32`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct GpuChunk {
+    /// World-space axis-aligned bounding box of this chunk's vertices.
+    pub bounds: Option<gpui_mesh::Bounds>,
     /// Centre the positions were rebased on, in dataset coordinates.
     pub origin: [f64; 3],
     /// Rebased positions, three per vertex.
@@ -136,10 +138,28 @@ fn scatter_global_normals(global: &GlobalNormals, point_ids: &[u32], normals: &m
     }
 }
 
-/// Rebased positions, packed scalars, and validity-filtered indices for
-/// one point-scalar chunk. Shared by the accumulation and build passes
-/// so both see identical triangles.
-type PointChunkParts = (Vec<f32>, Vec<f32>, Vec<u32>);
+fn chunk_world_bounds(
+    dataset: &gpui_mesh::DataSet,
+    point_ids: &[u32],
+) -> Option<gpui_mesh::Bounds> {
+    if point_ids.is_empty() {
+        return None;
+    }
+    let mut min = [f64::INFINITY; 3];
+    let mut max = [f64::NEG_INFINITY; 3];
+    for &point in point_ids {
+        let p = dataset.positions[point as usize];
+        for axis in 0..3 {
+            min[axis] = min[axis].min(p[axis]);
+            max[axis] = max[axis].max(p[axis]);
+        }
+    }
+    Some(gpui_mesh::Bounds { min, max })
+}
+
+/// Rebased positions, packed scalars, validity-filtered indices, and world AABB
+/// for one point-scalar chunk.
+type PointChunkParts = (Vec<f32>, Vec<f32>, Vec<u32>, Option<gpui_mesh::Bounds>);
 
 fn point_chunk_parts(
     dataset: &gpui_mesh::DataSet,
@@ -152,8 +172,14 @@ fn point_chunk_parts(
     let vertex_count = chunk.point_ids.len();
     let mut positions = Vec::with_capacity(vertex_count * 3);
     let mut scalars = vec![0.0f32; vertex_count];
+    let mut min = [f64::INFINITY; 3];
+    let mut max = [f64::NEG_INFINITY; 3];
     for (local, &point) in chunk.point_ids.iter().enumerate() {
         let p = dataset.positions[point as usize];
+        for axis in 0..3 {
+            min[axis] = min[axis].min(p[axis]);
+            max[axis] = max[axis].max(p[axis]);
+        }
         positions.push((p[0] - origin[0]) as f32);
         positions.push((p[1] - origin[1]) as f32);
         positions.push((p[2] - origin[2]) as f32);
@@ -183,7 +209,9 @@ fn point_chunk_parts(
         }
         indices.truncate(write);
     }
-    Ok((positions, scalars, indices))
+    let chunk_bounds = (!indices.is_empty() && vertex_count > 0)
+        .then_some(gpui_mesh::Bounds { min, max });
+    Ok((positions, scalars, indices, chunk_bounds))
 }
 
 /// Prepares every visible surface chunk of an actor for GPU upload.
@@ -278,50 +306,23 @@ pub(crate) fn prepare_chunks_with_bounds_and_limits(
         .as_ref()
         .and_then(|(association, name)| dataset.field(*association, name))
         .and_then(|field| field.valid.as_deref());
+    let max_triangles = max_triangles.clamp(1, DEFAULT_MAX_TRIANGLES);
+    let mut global = GlobalNormals::new(dataset.point_count());
+    let mut out = Vec::new();
+    let mut out_point_ids: Vec<std::sync::Arc<[u32]>> = Vec::new();
+
     if let Some((Association::Cell, values)) = scalar_lookup {
-        let valid_cell =
-            |cell: usize| valid.is_none_or(|mask| mask[cell]) && values[cell].is_finite();
-        // Pass 1: accumulate face normals per global point across all
-        // chunks so shared vertices shade continuously. Extraction is
-        // deterministic, so pass 2 rebuilds identical chunks.
-        let mut global = GlobalNormals::new(dataset.point_count());
-        gpui_mesh::try_for_each_surface_chunk_with_limits(
-            checked,
-            max_triangles.clamp(1, DEFAULT_MAX_TRIANGLES),
-            limits,
-            |chunk, owners| {
-                let mut positions = Vec::with_capacity(chunk.point_ids.len() * 3);
-                for &point in &chunk.point_ids {
-                    let p = dataset.positions[point as usize];
-                    positions.extend((0..3).map(|axis| (p[axis] - origin[axis]) as f32));
-                }
-                global.accumulate(
-                    &chunk.point_ids,
-                    &positions,
-                    chunk
-                        .indices
-                        .as_chunks::<3>()
-                        .0
-                        .iter()
-                        .zip(owners)
-                        .filter(|(_, cell)| valid_cell(**cell))
-                        .map(|(tri, _)| *tri),
-                );
-                Ok::<(), SceneError>(())
-            },
-        )?;
-        let mut out = Vec::new();
-        let mut out_point_ids: Vec<std::sync::Arc<[u32]>> = Vec::new();
-        // Cell splits may duplicate a global edge within one chunk as well as
-        // across chunks. The first emitted valid owner supplies its wire alpha.
+        // Single-pass cell-scalar extraction: accumulate GlobalNormals while building
+        // discontinuity-split chunks and tracking pre-split local vertex provenance.
+        let mut split_provenance: Vec<Vec<u32>> = Vec::new();
         let mut seen = actor.wireframe.then(std::collections::HashSet::new);
         gpui_mesh::try_for_each_surface_chunk_with_limits(
             checked,
-            max_triangles.clamp(1, DEFAULT_MAX_TRIANGLES),
+            max_triangles,
             limits,
             |chunk, owners| {
                 let point_ids: std::sync::Arc<[u32]> = chunk.point_ids.clone().into();
-                if let Some(chunk) = cell_chunk(
+                if let Some((gpu_chunk, split_orig)) = cell_chunk(
                     dataset,
                     origin,
                     chunk,
@@ -331,69 +332,172 @@ pub(crate) fn prepare_chunks_with_bounds_and_limits(
                         valid,
                         transport,
                     },
-                    &global,
+                    &mut global,
                     seen.as_mut(),
                 )? {
-                    out.push(chunk);
+                    out.push(gpu_chunk);
                     out_point_ids.push(point_ids);
+                    split_provenance.push(split_orig);
                 }
                 Ok::<(), SceneError>(())
             },
         )?;
+        for ((chunk, point_ids), split_orig) in out
+            .iter_mut()
+            .zip(&out_point_ids)
+            .zip(&split_provenance)
+        {
+            chunk.normals = finalize_chunk_normals(
+                dataset,
+                &global,
+                point_ids,
+                &chunk.positions,
+                &chunk.indices,
+                split_orig,
+            )?;
+        }
         return Ok((bounds, out, out_point_ids));
     }
+
     let point_scalars = scalar_lookup.map(|(_, values)| values);
-    let max_triangles = max_triangles.clamp(1, DEFAULT_MAX_TRIANGLES);
-    // Two streaming passes over the extraction: pass 1 accumulates
-    // global face normals, pass 2 builds chunks. Neither pass holds the
-    // surface-chunk list, so peak memory is one chunk plus the output.
-    let mut global = GlobalNormals::new(dataset.point_count());
-    gpui_mesh::try_for_each_surface_chunk_with_limits(
-        checked,
-        max_triangles,
-        limits,
-        |chunk, _owners| {
-            let (positions, _scalars, indices) =
-                point_chunk_parts(dataset, origin, &chunk, point_scalars, valid, transport)?;
-            global.accumulate(
-                &chunk.point_ids,
-                &positions,
-                indices.as_chunks::<3>().0.iter().copied(),
-            );
-            Ok::<(), SceneError>(())
-        },
-    )?;
-    let mut out = Vec::new();
-    let mut out_point_ids: Vec<std::sync::Arc<[u32]>> = Vec::new();
+    // Single-pass point-scalar / uncolored extraction: extract chunks ONCE while
+    // accumulating GlobalNormals, then finalize normals in one linear pass.
     let mut seen_edges = actor.wireframe.then(std::collections::HashSet::new);
     gpui_mesh::try_for_each_surface_chunk_with_limits(
         checked,
         max_triangles,
         limits,
         |chunk, _owners| {
-            let (positions, scalars, indices) =
+            let (positions, scalars, indices, chunk_bounds) =
                 point_chunk_parts(dataset, origin, &chunk, point_scalars, valid, transport)?;
-            let mut normals = smooth_normals(dataset, &chunk.point_ids, &positions, &indices)?;
-            scatter_global_normals(&global, &chunk.point_ids, &mut normals);
+            global.accumulate(
+                &chunk.point_ids,
+                &positions,
+                indices.as_chunks::<3>().0.iter().copied(),
+            );
             let edges = if actor.wireframe {
                 wireframe_edges(&indices, &chunk.point_ids, seen_edges.as_mut())
             } else {
                 Vec::new()
             };
             out.push(GpuChunk {
+                bounds: chunk_bounds,
                 origin,
                 positions,
-                normals,
+                normals: Vec::new(),
                 scalars,
                 scalar_domain: transport.domain(),
                 indices,
                 edges,
             });
-            out_point_ids.push(chunk.point_ids.clone().into());
+            out_point_ids.push(chunk.point_ids.into());
             Ok::<(), SceneError>(())
         },
     )?;
+    for (chunk, point_ids) in out.iter_mut().zip(&out_point_ids) {
+        chunk.normals = finalize_chunk_normals(
+            dataset,
+            &global,
+            point_ids,
+            &chunk.positions,
+            &chunk.indices,
+            &[],
+        )?;
+    }
     Ok((bounds, out, out_point_ids))
+}
+
+/// Finalizes per-vertex normals for a chunk from `GlobalNormals` directly in one linear pass,
+/// invoking the `f64` `reference_normals` fallback only when `f32` accumulation overflowed or
+/// lost a non-degenerate tiny face.
+fn finalize_chunk_normals(
+    dataset: &gpui_mesh::DataSet,
+    global: &GlobalNormals,
+    orig_point_ids: &[u32],
+    positions: &[f32],
+    indices: &[u32],
+    split_orig: &[u32],
+) -> Result<Vec<f32>, SceneError> {
+    let orig_len = orig_point_ids.len();
+    let total_vertices = positions.len() / 3;
+    if indices.is_empty() {
+        return Ok(vec![0.0f32; positions.len()]);
+    }
+    if positions[..orig_len * 3].iter().any(|v| !v.is_finite()) {
+        return Err(SceneError::UnsupportedPrecision(
+            "surface positions exceed the f32 geometry range",
+        ));
+    }
+    let map_orig = |v: u32| -> u32 {
+        let idx = v as usize;
+        if idx < orig_len {
+            v
+        } else {
+            split_orig[idx - orig_len]
+        }
+    };
+    let mut needs_reference = false;
+    let mut has_zero = false;
+    for &point in orig_point_ids {
+        let sum = global.sums[point as usize];
+        if sum == [0.0; 3] {
+            has_zero = true;
+        } else {
+            let sq = sum[0] * sum[0] + sum[1] * sum[1] + sum[2] * sum[2];
+            if !sq.is_normal() {
+                needs_reference = true;
+                break;
+            }
+        }
+    }
+    let lost_face = !needs_reference
+        && has_zero
+        && indices.as_chunks::<3>().0.iter().any(|&tri| {
+            let orig_tri = tri.map(map_orig);
+            orig_tri
+                .iter()
+                .any(|&i| global.sums[orig_point_ids[i as usize] as usize] == [0.0; 3])
+                && face_normal_f64(dataset, orig_point_ids, orig_tri) != [0.0; 3]
+        });
+
+    if needs_reference || lost_face {
+        let mut orig_normals = vec![0.0f32; orig_len * 3];
+        orig_normals = reference_normals(
+            dataset,
+            orig_point_ids,
+            &positions[..orig_len * 3],
+            indices
+                .as_chunks::<3>()
+                .0
+                .iter()
+                .map(|&tri| tri.map(map_orig)),
+            orig_normals,
+        )?;
+        scatter_global_normals(global, orig_point_ids, &mut orig_normals);
+        if split_orig.is_empty() {
+            return Ok(orig_normals);
+        }
+        let mut normals = Vec::with_capacity(total_vertices * 3);
+        normals.extend_from_slice(&orig_normals);
+        for &src in split_orig {
+            let s = src as usize * 3;
+            normals.extend_from_slice(&orig_normals[s..s + 3]);
+        }
+        return Ok(normals);
+    }
+
+    let mut normals = vec![0.0f32; total_vertices * 3];
+    for (local, &point) in orig_point_ids.iter().enumerate() {
+        if let Some(n) = global.finished(point) {
+            normals[local * 3..local * 3 + 3].copy_from_slice(&n);
+        }
+    }
+    for (k, &src) in split_orig.iter().enumerate() {
+        let s = src as usize * 3;
+        let d = (orig_len + k) * 3;
+        normals.copy_within(s..s + 3, d);
+    }
+    Ok(normals)
 }
 
 struct CellScalars<'a> {
@@ -408,9 +512,9 @@ fn cell_chunk(
     mut chunk: gpui_mesh::SurfaceChunk,
     owners: &[usize],
     scalar_input: CellScalars<'_>,
-    global: &GlobalNormals,
+    global: &mut GlobalNormals,
     seen_edges: Option<&mut std::collections::HashSet<u64>>,
-) -> Result<Option<GpuChunk>, SceneError> {
+) -> Result<Option<(GpuChunk, Vec<u32>)>, SceneError> {
     let CellScalars {
         values,
         valid,
@@ -420,6 +524,7 @@ fn cell_chunk(
     if !owners.iter().any(|&cell| valid_cell(cell)) {
         return Ok(None);
     }
+    let chunk_bounds = chunk_world_bounds(dataset, &chunk.point_ids);
     let mut scalars = vec![f32::NAN; chunk.point_ids.len()];
     for (tri, &cell) in chunk.indices.as_chunks::<3>().0.iter().zip(owners) {
         if valid_cell(cell) {
@@ -437,8 +542,7 @@ fn cell_chunk(
         let p = dataset.positions[point as usize];
         positions.extend((0..3).map(|axis| (p[axis] - origin[axis]) as f32));
     }
-    let mut normals = smooth_normals_for(
-        dataset,
+    global.accumulate(
         &chunk.point_ids,
         &positions,
         chunk
@@ -449,12 +553,11 @@ fn cell_chunk(
             .zip(owners)
             .filter(|(_, cell)| valid_cell(**cell))
             .map(|(tri, _)| *tri),
-    )?;
-    // Shared vertices take the cross-chunk normal; splits below copy it.
-    scatter_global_normals(global, &chunk.point_ids, &mut normals);
+    );
     // Reuse the ordinary vertices for their first scalar. Only discontinuities
-    // need a map entry and appended position/normal/scalar storage.
+    // need a map entry, appended position/scalar storage, and pre-split local provenance.
     let mut splits = std::collections::HashMap::<(u32, u32), u32>::new();
+    let mut split_orig: Vec<u32> = Vec::new();
     let wireframe = seen_edges.is_some();
     let mut write = 0;
     for (read, &cell) in owners.iter().enumerate() {
@@ -475,8 +578,8 @@ fn cell_chunk(
                 *splits.entry((point, scalar.to_bits())).or_insert_with(|| {
                     let id = u32::try_from(scalars.len()).expect("chunk vertex bound");
                     positions.extend_from_within(local * 3..local * 3 + 3);
-                    normals.extend_from_within(local * 3..local * 3 + 3);
                     scalars.push(scalar);
+                    split_orig.push(point);
                     if wireframe {
                         chunk.point_ids.push(chunk.point_ids[local]);
                     }
@@ -490,107 +593,25 @@ fn cell_chunk(
     chunk.indices.truncate(write);
     chunk.indices.shrink_to_fit();
     positions.shrink_to_fit();
-    normals.shrink_to_fit();
     scalars.shrink_to_fit();
     let edges = if wireframe {
         wireframe_edges(&chunk.indices, &chunk.point_ids, seen_edges)
     } else {
         Vec::new()
     };
-    Ok(Some(GpuChunk {
-        origin,
-        positions,
-        normals,
-        scalars,
-        scalar_domain: transport.domain(),
-        indices: chunk.indices,
-        edges,
-    }))
-}
-
-fn smooth_normals(
-    dataset: &gpui_mesh::DataSet,
-    point_ids: &[u32],
-    positions: &[f32],
-    indices: &[u32],
-) -> Result<Vec<f32>, SceneError> {
-    smooth_normals_for(
-        dataset,
-        point_ids,
-        positions,
-        indices.as_chunks::<3>().0.iter().copied(),
-    )
-}
-
-fn smooth_normals_for(
-    dataset: &gpui_mesh::DataSet,
-    point_ids: &[u32],
-    positions: &[f32],
-    triangles: impl Iterator<Item = [u32; 3]> + Clone,
-) -> Result<Vec<f32>, SceneError> {
-    let mut normals = vec![0.0f32; positions.len()];
-    for tri in triangles.clone() {
-        let [ia, ib, ic] = [tri[0] as usize, tri[1] as usize, tri[2] as usize];
-        let a = [
-            positions[ia * 3],
-            positions[ia * 3 + 1],
-            positions[ia * 3 + 2],
-        ];
-        let b = [
-            positions[ib * 3],
-            positions[ib * 3 + 1],
-            positions[ib * 3 + 2],
-        ];
-        let c = [
-            positions[ic * 3],
-            positions[ic * 3 + 1],
-            positions[ic * 3 + 2],
-        ];
-        let ab = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
-        let ac = [c[0] - a[0], c[1] - a[1], c[2] - a[2]];
-        let n = [
-            ab[1] * ac[2] - ab[2] * ac[1],
-            ab[2] * ac[0] - ab[0] * ac[2],
-            ab[0] * ac[1] - ab[1] * ac[0],
-        ];
-        for i in [ia, ib, ic] {
-            normals[i * 3] += n[0];
-            normals[i * 3 + 1] += n[1];
-            normals[i * 3 + 2] += n[2];
-        }
-    }
-    let mut needs_reference = 0u32;
-    let mut has_zero = 0u32;
-    for n in normals.as_chunks_mut::<3>().0 {
-        let squared = n[0] * n[0] + n[1] * n[1] + n[2] * n[2];
-        // Defer the retry branch until after this small arithmetic loop so
-        // ordinary normalization remains amenable to vectorization.
-        let nonzero = u32::from(*n != [0.0; 3]);
-        needs_reference |= u32::from(!squared.is_normal()) & nonzero;
-        has_zero |= 1 - nonzero;
-        let len = squared.sqrt();
-        if len > 0.0 {
-            n[0] /= len;
-            n[1] /= len;
-            n[2] /= len;
-        }
-    }
-    // Zero accumulated normals can hide a nondegenerate source face. Check
-    // those vertices after accumulation, keeping this rare source inspection
-    // out of the ordinary per-face loop.
-    let lost_face = has_zero != 0
-        && triangles.clone().any(|tri| {
-            tri.iter().any(|&i| {
-                let i = i as usize * 3;
-                normals[i..i + 3] == [0.0; 3]
-            }) && face_normal_f64(dataset, point_ids, tri) != [0.0; 3]
-        });
-    if needs_reference != 0 || lost_face {
-        // Recompute all contributions to preserve area weighting, including
-        // vertices normalized earlier in this speculative f32 pass.
-        return reference_normals(dataset, point_ids, positions, triangles, normals);
-    }
-    Ok(normals)
+    Ok(Some((
+        GpuChunk {
+            bounds: chunk_bounds,
+            origin,
+            positions,
+            normals: Vec::new(),
+            scalars,
+            scalar_domain: transport.domain(),
+            indices: chunk.indices,
+            edges,
+        },
+        split_orig,
+    )))
 }
 
 fn face_normal_f64(dataset: &gpui_mesh::DataSet, point_ids: &[u32], tri: [u32; 3]) -> [f64; 3] {

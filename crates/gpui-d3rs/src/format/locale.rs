@@ -2,9 +2,10 @@
 
 use super::specifier::{Align, FormatSpecifier, FormatType, Sign};
 
-/// SI prefixes from yocto to yotta
+/// SI prefixes from quecto (10^-30) to quetta (10^30)
 const SI_PREFIXES: &[&str] = &[
-    "y", "z", "a", "f", "p", "n", "µ", "m", "", "k", "M", "G", "T", "P", "E", "Z", "Y",
+    "q", "r", "y", "z", "a", "f", "p", "n", "µ", "m", "", "k", "M", "G", "T", "P", "E", "Z", "Y",
+    "R", "Q",
 ];
 
 /// Locale configuration for number formatting
@@ -73,7 +74,8 @@ impl Locale<'_> {
             };
         }
 
-        let mut value = value;
+        // Clean IEEE-754 negative zero before sign inspection.
+        let mut value = if value == 0.0 { 0.0 } else { value };
         let mut prefix = String::new();
         let mut suffix = String::new();
 
@@ -84,9 +86,22 @@ impl Locale<'_> {
             suffix.push_str(self.percent);
         }
 
-        // Handle sign
-        let negative = value < 0.0;
+        let raw_negative = value < 0.0;
         value = value.abs();
+
+        // Format the number based on type (separating any SI unit suffix so trim & grouping work cleanly)
+        let (mut body, si_suffix) = self.format_number_parts(spec, value);
+
+        // Clean rounded negative zero (e.g. format(".0f")(-0.1) == "0", not "-0")
+        let negative = if raw_negative
+            && spec.format_type != FormatType::Character
+            && spec.format_type != FormatType::Exponent
+            && !body.bytes().any(|b| b.is_ascii_digit() && b != b'0')
+        {
+            false
+        } else {
+            raw_negative
+        };
 
         match spec.sign {
             Sign::Plus if !negative => prefix.push('+'),
@@ -99,6 +114,14 @@ impl Locale<'_> {
             _ => {}
         }
 
+        // Prepend SI unit prefix to suffix (before currency suffix / percent / closing paren)
+        if !si_suffix.is_empty() {
+            let mut new_suffix = String::with_capacity(si_suffix.len() + suffix.len());
+            new_suffix.push_str(si_suffix);
+            new_suffix.push_str(&suffix);
+            suffix = new_suffix;
+        }
+
         // Handle currency symbol
         if spec.symbol == Some('$') {
             if let Some(cp) = self.currency_prefix {
@@ -106,14 +129,17 @@ impl Locale<'_> {
             }
             if let Some(cs) = self.currency_suffix {
                 let mut new_suffix = String::with_capacity(cs.len() + suffix.len());
-                new_suffix.push_str(cs);
-                new_suffix.push_str(&suffix);
+                if si_suffix.is_empty() {
+                    new_suffix.push_str(cs);
+                    new_suffix.push_str(&suffix);
+                } else {
+                    new_suffix.push_str(si_suffix);
+                    new_suffix.push_str(cs);
+                    new_suffix.push_str(&suffix[si_suffix.len()..]);
+                }
                 suffix = new_suffix;
             }
         }
-
-        // Format the number based on type
-        let mut body = self.format_number(spec, value);
 
         // Handle alternate form for hex/octal/binary
         if spec.symbol == Some('#') {
@@ -130,13 +156,7 @@ impl Locale<'_> {
                     prefixed.push_str(&body);
                     body = prefixed;
                 }
-                FormatType::HexLower => {
-                    let mut prefixed = String::with_capacity(body.len() + 2);
-                    prefixed.push_str("0x");
-                    prefixed.push_str(&body);
-                    body = prefixed;
-                }
-                FormatType::HexUpper => {
+                FormatType::HexLower | FormatType::HexUpper => {
                     let mut prefixed = String::with_capacity(body.len() + 2);
                     prefixed.push_str("0x");
                     prefixed.push_str(&body);
@@ -151,6 +171,11 @@ impl Locale<'_> {
             body = self.apply_grouping(&body);
         }
 
+        // Apply custom numeral glyph substitution on numeric output
+        if spec.format_type != FormatType::Character {
+            body = self.apply_numerals(&body);
+        }
+
         // Assemble content
         let mut content = String::with_capacity(prefix.len() + body.len() + suffix.len());
         content.push_str(&prefix);
@@ -158,12 +183,18 @@ impl Locale<'_> {
         content.push_str(&suffix);
 
         // Apply padding
-        self.apply_padding(spec, content, &prefix, &body, &suffix)
+        let padded = self.apply_padding(spec, content, &prefix, &body, &suffix);
+        if spec.fill == '0' && spec.format_type != FormatType::Character && self.numerals.is_some() {
+            self.apply_zero_fill_numerals(padded, &prefix, &suffix)
+        } else {
+            padded
+        }
     }
 
-    /// Format the numeric part of the value
-    fn format_number(&self, spec: &FormatSpecifier, value: f64) -> String {
+    /// Format the numeric part of the value, returning `(numeric_body, si_suffix)`.
+    fn format_number_parts(&self, spec: &FormatSpecifier, value: f64) -> (String, &'static str) {
         let precision = spec.precision.unwrap_or(6);
+        let mut si_suffix = "";
 
         let mut result = match spec.format_type {
             FormatType::None => {
@@ -197,24 +228,45 @@ impl Locale<'_> {
                     format!("{rounded}")
                 }
             }
-            FormatType::Si => self.format_si(value, precision),
-            FormatType::Percent | FormatType::PercentRounded => {
+            FormatType::Si => {
+                let (num_str, pfx) = self.format_si_parts(value, precision);
+                si_suffix = pfx;
+                num_str
+            }
+            FormatType::Percent => {
                 format!("{value:.precision$}")
+            }
+            FormatType::PercentRounded => {
+                if value == 0.0 {
+                    let frac = precision.saturating_sub(1);
+                    format!("{:.prec$}", 0.0, prec = frac)
+                } else {
+                    let digits = precision.max(1);
+                    let sci = format!("{value:.prec$e}", prec = digits - 1);
+                    if let Some((mantissa, exp_s)) = sci.split_once('e') {
+                        let exp10 = exp_s.parse::<i32>().unwrap_or(0);
+                        let frac = (digits as i32 - 1 - exp10).max(0) as usize;
+                        let rounded = mantissa.parse::<f64>().unwrap_or(0.0) * 10_f64.powi(exp10);
+                        format!("{rounded:.frac$}")
+                    } else {
+                        format!("{value:.precision$}")
+                    }
+                }
             }
             FormatType::Decimal => {
                 format!("{value:.0}")
             }
             FormatType::Binary => {
-                format!("{:b}", value as i64)
+                format!("{:b}", value.round() as i64)
             }
             FormatType::Octal => {
-                format!("{:o}", value as i64)
+                format!("{:o}", value.round() as i64)
             }
             FormatType::HexLower => {
-                format!("{:x}", value as i64)
+                format!("{:x}", value.round() as i64)
             }
             FormatType::HexUpper => {
-                format!("{:X}", value as i64)
+                format!("{:X}", value.round() as i64)
             }
             FormatType::Character => {
                 if let Some(c) = char::from_u32(value as u32) {
@@ -235,40 +287,81 @@ impl Locale<'_> {
             self.trim_trailing_zeros(&mut result);
         }
 
-        result
+        (result, si_suffix)
     }
 
-    /// Format with SI prefix
-    fn format_si(&self, value: f64, precision: usize) -> String {
+    /// Format with SI prefix using `precision` significant digits (`d3.format(".Ns")`).
+    fn format_si_parts(&self, value: f64, precision: usize) -> (String, &'static str) {
+        let p = precision.max(1);
         if value == 0.0 {
-            return format!("{:.prec$}", 0.0, prec = precision);
+            let frac = p.saturating_sub(1);
+            return (format!("{:.prec$}", 0.0, prec = frac), "");
         }
 
-        let exp = (value.abs().log10() / 3.0).floor() as i32;
-        let exp = exp.clamp(-8, 8);
-        let si_index = (exp + 8) as usize;
+        // Round to `p` significant digits in scientific form first so carries (e.g. 999.9 -> 1.00k)
+        // promote cleanly to the next SI prefix!
+        let sci = format!("{value:.prec$e}", prec = p - 1);
+        let Some((mantissa, exp_str)) = sci.split_once('e') else {
+            return (format!("{value}"), "");
+        };
+        let exp10 = exp_str.parse::<i32>().unwrap_or(0);
+        let digits: String = mantissa.chars().filter(|&c| c != '.').collect();
+
+        let exp3 = exp10.div_euclid(3).clamp(-10, 10);
+        let si_index = (exp3 + 10) as usize;
         let prefix = SI_PREFIXES[si_index];
 
-        let scaled = value / 10_f64.powi(exp * 3);
-        format!("{scaled:.precision$}{prefix}")
+        let int_digits = exp10 - exp3 * 3 + 1;
+        let formatted = if int_digits <= 0 {
+            let zeros = "0".repeat((-int_digits) as usize);
+            format!("0.{zeros}{digits}")
+        } else if (int_digits as usize) >= digits.len() {
+            let trailing = "0".repeat(int_digits as usize - digits.len());
+            format!("{digits}{trailing}")
+        } else {
+            let split = int_digits as usize;
+            format!("{}.{}", &digits[..split], &digits[split..])
+        };
+
+        (formatted, prefix)
     }
 
-    /// Apply thousands grouping
+    /// Apply variable-cycle thousands grouping (`Locale::grouping`, e.g. `&[3]` or `&[3, 2]`).
     fn apply_grouping(&self, s: &str) -> String {
-        let mut grouped = String::with_capacity(s.len() + s.len() / 3);
-        // Split on decimal point
-        let decimal_idx = s.find(self.decimal);
+        if self.grouping.is_empty() || self.thousands.is_empty() || self.grouping[0] == 0 {
+            return s.to_string();
+        }
+
+        let decimal_idx = if self.decimal.is_empty() {
+            None
+        } else {
+            s.find(self.decimal)
+        };
         let integer_part = &s[..decimal_idx.unwrap_or(s.len())];
         let decimal_part = decimal_idx.map(|i| &s[i + self.decimal.len()..]);
 
-        // Group integer part from right without allocating a char Vec
-        let len = integer_part.chars().count();
-        for (i, c) in integer_part.chars().enumerate() {
-            if i > 0 && (len - i).is_multiple_of(3) {
-                grouped.push_str(self.thousands);
-            }
-            grouped.push(c);
+        let chars: Vec<char> = integer_part.chars().collect();
+        if chars.len() <= self.grouping[0] {
+            return s.to_string();
         }
+
+        let mut rev_chunks: Vec<String> = Vec::new();
+        let mut end = chars.len();
+        let mut group_idx = 0usize;
+        while end > 0 {
+            let width = self.grouping[group_idx];
+            if width == 0 || end <= width {
+                rev_chunks.push(chars[..end].iter().collect());
+                break;
+            }
+            rev_chunks.push(chars[end - width..end].iter().collect());
+            end -= width;
+            if group_idx + 1 < self.grouping.len() && self.grouping[group_idx + 1] > 0 {
+                group_idx += 1;
+            }
+        }
+        rev_chunks.reverse();
+        let mut grouped = rev_chunks.join(self.thousands);
 
         if let Some(dec) = decimal_part {
             grouped.push_str(self.decimal);
@@ -276,6 +369,60 @@ impl Locale<'_> {
         }
 
         grouped
+    }
+
+    fn apply_numerals(&self, s: &str) -> String {
+        let Some(numerals) = self.numerals else {
+            return s.to_string();
+        };
+        if numerals.len() < 10 {
+            return s.to_string();
+        }
+        let mut out = String::with_capacity(s.len() * 2);
+        for ch in s.chars() {
+            if ch.is_ascii_digit() {
+                out.push_str(numerals[(ch as u8 - b'0') as usize]);
+            } else {
+                out.push(ch);
+            }
+        }
+        out
+    }
+
+    fn apply_zero_fill_numerals(&self, padded: String, prefix: &str, suffix: &str) -> String {
+        let Some(numerals) = self.numerals else {
+            return padded;
+        };
+        if numerals.len() < 10 {
+            return padded;
+        }
+        let zero = numerals[0];
+        let mut out = String::with_capacity(padded.len() + 8);
+        if padded.starts_with(prefix)
+            && padded.ends_with(suffix)
+            && padded.len() >= prefix.len() + suffix.len()
+        {
+            out.push_str(prefix);
+            let mid = &padded[prefix.len()..padded.len() - suffix.len()];
+            for ch in mid.chars() {
+                if ch == '0' {
+                    out.push_str(zero);
+                } else {
+                    out.push(ch);
+                }
+            }
+            out.push_str(suffix);
+            out
+        } else {
+            for ch in padded.chars() {
+                if ch == '0' {
+                    out.push_str(zero);
+                } else {
+                    out.push(ch);
+                }
+            }
+            out
+        }
     }
 
     /// Apply padding to reach desired width
@@ -382,8 +529,11 @@ mod tests {
 
     #[test]
     fn test_format_si() {
-        let spec = parse_specifier(".2s");
-        assert_eq!(DEFAULT_LOCALE.format(&spec, 1234.0), "1.23k");
+        assert_eq!(DEFAULT_LOCALE.format(&parse_specifier(".2s"), 1234.0), "1.2k");
+        assert_eq!(DEFAULT_LOCALE.format(&parse_specifier(".3s"), 1234.0), "1.23k");
+        assert_eq!(DEFAULT_LOCALE.format(&parse_specifier(".4s"), 1234.0), "1.234k");
+        assert_eq!(DEFAULT_LOCALE.format(&parse_specifier(".3s"), 999.9), "1.00k");
+        assert_eq!(DEFAULT_LOCALE.format(&parse_specifier(".3~s"), 1200.0), "1.2k");
     }
 
     #[test]
@@ -457,9 +607,41 @@ mod tests {
 
     #[test]
     fn test_format_si_negative() {
-        let spec = parse_specifier(".2s");
+        let spec = parse_specifier(".3s");
         assert_eq!(DEFAULT_LOCALE.format(&spec, 0.00123), "1.23m");
         assert_eq!(DEFAULT_LOCALE.format(&spec, -1234.0), "-1.23k");
+    }
+
+    #[test]
+    fn test_negative_zero_grouping_cycle_and_numerals() {
+        assert_eq!(DEFAULT_LOCALE.format(&parse_specifier(".2f"), -0.0), "0.00");
+        assert_eq!(DEFAULT_LOCALE.format(&parse_specifier(".0f"), -0.1), "0");
+        assert_eq!(DEFAULT_LOCALE.format(&parse_specifier("+d"), -0.0), "+0");
+
+        let indian = Locale {
+            decimal: ".",
+            thousands: ",",
+            currency_prefix: Some("₹"),
+            currency_suffix: None,
+            grouping: &[3, 2],
+            numerals: None,
+            minus: "-",
+            percent: "%",
+        };
+        assert_eq!(indian.format(&parse_specifier(",d"), 123_456_789.0), "12,34,56,789");
+
+        const ARABIC_INDIC: &[&str] = &["٠", "١", "٢", "٣", "٤", "٥", "٦", "٧", "٨", "٩"];
+        let arabic = Locale {
+            decimal: "٫",
+            thousands: "٬",
+            currency_prefix: None,
+            currency_suffix: None,
+            grouping: &[3],
+            numerals: Some(ARABIC_INDIC),
+            minus: "-",
+            percent: "%",
+        };
+        assert_eq!(arabic.format(&parse_specifier(",.1f"), 1234.5), "١٬٢٣٤٫٥");
     }
 
     #[test]

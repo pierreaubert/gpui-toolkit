@@ -791,34 +791,13 @@ fn semantic_node_bounds(node: &Scene2DNode) -> Option<SceneRect> {
         Scene2DNodeKind::Path {
             commands, stroke, ..
         } => {
-            let points = commands.iter().flat_map(|command| match command {
-                super::types::Scene2DPathCommand::MoveTo { point }
-                | super::types::Scene2DPathCommand::LineTo { point } => vec![*point],
-                super::types::Scene2DPathCommand::QuadraticTo { control, point } => {
-                    vec![*control, *point]
-                }
-                super::types::Scene2DPathCommand::CubicTo {
-                    control_a,
-                    control_b,
-                    point,
-                } => vec![*control_a, *control_b, *point],
-                super::types::Scene2DPathCommand::Close => Vec::new(),
-            });
-            let mut points = points.peekable();
-            let first = points.peek().copied()?;
-            let (mut min_x, mut min_y, mut max_x, mut max_y) = (first.x, first.y, first.x, first.y);
-            for point in points {
-                min_x = min_x.min(point.x);
-                min_y = min_y.min(point.y);
-                max_x = max_x.max(point.x);
-                max_y = max_y.max(point.y);
-            }
+            let bounds = super::geometry::path_bounds(commands)?;
             let padding = stroke.map_or(0.0, |stroke| stroke.width * 0.5);
             Some(SceneRect::new(
-                min_x - padding,
-                min_y - padding,
-                max_x - min_x + padding * 2.0,
-                max_y - min_y + padding * 2.0,
+                bounds.x - padding,
+                bounds.y - padding,
+                bounds.width + padding * 2.0,
+                bounds.height + padding * 2.0,
             ))
         }
         Scene2DNodeKind::Text {

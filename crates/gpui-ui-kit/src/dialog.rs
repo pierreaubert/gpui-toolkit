@@ -515,6 +515,15 @@ impl Dialog {
 
 impl RenderOnce for Dialog {
     fn render(mut self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        if self.focus_handle.is_none() {
+            let handle = window
+                .use_keyed_state((self.id.clone(), "dialog-focus"), cx, |_, cx| {
+                    cx.focus_handle()
+                })
+                .read(cx)
+                .clone();
+            self.focus_handle = Some(handle);
+        }
         // Cap to 90% of the actual viewport so content (and the
         // footer below it) can never be pushed off-screen on short
         // windows; long content scrolls inside instead.

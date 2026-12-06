@@ -56,6 +56,8 @@ pub(crate) struct OffscreenCacheStats {
 struct OffscreenCache {
     entries: HashMap<usize, OffscreenCacheEntry>,
     order: VecDeque<usize>,
+    retired_images: Vec<Arc<RenderImage>>,
+    ephemeral_last: Option<Arc<RenderImage>>,
     retained_bytes: usize,
     high_water_bytes: usize,
     hits: u64,
@@ -85,12 +87,16 @@ impl OffscreenCache {
     fn insert(&mut self, scene_id: usize, entry: OffscreenCacheEntry) {
         let bytes = image_bytes(&entry.key);
         if bytes > OFFSCREEN_CACHE_MAX_BYTES {
+            if let Some(prev) = self.ephemeral_last.replace(entry.image) {
+                self.retired_images.push(prev);
+            }
             self.evictions = self.evictions.saturating_add(1);
             return;
         }
         if let Some(old) = self.entries.remove(&scene_id) {
             self.retained_bytes = self.retained_bytes.saturating_sub(image_bytes(&old.key));
             self.order.retain(|id| *id != scene_id);
+            self.retired_images.push(old.image);
         }
         while !self.entries.is_empty()
             && (self.entries.len() >= OFFSCREEN_CACHE_CAPACITY
@@ -104,6 +110,7 @@ impl OffscreenCache {
                     .retained_bytes
                     .saturating_sub(image_bytes(&evicted.key));
                 self.evictions = self.evictions.saturating_add(1);
+                self.retired_images.push(evicted.image);
             }
         }
         self.retained_bytes = self.retained_bytes.saturating_add(bytes);
@@ -123,8 +130,15 @@ impl OffscreenCache {
             if let Some(entry) = self.entries.remove(&id) {
                 self.retained_bytes = self.retained_bytes.saturating_sub(image_bytes(&entry.key));
                 self.evictions = self.evictions.saturating_add(1);
+                self.retired_images.push(entry.image);
             }
             self.order.retain(|candidate| *candidate != id);
+        }
+    }
+
+    fn drain_retired_into_window(&mut self, window: &mut Window) {
+        for old in self.retired_images.drain(..) {
+            let _ = window.drop_image(old);
         }
     }
 
@@ -132,6 +146,8 @@ impl OffscreenCache {
     fn clear(&mut self) {
         self.entries.clear();
         self.order.clear();
+        self.retired_images.clear();
+        self.ephemeral_last = None;
         self.retained_bytes = 0;
     }
 
@@ -140,6 +156,7 @@ impl OffscreenCache {
         self.clear();
         self.entries.shrink_to_fit();
         self.order.shrink_to_fit();
+        self.retired_images.shrink_to_fit();
     }
 
     #[cfg(test)]
@@ -304,14 +321,18 @@ impl Element for MeshSceneElement {
         _: &mut App,
     ) {
         if let Some(id) = self.custom_id {
+            OFFSCREEN_CACHE.with(|cache| cache.borrow_mut().drain_retired_into_window(window));
             window.paint_custom(id, bounds);
         } else {
             // Keep the element useful on platforms without a registered
             // zero-copy backend. The fallback is deliberately rendered from
-            // the retained upload and painted as one GPUI image.
-            let width = f32::from(bounds.size.width).max(1.0) as u32;
-            let height = f32::from(bounds.size.height).max(1.0) as u32;
+            // the retained upload at physical scale and painted as one GPUI image,
+            // dropping evicted RenderImages from GPUI's sprite atlas.
+            let scale = window.scale_factor().max(0.01);
+            let width = (f32::from(bounds.size.width) * scale).ceil().max(1.0) as u32;
+            let height = (f32::from(bounds.size.height) * scale).ceil().max(1.0) as u32;
             let image = cached_offscreen_image(&self.state, width, height);
+            OFFSCREEN_CACHE.with(|cache| cache.borrow_mut().drain_retired_into_window(window));
             let _ = window.paint_image(bounds, bounds, Corners::default(), image, 0, false);
         }
     }

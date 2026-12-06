@@ -13,43 +13,45 @@ use gpui_ui_kit::theme::ThemeExt;
 
 impl SpinoramaApp {
     /// Interpolate SPL at a given frequency from a directivity curve.
-    /// Returns SPL value interpolated between frequency points.
+    /// Uses binary search (`partition_point`) with logarithmic frequency interpolation
+    /// when `f0 > 0.0`.
     pub(super) fn interpolate_spl_at_freq(freq: &[f64], spl: &[f64], target_freq: f64) -> f64 {
-        if freq.is_empty() || spl.is_empty() {
+        let n = freq.len().min(spl.len());
+        if n == 0 {
             return 0.0;
         }
-        if freq.len() == 1 {
+        if n == 1 || target_freq <= freq[0] {
             return spl[0];
         }
-
-        // Binary search for the bracket
-        for i in 0..freq.len() - 1 {
-            if target_freq >= freq[i] && target_freq <= freq[i + 1] {
-                let t = (target_freq - freq[i]) / (freq[i + 1] - freq[i]);
-                return spl[i] * (1.0 - t) + spl[i + 1] * t;
-            }
+        if target_freq >= freq[n - 1] {
+            return spl[n - 1];
         }
 
-        // Out of range: return nearest
-        if target_freq < freq[0] {
-            spl[0]
+        let hi = freq[..n].partition_point(|&f| f < target_freq);
+        if hi < n && freq[hi] == target_freq {
+            return spl[hi];
+        }
+        let lo = hi.saturating_sub(1).min(n - 2);
+        let f0 = freq[lo];
+        let f1 = freq[lo + 1];
+        let t = if f0 > 0.0 && f1 > f0 && target_freq > 0.0 {
+            ((target_freq.ln() - f0.ln()) / (f1.ln() - f0.ln())).clamp(0.0, 1.0)
         } else {
-            spl[freq.len() - 1]
-        }
+            let span = f1 - f0;
+            if span == 0.0 {
+                0.0
+            } else {
+                ((target_freq - f0) / span).clamp(0.0, 1.0)
+            }
+        };
+        spl[lo] * (1.0 - t) + spl[lo + 1] * t
     }
 
-    /// Get SPL at a given angle from directivity curves at a specific frequency.
-    /// Interpolates between measured angles.
-    pub(super) fn get_spl_at_angle(
+    /// Precompute a sorted `(angle, spl)` 1D profile at `target_freq`.
+    fn build_angle_profile(
         curves: &[crate::api::DirectivityCurve],
-        angle: f64,
         target_freq: f64,
-    ) -> f64 {
-        if curves.is_empty() {
-            return 0.0;
-        }
-
-        // Build angle -> SPL mapping at target frequency
+    ) -> Vec<(f64, f64)> {
         let mut angle_spl: Vec<(f64, f64)> = curves
             .iter()
             .map(|c| {
@@ -61,59 +63,61 @@ impl SpinoramaApp {
                 (c.angle, spl)
             })
             .collect();
-
-        // Sort by angle
         angle_spl.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+        angle_spl
+    }
 
-        if angle_spl.len() == 1 {
+    /// Interpolate SPL at `angle` from a sorted `(angle, spl)` profile using binary search.
+    fn sample_angle_profile(angle_spl: &[(f64, f64)], angle: f64) -> f64 {
+        if angle_spl.is_empty() {
+            return 0.0;
+        }
+        let n = angle_spl.len();
+        if n == 1 || angle <= angle_spl[0].0 {
             return angle_spl[0].1;
         }
-
-        // Interpolate between angles
-        for i in 0..angle_spl.len() - 1 {
-            let (a0, spl0) = angle_spl[i];
-            let (a1, spl1) = angle_spl[i + 1];
-
-            if angle >= a0 && angle <= a1 {
-                let t = (angle - a0) / (a1 - a0);
-                return spl0 * (1.0 - t) + spl1 * t;
-            }
+        if angle >= angle_spl[n - 1].0 {
+            return angle_spl[n - 1].1;
         }
-
-        // Out of range: return nearest
-        if angle < angle_spl[0].0 {
-            angle_spl[0].1
+        let hi = angle_spl.partition_point(|&(a, _)| a < angle);
+        if hi < n && angle_spl[hi].0 == angle {
+            return angle_spl[hi].1;
+        }
+        let lo = hi.saturating_sub(1).min(n - 2);
+        let (a0, spl0) = angle_spl[lo];
+        let (a1, spl1) = angle_spl[lo + 1];
+        let span = a1 - a0;
+        let t = if span == 0.0 {
+            0.0
         } else {
-            angle_spl[angle_spl.len() - 1].1
-        }
+            ((angle - a0) / span).clamp(0.0, 1.0)
+        };
+        spl0 * (1.0 - t) + spl1 * t
+    }
+
+    /// Get SPL at a given angle from directivity curves at a specific frequency.
+    /// Interpolates between measured angles.
+    #[allow(dead_code)]
+    pub(super) fn get_spl_at_angle(
+        curves: &[crate::api::DirectivityCurve],
+        angle: f64,
+        target_freq: f64,
+    ) -> f64 {
+        let profile = Self::build_angle_profile(curves, target_freq);
+        Self::sample_angle_profile(&profile, angle)
     }
 
     /// Interpolate SPL for a point (`h_angle`, `v_angle`) on the sphere.
-    ///
-    /// We have:
-    /// - Horizontal plane data: SPL at various `h_angles`, `v_angle=0`
-    /// - Vertical plane data: SPL at various `v_angles`, `h_angle=0`
-    ///
-    /// For a point (h, v), we use additive interpolation in dB:
-    /// SPL(h, v) = `SPL_h(h)` + `SPL_v(v)` - SPL(0, 0)
-    ///
-    /// This assumes the directivity pattern is separable.
+    #[allow(dead_code)]
     pub(super) fn interpolate_sphere_spl(
         directivity: &DirectivityData,
         h_angle: f64,
         v_angle: f64,
         target_freq: f64,
     ) -> f64 {
-        // Get SPL at (h_angle, 0) from horizontal data
         let spl_h = Self::get_spl_at_angle(&directivity.horizontal, h_angle, target_freq);
-
-        // Get SPL at (0, v_angle) from vertical data
         let spl_v = Self::get_spl_at_angle(&directivity.vertical, v_angle, target_freq);
-
-        // Get SPL at (0, 0) - on-axis reference (from either dataset)
         let spl_00 = Self::get_spl_at_angle(&directivity.horizontal, 0.0, target_freq);
-
-        // Additive interpolation: SPL(h,v) = SPL(h,0) + SPL(0,v) - SPL(0,0)
         spl_h + spl_v - spl_00
     }
 
@@ -168,53 +172,27 @@ impl SpinoramaApp {
         }
         let current_freq = freq_values[self.sphere_freq_idx];
 
-        // Get angle ranges from data
-        let h_angles: Vec<f64> = directivity.horizontal.iter().map(|c| c.angle).collect();
-        let v_angles: Vec<f64> = directivity.vertical.iter().map(|c| c.angle).collect();
-
-        let h_min = h_angles.iter().copied().fold(f64::INFINITY, f64::min);
-        let h_max = h_angles.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-        let v_min = v_angles.iter().copied().fold(f64::INFINITY, f64::min);
-        let v_max = v_angles.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-
-        // Generate sphere grid
-        // Use the actual measured angle ranges, extended to full sphere with extrapolation
-        let h_steps = 73; // -180 to 180 in 5° steps
-        let v_steps = 37; // -90 to 90 in 5° steps
-
-        let h_values: Vec<f64> = (0..h_steps).map(|i| -180.0 + (i as f64) * 5.0).collect();
-
-        let v_values: Vec<f64> = (0..v_steps).map(|i| -90.0 + f64::from(i) * 5.0).collect();
-
-        // Build Z values grid: z_values[h_idx][v_idx]
-        let mut z_values: Vec<Vec<f64>> = Vec::with_capacity(h_steps);
-
-        for &h in &h_values {
-            let spl_column: Vec<f64> = v_values
-                .iter()
-                .map(|&v| {
-                    // Clamp angles to measured range for interpolation
-                    let h_clamped = h.clamp(h_min, h_max);
-                    let v_clamped = v.clamp(v_min, v_max);
-                    Self::interpolate_sphere_spl(directivity, h_clamped, v_clamped, current_freq)
-                })
-                .collect();
-            z_values.push(spl_column);
-        }
-
-        // Configure Surface Data
-        // X axis = Elevation (v_angle), Y axis = Azimuth (h_angle)
-        let surface_data = Surface3DData::from_grid(v_values.clone(), h_values.clone(), z_values)
-            .with_log_x(false)
-            .with_x_label("Elevation (°)")
-            .with_x_range(-90.0, 90.0)
-            .with_x_ticks(vec![-90.0, -45.0, 0.0, 45.0, 90.0])
-            .with_y_label("Azimuth (°)")
-            .with_y_range(-180.0, 180.0)
-            .with_y_ticks(vec![-180.0, -90.0, 0.0, 90.0, 180.0])
-            .with_z_label("SPL (dB)")
-            .with_z_range(CONTOUR_SPL_RANGE.0, CONTOUR_SPL_RANGE.1)
-            .with_z_ticks(vec![-30.0, -20.0, -10.0, 0.0, 3.0]);
+        // Get angle ranges from data without intermediate Vec allocations
+        let h_min = directivity
+            .horizontal
+            .iter()
+            .map(|c| c.angle)
+            .fold(f64::INFINITY, f64::min);
+        let h_max = directivity
+            .horizontal
+            .iter()
+            .map(|c| c.angle)
+            .fold(f64::NEG_INFINITY, f64::max);
+        let v_min = directivity
+            .vertical
+            .iter()
+            .map(|c| c.angle)
+            .fold(f64::INFINITY, f64::min);
+        let v_max = directivity
+            .vertical
+            .iter()
+            .map(|c| c.angle)
+            .fold(f64::NEG_INFINITY, f64::max);
 
         let colormap = self.contour_colormap.surface_colormap();
 
@@ -232,20 +210,69 @@ impl SpinoramaApp {
             );
 
         let revision = (self.contour_data_revision, self.sphere_freq_idx);
-        // A retained element keeps its custom draw alive through browser redraws.
-        let surface_element = if let Some(element) = self.sphere_element.as_mut() {
-            if self.sphere_data_revision != Some(revision) {
-                element.set_data(surface_data);
-            }
+        // Check revision BEFORE computing z_values: camera drags and style toggles
+        // skip the entire 73x37 grid evaluation and Surface3DData::from_grid build.
+        let surface_element = if let Some(element) = self.sphere_element.as_mut()
+            && self.sphere_data_revision == Some(revision)
+        {
             element.set_config(config);
             element.clone()
         } else {
-            let element =
-                Surface3DElement::new(surface_data, config).with_state(self.surface_state.clone());
-            self.sphere_element = Some(element.clone());
-            element
-        };
-        self.sphere_data_revision = Some(revision);
+                let h_steps = 73; // -180 to 180 in 5° steps
+                let v_steps = 37; // -90 to 90 in 5° steps
+
+                let h_values: Vec<f64> = (0..h_steps).map(|i| -180.0 + (i as f64) * 5.0).collect();
+                let v_values: Vec<f64> =
+                    (0..v_steps).map(|i| -90.0 + f64::from(i) * 5.0).collect();
+
+                // Precompute 1D angle profiles and on-axis reference ONCE outside the 73x37 loop.
+                let h_profile = Self::build_angle_profile(&directivity.horizontal, current_freq);
+                let v_profile = Self::build_angle_profile(&directivity.vertical, current_freq);
+                let spl_00 = Self::sample_angle_profile(&h_profile, 0.0);
+
+                let h_spls: Vec<f64> = h_values
+                    .iter()
+                    .map(|&h| Self::sample_angle_profile(&h_profile, h.clamp(h_min, h_max)))
+                    .collect();
+                let v_spls: Vec<f64> = v_values
+                    .iter()
+                    .map(|&v| Self::sample_angle_profile(&v_profile, v.clamp(v_min, v_max)))
+                    .collect();
+
+                let mut z_values: Vec<Vec<f64>> = Vec::with_capacity(h_steps);
+                for &spl_h in &h_spls {
+                    let spl_column: Vec<f64> =
+                        v_spls.iter().map(|&spl_v| spl_h + spl_v - spl_00).collect();
+                    z_values.push(spl_column);
+                }
+
+                // Configure Surface Data
+                // X axis = Elevation (v_angle), Y axis = Azimuth (h_angle)
+                let surface_data = Surface3DData::from_grid(v_values, h_values, z_values)
+                    .with_log_x(false)
+                    .with_x_label("Elevation (°)")
+                    .with_x_range(-90.0, 90.0)
+                    .with_x_ticks(vec![-90.0, -45.0, 0.0, 45.0, 90.0])
+                    .with_y_label("Azimuth (°)")
+                    .with_y_range(-180.0, 180.0)
+                    .with_y_ticks(vec![-180.0, -90.0, 0.0, 90.0, 180.0])
+                    .with_z_label("SPL (dB)")
+                    .with_z_range(CONTOUR_SPL_RANGE.0, CONTOUR_SPL_RANGE.1)
+                    .with_z_ticks(vec![-30.0, -20.0, -10.0, 0.0, 3.0]);
+
+                let element = if let Some(element) = self.sphere_element.as_mut() {
+                    element.set_data(surface_data);
+                    element.set_config(config);
+                    element.clone()
+                } else {
+                    let element = Surface3DElement::new(surface_data, config)
+                        .with_state(self.surface_state.clone());
+                    self.sphere_element = Some(element.clone());
+                    element
+                };
+                self.sphere_data_revision = Some(revision);
+                element
+            };
 
         // Colormap UI
         let colormaps = [
@@ -416,19 +443,17 @@ impl SpinoramaApp {
             .child(freq_overlay)
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(|this, event: &MouseDownEvent, _, cx| {
+                cx.listener(|this, event: &MouseDownEvent, _, _cx| {
                     let mut state = this.surface_state.borrow_mut();
                     state.dragging = true;
                     state.last_mouse = Some(event.position);
-                    cx.notify();
                 }),
             )
             .on_mouse_up(
                 MouseButton::Left,
-                cx.listener(|this, _: &MouseUpEvent, _, cx| {
+                cx.listener(|this, _: &MouseUpEvent, _, _cx| {
                     let mut state = this.surface_state.borrow_mut();
                     state.dragging = false;
-                    cx.notify();
                 }),
             )
             .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| {

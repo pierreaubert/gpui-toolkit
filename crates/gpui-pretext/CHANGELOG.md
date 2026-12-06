@@ -1,5 +1,13 @@
 # Unreleased
 
+# 0.11.2
+
+## Performance
+
+- Bounded `kp_item_cache` (`KpItemCacheStore`, 256 entries / 1 MiB FIFO)
+  and shrank oversized thread-local `KP_*_SCRATCH` and `BIDI_*` buffers
+  back to a 64 KiB cap after large outliers.
+
 # 0.11.1
 
 ## Added

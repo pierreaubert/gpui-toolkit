@@ -32,42 +32,68 @@ pub(crate) fn current_primary_scene() -> *mut std::ffi::c_void {
         .map_or(std::ptr::null_mut(), |scene| scene as *mut std::ffi::c_void)
 }
 
-/// Initialise the app window list on first use.
+/// Initialise and return the app window list.
 ///
 /// Scene-based and foreign-parent hosts never call `run_app`, so the list
 /// cannot depend on it (or on `gpui_ios_initialize`) having run first.
-pub(crate) fn ensure_window_list() {
-    let _ = IOS_WINDOW_LIST.set(WindowListWrapper(std::cell::UnsafeCell::new(Vec::new())));
+pub(crate) fn ensure_window_list() -> &'static WindowListWrapper {
+    IOS_WINDOW_LIST.get_or_init(WindowListWrapper::new)
+}
+
+/// Snapshot all registered window addresses so callers can release the lock
+/// before invoking callbacks that may re-enter `register_window` or
+/// `unregister_window`.
+pub(crate) fn window_snapshot() -> smallvec::SmallVec<[usize; 4]> {
+    ensure_window_list().0.lock().clone()
+}
+
+/// Invoke `f` for each currently registered window without holding the window
+/// list lock across `f`. Re-validates membership before each step so a callback
+/// that unregisters a sibling window never causes a stale dereference.
+pub(crate) fn for_each_registered_window(
+    mut f: impl FnMut(&'static super::super::window::IosWindow),
+) {
+    let snapshot = window_snapshot();
+    for addr in snapshot {
+        if addr == 0 {
+            continue;
+        }
+        if !ensure_window_list().0.lock().contains(&addr) {
+            continue;
+        }
+        // SAFETY: `addr` was verified in the live window registry immediately
+        // before use on the UIKit main thread.
+        let window = unsafe { &*(addr as *const super::super::window::IosWindow) };
+        f(window);
+    }
 }
 
 pub(crate) fn register_window(window: *const super::super::window::IosWindow) {
-    ensure_window_list();
-    if let Some(wrapper) = IOS_WINDOW_LIST.get() {
-        unsafe {
-            (*wrapper.0.get()).push(window);
-            log::info!("GPUI iOS: Registered window {:p}", window);
-        }
+    if window.is_null() {
+        return;
     }
+    let addr = window as usize;
+    let mut windows = ensure_window_list().0.lock();
+    if !windows.contains(&addr) {
+        windows.push(addr);
+    }
+    drop(windows);
+    log::info!("GPUI iOS: Registered window {:p}", window);
 }
 
 pub(crate) fn unregister_window(window: *const super::super::window::IosWindow) {
     if let Some(wrapper) = IOS_WINDOW_LIST.get() {
-        unsafe {
-            let windows = &mut *wrapper.0.get();
-            windows.retain(|&w| w != window);
-            log::info!("GPUI iOS: Unregistered window {:p}", window);
-        }
+        let addr = window as usize;
+        wrapper.0.lock().retain(|w| *w != addr);
+        log::info!("GPUI iOS: Unregistered window {:p}", window);
     }
 }
 
 pub(crate) fn current_window() -> *const super::super::window::IosWindow {
-    if let Some(wrapper) = IOS_WINDOW_LIST.get() {
-        unsafe {
-            let windows = &*wrapper.0.get();
-            if let Some(&window) = windows.last() {
-                return window;
-            }
-        }
+    if let Some(wrapper) = IOS_WINDOW_LIST.get()
+        && let Some(&addr) = wrapper.0.lock().last()
+    {
+        return addr as *const super::super::window::IosWindow;
     }
     std::ptr::null()
 }
@@ -80,11 +106,11 @@ pub(crate) fn registered_window(
     }
 
     if let Some(wrapper) = IOS_WINDOW_LIST.get() {
-        unsafe {
-            let windows = &*wrapper.0.get();
-            if windows.contains(&window) {
-                return Some(&*window);
-            }
+        let addr = window as usize;
+        if wrapper.0.lock().contains(&addr) {
+            // SAFETY: `window` is registered in `IOS_WINDOW_LIST` and remains
+            // boxed until `unregister_window` runs on teardown.
+            return unsafe { Some(&*window) };
         }
     }
 

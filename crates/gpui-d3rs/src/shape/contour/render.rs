@@ -67,6 +67,7 @@ where
 }
 
 /// Render a heatmap (2D grid of colored cells) using scales
+#[track_caller]
 pub fn render_heatmap<XS, YS>(
     data: HeatmapData,
     x_scale: &XS,
@@ -131,6 +132,7 @@ where
 
 /// Dispatch heatmaps through the renderer selected on [`ContourConfig`].
 #[cfg(feature = "gpui")]
+#[track_caller]
 pub fn render_heatmap_selected<XS, YS>(
     data: HeatmapData,
     x_scale: &XS,
@@ -420,6 +422,7 @@ where
 }
 
 #[cfg(feature = "vello-gpui")]
+#[track_caller]
 pub fn render_heatmap_vello<XS, YS>(
     data: HeatmapData,
     x_scale: &XS,

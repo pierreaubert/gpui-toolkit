@@ -1,7 +1,8 @@
 use super::consts::IOS_APP_STATE;
-use super::consts::IOS_WINDOW_LIST;
 use super::consts::REQUEST_FRAME_DISABLED;
 use super::consts::current_window;
+use super::consts::ensure_window_list;
+use super::consts::for_each_registered_window;
 use super::consts::install_ios_panic_hook;
 use super::consts::registered_window;
 use super::ios_app_state::IosAppState;
@@ -10,7 +11,6 @@ use super::misc::begin_platform_metal_capture;
 use super::misc::end_platform_metal_capture;
 use super::misc::panic_payload_message;
 use super::misc::request_frame_for_window;
-use super::window_list_wrapper::WindowListWrapper;
 use std::ffi::{CStr, c_char, c_void};
 use std::panic::{self, AssertUnwindSafe};
 use std::sync::atomic::Ordering;
@@ -26,7 +26,7 @@ pub extern "C" fn gpui_ios_initialize() -> *mut c_void {
         log::error!("GPUI iOS: Already initialized");
         return std::ptr::null_mut();
     }
-    let _ = IOS_WINDOW_LIST.set(WindowListWrapper(std::cell::UnsafeCell::new(Vec::new())));
+    let _ = ensure_window_list();
     std::ptr::dangling_mut::<c_void>()
 }
 
@@ -40,16 +40,9 @@ pub extern "C" fn gpui_ios_attach_to_view(parent: *mut c_void) -> *mut c_void {
     if parent.is_null() {
         return std::ptr::null_mut();
     }
-    if let Some(wrapper) = IOS_WINDOW_LIST.get() {
-        unsafe {
-            let windows = &*wrapper.0.get();
-            if let Some(&window_ptr) = windows.last()
-                && !window_ptr.is_null()
-            {
-                (&*window_ptr).attach_to_parent_view(parent);
-                return window_ptr as *mut c_void;
-            }
-        }
+    if let Some(window) = registered_window(current_window()) {
+        window.attach_to_parent_view(parent);
+        return (window as *const super::super::window::IosWindow) as *mut c_void;
     }
     std::ptr::null_mut()
 }
@@ -77,62 +70,25 @@ pub extern "C" fn gpui_ios_did_finish_launching(_app_ptr: *mut c_void) {
 #[unsafe(no_mangle)]
 pub extern "C" fn gpui_ios_will_enter_foreground(_app_ptr: *mut c_void) {
     log::info!("GPUI iOS: Will enter foreground");
-    if let Some(wrapper) = IOS_WINDOW_LIST.get() {
-        unsafe {
-            let windows = &*wrapper.0.get();
-            for &window_ptr in windows.iter() {
-                if !window_ptr.is_null() {
-                    let window = &*window_ptr;
-                    window.notify_active_status_change(true);
-                }
-            }
-        }
-    }
+    for_each_registered_window(|window| window.notify_active_status_change(true));
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn gpui_ios_did_become_active(_app_ptr: *mut c_void) {
     log::info!("GPUI iOS: Did become active");
-    if let Some(wrapper) = IOS_WINDOW_LIST.get() {
-        unsafe {
-            let windows = &*wrapper.0.get();
-            for &window_ptr in windows.iter() {
-                if !window_ptr.is_null() {
-                    (&*window_ptr).notify_active_status_change(true);
-                }
-            }
-        }
-    }
+    for_each_registered_window(|window| window.notify_active_status_change(true));
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn gpui_ios_will_resign_active(_app_ptr: *mut c_void) {
     log::info!("GPUI iOS: Will resign active");
-    if let Some(wrapper) = IOS_WINDOW_LIST.get() {
-        unsafe {
-            let windows = &*wrapper.0.get();
-            for &window_ptr in windows.iter() {
-                if !window_ptr.is_null() {
-                    (&*window_ptr).notify_active_status_change(false);
-                }
-            }
-        }
-    }
+    for_each_registered_window(|window| window.notify_active_status_change(false));
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn gpui_ios_did_enter_background(_app_ptr: *mut c_void) {
     log::info!("GPUI iOS: Did enter background");
-    if let Some(wrapper) = IOS_WINDOW_LIST.get() {
-        unsafe {
-            let windows = &*wrapper.0.get();
-            for &window_ptr in windows.iter() {
-                if !window_ptr.is_null() {
-                    (&*window_ptr).notify_active_status_change(false);
-                }
-            }
-        }
-    }
+    for_each_registered_window(|window| window.notify_active_status_change(false));
 }
 
 #[unsafe(no_mangle)]
@@ -171,16 +127,7 @@ pub extern "C" fn gpui_ios_scene_will_connect(scene_ptr: *mut c_void) {
     match claim {
         crate::scene_state::SceneClaim::Primary => {
             log::info!("GPUI iOS: primary scene connected {scene_ptr:p}");
-            if let Some(wrapper) = IOS_WINDOW_LIST.get() {
-                unsafe {
-                    let windows = &*wrapper.0.get();
-                    for &window_ptr in windows.iter() {
-                        if !window_ptr.is_null() {
-                            (&*window_ptr).attach_to_scene(scene_ptr);
-                        }
-                    }
-                }
-            }
+            for_each_registered_window(|window| window.attach_to_scene(scene_ptr));
             gpui_ios_finish_launching();
         }
         crate::scene_state::SceneClaim::AlreadyPrimary => {
@@ -382,15 +329,7 @@ pub extern "C" fn gpui_ios_refresh_accessibility() {
         crate::instrumentation::IosSignpostCategory::Accessibility,
         "refresh_snapshot",
     );
-    if let Some(wrapper) = IOS_WINDOW_LIST.get() {
-        unsafe {
-            for &window_ptr in (&*wrapper.0.get()).iter() {
-                if !window_ptr.is_null() {
-                    (&*window_ptr).refresh_accessibility();
-                }
-            }
-        }
-    }
+    for_each_registered_window(|window| window.refresh_accessibility());
 }
 
 /// Begin an Xcode Metal frame capture scoped to `label`.

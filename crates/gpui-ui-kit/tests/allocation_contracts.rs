@@ -1,10 +1,26 @@
-//! Steady-state allocation contract for keyboard-driven text editing.
+//! Steady-state allocation contract for keyboard-driven text editing and table ops.
+//!
+//! `AllocProbe` counts global allocations across all threads in the process, so all
+//! allocation contracts in this binary run sequentially from a single `#[test]` entry
+//! point (pure zero-allocation micro-contracts first, before `HeadlessAppContext`
+//! initializes any background threads) to prevent `libtest` worker-thread startup
+//! allocations from polluting `AllocationBudget::zero` measurements.
 
 use gpui_profiler::{AllocProbe, AllocationBudget};
 use gpui_ui_kit::input::edit_state::EditState;
 use gpui_ui_kit::workflow::{NodeDragState, Position};
 use std::collections::HashMap;
 use std::hint::black_box;
+
+#[test]
+fn ui_kit_allocation_contracts() {
+    if std::env::var_os("CARGO_LLVM_COV").is_some() {
+        return; // Coverage instrumentation allocates inside measured operations.
+    }
+    check_warmed_edit_cycles_are_allocation_free();
+    check_table_pure_ops_are_allocation_free();
+    check_table_redraw_100_stays_within_budget();
+}
 
 fn edit_cycle(state: &mut EditState) {
     state.insert_char('x');
@@ -18,12 +34,7 @@ fn edit_cycle(state: &mut EditState) {
     state.move_to_end();
 }
 
-#[test]
-fn warmed_edit_cycles_are_allocation_free() {
-    if std::env::var_os("CARGO_LLVM_COV").is_some() {
-        return; // Coverage instrumentation allocates inside measured operations.
-    }
-
+fn check_warmed_edit_cycles_are_allocation_free() {
     const ITERATIONS: usize = 1_000;
     let original = "word ".repeat(40);
     let mut state = EditState::new(&original);
@@ -69,11 +80,7 @@ fn warmed_edit_cycles_are_allocation_free() {
         .assert_contains(probe.sample("workflow-node-drag-update-1000x"));
 }
 
-#[test]
-fn table_pure_ops_are_allocation_free() {
-    if std::env::var_os("CARGO_LLVM_COV").is_some() {
-        return; // Coverage instrumentation allocates inside measured operations.
-    }
+fn check_table_pure_ops_are_allocation_free() {
     use gpui_ui_kit::data_navigation::DataVirtualWindow;
     use gpui_ui_kit::table::PaginationState;
     use std::collections::HashSet;
@@ -136,11 +143,7 @@ fn table_pure_ops_are_allocation_free() {
 /// the budget ratchets the steady-state cost instead: any per-cell
 /// allocation added later (a `format!`, an unhoisted `to_string`) shows up
 /// here before it shows up in frame time.
-#[test]
-fn table_redraw_100_stays_within_budget() {
-    if std::env::var_os("CARGO_LLVM_COV").is_some() {
-        return; // Coverage instrumentation allocates inside measured operations.
-    }
+fn check_table_redraw_100_stays_within_budget() {
     use gpui::{
         AnyWindowHandle, AppContext as _, Context, HeadlessAppContext, IntoElement,
         PlatformTextSystem as _, Render, SharedString, Window, WindowHandle, px, size,

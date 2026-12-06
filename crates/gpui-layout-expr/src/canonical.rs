@@ -113,12 +113,34 @@ fn quote_attr_value(value: &str) -> String {
 /// assert_eq!(layout_node_count(&nodes), 4);
 /// ```
 pub fn layout_node_count(nodes: &[LayoutNode]) -> usize {
-    nodes.iter().map(count_node).sum()
+    nodes
+        .iter()
+        .fold(0usize, |acc, node| acc.saturating_add(count_node(node)))
 }
 
-/// Counts one node with its subtree.
+/// Counts one node with its subtree using saturating arithmetic.
 fn count_node(node: &LayoutNode) -> usize {
-    node.repeat * (1 + node.children.iter().map(count_node).sum::<usize>())
+    let children_sum = node
+        .children
+        .iter()
+        .fold(0usize, |acc, child| acc.saturating_add(count_node(child)));
+    node.repeat.saturating_mul(1usize.saturating_add(children_sum))
+}
+
+/// Checked expanded node count; returns `None` on arithmetic overflow.
+pub(crate) fn checked_layout_node_count(nodes: &[LayoutNode]) -> Option<usize> {
+    fn checked_node(node: &LayoutNode) -> Option<usize> {
+        let mut children_sum = 0usize;
+        for child in &node.children {
+            children_sum = children_sum.checked_add(checked_node(child)?)?;
+        }
+        1usize.checked_add(children_sum)?.checked_mul(node.repeat)
+    }
+    let mut total = 0usize;
+    for node in nodes {
+        total = total.checked_add(checked_node(node)?)?;
+    }
+    Some(total)
 }
 
 #[cfg(test)]

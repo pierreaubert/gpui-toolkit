@@ -33,12 +33,12 @@ fn tet_inverse(tet: [[f64; 3]; 4]) -> Option<TetInverse> {
     let det = m[0][0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1])
         - m[0][1] * (m[1][0] * m[2][2] - m[1][2] * m[2][0])
         + m[0][2] * (m[1][0] * m[2][1] - m[1][1] * m[2][0]);
-    if det.abs() < 1e-300 {
+    if !det.is_finite() || det.abs() < 1e-300 {
         return None;
     }
     let inv_det = 1.0 / det;
     // Adjugate transpose (cofactor matrix) scaled by 1/det.
-    Some([
+    let inverse = [
         [
             (m[1][1] * m[2][2] - m[1][2] * m[2][1]) * inv_det,
             (m[0][2] * m[2][1] - m[0][1] * m[2][2]) * inv_det,
@@ -54,7 +54,8 @@ fn tet_inverse(tet: [[f64; 3]; 4]) -> Option<TetInverse> {
             (m[0][1] * m[2][0] - m[0][0] * m[2][1]) * inv_det,
             (m[0][0] * m[1][1] - m[0][1] * m[1][0]) * inv_det,
         ],
-    ])
+    ];
+    inverse.iter().flatten().all(|v| v.is_finite()).then_some(inverse)
 }
 
 fn barycentric_with_inverse(a: [f64; 3], inverse: TetInverse, p: [f64; 3]) -> [f64; 4] {
@@ -215,25 +216,59 @@ impl TetGrid {
         exit.is_finite().then_some(exit.max(0.0))
     }
 
-    fn sample(&self, positions: &[[f64; 3]], scalars: &[f64], point: [f64; 3]) -> Option<f64> {
-        let (_, bucket) = self.bucket_index(point)?;
-        for &tet_index in self.bucket(bucket) {
-            let tet = self.tets[tet_index as usize];
-            let w = barycentric_with_inverse(
-                positions[tet[0] as usize],
-                self.inverses[tet_index as usize],
-                point,
-            );
-            if w.iter().all(|&x| x >= -1e-9) {
-                let value: f64 = w
-                    .iter()
-                    .enumerate()
-                    .map(|(i, weight)| weight * scalars[tet[i] as usize])
-                    .sum();
-                return value.is_finite().then_some(value);
-            }
+    fn eval_tet(
+        &self,
+        tet_index: u32,
+        positions: &[[f64; 3]],
+        scalars: &[f64],
+        point: [f64; 3],
+    ) -> Option<f64> {
+        let tet = self.tets[tet_index as usize];
+        let w = barycentric_with_inverse(
+            positions[tet[0] as usize],
+            self.inverses[tet_index as usize],
+            point,
+        );
+        if w.iter().all(|&x| x >= -1e-9) {
+            let value: f64 = w
+                .iter()
+                .enumerate()
+                .map(|(i, weight)| weight * scalars[tet[i] as usize])
+                .sum();
+            return value.is_finite().then_some(value);
         }
         None
+    }
+
+    fn sample_with_hint(
+        &self,
+        positions: &[[f64; 3]],
+        scalars: &[f64],
+        point: [f64; 3],
+        last_tet: &mut Option<u32>,
+    ) -> Option<f64> {
+        if let Some(tet_index) = *last_tet
+            && let Some(val) = self.eval_tet(tet_index, positions, scalars, point)
+        {
+            return Some(val);
+        }
+        let (_, bucket) = self.bucket_index(point)?;
+        for &tet_index in self.bucket(bucket) {
+            if Some(tet_index) == *last_tet {
+                continue;
+            }
+            if let Some(val) = self.eval_tet(tet_index, positions, scalars, point) {
+                *last_tet = Some(tet_index);
+                return Some(val);
+            }
+        }
+        *last_tet = None;
+        None
+    }
+
+    #[cfg(test)]
+    fn sample(&self, positions: &[[f64; 3]], scalars: &[f64], point: [f64; 3]) -> Option<f64> {
+        self.sample_with_hint(positions, scalars, point, &mut None)
     }
 }
 
@@ -475,86 +510,137 @@ impl VolumeRenderer {
                 rgba,
             });
         }
-        let mut samples_used: u64 = 0;
-        for y in 0..height {
-            if cancel.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed)) {
-                for index in (y as usize * width as usize * 4..rgba.len()).step_by(4) {
-                    write_pixel(&mut rgba, index, bg);
-                }
-                break;
-            }
-            for x in 0..width {
-                let idx = (y as usize * width as usize + x as usize) * 4;
-                // Analytic near/far-plane rays preserve both orthographic
-                // projection and local precision, without per-pixel inversion.
-                let ndc_x = (x as f32 + 0.5) / width as f32 * 2.0 - 1.0;
-                let ndc_y = 1.0 - (y as f32 + 0.5) / height as f32 * 2.0;
-                let [near_point, far_point] = rays.segment([ndc_x, ndc_y]);
-                let mut dir =
-                    std::array::from_fn::<_, 3, _>(|axis| far_point[axis] - near_point[axis]);
-                let len = (dir[0] * dir[0] + dir[1] * dir[1] + dir[2] * dir[2]).sqrt();
-                if len < 1e-300 {
-                    write_pixel(&mut rgba, idx, bg);
-                    continue;
-                }
-                dir = [dir[0] / len, dir[1] / len, dir[2] / len];
-                let Some((t_enter, t_exit)) = ray_bounds(near_point, dir, local_bounds) else {
-                    write_pixel(&mut rgba, idx, bg);
-                    continue;
-                };
-                let t_exit = t_exit.min(len);
-                // Front-to-back compositing with early termination.
-                let mut accumulated = [0.0f32; 4];
-                let mut t = t_enter;
-                while t < t_exit && accumulated[3] < 0.98 {
-                    if options
-                        .sample_budget
-                        .is_some_and(|budget| samples_used >= budget)
-                    {
-                        break;
+        let opacity_lut: [f32; 256] =
+            std::array::from_fn(|i| step_opacity(i as f64 / 255.0, step, diagonal));
+        let samples_used = std::sync::atomic::AtomicU64::new(0);
+        let sample_budget = options.sample_budget;
+        let row_stride = width as usize * 4;
+
+        let render_rows = |y_start: u32, out_slice: &mut [u8]| {
+            let row_count = (out_slice.len() / row_stride) as u32;
+            for local_y in 0..row_count {
+                let y = y_start + local_y;
+                if cancel.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed)) {
+                    for index in (local_y as usize * row_stride..out_slice.len()).step_by(4) {
+                        write_pixel(out_slice, index, bg);
                     }
-                    let point = [
-                        near_point[0] + dir[0] * t,
-                        near_point[1] + dir[1] * t,
-                        near_point[2] + dir[2] * t,
-                    ];
-                    let dataset_point = std::array::from_fn(|axis| point[axis] + origin[axis]);
-                    // Empty-space skipping: jump over grid cells with no
-                    // candidate tetrahedra instead of stepping through.
-                    if let Some(exit) = grid.empty_exit(dataset_point, dir) {
-                        t += exit.max(step);
+                    break;
+                }
+                for x in 0..width {
+                    let idx = (local_y as usize * width as usize + x as usize) * 4;
+                    if sample_budget.is_some_and(|budget| {
+                        budget == 0
+                            || samples_used.load(std::sync::atomic::Ordering::Relaxed) >= budget
+                    }) {
+                        write_pixel(out_slice, idx, bg);
                         continue;
                     }
-                    t += step;
-                    if planes.iter().any(|plane| plane.distance(point) < 0.0) {
+                    // Analytic near/far-plane rays preserve both orthographic
+                    // projection and local precision, without per-pixel inversion.
+                    let ndc_x = (x as f32 + 0.5) / width as f32 * 2.0 - 1.0;
+                    let ndc_y = 1.0 - (y as f32 + 0.5) / height as f32 * 2.0;
+                    let [near_point, far_point] = rays.segment([ndc_x, ndc_y]);
+                    let mut dir =
+                        std::array::from_fn::<_, 3, _>(|axis| far_point[axis] - near_point[axis]);
+                    let len = (dir[0] * dir[0] + dir[1] * dir[1] + dir[2] * dir[2]).sqrt();
+                    if len < 1e-300 {
+                        write_pixel(out_slice, idx, bg);
                         continue;
                     }
-                    samples_used = samples_used.saturating_add(1);
-                    let Some(value) = grid.sample(positions, scalars, dataset_point) else {
+                    dir = [dir[0] / len, dir[1] / len, dir[2] / len];
+                    let Some((t_enter, t_exit)) = ray_bounds(near_point, dir, local_bounds) else {
+                        write_pixel(out_slice, idx, bg);
                         continue;
                     };
-                    let colour = transfer.map(value);
-                    if colour[3] <= 0.0 {
-                        continue;
+                    let t_exit = t_exit.min(len);
+                    // Front-to-back compositing with early termination.
+                    let mut accumulated = [0.0f32; 4];
+                    let mut last_tet: Option<u32> = None;
+                    let mut t = t_enter;
+                    while t < t_exit && accumulated[3] < 0.98 {
+                        if sample_budget.is_some_and(|budget| {
+                            samples_used.load(std::sync::atomic::Ordering::Relaxed) >= budget
+                        }) {
+                            break;
+                        }
+                        let point = [
+                            near_point[0] + dir[0] * t,
+                            near_point[1] + dir[1] * t,
+                            near_point[2] + dir[2] * t,
+                        ];
+                        let dataset_point = std::array::from_fn(|axis| point[axis] + origin[axis]);
+                        // Empty-space skipping: jump over grid cells with no
+                        // candidate tetrahedra instead of stepping through.
+                        if last_tet.is_none()
+                            && let Some(exit) = grid.empty_exit(dataset_point, dir)
+                        {
+                            t += exit.max(step);
+                            continue;
+                        }
+                        t += step;
+                        if planes.iter().any(|plane| plane.distance(point) < 0.0) {
+                            continue;
+                        }
+                        if let Some(budget) = sample_budget
+                            && samples_used.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                                >= budget
+                        {
+                            break;
+                        }
+                        let Some(value) = grid.sample_with_hint(
+                            positions,
+                            scalars,
+                            dataset_point,
+                            &mut last_tet,
+                        ) else {
+                            continue;
+                        };
+                        let colour = transfer.map(value);
+                        if colour[3] <= 0.0 {
+                            continue;
+                        }
+                        let alpha = lookup_step_opacity(&opacity_lut, colour[3]);
+                        let weight = (1.0 - accumulated[3]) * alpha;
+                        accumulated[0] += weight * colour[0];
+                        accumulated[1] += weight * colour[1];
+                        accumulated[2] += weight * colour[2];
+                        accumulated[3] += weight;
                     }
-                    let alpha = step_opacity(f64::from(colour[3]), step, diagonal);
-                    let weight = (1.0 - accumulated[3]) * alpha;
-                    accumulated[0] += weight * colour[0];
-                    accumulated[1] += weight * colour[1];
-                    accumulated[2] += weight * colour[2];
-                    accumulated[3] += weight;
-                }
-                let remaining = 1.0 - accumulated[3];
-                let alpha = accumulated[3] + remaining * bg[3];
-                let mut out = [0.0; 4];
-                if alpha > 0.0 {
-                    for channel in 0..3 {
-                        out[channel] =
-                            (accumulated[channel] + remaining * bg[channel] * bg[3]) / alpha;
+                    let remaining = 1.0 - accumulated[3];
+                    let alpha = accumulated[3] + remaining * bg[3];
+                    let mut out = [0.0; 4];
+                    if alpha > 0.0 {
+                        for channel in 0..3 {
+                            out[channel] =
+                                (accumulated[channel] + remaining * bg[channel] * bg[3]) / alpha;
+                        }
                     }
+                    out[3] = alpha;
+                    write_pixel(out_slice, idx, out);
                 }
-                out[3] = alpha;
-                write_pixel(&mut rgba, idx, out);
+            }
+        };
+
+        #[cfg(target_family = "wasm")]
+        render_rows(0, &mut rgba);
+
+        #[cfg(not(target_family = "wasm"))]
+        {
+            let threads = std::thread::available_parallelism()
+                .map_or(1, std::num::NonZero::get)
+                .min(height as usize);
+            if threads <= 1 || height < 8 || pixels < 256 {
+                render_rows(0, &mut rgba);
+            } else {
+                let rows_per_worker = (height as usize).div_ceil(threads);
+                let chunk_bytes = rows_per_worker * row_stride;
+                std::thread::scope(|scope| {
+                    for (worker_idx, slice) in rgba.chunks_mut(chunk_bytes).enumerate() {
+                        let y_start = (worker_idx * rows_per_worker) as u32;
+                        let render_fn = &render_rows;
+                        scope.spawn(move || render_fn(y_start, slice));
+                    }
+                });
             }
         }
         Ok(Frame {
@@ -603,6 +689,20 @@ fn step_opacity(alpha: f64, step: f64, diagonal: f64) -> f32 {
         return 1.0;
     }
     (1.0 - (1.0 - alpha).powf(step / reference)).clamp(0.0, 1.0) as f32
+}
+
+#[inline]
+fn lookup_step_opacity(lut: &[f32; 256], alpha: f32) -> f32 {
+    if alpha <= 0.0 {
+        return 0.0;
+    }
+    if alpha >= 1.0 {
+        return lut[255];
+    }
+    let scaled = alpha * 255.0;
+    let idx = (scaled as usize).min(254);
+    let frac = scaled - idx as f32;
+    lut[idx] + (lut[idx + 1] - lut[idx]) * frac
 }
 
 fn write_pixel(rgba: &mut [u8], idx: usize, colour: [f32; 4]) {
@@ -703,6 +803,26 @@ mod tests {
         let two = step_opacity(0.5, 0.01, 1.0);
         let composed = 1.0 - (1.0 - two) * (1.0 - two);
         assert!((f64::from(one) - f64::from(composed)).abs() < 1e-6);
+    }
+
+    #[test]
+    fn tet_inverse_rejects_nan_and_overflowing_inverses() {
+        assert!(tet_inverse([[f64::NAN; 3]; 4]).is_none());
+        // Near-singular tet whose det >= 1e-300 overflows cofactor * inv_det to Inf.
+        let extreme = [
+            [0.0, 0.0, 0.0],
+            [1e150, 0.0, 0.0],
+            [0.0, 1e150, 0.0],
+            [0.0, 0.0, 1e-590],
+        ];
+        assert!(tet_inverse(extreme).is_none());
+        let overflow_cofactor = [
+            [0.0, 0.0, 0.0],
+            [1e100, 0.0, 0.0],
+            [0.0, 1e100, 0.0],
+            [1e100, 1e100, 1e-495],
+        ];
+        assert!(tet_inverse(overflow_cofactor).is_none());
     }
 
     #[test]

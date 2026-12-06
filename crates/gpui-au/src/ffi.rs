@@ -14,17 +14,21 @@
 )]
 
 use crate::helpers::{nslog, nslog_verbose};
-use crate::window::{PENDING_VIEW, PendingViewInfo, with_au_window};
+use crate::params::AuParameterTree;
+use crate::window::{
+    PENDING_VIEW, PendingViewInfo, clear_last_opened_instance, defer_until_instance_idle,
+    take_last_opened_instance, unregister_au_window_handle, with_au_window_handle,
+};
 use gpui::{
     App, AppCell, AppContext, Context, Entity, IntoElement, MouseButton, PlatformInput, Render,
     Styled, Window, WindowOptions, div, point, px,
 };
-use gpui_foreign_parent::{ffi_boundary, fill_out_buffer, optional_c_string};
+use gpui_foreign_parent::{EditorHandle, ffi_boundary, fill_out_buffer, optional_c_string};
 use objc::runtime::Object;
 use std::ffi::CStr;
 use std::os::raw::c_char;
 use std::rc::Rc;
-use std::sync::Once;
+use std::sync::{Arc, Once};
 
 static INIT_LOGGER: Once = Once::new();
 
@@ -54,26 +58,74 @@ impl Render for PlaceholderRootView {
 // ── Context ──────────────────────────────────────────────────────────────────
 
 /// Opaque context handle passed to/from Swift.
+///
+/// Each context owns its own [`EditorHandle`] and [`Arc<AuParameterTree>`] so
+/// multiple `AUv3` plugin instances on the host main thread stay isolated, and
+/// real-time audio/automation threads can read/write parameters without
+/// touching `!Send` `AuWindow` state.
 pub struct AuContext {
     _plugin_type: String,
-    /// Prevents GPUI's `AppCell` from being deallocated after `Application::run()` returns.
+    window_handle: Option<EditorHandle>,
+    parameters: Arc<AuParameterTree>,
+    /// Prevents GPUI's `AppCell` (or headless test owner) from being deallocated after `Application::run()` returns.
     ///
     /// `Application::run(self`, callback) consumes self and the callback's captured Rc<AppCell>
     /// is dropped after the callback completes. Since `AuPlatform::run()` calls the callback
     /// immediately (unlike macOS/iOS platforms which block or defer), all Rc references would
     /// reach zero and `AppCell` would be deallocated. This clone keeps the refcount positive
     /// for the lifetime of the AU plugin view.
-    _app_cell: Rc<AppCell>,
+    _app_cell: Rc<dyn std::any::Any>,
 }
 
 impl AuContext {
     /// Create a new AU context (for use by external crates like plugins-ffi).
+    ///
+    /// Picks up the `(EditorHandle, Arc<AuParameterTree>)` registered by the
+    /// preceding `AuPlatform::open_window` call on this thread, if any.
     pub fn new(plugin_type: String, app_cell: Rc<AppCell>) -> Self {
+        let (window_handle, parameters) = match take_last_opened_instance() {
+            Some((handle, params)) => (Some(handle), params),
+            None => (
+                None,
+                Arc::new(AuParameterTree::with_default_plugin_params()),
+            ),
+        };
         Self {
             _plugin_type: plugin_type,
+            window_handle,
+            parameters,
             _app_cell: app_cell,
         }
     }
+
+    /// Shared lock-free parameter tree for real-time audio and UI access.
+    pub fn parameters(&self) -> &Arc<AuParameterTree> {
+        &self.parameters
+    }
+}
+
+#[inline]
+unsafe fn with_context_window<R>(
+    context: *mut AuContext,
+    f: impl FnOnce(&crate::AuWindow) -> R,
+) -> Option<R> {
+    if context.is_null() {
+        return None;
+    }
+    // SAFETY: `context` is non-null and documented by every FFI entry point as
+    // a live `AuContext` created by `gpui_au_create` on the host main thread.
+    let handle = unsafe { (*context).window_handle }?;
+    with_au_window_handle(handle, f)
+}
+
+#[inline]
+unsafe fn context_parameters<'a>(context: *mut AuContext) -> Option<&'a AuParameterTree> {
+    if context.is_null() {
+        return None;
+    }
+    // SAFETY: `context` is non-null and documented as a live `AuContext`;
+    // `AuParameterTree` is `Send + Sync` with lock-free atomic reads/writes.
+    Some(unsafe { (*context).parameters.as_ref() })
 }
 
 fn clone_application_cell(app: &gpui::Application) -> Rc<AppCell> {
@@ -127,6 +179,7 @@ pub unsafe fn gpui_au_create_with<V: Render + 'static>(
 
     nslog_verbose(b"SOTF gpui_au_create: creating GPUI Application");
     let platform = Rc::new(crate::AuPlatform::new());
+    let platform_ref = Rc::clone(&platform);
     let app = gpui::Application::with_platform(platform);
 
     let app_cell = clone_application_cell(&app);
@@ -155,14 +208,26 @@ pub unsafe fn gpui_au_create_with<V: Render + 'static>(
     });
 
     if !window_opened.get() {
+        PENDING_VIEW.with(|pv| {
+            pv.borrow_mut().take();
+        });
+        if let Some(handle) = platform_ref.opened_handle() {
+            unregister_au_window_handle(handle);
+        }
+        clear_last_opened_instance();
         nslog(b"SOTF gpui_au_create: returning null because open_window failed");
         return std::ptr::null_mut();
     }
 
+    // Consume the one-shot handoff so a later standalone `AuContext::new` cannot
+    // accidentally claim this context's handle.
+    clear_last_opened_instance();
     nslog_verbose(b"SOTF gpui_au_create: app.run() returned, context ready");
 
     let context = Box::new(AuContext {
         _plugin_type: plugin_type.to_string(),
+        window_handle: platform_ref.opened_handle(),
+        parameters: platform_ref.parameters(),
         _app_cell: app_cell,
     });
     Box::into_raw(context)
@@ -228,14 +293,17 @@ pub unsafe extern "C" fn gpui_au_destroy(context: *mut AuContext) {
     ffi_boundary((), || {
         if !context.is_null() {
             nslog_verbose(b"SOTF gpui_au_destroy: cleaning up");
-            crate::window::unregister_au_window();
             // SAFETY: `context` came from `Box::into_raw` in `gpui_au_create`
             // and the host destroys each context at most once.
             let context = unsafe { Box::from_raw(context) };
+            let handle = context.window_handle;
+            if let Some(handle) = handle {
+                unregister_au_window_handle(handle);
+            }
             // The context pins the AppCell keeping the window box alive;
-            // defer its drop past any window lease active in a reentrant
-            // callback so the window outlives that borrow.
-            crate::window::defer_until_idle(move || {
+            // defer its drop past any window lease active on this instance
+            // in a reentrant callback so the window outlives that borrow.
+            defer_until_instance_idle(handle, move || {
                 drop(context);
                 nslog_verbose(b"SOTF gpui_au_destroy: done");
             });
@@ -254,10 +322,10 @@ pub unsafe extern "C" fn gpui_au_destroy(context: *mut AuContext) {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn gpui_au_request_frame(context: *mut AuContext) {
     ffi_boundary((), || {
-        if context.is_null() {
-            return;
+        // SAFETY: forwarded from export contract.
+        unsafe {
+            with_context_window(context, |window| window.request_frame());
         }
-        with_au_window(|window| window.request_frame());
     });
 }
 
@@ -274,12 +342,12 @@ pub unsafe extern "C" fn gpui_au_resize(
     scale: f32,
 ) {
     ffi_boundary((), || {
-        if context.is_null() {
-            return;
+        // SAFETY: forwarded from export contract.
+        unsafe {
+            with_context_window(context, |window| {
+                window.handle_resize(width, height, scale);
+            });
         }
-        with_au_window(|window| {
-            window.handle_resize(width, height, scale);
-        });
     });
 }
 
@@ -291,10 +359,10 @@ pub unsafe extern "C" fn gpui_au_resize(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn gpui_au_set_active(context: *mut AuContext, is_active: bool) {
     ffi_boundary((), || {
-        if context.is_null() {
-            return;
+        // SAFETY: forwarded from export contract.
+        unsafe {
+            with_context_window(context, |window| window.update_active_status(is_active));
         }
-        with_au_window(|window| window.update_active_status(is_active));
     });
 }
 
@@ -306,10 +374,10 @@ pub unsafe extern "C" fn gpui_au_set_active(context: *mut AuContext, is_active: 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn gpui_au_set_hovered(context: *mut AuContext, is_hovered: bool) {
     ffi_boundary((), || {
-        if context.is_null() {
-            return;
+        // SAFETY: forwarded from export contract.
+        unsafe {
+            with_context_window(context, |window| window.update_hover_status(is_hovered));
         }
-        with_au_window(|window| window.update_hover_status(is_hovered));
     });
 }
 
@@ -329,7 +397,7 @@ pub unsafe extern "C" fn gpui_au_mouse_down(
     modifier_flags: u32,
 ) {
     ffi_boundary((), || {
-        if context.is_null() {
+        if context.is_null() || !x.is_finite() || !y.is_finite() {
             return;
         }
         let mouse_button = match button {
@@ -337,13 +405,19 @@ pub unsafe extern "C" fn gpui_au_mouse_down(
             2 => MouseButton::Middle,
             _ => MouseButton::Left,
         };
-        dispatch_to_window(PlatformInput::MouseDown(gpui::MouseDownEvent {
-            button: mouse_button,
-            position: point(px(x), px(y)),
-            modifiers: modifiers_from_ns_event(modifier_flags),
-            click_count: click_count as usize,
-            first_mouse: false,
-        }));
+        // SAFETY: forwarded from export contract.
+        unsafe {
+            dispatch_to_window(
+                context,
+                PlatformInput::MouseDown(gpui::MouseDownEvent {
+                    button: mouse_button,
+                    position: point(px(x), px(y)),
+                    modifiers: modifiers_from_ns_event(modifier_flags),
+                    click_count: click_count.max(0) as usize,
+                    first_mouse: false,
+                }),
+            );
+        }
     });
 }
 
@@ -360,7 +434,7 @@ pub unsafe extern "C" fn gpui_au_mouse_up(
     modifier_flags: u32,
 ) {
     ffi_boundary((), || {
-        if context.is_null() {
+        if context.is_null() || !x.is_finite() || !y.is_finite() {
             return;
         }
         let mouse_button = match button {
@@ -368,12 +442,18 @@ pub unsafe extern "C" fn gpui_au_mouse_up(
             2 => MouseButton::Middle,
             _ => MouseButton::Left,
         };
-        dispatch_to_window(PlatformInput::MouseUp(gpui::MouseUpEvent {
-            button: mouse_button,
-            position: point(px(x), px(y)),
-            modifiers: modifiers_from_ns_event(modifier_flags),
-            click_count: 1,
-        }));
+        // SAFETY: forwarded from export contract.
+        unsafe {
+            dispatch_to_window(
+                context,
+                PlatformInput::MouseUp(gpui::MouseUpEvent {
+                    button: mouse_button,
+                    position: point(px(x), px(y)),
+                    modifiers: modifiers_from_ns_event(modifier_flags),
+                    click_count: 1,
+                }),
+            );
+        }
     });
 }
 
@@ -389,14 +469,20 @@ pub unsafe extern "C" fn gpui_au_mouse_moved(
     modifier_flags: u32,
 ) {
     ffi_boundary((), || {
-        if context.is_null() {
+        if context.is_null() || !x.is_finite() || !y.is_finite() {
             return;
         }
-        dispatch_to_window(PlatformInput::MouseMove(gpui::MouseMoveEvent {
-            position: point(px(x), px(y)),
-            pressed_button: None,
-            modifiers: modifiers_from_ns_event(modifier_flags),
-        }));
+        // SAFETY: forwarded from export contract.
+        unsafe {
+            dispatch_to_window(
+                context,
+                PlatformInput::MouseMove(gpui::MouseMoveEvent {
+                    position: point(px(x), px(y)),
+                    pressed_button: None,
+                    modifiers: modifiers_from_ns_event(modifier_flags),
+                }),
+            );
+        }
     });
 }
 
@@ -413,7 +499,7 @@ pub unsafe extern "C" fn gpui_au_mouse_dragged(
     modifier_flags: u32,
 ) {
     ffi_boundary((), || {
-        if context.is_null() {
+        if context.is_null() || !x.is_finite() || !y.is_finite() {
             return;
         }
         let mouse_button = match button {
@@ -421,11 +507,17 @@ pub unsafe extern "C" fn gpui_au_mouse_dragged(
             2 => MouseButton::Middle,
             _ => MouseButton::Left,
         };
-        dispatch_to_window(PlatformInput::MouseMove(gpui::MouseMoveEvent {
-            position: point(px(x), px(y)),
-            pressed_button: Some(mouse_button),
-            modifiers: modifiers_from_ns_event(modifier_flags),
-        }));
+        // SAFETY: forwarded from export contract.
+        unsafe {
+            dispatch_to_window(
+                context,
+                PlatformInput::MouseMove(gpui::MouseMoveEvent {
+                    position: point(px(x), px(y)),
+                    pressed_button: Some(mouse_button),
+                    modifiers: modifiers_from_ns_event(modifier_flags),
+                }),
+            );
+        }
     });
 }
 
@@ -443,22 +535,36 @@ pub unsafe extern "C" fn gpui_au_scroll_wheel(
     modifier_flags: u32,
 ) {
     ffi_boundary((), || {
-        if context.is_null() {
+        if context.is_null()
+            || !x.is_finite()
+            || !y.is_finite()
+            || !dx.is_finite()
+            || !dy.is_finite()
+        {
             return;
         }
-        dispatch_to_window(PlatformInput::ScrollWheel(gpui::ScrollWheelEvent {
-            position: point(px(x), px(y)),
-            delta: gpui::ScrollDelta::Pixels(point(px(dx), px(dy))),
-            modifiers: modifiers_from_ns_event(modifier_flags),
-            touch_phase: gpui::TouchPhase::Moved,
-        }));
+        // SAFETY: forwarded from export contract.
+        unsafe {
+            dispatch_to_window(
+                context,
+                PlatformInput::ScrollWheel(gpui::ScrollWheelEvent {
+                    position: point(px(x), px(y)),
+                    delta: gpui::ScrollDelta::Pixels(point(px(dx), px(dy))),
+                    modifiers: modifiers_from_ns_event(modifier_flags),
+                    touch_phase: gpui::TouchPhase::Moved,
+                }),
+            );
+        }
     });
 }
 
-fn dispatch_to_window(event: PlatformInput) {
-    with_au_window(|window| {
-        window.dispatch_input(event);
-    });
+unsafe fn dispatch_to_window(context: *mut AuContext, event: PlatformInput) {
+    // SAFETY: forwarded from caller.
+    unsafe {
+        with_context_window(context, |window| {
+            window.dispatch_input(event);
+        });
+    }
 }
 
 fn modifiers_from_ns_event(flags: u32) -> gpui::Modifiers {
@@ -552,16 +658,22 @@ pub unsafe extern "C" fn gpui_au_key_down(
         if context.is_null() {
             return;
         }
-        dispatch_to_window(PlatformInput::KeyDown(gpui::KeyDownEvent {
-            keystroke: key_event(
-                key_code,
-                characters,
-                characters_ignoring_modifiers,
-                modifier_flags,
-            ),
-            is_held: is_repeat,
-            prefer_character_input: false,
-        }));
+        // SAFETY: forwarded from export contract.
+        unsafe {
+            dispatch_to_window(
+                context,
+                PlatformInput::KeyDown(gpui::KeyDownEvent {
+                    keystroke: key_event(
+                        key_code,
+                        characters,
+                        characters_ignoring_modifiers,
+                        modifier_flags,
+                    ),
+                    is_held: is_repeat,
+                    prefer_character_input: false,
+                }),
+            );
+        }
     });
 }
 
@@ -583,14 +695,20 @@ pub unsafe extern "C" fn gpui_au_key_up(
         if context.is_null() {
             return;
         }
-        dispatch_to_window(PlatformInput::KeyUp(gpui::KeyUpEvent {
-            keystroke: key_event(
-                key_code,
-                characters,
-                characters_ignoring_modifiers,
-                modifier_flags,
-            ),
-        }));
+        // SAFETY: forwarded from export contract.
+        unsafe {
+            dispatch_to_window(
+                context,
+                PlatformInput::KeyUp(gpui::KeyUpEvent {
+                    keystroke: key_event(
+                        key_code,
+                        characters,
+                        characters_ignoring_modifiers,
+                        modifier_flags,
+                    ),
+                }),
+            );
+        }
     });
 }
 
@@ -609,7 +727,10 @@ pub unsafe extern "C" fn gpui_au_insert_text(context: *mut AuContext, text: *con
         // SAFETY: the host passes valid C strings or null; bytes are
         // copied out immediately.
         if let Some(text) = unsafe { optional_c_string(text) } {
-            with_au_window(|window| window.insert_text(&text));
+            // SAFETY: forwarded from export contract (`context` checked non-null above).
+            unsafe {
+                with_context_window(context, |window| window.insert_text(&text));
+            }
         }
     });
 }
@@ -634,9 +755,12 @@ pub unsafe extern "C" fn gpui_au_set_marked_text(
         // SAFETY: the host passes valid C strings or null; bytes are
         // copied out immediately.
         if let Some(text) = unsafe { optional_c_string(text) } {
-            with_au_window(|window| {
-                window.set_marked_text(&text, selected_location, selected_length);
-            });
+            // SAFETY: forwarded from export contract (`context` checked non-null above).
+            unsafe {
+                with_context_window(context, |window| {
+                    window.set_marked_text(&text, selected_location, selected_length);
+                });
+            }
         }
     });
 }
@@ -648,8 +772,9 @@ pub unsafe extern "C" fn gpui_au_set_marked_text(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn gpui_au_unmark_text(context: *mut AuContext) {
     ffi_boundary((), || {
-        if !context.is_null() {
-            with_au_window(|window| window.unmark_text());
+        // SAFETY: forwarded from export contract.
+        unsafe {
+            with_context_window(context, |window| window.unmark_text());
         }
     });
 }
@@ -661,39 +786,36 @@ pub unsafe extern "C" fn gpui_au_unmark_text(context: *mut AuContext) {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn gpui_au_delete_backward(context: *mut AuContext) {
     ffi_boundary((), || {
-        if !context.is_null() {
-            with_au_window(|window| window.delete_backward());
+        // SAFETY: forwarded from export contract.
+        unsafe {
+            with_context_window(context, |window| window.delete_backward());
         }
     });
 }
 
 // ── Parameters & State ─────────────────────────────────────────────────────
-// Minimal `AUParameterTree` / `fullState` bridge: the plugin window owns an
-// `AuParameterTree` (gain + bypass placeholders; hosts extend it), and these
-// entry points expose count/get/set/register plus versioned state save/load
-// to Swift.
+// Minimal `AUParameterTree` / `fullState` bridge: `AuContext` and `AuWindow`
+// share an `Arc<AuParameterTree>` so real-time audio/automation threads can
+// read/write parameter values lock-free without touching `!Send` `AuWindow`.
 
 /// Number of parameters in the plugin's parameter tree.
 /// # Safety
 ///
-/// `context` must be null or a live context from `gpui_au_create`;
-/// call on the host main thread.
+/// `context` must be null or a live context from `gpui_au_create`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn gpui_au_parameter_count(context: *mut AuContext) -> usize {
     ffi_boundary(0, || {
-        if context.is_null() {
-            return 0;
-        }
-        with_au_window(|window| window.parameter_count()).unwrap_or(0)
+        // SAFETY: forwarded from export contract.
+        unsafe { context_parameters(context) }.map_or(0, AuParameterTree::parameter_count)
     })
 }
 
 /// Current value of a parameter; `ok` (when non-null) reports id lookup.
 /// Unknown ids (or a null context) yield `0.0` with `ok` set to false.
+/// Safe to call from real-time audio/automation threads while `context` is live.
 /// # Safety
 ///
-/// `context` must be null or a live context from `gpui_au_create`;
-/// call on the host main thread.
+/// `context` must be null or a live context from `gpui_au_create`.
 /// `ok` must be null or writable.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn gpui_au_parameter_value(
@@ -702,11 +824,8 @@ pub unsafe extern "C" fn gpui_au_parameter_value(
     ok: *mut bool,
 ) -> f32 {
     ffi_boundary(0.0, || {
-        let value = if context.is_null() {
-            None
-        } else {
-            with_au_window(|window| window.parameter_value(id)).flatten()
-        };
+        // SAFETY: forwarded from export contract.
+        let value = unsafe { context_parameters(context) }.and_then(|tree| tree.get_value(id));
         if !ok.is_null() {
             // SAFETY: `ok` is null-checked; the host passes a writable out flag.
             unsafe {
@@ -718,11 +837,11 @@ pub unsafe extern "C" fn gpui_au_parameter_value(
 }
 
 /// Store a (clamped) parameter value. Returns false for a null context or
-/// an unknown id.
+/// an unknown id. Safe to call from real-time audio/automation threads while
+/// `context` is live.
 /// # Safety
 ///
-/// `context` must be null or a live context from `gpui_au_create`;
-/// call on the host main thread.
+/// `context` must be null or a live context from `gpui_au_create`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn gpui_au_parameter_set(
     context: *mut AuContext,
@@ -730,10 +849,9 @@ pub unsafe extern "C" fn gpui_au_parameter_set(
     value: f32,
 ) -> bool {
     ffi_boundary(false, || {
-        if context.is_null() {
-            return false;
-        }
-        with_au_window(|window| window.set_parameter_value(id, value)).unwrap_or(false)
+        // SAFETY: forwarded from export contract.
+        unsafe { context_parameters(context) }
+            .is_some_and(|tree| tree.set_value(id, value).is_ok())
     })
 }
 
@@ -741,8 +859,7 @@ pub unsafe extern "C" fn gpui_au_parameter_set(
 /// Returns false for a null context, duplicate ids, or invalid ranges.
 /// # Safety
 ///
-/// `context` must be null or a live context from `gpui_au_create`;
-/// call on the host main thread.
+/// `context` must be null or a live context from `gpui_au_create`.
 /// String pointers must be null or valid NUL-terminated C strings.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn gpui_au_parameter_register(
@@ -754,16 +871,15 @@ pub unsafe extern "C" fn gpui_au_parameter_register(
     name: *const c_char,
 ) -> bool {
     ffi_boundary(false, || {
-        if context.is_null() {
+        // SAFETY: forwarded from export contract.
+        let Some(tree) = (unsafe { context_parameters(context) }) else {
             return false;
-        }
+        };
         // SAFETY: the host passes valid C strings or null; bytes are
         // copied out immediately.
         let name = unsafe { optional_c_string(name) }.unwrap_or_else(|| format!("param-{id}"));
-        with_au_window(|window| {
-            window.register_parameter(id, &name, min_value, max_value, default_value)
-        })
-        .unwrap_or(false)
+        tree.add_parameter(id, name, min_value, max_value, default_value)
+            .is_ok()
     })
 }
 
@@ -775,8 +891,7 @@ pub unsafe extern "C" fn gpui_au_parameter_register(
 /// size (greater than `capacity` means the caller's buffer was too small).
 /// # Safety
 ///
-/// `context` must be null or a live context from `gpui_au_create`;
-/// call on the host main thread.
+/// `context` must be null or a live context from `gpui_au_create`.
 /// `out` must be null or writable for `capacity` bytes.
 /// Out-count pointers must be null or writable.
 #[unsafe(no_mangle)]
@@ -787,11 +902,9 @@ pub unsafe extern "C" fn gpui_au_save_state(
     written: *mut usize,
 ) -> usize {
     ffi_boundary(0, || {
-        let bytes = if context.is_null() {
-            Vec::new()
-        } else {
-            with_au_window(|window| window.capture_plugin_state()).unwrap_or_default()
-        };
+        // SAFETY: forwarded from export contract.
+        let bytes = unsafe { context_parameters(context) }
+            .map_or_else(Vec::new, AuParameterTree::capture_state);
         // SAFETY: `out` is null or writable for `capacity` bytes and
         // `written` is null or writable, per the host contract documented
         // on this function.
@@ -817,9 +930,13 @@ pub unsafe extern "C" fn gpui_au_frame_stats(
         if context.is_null() {
             return;
         }
-        let (dropped_frames, coalesced_frames) =
-            with_au_window(|window| (window.dropped_frames(), window.coalesced_frames()))
-                .unwrap_or((0, 0));
+        // SAFETY: forwarded from export contract.
+        let (dropped_frames, coalesced_frames) = unsafe {
+            with_context_window(context, |window| {
+                (window.dropped_frames(), window.coalesced_frames())
+            })
+        }
+        .unwrap_or((0, 0));
         if !dropped.is_null() {
             // SAFETY: `dropped` is null-checked; the host passes a writable
             // out counter.
@@ -843,8 +960,7 @@ pub unsafe extern "C" fn gpui_au_frame_stats(
 /// `data` must point to `len` readable bytes when non-null.
 /// # Safety
 ///
-/// `context` must be null or a live context from `gpui_au_create`;
-/// call on the host main thread.
+/// `context` must be null or a live context from `gpui_au_create`.
 /// `data` must be null or readable for `len` bytes.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn gpui_au_load_state(
@@ -856,10 +972,13 @@ pub unsafe extern "C" fn gpui_au_load_state(
         if context.is_null() || data.is_null() {
             return false;
         }
-        // SAFETY: `data` is null-checked and documented as `len` readable
-        // bytes; the slice is only read during validation below.
+        // SAFETY: `context` and `data` are null-checked and documented live/readable.
+        let Some(tree) = (unsafe { context_parameters(context) }) else {
+            return false;
+        };
+        // SAFETY: `data` is null-checked above and documented readable for `len` bytes.
         let bytes = unsafe { std::slice::from_raw_parts(data, len) };
-        with_au_window(|window| window.restore_plugin_state(bytes)).unwrap_or(false)
+        tree.restore_state(bytes).is_ok()
     })
 }
 
@@ -958,6 +1077,71 @@ mod tests {
             gpui_au_frame_stats(context, &raw mut dropped, &raw mut coalesced);
             assert_eq!((dropped, coalesced), (usize::MAX, usize::MAX));
             gpui_au_frame_stats(context, std::ptr::null_mut(), std::ptr::null_mut());
+        }
+    }
+
+    #[test]
+    fn multi_instance_contexts_stay_isolated_and_support_audio_thread_params() {
+        // Build two independent headless AU instances on the current thread
+        // (without NSViews or AppKit main-thread requirement so unit tests run
+        // deterministically on cargo's worker threads).
+        fn spawn_headless_instance(label: &str) -> *mut AuContext {
+            let parameters = Arc::new(AuParameterTree::with_default_plugin_params());
+            let window = Rc::new(crate::AuWindow::without_view_with_parameters(Arc::clone(
+                &parameters,
+            )));
+            let handle = crate::window::register_au_window_instance(&window);
+            clear_last_opened_instance();
+            Box::into_raw(Box::new(AuContext {
+                _plugin_type: label.to_owned(),
+                window_handle: Some(handle),
+                parameters,
+                _app_cell: window,
+            }))
+        }
+
+        let ctx_a = spawn_headless_instance("instance-a");
+        let ctx_b = spawn_headless_instance("instance-b");
+        assert_ne!(ctx_a, ctx_b);
+
+        // SAFETY: `ctx_a` and `ctx_b` were allocated by `spawn_headless_instance` above
+        // and each is destroyed once at the end of its lifecycle in this test.
+        unsafe {
+            // Resize only instance A; instance B must keep its initial 600x400 bounds.
+            gpui_au_resize(ctx_a, 800.0, 500.0, 2.0);
+            let bounds_a = with_context_window(ctx_a, gpui::PlatformWindow::bounds).unwrap();
+            let bounds_b = with_context_window(ctx_b, gpui::PlatformWindow::bounds).unwrap();
+            assert_eq!(bounds_a.size.width, px(800.0));
+            assert_eq!(bounds_b.size.width, px(600.0));
+
+            // Set gain on instance A and instance B from a background ("audio") thread!
+            let addr_a = ctx_a as usize;
+            let addr_b = ctx_b as usize;
+            std::thread::spawn(move || {
+                let a = addr_a as *mut AuContext;
+                let b = addr_b as *mut AuContext;
+                assert!(gpui_au_parameter_set(a, 0, 0.25));
+                assert!(gpui_au_parameter_set(b, 0, 0.75));
+                let mut ok_a = false;
+                let mut ok_b = false;
+                assert_eq!(gpui_au_parameter_value(a, 0, &raw mut ok_a), 0.25);
+                assert_eq!(gpui_au_parameter_value(b, 0, &raw mut ok_b), 0.75);
+                assert!(ok_a && ok_b);
+            })
+            .join()
+            .expect("audio thread param access");
+
+            // Destroy instance A; instance B must remain live and functional!
+            gpui_au_destroy(ctx_a);
+            let mut ok_b = false;
+            assert_eq!(gpui_au_parameter_value(ctx_b, 0, &raw mut ok_b), 0.75);
+            assert!(ok_b);
+            gpui_au_resize(ctx_b, 1024.0, 768.0, 2.0);
+            let bounds_b_after =
+                with_context_window(ctx_b, gpui::PlatformWindow::bounds).unwrap();
+            assert_eq!(bounds_b_after.size.width, px(1024.0));
+
+            gpui_au_destroy(ctx_b);
         }
     }
 }

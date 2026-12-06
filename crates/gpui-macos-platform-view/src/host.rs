@@ -13,9 +13,9 @@ use std::ffi::c_void;
 use gpui::Window;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
-use crate::{MacRect, ViewHandle};
+use crate::{MacRect, ViewHandle, invalidate_applied_state};
 #[cfg(target_os = "macos")]
-use crate::{registered_view, snapshot_frames};
+use crate::{claim_applied_state, registered_view, snapshot_frames};
 
 #[cfg(target_os = "macos")]
 use objc2_app_kit::{NSView, NSWindow, NSWindowOrderingMode};
@@ -138,16 +138,15 @@ pub fn insert_above_gpui(window: &Window, view: ViewHandle) -> bool {
 
 /// Remove `view` from its superview, if it has one.
 pub fn remove_from_superview(view: ViewHandle) {
+    invalidate_applied_state(view);
     #[cfg(target_os = "macos")]
     ns_view(view).removeFromSuperview();
     #[cfg(not(target_os = "macos"))]
     let _ = view;
 }
 
-/// Set `view`'s frame, in `AppKit` coordinates (bottom-left origin, as
-/// produced by [`MacRect::to_appkit`]).
-pub fn set_view_frame_appkit(view: ViewHandle, frame: MacRect) {
-    #[cfg(target_os = "macos")]
+#[cfg(target_os = "macos")]
+fn set_ns_view_frame(view: ViewHandle, frame: MacRect) {
     ns_view(view).setFrame(objc2_foundation::NSRect {
         origin: objc2_foundation::NSPoint {
             x: f64::from(frame.x),
@@ -158,14 +157,28 @@ pub fn set_view_frame_appkit(view: ViewHandle, frame: MacRect) {
             height: f64::from(frame.height),
         },
     });
+}
+
+#[cfg(target_os = "macos")]
+fn set_ns_view_hidden(view: ViewHandle, hidden: bool) {
+    ns_view(view).setHidden(hidden);
+}
+
+/// Set `view`'s frame, in `AppKit` coordinates (bottom-left origin, as
+/// produced by [`MacRect::to_appkit`]).
+pub fn set_view_frame_appkit(view: ViewHandle, frame: MacRect) {
+    invalidate_applied_state(view);
+    #[cfg(target_os = "macos")]
+    set_ns_view_frame(view, frame);
     #[cfg(not(target_os = "macos"))]
     let _ = (view, frame);
 }
 
 /// Show or hide `view` without removing it from the hierarchy.
 pub fn set_view_hidden(view: ViewHandle, hidden: bool) {
+    invalidate_applied_state(view);
     #[cfg(target_os = "macos")]
-    ns_view(view).setHidden(hidden);
+    set_ns_view_hidden(view, hidden);
     #[cfg(not(target_os = "macos"))]
     let _ = (view, hidden);
 }
@@ -202,9 +215,18 @@ pub fn apply_snapshot(window: &Window) -> usize {
             let Some(view) = registered_view(&frame.id) else {
                 continue;
             };
-            set_view_frame_appkit(view, frame.frame.to_appkit(height));
-            set_view_hidden(view, !frame.visible);
-            applied += 1;
+            let appkit_frame = frame.frame.to_appkit(height);
+            let hidden = !frame.visible;
+            let (frame_changed, hidden_changed) = claim_applied_state(view, appkit_frame, hidden);
+            if frame_changed {
+                set_ns_view_frame(view, appkit_frame);
+            }
+            if hidden_changed {
+                set_ns_view_hidden(view, hidden);
+            }
+            if frame_changed || hidden_changed {
+                applied += 1;
+            }
         }
         applied
     }

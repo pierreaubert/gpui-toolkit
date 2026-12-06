@@ -3,23 +3,27 @@ use super::types::ScatterDataCache;
 use super::types::ScatterSeries;
 use crate::error::ChartError;
 use crate::line::LegendPosition;
+use crate::annotations::render_annotations_gpui;
 use crate::{
     ChartAccessibilitySummary, ChartAnnotation, ChartAnnotationSummary, ChartLegendItem,
-    ChartLegendMarker, ChartLegendSummary, ChartSize, DEFAULT_COLOR, DEFAULT_HEIGHT,
-    DEFAULT_PADDING_FRACTION, DEFAULT_TITLE_FONT_SIZE, DEFAULT_WIDTH, ScaleType, TITLE_AREA_HEIGHT,
-    apply_chart_size, default_design, extent_log_padded_iter, extent_padded_iter,
-    finite_range_owned, format_range, format_scale, indexed_label, resolved_chart_dimensions,
-    validate_data_array, validate_data_length, validate_dimensions, validate_positive,
-    validate_range, validate_range_log,
+    ChartLegendMarker, ChartLegendSummary, ChartSize, ColorRange, ColorScale, Colorbar,
+    DEFAULT_COLOR, DEFAULT_HEIGHT, DEFAULT_PADDING_FRACTION, DEFAULT_TITLE_FONT_SIZE,
+    DEFAULT_WIDTH, ErrorBarQuad, ScaleType, TITLE_AREA_HEIGHT, apply_chart_size,
+    auto_domain_for_scale, axis_ticks_for_scale, default_design, extent_padded, finite_range_owned,
+    format_range, format_scale, indexed_label, render_error_bars_gpui, render_px_axis,
+    resolved_chart_dimensions, validate_data_array, validate_data_length, validate_dimensions,
+    validate_scale_range, validate_scale_values,
 };
-use d3rs::axis::{AxisConfig, AxisTheme, render_axis};
+use d3rs::axis::{AxisConfig, AxisTheme};
 use d3rs::color::D3Color;
 use d3rs::grid::{GridConfig, render_grid};
-use d3rs::scale::{LinearScale, LogScale};
-use d3rs::shape::{ScatterConfig, ScatterPoint, render_scatter_selected};
+use d3rs::scale::Scale;
+use d3rs::shape::{
+    ScatterConfig, ScatterPoint, Symbol, SymbolType, render_scatter_selected_with_id,
+};
 use d3rs::text::{GlyphTextConfig, render_glyph_text};
 use gpui::prelude::*;
-use gpui::{AnyElement, IntoElement, Rgba, div, px, rgb};
+use gpui::{AnyElement, ElementId, IntoElement, PathBuilder, Rgba, canvas, div, point, px, rgb};
 use gpui_design::DesignSystem;
 use std::sync::Arc;
 
@@ -202,6 +206,13 @@ pub struct ScatterChart {
     pub(super) label: Option<String>,
     pub(super) color: u32,
     pub(super) point_radius: f32,
+    pub(super) symbol: SymbolType,
+    pub(super) sizes: Option<Arc<[f64]>>,
+    pub(super) point_colors: Option<Arc<[f64]>>,
+    pub(super) color_scale: ColorScale,
+    pub(super) show_colorbar: bool,
+    pub(super) error_x: Option<Arc<[f64]>>,
+    pub(super) error_y: Option<Arc<[f64]>>,
     pub(super) opacity: f32,
     pub(super) renderer_2d: d3rs::render2d::Renderer2D,
     #[allow(dead_code)]
@@ -210,6 +221,8 @@ pub struct ScatterChart {
     pub(super) series: Vec<ScatterSeries>,
     // Common settings
     pub(super) title: Option<String>,
+    pub(super) x_label: Option<String>,
+    pub(super) y_label: Option<String>,
     pub(super) width: f32,
     pub(super) height: f32,
     pub(super) chart_size: ChartSize,
@@ -278,7 +291,9 @@ impl ScatterChart {
             use_secondary_y: false,
         });
 
+        let mut series_symbols = Vec::with_capacity(self.series.len());
         for scatter_series in &self.series {
+            series_symbols.push(scatter_series.symbol.unwrap_or(self.symbol));
             series.push(crate::static_export::StaticXySeries {
                 x: &scatter_series.x,
                 y: &scatter_series.y,
@@ -291,13 +306,29 @@ impl ScatterChart {
             });
         }
 
-        crate::static_export::render_scatter_svg(
+        crate::static_export::render_scatter_svg_with_meta(
             self.title.as_deref(),
             self.x_scale_type,
             self.y_scale_type,
             self.x_range,
             self.y_range,
             &series,
+            crate::static_export::StaticXyMeta {
+                primary_symbol: self.symbol,
+                series_symbols: &series_symbols,
+                sizes: self.sizes.as_deref(),
+                point_colors: self.point_colors.as_deref(),
+                color_scale: Some(&self.color_scale),
+                show_colorbar: self.show_colorbar,
+                error_x: self.error_x.as_deref(),
+                error_y: self.error_y.as_deref(),
+                x_label: self.x_label.as_deref(),
+                y_label: self.y_label.as_deref(),
+                annotations: &self.annotations,
+                x_tick_format: None,
+                y_tick_format: None,
+                tick_count: None,
+            },
             options,
         )
     }
@@ -427,6 +458,68 @@ impl ScatterChart {
     /// Set point radius in pixels.
     pub fn point_radius(mut self, radius: f32) -> Self {
         self.point_radius = radius;
+        self
+    }
+
+    /// Set marker symbol shape (circle, square, diamond, triangle, cross, star, wye).
+    pub fn symbol(mut self, symbol: SymbolType) -> Self {
+        self.symbol = symbol;
+        self
+    }
+
+    /// Override marker symbol shape for an additional series (`0` = first added series).
+    pub fn series_symbol(mut self, series_index: usize, symbol: SymbolType) -> Self {
+        if let Some(series) = self.series.get_mut(series_index) {
+            series.symbol = Some(symbol);
+        }
+        self
+    }
+
+    /// Set per-point radii in pixels for bubble charts.
+    pub fn sizes(mut self, sizes: &[f64]) -> Self {
+        self.sizes = Some(Arc::from(sizes));
+        self
+    }
+
+    /// Set per-point continuous color values mapped through [`Self::color_scale`].
+    pub fn point_colors(mut self, values: &[f64]) -> Self {
+        self.point_colors = Some(Arc::from(values));
+        self
+    }
+
+    /// Set the continuous color scale used when [`Self::point_colors`] is provided.
+    pub fn color_scale(mut self, scale: ColorScale) -> Self {
+        self.color_scale = scale;
+        self
+    }
+
+    /// Show or hide a continuous colorbar when [`Self::point_colors`] is provided.
+    pub fn show_colorbar(mut self, show: bool) -> Self {
+        self.show_colorbar = show;
+        self
+    }
+
+    /// Set X-axis title label.
+    pub fn x_label(mut self, label: impl Into<String>) -> Self {
+        self.x_label = Some(label.into());
+        self
+    }
+
+    /// Set Y-axis title label.
+    pub fn y_label(mut self, label: impl Into<String>) -> Self {
+        self.y_label = Some(label.into());
+        self
+    }
+
+    /// Set symmetric X error-bar half-widths for the primary series.
+    pub fn error_x(mut self, errors: &[f64]) -> Self {
+        self.error_x = Some(Arc::from(errors));
+        self
+    }
+
+    /// Set symmetric Y error-bar half-heights for the primary series.
+    pub fn error_y(mut self, errors: &[f64]) -> Self {
+        self.error_y = Some(Arc::from(errors));
         self
     }
 
@@ -569,6 +662,7 @@ impl ScatterChart {
             color,
             point_radius,
             opacity,
+            symbol: None,
             data_cache: None,
         });
         // Auto-enable legend if any series has a label
@@ -625,12 +719,42 @@ impl ScatterChart {
         validate_data_length(self.x.len(), self.y.len(), "x", "y")?;
         validate_dimensions(layout_width, layout_height)?;
 
-        // Validate positive values for log scales
-        if self.x_scale_type == ScaleType::Log {
-            validate_positive(&self.x, "x")?;
+        validate_scale_values(&self.x, self.x_scale_type, "x")?;
+        validate_scale_values(&self.y, self.y_scale_type, "y")?;
+
+        if let Some(sizes) = &self.sizes {
+            validate_data_array(sizes, "sizes")?;
+            validate_data_length(self.x.len(), sizes.len(), "x", "sizes")?;
+            if sizes.iter().any(|&v| v < 0.0) {
+                return Err(ChartError::InvalidData {
+                    field: "sizes",
+                    reason: "sizes must be non-negative",
+                });
+            }
         }
-        if self.y_scale_type == ScaleType::Log {
-            validate_positive(&self.y, "y")?;
+        if let Some(point_colors) = &self.point_colors {
+            validate_data_array(point_colors, "point_colors")?;
+            validate_data_length(self.x.len(), point_colors.len(), "x", "point_colors")?;
+        }
+        if let Some(err_x) = &self.error_x {
+            validate_data_array(err_x, "error_x")?;
+            validate_data_length(self.x.len(), err_x.len(), "x", "error_x")?;
+            if err_x.iter().any(|&v| v < 0.0) {
+                return Err(ChartError::InvalidData {
+                    field: "error_x",
+                    reason: "error_x values must be non-negative",
+                });
+            }
+        }
+        if let Some(err_y) = &self.error_y {
+            validate_data_array(err_y, "error_y")?;
+            validate_data_length(self.y.len(), err_y.len(), "y", "error_y")?;
+            if err_y.iter().any(|&v| v < 0.0) {
+                return Err(ChartError::InvalidData {
+                    field: "error_y",
+                    reason: "error_y values must be non-negative",
+                });
+            }
         }
 
         // Validate all additional series
@@ -638,19 +762,18 @@ impl ScatterChart {
             validate_data_array(&series.x, "series.x")?;
             validate_data_array(&series.y, "series.y")?;
             validate_data_length(series.x.len(), series.y.len(), "series.x", "series.y")?;
-            if self.x_scale_type == ScaleType::Log {
-                validate_positive(&series.x, "series.x")?;
-            }
-            if self.y_scale_type == ScaleType::Log {
-                validate_positive(&series.y, "series.y")?;
-            }
+            validate_scale_values(&series.x, self.x_scale_type, "series.x")?;
+            validate_scale_values(&series.y, self.y_scale_type, "series.y")?;
         }
 
-        // Define margins
-        let margin_left = 50.0;
-        let margin_bottom = 30.0;
+        let has_colorbar = self.show_colorbar && self.point_colors.is_some();
+        let colorbar_space = if has_colorbar { 72.0 } else { 0.0 };
+
+        // Define margins (expanding when axis titles or colorbar are present)
+        let margin_left = 50.0 + if self.y_label.is_some() { 20.0 } else { 0.0 };
+        let margin_bottom = 30.0 + if self.x_label.is_some() { 20.0 } else { 0.0 };
         let margin_top = 10.0;
-        let margin_right = 20.0;
+        let margin_right = 20.0 + colorbar_space;
 
         // Calculate plot area (reserve space for title if present)
         let title_height = if self.title.is_some() {
@@ -772,88 +895,98 @@ impl ScatterChart {
 
         // Validate explicit ranges
         if let Some([min, max]) = self.x_range {
-            if self.x_scale_type == ScaleType::Log {
-                validate_range_log(min, max, "x_range")?;
-            } else {
-                validate_range(min, max, "x_range")?;
-            }
+            validate_scale_range(min, max, self.x_scale_type, "x_range")?;
         }
         if let Some([min, max]) = self.y_range {
-            if self.y_scale_type == ScaleType::Log {
-                validate_range_log(min, max, "y_range")?;
-            } else {
-                validate_range(min, max, "y_range")?;
-            }
+            validate_scale_range(min, max, self.y_scale_type, "y_range")?;
         }
 
-        // Calculate domains with padding - include all series, or use explicit ranges if set
+        // Calculate domains with padding - include all series & error bars, or use explicit ranges if set
         let (x_min, x_max) = if let Some([min, max]) = self.x_range {
             (min, max)
-        } else if self.x_scale_type == ScaleType::Log {
-            extent_log_padded_iter(
-                self.x
-                    .iter()
-                    .chain(self.series.iter().flat_map(|series| series.x.iter()))
-                    .copied(),
-                DEFAULT_PADDING_FRACTION,
-            )
         } else {
-            extent_padded_iter(
+            let err_x_iter = self.error_x.iter().flat_map(|errs| {
                 self.x
                     .iter()
-                    .chain(self.series.iter().flat_map(|s| s.x.iter()))
-                    .copied(),
-                DEFAULT_PADDING_FRACTION,
-            )
+                    .zip(errs.iter())
+                    .flat_map(|(&x, &e)| [x - e, x + e])
+            });
+            let iter = self
+                .x
+                .iter()
+                .chain(self.series.iter().flat_map(|s| s.x.iter()))
+                .copied()
+                .chain(err_x_iter);
+            if self.x_scale_type.requires_positive() {
+                auto_domain_for_scale(
+                    self.x_scale_type,
+                    iter.filter(|&v| v > 0.0),
+                    DEFAULT_PADDING_FRACTION,
+                )
+            } else {
+                auto_domain_for_scale(self.x_scale_type, iter, DEFAULT_PADDING_FRACTION)
+            }
         };
         let (y_min, y_max) = if let Some([min, max]) = self.y_range {
             (min, max)
-        } else if self.y_scale_type == ScaleType::Log {
-            extent_log_padded_iter(
-                self.y
-                    .iter()
-                    .chain(self.series.iter().flat_map(|series| series.y.iter()))
-                    .copied(),
-                DEFAULT_PADDING_FRACTION,
-            )
         } else {
-            extent_padded_iter(
+            let err_y_iter = self.error_y.iter().flat_map(|errs| {
                 self.y
                     .iter()
-                    .chain(self.series.iter().flat_map(|s| s.y.iter()))
-                    .copied(),
-                DEFAULT_PADDING_FRACTION,
-            )
+                    .zip(errs.iter())
+                    .flat_map(|(&y, &e)| [y - e, y + e])
+            });
+            let iter = self
+                .y
+                .iter()
+                .chain(self.series.iter().flat_map(|s| s.y.iter()))
+                .copied()
+                .chain(err_y_iter);
+            if self.y_scale_type.requires_positive() {
+                auto_domain_for_scale(
+                    self.y_scale_type,
+                    iter.filter(|&v| v > 0.0),
+                    DEFAULT_PADDING_FRACTION,
+                )
+            } else {
+                auto_domain_for_scale(self.y_scale_type, iter, DEFAULT_PADDING_FRACTION)
+            }
         };
+
+        let x_scale = crate::PxScale::new(self.x_scale_type, x_min, x_max, 0.0, plot_width);
+        let y_scale = crate::PxScale::new(self.y_scale_type, y_min, y_max, plot_height, 0.0);
 
         // Create data points for primary series, reusing the cache when the
         // source `Arc`s have not changed.
         let primary_data = cached_scatter_points(&self.x, &self.y, &mut self.primary_data_cache);
-        // Big-data path: min-max decimate past 10k points. The cache above
-        // keeps full resolution for export and hit-testing.
-        let primary_render_data = crate::decimation::decimate_scatter_points(&primary_data);
+        let x_range = self.x_range;
+        let y_range = self.y_range;
 
-        let primary_config = ScatterConfig::new()
-            .fill_color(D3Color::from_hex(self.color))
-            .point_radius(self.point_radius)
-            .opacity(self.opacity)
-            .renderer_2d(self.renderer_2d)
-            .vello_backend(self.raster_backend);
-
-        // Prepare additional series data and configs
-        let series_data_configs: Vec<(Arc<[ScatterPoint]>, ScatterConfig)> = self
+        // Prepare additional series data and configs with distinct ElementIds so
+        // 2+ Vello scatter series never collide on `"vello-scatter"` state.
+        let primary_symbol = self.symbol;
+        let series_data_configs: Vec<(Arc<[ScatterPoint]>, ScatterConfig, ElementId)> = self
             .series
             .iter_mut()
-            .map(|s| {
+            .enumerate()
+            .map(|(idx, s)| {
                 let points = cached_scatter_points(&s.x, &s.y, &mut s.data_cache);
-                let points = crate::decimation::decimate_scatter_points(&points);
+                let points = crate::decimation::decimate_scatter_points_in_viewport(
+                    &points,
+                    x_range,
+                    y_range,
+                    crate::decimation::DECIMATION_BUDGET,
+                );
+                let elem_id = ElementId::NamedInteger("px-scatter-series".into(), (idx + 1) as u64);
                 let config = ScatterConfig::new()
                     .fill_color(D3Color::from_hex(s.color))
                     .point_radius(s.point_radius)
+                    .point_symbol(s.symbol.unwrap_or(primary_symbol))
                     .opacity(s.opacity)
                     .renderer_2d(self.renderer_2d)
-                    .vello_backend(self.raster_backend);
-                (points, config)
+                    .vello_backend(self.raster_backend)
+                    .id(elem_id.clone());
+                (points, config, elem_id)
             })
             .collect();
 
@@ -862,159 +995,205 @@ impl ScatterChart {
             axis_label_color: self.theme.axis_label_color,
         };
         let grid_config = GridConfig::default().with_design(&design);
-        let x_axis_config = AxisConfig::bottom().with_design(&design);
-        let y_axis_config = AxisConfig::left().with_design(&design);
-
-        // Helper macro to build plot area with all series
-        macro_rules! build_plot_area {
-            ($x_scale:expr, $y_scale:expr) => {{
-                let mut plot_area = div()
-                    .w(px(plot_width as f32))
-                    .h(px(plot_height as f32))
-                    .relative()
-                    .overflow_hidden()
-                    .bg(self.theme.plot_background)
-                    .child(render_grid(
-                        &$x_scale,
-                        &$y_scale,
-                        &grid_config,
-                        plot_width as f32,
-                        plot_height as f32,
-                        &axis_theme,
-                    ));
-
-                // Render additional series first
-                for (series_data, series_config) in &series_data_configs {
-                    #[cfg(feature = "vello")]
-                    let child: AnyElement = render_scatter_selected(
-                        &$x_scale,
-                        &$y_scale,
-                        series_data.as_ref(),
-                        series_config,
-                    );
-                    plot_area = plot_area.child(child);
-                }
-
-                // Render primary series on top
-                let child: AnyElement = render_scatter_selected(
-                    &$x_scale,
-                    &$y_scale,
-                    primary_render_data.as_ref(),
-                    &primary_config,
-                );
-                plot_area = plot_area.child(child);
-
-                plot_area
-            }};
+        let mut x_axis_config = AxisConfig::bottom().with_design(&design);
+        if let Some(ref xl) = self.x_label {
+            x_axis_config = x_axis_config.with_title(xl.clone());
+        }
+        let mut y_axis_config = AxisConfig::left().with_design(&design);
+        if let Some(ref yl) = self.y_label {
+            y_axis_config = y_axis_config.with_title(yl.clone());
         }
 
-        // Build the element based on scale types
-        let chart_content: AnyElement = match (self.x_scale_type, self.y_scale_type) {
-            (ScaleType::Linear, ScaleType::Linear) => {
-                let x_scale = LinearScale::new()
-                    .domain(x_min, x_max)
-                    .range(0.0, plot_width);
-                let y_scale = LinearScale::new()
-                    .domain(y_min, y_max)
-                    .range(plot_height, 0.0);
+        let mut plot_area = div()
+            .w(px(plot_width as f32))
+            .h(px(plot_height as f32))
+            .relative()
+            .overflow_hidden()
+            .bg(self.theme.plot_background)
+            .child(render_grid(
+                &x_scale,
+                &y_scale,
+                &grid_config,
+                plot_width as f32,
+                plot_height as f32,
+                &axis_theme,
+            ));
 
-                let plot_area = build_plot_area!(x_scale, y_scale);
-
-                div()
-                    .flex()
-                    .child(render_axis(
-                        &y_scale,
-                        &y_axis_config,
-                        plot_height as f32,
-                        &axis_theme,
-                    ))
-                    .child(div().flex().flex_col().child(plot_area).child(render_axis(
-                        &x_scale,
-                        &x_axis_config,
-                        plot_width as f32,
-                        &axis_theme,
-                    )))
-                    .into_any_element()
+        // Render error bars under primary markers if configured
+        if self.error_x.is_some() || self.error_y.is_some() {
+            let mut ebars = Vec::new();
+            if let Some(errs_x) = &self.error_x {
+                for ((&x, &y), &ex) in self.x.iter().zip(self.y.iter()).zip(errs_x.iter()) {
+                    if ex <= 0.0 {
+                        continue;
+                    }
+                    let lo = if self.x_scale_type.requires_positive() {
+                        (x - ex).max(x_min.max(1e-10))
+                    } else {
+                        x - ex
+                    };
+                    let sx0 = x_scale.scale(lo) as f32;
+                    let sx1 = x_scale.scale(x + ex) as f32;
+                    let sy = y_scale.scale(y) as f32;
+                    ebars.push(ErrorBarQuad {
+                        x0: sx0,
+                        y0: sy,
+                        x1: sx1,
+                        y1: sy,
+                        cap_dx: 0.0,
+                        cap_dy: 3.0,
+                    });
+                }
             }
-            (ScaleType::Log, ScaleType::Linear) => {
-                let x_scale = LogScale::new()
-                    .domain(x_min.max(1e-10), x_max)
-                    .range(0.0, plot_width);
-                let y_scale = LinearScale::new()
-                    .domain(y_min, y_max)
-                    .range(plot_height, 0.0);
-
-                let plot_area = build_plot_area!(x_scale, y_scale);
-
-                div()
-                    .flex()
-                    .child(render_axis(
-                        &y_scale,
-                        &y_axis_config,
-                        plot_height as f32,
-                        &axis_theme,
-                    ))
-                    .child(div().flex().flex_col().child(plot_area).child(render_axis(
-                        &x_scale,
-                        &x_axis_config,
-                        plot_width as f32,
-                        &axis_theme,
-                    )))
-                    .into_any_element()
+            if let Some(errs_y) = &self.error_y {
+                for ((&x, &y), &ey) in self.x.iter().zip(self.y.iter()).zip(errs_y.iter()) {
+                    if ey <= 0.0 {
+                        continue;
+                    }
+                    let lo = if self.y_scale_type.requires_positive() {
+                        (y - ey).max(y_min.max(1e-10))
+                    } else {
+                        y - ey
+                    };
+                    let sx = x_scale.scale(x) as f32;
+                    let sy0 = y_scale.scale(lo) as f32;
+                    let sy1 = y_scale.scale(y + ey) as f32;
+                    ebars.push(ErrorBarQuad {
+                        x0: sx,
+                        y0: sy0,
+                        x1: sx,
+                        y1: sy1,
+                        cap_dx: 3.0,
+                        cap_dy: 0.0,
+                    });
+                }
             }
-            (ScaleType::Linear, ScaleType::Log) => {
-                let x_scale = LinearScale::new()
-                    .domain(x_min, x_max)
-                    .range(0.0, plot_width);
-                let y_scale = LogScale::new()
-                    .domain(y_min.max(1e-10), y_max)
-                    .range(plot_height, 0.0);
-
-                let plot_area = build_plot_area!(x_scale, y_scale);
-
-                div()
-                    .flex()
-                    .child(render_axis(
-                        &y_scale,
-                        &y_axis_config,
-                        plot_height as f32,
-                        &axis_theme,
-                    ))
-                    .child(div().flex().flex_col().child(plot_area).child(render_axis(
-                        &x_scale,
-                        &x_axis_config,
-                        plot_width as f32,
-                        &axis_theme,
-                    )))
-                    .into_any_element()
+            let mut err_rgba = D3Color::from_hex(self.color).to_rgba();
+            err_rgba.a = (self.opacity * 0.85).clamp(0.25, 0.9);
+            if let Some(err_el) = render_error_bars_gpui(ebars, err_rgba, 1.25) {
+                plot_area = plot_area.child(err_el);
             }
-            (ScaleType::Log, ScaleType::Log) => {
-                let x_scale = LogScale::new()
-                    .domain(x_min.max(1e-10), x_max)
-                    .range(0.0, plot_width);
-                let y_scale = LogScale::new()
-                    .domain(y_min.max(1e-10), y_max)
-                    .range(plot_height, 0.0);
+        }
 
-                let plot_area = build_plot_area!(x_scale, y_scale);
+        // Render additional series first with distinct per-series ElementIds
+        for (series_data, series_config, elem_id) in &series_data_configs {
+            let child: AnyElement = render_scatter_selected_with_id(
+                &x_scale,
+                &y_scale,
+                series_data.as_ref(),
+                series_config,
+                elem_id.clone(),
+            );
+            plot_area = plot_area.child(child);
+        }
 
+        // Render primary series on top (either per-point styled bubbles/colors or uniform fast path)
+        let color_domain = self
+            .point_colors
+            .as_deref()
+            .map_or((0.0, 1.0), |vals| extent_padded(vals, 0.0));
+        if self.sizes.is_some() || self.point_colors.is_some() {
+            let styled_child = render_styled_scatter_points(
+                &x_scale,
+                &y_scale,
+                &self.x,
+                &self.y,
+                self.x_range,
+                self.y_range,
+                self.sizes.as_deref(),
+                self.point_colors.as_deref(),
+                &self.color_scale,
+                color_domain,
+                self.color,
+                self.point_radius,
+                self.symbol,
+                self.opacity,
+                plot_width as f32,
+                plot_height as f32,
+                self.renderer_2d,
+                self.raster_backend,
+            );
+            plot_area = plot_area.child(styled_child);
+        } else {
+            let primary_render_data = crate::decimation::decimate_scatter_points_in_viewport(
+                &primary_data,
+                self.x_range,
+                self.y_range,
+                crate::decimation::DECIMATION_BUDGET,
+            );
+            let primary_id = ElementId::NamedInteger("px-scatter-series".into(), 0);
+            let primary_config = ScatterConfig::new()
+                .fill_color(D3Color::from_hex(self.color))
+                .point_radius(self.point_radius)
+                .point_symbol(self.symbol)
+                .opacity(self.opacity)
+                .renderer_2d(self.renderer_2d)
+                .vello_backend(self.raster_backend)
+                .id(primary_id.clone());
+            let child: AnyElement = render_scatter_selected_with_id(
+                &x_scale,
+                &y_scale,
+                primary_render_data.as_ref(),
+                &primary_config,
+                primary_id,
+            );
+            plot_area = plot_area.child(child);
+        }
+
+        // Render chart annotations
+        if let Some(ann_el) = render_annotations_gpui(
+            &self.annotations,
+            &x_scale,
+            &y_scale,
+            None,
+            plot_width as f32,
+            plot_height as f32,
+        ) {
+            plot_area = plot_area.child(ann_el);
+        }
+
+        let x_ticks =
+            axis_ticks_for_scale(&x_scale, self.x_scale_type, x_axis_config.tick_count, None);
+        let y_ticks =
+            axis_ticks_for_scale(&y_scale, self.y_scale_type, y_axis_config.tick_count, None);
+
+        let mut chart_row = div()
+            .flex()
+            .child(render_px_axis(
+                &y_scale,
+                &y_axis_config,
+                plot_height as f32,
+                &axis_theme,
+                y_ticks.as_deref(),
+            ))
+            .child(div().flex().flex_col().child(plot_area).child(render_px_axis(
+                &x_scale,
+                &x_axis_config,
+                plot_width as f32,
+                &axis_theme,
+                x_ticks.as_deref(),
+            )));
+
+        if has_colorbar {
+            let cb_range = if (color_domain.1 - color_domain.0).abs() <= f64::EPSILON {
+                ColorRange::Auto
+            } else {
+                ColorRange::Fixed {
+                    min: color_domain.0,
+                    max: color_domain.1,
+                }
+            };
+            let cb = Colorbar::new("")
+                .color_scale(self.color_scale.clone())
+                .range(cb_range);
+            chart_row = chart_row.child(
                 div()
-                    .flex()
-                    .child(render_axis(
-                        &y_scale,
-                        &y_axis_config,
-                        plot_height as f32,
-                        &axis_theme,
-                    ))
-                    .child(div().flex().flex_col().child(plot_area).child(render_axis(
-                        &x_scale,
-                        &x_axis_config,
-                        plot_width as f32,
-                        &axis_theme,
-                    )))
-                    .into_any_element()
-            }
-        };
+                    .ml(px(8.0))
+                    .child(cb.render(&design, (plot_height as f32).max(24.0))),
+            );
+        }
+
+        let chart_content: AnyElement = chart_row.into_any_element();
 
         // Collect legend items if enabled
         let mut legend_items = Vec::new();
@@ -1159,6 +1338,218 @@ impl ScatterChart {
     }
 }
 
+#[derive(Clone, Copy)]
+struct StyledMarker {
+    x_px: f32,
+    y_px: f32,
+    radius: f32,
+    fill: Rgba,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_styled_scatter_points<XS, YS>(
+    x_scale: &XS,
+    y_scale: &YS,
+    x: &[f64],
+    y: &[f64],
+    x_range: Option<[f64; 2]>,
+    y_range: Option<[f64; 2]>,
+    sizes: Option<&[f64]>,
+    point_colors: Option<&[f64]>,
+    color_scale: &ColorScale,
+    color_domain: (f64, f64),
+    fallback_hex: u32,
+    fallback_radius: f32,
+    symbol_type: SymbolType,
+    opacity: f32,
+    plot_width: f32,
+    plot_height: f32,
+    renderer: d3rs::render2d::Renderer2D,
+    backend: d3rs::render2d::VelloBackend,
+) -> AnyElement
+where
+    XS: Scale<f64, f64>,
+    YS: Scale<f64, f64>,
+{
+    let selected_indices: Option<Vec<usize>> =
+        (x.len() > crate::decimation::DECIMATION_THRESHOLD).then(|| {
+            crate::decimation::grid_bin_2d_indices(
+                x,
+                y,
+                x_range,
+                y_range,
+                crate::decimation::DECIMATION_BUDGET,
+            )
+        });
+
+    let fallback_rgba = D3Color::from_hex(fallback_hex).to_rgba();
+    let span = color_domain.1 - color_domain.0;
+    let map_idx = |i: usize| -> StyledMarker {
+        let sx = x_scale.scale(x[i]) as f32;
+        let sy = y_scale.scale(y[i]) as f32;
+        let r = sizes
+            .and_then(|s| s.get(i).copied())
+            .map_or(fallback_radius, |v| v.max(0.5) as f32);
+        let mut fill = if let Some(cvals) = point_colors {
+            let t = if span.abs() <= f64::EPSILON {
+                0.5
+            } else {
+                ((cvals[i] - color_domain.0) / span).clamp(0.0, 1.0)
+            };
+            color_scale.map(t).to_rgba()
+        } else {
+            fallback_rgba
+        };
+        fill.a *= opacity;
+        StyledMarker {
+            x_px: sx,
+            y_px: sy,
+            radius: r,
+            fill,
+        }
+    };
+
+    let markers: Arc<[StyledMarker]> = if let Some(indices) = selected_indices {
+        indices.into_iter().map(map_idx).collect::<Vec<_>>().into()
+    } else {
+        (0..x.len()).map(map_idx).collect::<Vec<_>>().into()
+    };
+
+    #[cfg(feature = "vello")]
+    if renderer == d3rs::render2d::Renderer2D::Vello {
+        use d3rs::vello2d::kurbo::{BezPath, Circle, Shape};
+        use d3rs::vello2d::peniko::{Brush, Color};
+
+        let mut cache_key = d3rs::vello2d::SceneCacheKey::new();
+        cache_key
+            .add_f32(plot_width)
+            .add_f32(plot_height)
+            .add(symbol_type);
+        for m in markers.iter() {
+            cache_key
+                .add_f32(m.x_px)
+                .add_f32(m.y_px)
+                .add_f32(m.radius)
+                .add_f32(m.fill.r)
+                .add_f32(m.fill.g)
+                .add_f32(m.fill.b)
+                .add_f32(m.fill.a);
+        }
+        let key = cache_key.finish();
+        let vello_markers = Arc::clone(&markers);
+        return d3rs::vello2d::VelloChartElement::with_builder(move |width, height| {
+            let sx = if plot_width > 0.0 {
+                width / plot_width
+            } else {
+                1.0
+            };
+            let sy = if plot_height > 0.0 {
+                height / plot_height
+            } else {
+                1.0
+            };
+            let mut scene = d3rs::vello2d::ChartScene::new();
+            for m in vello_markers.iter() {
+                if m.radius <= 0.0 {
+                    continue;
+                }
+                let cx = f64::from(m.x_px * sx);
+                let cy = f64::from(m.y_px * sy);
+                let r = f64::from(m.radius * sx.min(sy));
+                let brush = Brush::Solid(Color::new([m.fill.r, m.fill.g, m.fill.b, m.fill.a]));
+                if symbol_type == SymbolType::Circle {
+                    scene.fill_path(Circle::new((cx, cy), r).to_path(0.1), brush);
+                } else {
+                    let size = r * 2.0;
+                    let sym = Symbol::new(symbol_type, size * size);
+                    let mut path = BezPath::new();
+                    for cmd in sym.generate_at(cx, cy).commands() {
+                        match *cmd {
+                            d3rs::shape::PathCommand::MoveTo { x, y } => path.move_to((x, y)),
+                            d3rs::shape::PathCommand::LineTo { x, y } => path.line_to((x, y)),
+                            d3rs::shape::PathCommand::ClosePath => path.close_path(),
+                            _ => {}
+                        }
+                    }
+                    scene.fill_path(path, brush);
+                }
+            }
+            scene
+        })
+        .id(ElementId::NamedInteger("px-scatter-bubbles".into(), 0))
+        .cache_key(key)
+        .backend(backend)
+        .absolute()
+        .into_any_element();
+    }
+    let _ = (renderer, backend);
+
+    canvas(
+        move |_bounds, _window, _cx| Arc::clone(&markers),
+        move |bounds, markers, window, _cx| {
+            let ox: f32 = bounds.origin.x.into();
+            let oy: f32 = bounds.origin.y.into();
+            for m in markers.iter() {
+                if m.radius <= 0.0 {
+                    continue;
+                }
+                let mut builder = PathBuilder::fill();
+                let cx = ox + m.x_px;
+                let cy = oy + m.y_px;
+                if symbol_type == SymbolType::Circle {
+                    const KAPPA: f32 = 0.552_284_8;
+                    let r = m.radius;
+                    let k = r * KAPPA;
+                    builder.move_to(point(px(cx + r), px(cy)));
+                    builder.cubic_bezier_to(
+                        point(px(cx), px(cy - r)),
+                        point(px(cx + r), px(cy - k)),
+                        point(px(cx + k), px(cy - r)),
+                    );
+                    builder.cubic_bezier_to(
+                        point(px(cx - r), px(cy)),
+                        point(px(cx - k), px(cy - r)),
+                        point(px(cx - r), px(cy - k)),
+                    );
+                    builder.cubic_bezier_to(
+                        point(px(cx), px(cy + r)),
+                        point(px(cx - r), px(cy + k)),
+                        point(px(cx - k), px(cy + r)),
+                    );
+                    builder.cubic_bezier_to(
+                        point(px(cx + r), px(cy)),
+                        point(px(cx + k), px(cy + r)),
+                        point(px(cx + r), px(cy + k)),
+                    );
+                    builder.close();
+                } else {
+                    let size = f64::from(m.radius * 2.0);
+                    let sym = Symbol::new(symbol_type, size * size);
+                    for cmd in sym.generate_at(f64::from(cx), f64::from(cy)).commands() {
+                        match *cmd {
+                            d3rs::shape::PathCommand::MoveTo { x, y } => {
+                                builder.move_to(point(px(x as f32), px(y as f32)));
+                            }
+                            d3rs::shape::PathCommand::LineTo { x, y } => {
+                                builder.line_to(point(px(x as f32), px(y as f32)));
+                            }
+                            d3rs::shape::PathCommand::ClosePath => builder.close(),
+                            _ => {}
+                        }
+                    }
+                }
+                if let Ok(path) = builder.build() {
+                    window.paint_path(path, m.fill);
+                }
+            }
+        },
+    )
+    .size_full()
+    .absolute()
+    .inset_0()
+    .into_any_element()
+}
+
 /// Create a scatter chart from x and y data.
 ///
 /// # Example
@@ -1182,11 +1573,20 @@ pub fn scatter(x: &[f64], y: &[f64]) -> ScatterChart {
         label: None,
         color: DEFAULT_COLOR,
         point_radius: 5.0,
+        symbol: SymbolType::Circle,
+        sizes: None,
+        point_colors: None,
+        color_scale: ColorScale::Viridis,
+        show_colorbar: false,
+        error_x: None,
+        error_y: None,
         opacity: 0.7,
         renderer_2d: d3rs::render2d::Renderer2D::default(),
         raster_backend: d3rs::render2d::VelloBackend::default(),
         series: Vec::new(),
         title: None,
+        x_label: None,
+        y_label: None,
         width: DEFAULT_WIDTH,
         height: DEFAULT_HEIGHT,
         chart_size: ChartSize::default(),

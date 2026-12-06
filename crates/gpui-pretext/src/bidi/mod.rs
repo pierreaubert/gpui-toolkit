@@ -73,6 +73,16 @@ static ARABIC_TYPES: [BidiType; 256] = [
     AL, AL, AL, AL, AL, AL, AL, AL, AL,
 ];
 
+const MAX_BIDI_SCRATCH_BYTES: usize = 64 * 1024;
+
+fn trim_bidi_vec<T>(vec: &mut Vec<T>) {
+    let max_cap = MAX_BIDI_SCRATCH_BYTES / std::mem::size_of::<T>().max(1);
+    if vec.capacity() > max_cap {
+        vec.clear();
+        vec.shrink_to(max_cap);
+    }
+}
+
 thread_local! {
     /// Reusable scratch buffer for per-character bidi types.
     static BIDI_TYPES_SCRATCH: RefCell<Vec<BidiType>> = const { RefCell::new(Vec::new()) };
@@ -127,7 +137,9 @@ fn compute_bidi_levels(s: &str) -> Option<Vec<i8>> {
             types.push(t);
         }
 
-        if types.is_empty() || !has_rtl {
+        let empty_or_ltr = types.is_empty() || !has_rtl;
+        trim_bidi_vec(&mut types);
+        if empty_or_ltr {
             return None;
         }
 
@@ -153,7 +165,11 @@ pub fn compute_segment_levels(normalized: &str, seg_starts: &[usize]) -> Option<
             return Some(levels.clone());
         }
         let levels = compute_bidi_levels(normalized)?;
-        *cache = Some((normalized.to_string(), levels.clone()));
+        if normalized.len().saturating_add(levels.len()) <= MAX_BIDI_SCRATCH_BYTES {
+            *cache = Some((normalized.to_string(), levels.clone()));
+        } else {
+            *cache = None;
+        }
         Some(levels)
     })?;
 
@@ -173,6 +189,7 @@ pub fn compute_segment_levels(normalized: &str, seg_starts: &[usize]) -> Option<
             })
             .collect();
 
+        trim_bidi_vec(&mut char_starts);
         Some(seg_levels)
     })
 }
@@ -191,6 +208,11 @@ fn byte_offset_to_char_index(byte_offset: usize, char_starts: &[usize]) -> usize
 #[cfg(test)]
 fn bidi_types_scratch_capacity() -> usize {
     BIDI_TYPES_SCRATCH.with(|s| s.borrow().capacity())
+}
+
+#[cfg(test)]
+fn bidi_char_starts_scratch_capacity() -> usize {
+    BIDI_CHAR_STARTS_SCRATCH.with(|s| s.borrow().capacity())
 }
 
 #[cfg(test)]

@@ -1,10 +1,9 @@
-use super::types::FallbackAtlasState;
+use super::types::{FallbackAtlasEntry, FallbackAtlasState};
 use gpui::{
     AtlasKey, AtlasTextureId, AtlasTextureKind, AtlasTile, Bounds, DevicePixels, PlatformAtlas,
     Size, TileId, point,
 };
 use parking_lot::Mutex;
-use std::collections::{HashMap, VecDeque};
 
 /// A minimal fallback `PlatformAtlas` used until a real Blade/Metal renderer is
 /// wired up.  It records tiles in memory but does not upload texture data to the
@@ -16,11 +15,7 @@ pub(super) struct FallbackAtlas {
 impl FallbackAtlas {
     pub(super) fn new() -> Self {
         Self {
-            state: Mutex::new(FallbackAtlasState {
-                next_id: 1,
-                tiles: HashMap::new(),
-                order: VecDeque::new(),
-            }),
+            state: Mutex::new(FallbackAtlasState::new()),
         }
     }
 }
@@ -35,9 +30,12 @@ impl PlatformAtlas for FallbackAtlas {
     ) -> anyhow::Result<Option<AtlasTile>> {
         let mut state = self.state.lock();
 
-        if let Some(tile) = state.tiles.get(&key) {
-            let tile = *tile;
-            touch(&mut state.order, &key);
+        if let Some(&slot) = state.index.get(&key) {
+            touch_slot(&mut state, slot);
+            let tile = state.entries[slot as usize]
+                .as_ref()
+                .expect("indexed fallback tile entry exists")
+                .tile;
             return Ok(Some(tile));
         }
 
@@ -60,8 +58,17 @@ impl PlatformAtlas for FallbackAtlas {
             };
 
             evict_oldest(&mut state);
-            state.order.push_back(key.clone());
-            state.tiles.insert(key, tile);
+            let slot = alloc_slot(
+                &mut state,
+                FallbackAtlasEntry {
+                    key: key.clone(),
+                    tile,
+                    prev: FallbackAtlasState::NONE,
+                    next: FallbackAtlasState::NONE,
+                },
+            );
+            link_tail(&mut state, slot);
+            state.index.insert(key, slot);
             Ok(Some(tile))
         } else {
             Ok(None)
@@ -70,28 +77,93 @@ impl PlatformAtlas for FallbackAtlas {
 
     fn remove(&self, key: &AtlasKey) {
         let mut state = self.state.lock();
-        state.tiles.remove(key);
-        if let Some(position) = state.order.iter().position(|queued| queued == key) {
-            state.order.remove(position);
+        if let Some(slot) = state.index.remove(key) {
+            unlink_slot(&mut state, slot);
+            state.entries[slot as usize] = None;
+            state.free.push(slot);
         }
     }
 }
 
-/// Move a cache hit to the back of the recency order.
-fn touch(order: &mut VecDeque<AtlasKey>, key: &AtlasKey) {
-    if let Some(position) = order.iter().position(|queued| queued == key) {
-        order.remove(position);
+fn alloc_slot(state: &mut FallbackAtlasState, entry: FallbackAtlasEntry) -> u32 {
+    if let Some(slot) = state.free.pop() {
+        state.entries[slot as usize] = Some(entry);
+        slot
+    } else {
+        let slot = state.entries.len() as u32;
+        state.entries.push(Some(entry));
+        slot
     }
-    order.push_back(key.clone());
 }
 
-/// Evict least-recently-used tiles while the atlas is at capacity.
+fn unlink_slot(state: &mut FallbackAtlasState, slot: u32) {
+    let (prev, next) = {
+        let entry = state.entries[slot as usize]
+            .as_ref()
+            .expect("unlinked slot must be occupied");
+        (entry.prev, entry.next)
+    };
+    if prev == FallbackAtlasState::NONE {
+        state.head = next;
+    } else {
+        state.entries[prev as usize]
+            .as_mut()
+            .expect("prev slot must be occupied")
+            .next = next;
+    }
+    if next == FallbackAtlasState::NONE {
+        state.tail = prev;
+    } else {
+        state.entries[next as usize]
+            .as_mut()
+            .expect("next slot must be occupied")
+            .prev = prev;
+    }
+    let entry = state.entries[slot as usize]
+        .as_mut()
+        .expect("unlinked slot must be occupied");
+    entry.prev = FallbackAtlasState::NONE;
+    entry.next = FallbackAtlasState::NONE;
+}
+
+fn link_tail(state: &mut FallbackAtlasState, slot: u32) {
+    let old_tail = state.tail;
+    let entry = state.entries[slot as usize]
+        .as_mut()
+        .expect("linked slot must be occupied");
+    entry.prev = old_tail;
+    entry.next = FallbackAtlasState::NONE;
+    if old_tail == FallbackAtlasState::NONE {
+        state.head = slot;
+    } else {
+        state.entries[old_tail as usize]
+            .as_mut()
+            .expect("tail slot must be occupied")
+            .next = slot;
+    }
+    state.tail = slot;
+}
+
+/// Move a cache hit to the back (MRU) of the intrusive list in O(1).
+fn touch_slot(state: &mut FallbackAtlasState, slot: u32) {
+    if state.tail != slot {
+        unlink_slot(state, slot);
+        link_tail(state, slot);
+    }
+}
+
+/// Evict least-recently-used tiles in O(1) while the atlas is at capacity.
 fn evict_oldest(state: &mut FallbackAtlasState) {
-    while state.tiles.len() >= FallbackAtlasState::MAX_TILES {
-        let Some(oldest) = state.order.pop_front() else {
+    while state.index.len() >= FallbackAtlasState::MAX_TILES {
+        let slot = state.head;
+        if slot == FallbackAtlasState::NONE {
             break;
-        };
-        state.tiles.remove(&oldest);
+        }
+        unlink_slot(state, slot);
+        if let Some(removed) = state.entries[slot as usize].take() {
+            state.index.remove(&removed.key);
+        }
+        state.free.push(slot);
     }
 }
 
@@ -136,7 +208,7 @@ mod tests {
             insert_tile(&atlas, glyph_id);
         }
         let state = atlas.state.lock();
-        assert_eq!(state.tiles.len(), FallbackAtlasState::MAX_TILES);
+        assert_eq!(state.index.len(), FallbackAtlasState::MAX_TILES);
         drop(state);
 
         // Touch tile 0 so tile 1 becomes the eviction candidate.
@@ -144,9 +216,9 @@ mod tests {
         insert_tile(&atlas, FallbackAtlasState::MAX_TILES as u32);
 
         let state = atlas.state.lock();
-        assert_eq!(state.tiles.len(), FallbackAtlasState::MAX_TILES);
-        assert!(state.tiles.contains_key(&glyph_key(0)));
-        assert!(!state.tiles.contains_key(&glyph_key(1)));
+        assert_eq!(state.index.len(), FallbackAtlasState::MAX_TILES);
+        assert!(state.index.contains_key(&glyph_key(0)));
+        assert!(!state.index.contains_key(&glyph_key(1)));
     }
 
     #[test]
@@ -155,7 +227,8 @@ mod tests {
         insert_tile(&atlas, 7);
         atlas.remove(&glyph_key(7));
         let state = atlas.state.lock();
-        assert!(state.tiles.is_empty());
-        assert!(state.order.is_empty());
+        assert!(state.index.is_empty());
+        assert_eq!(state.head, FallbackAtlasState::NONE);
+        assert_eq!(state.tail, FallbackAtlasState::NONE);
     }
 }

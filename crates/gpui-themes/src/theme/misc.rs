@@ -72,22 +72,44 @@ pub(super) fn readable_text_color(background: Color) -> Color {
 }
 
 pub(super) fn contrast_ratio(foreground: Color, background: Color) -> f32 {
-    let foreground_luminance = relative_luminance(foreground);
     let background_luminance = relative_luminance(background);
+    let foreground_luminance = if foreground.a == 255 {
+        relative_luminance(foreground)
+    } else {
+        let alpha = f32::from(foreground.a) / 255.0;
+        let inv_alpha = 1.0 - alpha;
+        let composite_srgb = |fg: u8, bg: u8| -> f32 {
+            (f32::from(fg) / 255.0) * alpha + (f32::from(bg) / 255.0) * inv_alpha
+        };
+        relative_luminance_srgb(
+            composite_srgb(foreground.r, background.r),
+            composite_srgb(foreground.g, background.g),
+            composite_srgb(foreground.b, background.b),
+        )
+    };
     let lighter = foreground_luminance.max(background_luminance);
     let darker = foreground_luminance.min(background_luminance);
     (lighter + 0.05) / (darker + 0.05)
 }
 
-pub(super) fn relative_luminance(color: Color) -> f32 {
-    fn channel(value: u8) -> f32 {
-        let value = f32::from(value) / 255.0;
-        if value <= 0.03928 {
-            value / 12.92
-        } else {
-            ((value + 0.055) / 1.055).powf(2.4)
-        }
+fn srgb_channel_to_linear(value: f32) -> f32 {
+    if value <= 0.04045 {
+        value / 12.92
+    } else {
+        ((value + 0.055) / 1.055).powf(2.4)
     }
+}
 
-    0.2126 * channel(color.r) + 0.7152 * channel(color.g) + 0.0722 * channel(color.b)
+fn relative_luminance_srgb(r: f32, g: f32, b: f32) -> f32 {
+    0.2126 * srgb_channel_to_linear(r)
+        + 0.7152 * srgb_channel_to_linear(g)
+        + 0.0722 * srgb_channel_to_linear(b)
+}
+
+pub(super) fn relative_luminance(color: Color) -> f32 {
+    relative_luminance_srgb(
+        f32::from(color.r) / 255.0,
+        f32::from(color.g) / 255.0,
+        f32::from(color.b) / 255.0,
+    )
 }

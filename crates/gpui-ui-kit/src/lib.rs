@@ -23,6 +23,7 @@ pub mod mobile;
 pub mod scale;
 pub mod scene2d;
 pub mod security_surface;
+pub mod syntax;
 pub mod theme;
 pub mod visual_regression;
 
@@ -62,6 +63,7 @@ pub mod number_input;
 pub mod radio_group;
 pub mod select;
 pub mod slider;
+pub mod text_editor;
 pub mod time_input;
 pub mod toggle;
 pub mod tokenizer;
@@ -221,6 +223,15 @@ pub use radio_group::{
 };
 pub use select::{Select, SelectOption, SelectSize, SelectTheme};
 pub use slider::{Slider, SliderSize, SliderTheme};
+pub use syntax::{
+    HighlightToken, LineState, LineStateLexer, SyntaxLanguage, SyntaxSpan, SyntaxTheme,
+};
+pub use text_editor::{
+    CodeEditor, CompletionItem, CompletionProvider, DiagnosticSeverity, EditorDiagnostic,
+    EditorMode, EditorSelection, FindReplaceState, FoldMap, SelectionSet, TabPolicy, TextEditor,
+    TextEditorEvent, TextEditorState, TextEditorSurface, TextEditorTheme, TextPoint, TextRope,
+    TextSummary, WrapMap, WrapMode,
+};
 pub use time_input::{ClockTime, TimeInput, TimeInputSize, TimeInputTheme};
 pub use toggle::{Toggle, ToggleSize, ToggleStyle, ToggleTheme};
 pub use tokenizer::{Tokenizer, TokenizerSize, TokenizerTheme};
@@ -235,7 +246,13 @@ pub use empty_state::EmptyState;
 pub use image_view::{ImageFit, ImageView, ImageViewTheme};
 pub use keyboard_shortcut_label::{KeyboardShortcutLabel, KeyboardShortcutSize};
 pub use list::{List, ListItem, ListSize, ListTheme};
-pub use markdown::{Markdown, MarkdownBlock, MarkdownSize, MarkdownTheme, parse_markdown};
+pub use markdown::{
+    CustomFenceRenderer, LinkClickCallback, Markdown, MarkdownBlock, MarkdownDocument,
+    MarkdownImagePolicy, MarkdownSize, MarkdownStreamBuffer, MarkdownTheme, MarkdownView,
+    MathNode, MatrixKind, MdAlertKind, MdBlock, MdColumnAlign, MdFootnote, MdListItem, MdTable,
+    MermaidDiagram, MermaidError, MermaidPalette, TaskToggleCallback, TocEntry, parse_markdown,
+    parse_math, parse_mermaid, render_mermaid_scene, toggle_markdown_task,
+};
 pub use metadata_list::{MetadataEntry, MetadataList, MetadataListSize, MetadataListTheme};
 pub use progress::{CircularProgress, Progress, ProgressSize, ProgressVariant};
 pub use qr::{AnimatedQrCode, QrCode, QrCodeError, QrCodeLimits};

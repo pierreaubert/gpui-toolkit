@@ -104,6 +104,8 @@ pub unsafe fn linux_wayland_create_with<V: Render + 'static>(
 
         let opened = Rc::new(Cell::new(None));
         let opened_capture = Rc::clone(&opened);
+        let guest_dirty = Rc::new(Cell::new(true));
+        let guest_dirty_capture = Rc::clone(&guest_dirty);
         let create_label = label.to_owned();
         app.run(move |cx: &mut App| {
             match cx.open_window(
@@ -111,7 +113,21 @@ pub unsafe fn linux_wayland_create_with<V: Render + 'static>(
                     window_bounds: None,
                     ..Default::default()
                 },
-                build_root_view,
+                move |window, cx| {
+                    let root = build_root_view(window, cx);
+                    let dirty = Rc::clone(&guest_dirty_capture);
+                    cx.observe(&root, move |_, _| {
+                        dirty.set(true);
+                    })
+                    .detach();
+                    let dirty_appearance = Rc::clone(&guest_dirty_capture);
+                    window
+                        .observe_window_appearance(cx, move |_, _| {
+                            dirty_appearance.set(true);
+                        })
+                        .detach();
+                    root
+                },
             ) {
                 // `WindowHandle` derefs to its `AnyWindowHandle`.
                 Ok(handle) => opened_capture.set(Some(*handle)),
@@ -131,18 +147,28 @@ pub unsafe fn linux_wayland_create_with<V: Render + 'static>(
         let active = TransitionCell::new(false);
         let hovered = TransitionCell::new(false);
         let platform_capture = Rc::clone(&platform);
-        active.on_change(move |value| platform_capture.set_foreign_active(window, value));
+        let dirty_active = Rc::clone(&guest_dirty);
+        active.on_change(move |value| {
+            dirty_active.set(true);
+            platform_capture.set_foreign_active(window, value);
+        });
         let platform_capture = Rc::clone(&platform);
-        hovered.on_change(move |value| platform_capture.set_foreign_hovered(window, value));
+        let dirty_hovered = Rc::clone(&guest_dirty);
+        hovered.on_change(move |value| {
+            dirty_hovered.set(true);
+            platform_capture.set_foreign_hovered(window, value);
+        });
 
         let editor = LinuxForeignEditor {
             platform,
             window,
             bounds: Cell::new(bounds),
             scheduler: FrameScheduler::new(),
+            guest_dirty,
             dropped_frames: AtomicUsize::new(0),
             active,
             hovered,
+            pressed_button: Cell::new(None),
             last_click_ms: Cell::new(0),
             last_click_button: Cell::new(None),
             last_click_at: Cell::new((0.0, 0.0)),
@@ -174,10 +200,9 @@ pub fn linux_wayland_request_frame(editor_id: u64) {
             editor.dropped_frames.fetch_add(1, Ordering::Relaxed);
             return;
         }
-        // The host pump is the invalidation; the scheduler decides
-        // whether this tick renders (throttle) after converging any
-        // debounced resize before drawing.
-        editor.scheduler.invalidate();
+        if editor.guest_dirty.replace(false) {
+            editor.scheduler.invalidate();
+        }
         editor.scheduler.poll_resize(|(width, height, scale)| {
             editor
                 .platform
@@ -229,15 +254,18 @@ pub fn linux_wayland_mouse_move(editor_id: u64, x: f32, y: f32, modifiers: Modif
     if !x.is_finite() || !y.is_finite() {
         return;
     }
-    forward_input(
-        editor_id,
-        ForeignBackend::Wayland,
-        PlatformInput::MouseMove(MouseMoveEvent {
-            position: point(px(x), px(y)),
-            pressed_button: None,
-            modifiers,
-        }),
-    );
+    with_editor(editor_id, ForeignBackend::Wayland, |editor| {
+        let pressed_button = editor.pressed_button.get();
+        editor.scheduler.invalidate();
+        editor.platform.input_foreign(
+            editor.window,
+            PlatformInput::MouseMove(MouseMoveEvent {
+                position: point(px(x), px(y)),
+                pressed_button,
+                modifiers,
+            }),
+        );
+    });
 }
 
 /// Forwarded button press/release: evdev code, logical position, modifier
@@ -267,6 +295,7 @@ pub fn linux_wayland_mouse_button(
                 now_ms.saturating_sub(editor.last_click_ms.get()),
                 distance,
             );
+            editor.pressed_button.set(Some(button));
             editor.click_count.set(count);
             editor.last_click_button.set(Some(button));
             editor.last_click_ms.set(now_ms);
@@ -283,6 +312,9 @@ pub fn linux_wayland_mouse_button(
                 }),
             );
         } else {
+            if editor.pressed_button.get() == Some(button) {
+                editor.pressed_button.set(None);
+            }
             forward_input(
                 editor_id,
                 ForeignBackend::Wayland,

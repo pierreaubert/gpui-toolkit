@@ -79,6 +79,21 @@ impl Default for SyncFrameThrottle {
 struct SyncDebounceState<S: Copy> {
     last_apply: Option<Instant>,
     pending: Option<S>,
+    generation: u64,
+    applying: bool,
+}
+
+struct ApplyGuard<'a, S: Copy> {
+    state: &'a Mutex<SyncDebounceState<S>>,
+    completed: bool,
+}
+
+impl<S: Copy> Drop for ApplyGuard<'_, S> {
+    fn drop(&mut self) {
+        if !self.completed {
+            unpoison(self.state.lock()).applying = false;
+        }
+    }
 }
 
 /// Debounced surface reconfiguration; safe to share across threads.
@@ -101,57 +116,59 @@ impl<S: Copy + Send> SyncResizeDebounce<S> {
             state: Mutex::new(SyncDebounceState {
                 last_apply: None,
                 pending: None,
+                generation: 0,
+                applying: false,
             }),
         }
     }
 
-    /// Claim the apply slot for `size`, stashing it instead when inside
-    /// the window. True means the caller should apply now.
-    fn try_claim(&self, now: Instant, size: S) -> bool {
-        let mut state = unpoison(self.state.lock());
-        if state
-            .last_apply
-            .is_some_and(|last| now.duration_since(last) < self.interval)
-        {
-            state.pending = Some(size);
-            false
-        } else {
-            state.last_apply = Some(now);
-            true
-        }
-    }
-
     /// Submit the newest host size. Applies it immediately unless inside
-    /// the debounce window or the apply fails, in which case it is
-    /// stashed as pending.
+    /// the debounce window, another apply is in flight, or the apply fails,
+    /// in which case it is stashed as pending.
     pub fn submit(&self, size: S, apply: impl FnOnce(S) -> bool) {
-        if !self.try_claim(Instant::now(), size) {
-            return;
-        }
-        if !apply(size) {
-            unpoison(self.state.lock()).pending = Some(size);
-        }
+        let mut state = unpoison(self.state.lock());
+        state.generation = state.generation.wrapping_add(1);
+        state.pending = Some(size);
+        drop(state);
+        self.poll(apply);
     }
 
     /// Apply a stashed size ahead of drawing, when the debounce window
     /// has elapsed. A no-op without a pending size.
     pub fn poll(&self, apply: impl FnOnce(S) -> bool) {
         let now = Instant::now();
-        let mut state = unpoison(self.state.lock());
-        let Some(size) = state.pending.take() else {
-            return;
+        let (size, claimed_gen) = {
+            let mut state = unpoison(self.state.lock());
+            if state.applying {
+                return;
+            }
+            let Some(size) = state.pending else {
+                return;
+            };
+            if state
+                .last_apply
+                .is_some_and(|last| now.duration_since(last) < self.interval)
+            {
+                return;
+            }
+            state.pending = None;
+            state.applying = true;
+            (size, state.generation)
         };
-        if state
-            .last_apply
-            .is_some_and(|last| now.duration_since(last) < self.interval)
-        {
+
+        let mut guard = ApplyGuard {
+            state: &self.state,
+            completed: false,
+        };
+        let applied = apply(size);
+        guard.completed = true;
+
+        let mut state = unpoison(self.state.lock());
+        state.applying = false;
+        if applied {
+            state.last_apply = Some(now);
+        } else if state.generation == claimed_gen && state.pending.is_none() {
             state.pending = Some(size);
-            return;
-        }
-        state.last_apply = Some(now);
-        drop(state);
-        if !apply(size) {
-            unpoison(self.state.lock()).pending = Some(size);
         }
     }
 
@@ -250,5 +267,43 @@ mod tests {
         }
         // All submits were stashed; exactly one (the last writer's) remains.
         assert!(debounce.pending().is_some_and(|id| id < 8));
+    }
+
+    #[test]
+    fn failed_apply_does_not_record_timestamp_or_clobber_newer_pending() {
+        // Use a huge debounce window: a failed apply must NOT start the
+        // debounce cooldown, so an immediate retry can succeed.
+        let debounce = Arc::new(SyncResizeDebounce::new(Duration::from_secs(60)));
+        debounce.submit(100u32, |_| false);
+        assert_eq!(debounce.pending(), Some(100));
+
+        let applied = Arc::new(Mutex::new(None));
+        let capture = Arc::clone(&applied);
+        debounce.submit(200u32, |size| {
+            *unpoison(capture.lock()) = Some(size);
+            true
+        });
+        assert_eq!(*unpoison(applied.lock()), Some(200));
+        assert_eq!(debounce.pending(), None);
+
+        // Also verify reentrant/concurrent submit during a failing apply
+        // preserves the newer size rather than clobbering it with the old one.
+        let debounce2 = SyncResizeDebounce::new(Duration::ZERO);
+        let applied2 = Arc::new(Mutex::new(0u32));
+        debounce2.submit(200u32, |_| {
+            debounce2.submit(300u32, |size| {
+                *unpoison(applied2.lock()) = size;
+                true
+            });
+            false
+        });
+        assert_eq!(debounce2.pending(), Some(300));
+        let capture2 = Arc::clone(&applied2);
+        debounce2.poll(|size| {
+            *unpoison(capture2.lock()) = size;
+            true
+        });
+        assert_eq!(*unpoison(applied2.lock()), 300);
+        assert_eq!(debounce2.pending(), None);
     }
 }

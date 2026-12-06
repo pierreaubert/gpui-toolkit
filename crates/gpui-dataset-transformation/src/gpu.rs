@@ -829,17 +829,19 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
         }
     }
     let j = accumulated;
+    let is_valid = total_volume > 0.0 && total_volume <= 3.402823e38 &&
+        all(abs(j[0]) <= vec3<f32>(3.402823e38)) &&
+        all(abs(j[1]) <= vec3<f32>(3.402823e38)) &&
+        all(abs(j[2]) <= vec3<f32>(3.402823e38));
     // Indexing is j[component][axis], exactly as on the CPU path.
     vorticity[point] = vec4<f32>(
         j[2][1] - j[1][2],
         j[0][2] - j[2][0],
         j[1][0] - j[0][1],
-        select(0.0, 1.0, total_volume > 0.0 && total_volume <= 3.402823e38 &&
-            all(abs(j[0]) <= vec3<f32>(3.402823e38)) &&
-            all(abs(j[1]) <= vec3<f32>(3.402823e38)) &&
-            all(abs(j[2]) <= vec3<f32>(3.402823e38))),
+        select(0.0, 1.0, is_valid),
     );
-    divergence[point] = j[0][0] + j[1][1] + j[2][2];
+    let div_val = j[0][0] + j[1][1] + j[2][2];
+    divergence[point] = bitcast<f32>(select(0x7fc00000u, bitcast<u32>(div_val), is_valid));
     var omega2 = 0.0;
     var strain2 = 0.0;
     for (var a: u32 = 0u; a < 3u; a = a + 1u) {
@@ -852,7 +854,8 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
             strain2 = strain2 + strain * strain;
         }
     }
-    q_values[point] = 0.5 * (omega2 - strain2);
+    let q_val = 0.5 * (omega2 - strain2);
+    q_values[point] = bitcast<f32>(select(0x7fc00000u, bitcast<u32>(q_val), is_valid));
 }
 ";
 
@@ -1359,6 +1362,9 @@ impl PreparedFlow {
         &mut self,
         outputs: FlowOutputs,
     ) -> Result<DataSet, TransformError> {
+        if !outputs.vorticity && !outputs.q && !outputs.divergence {
+            return Ok(self.base.clone());
+        }
         let mut encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -1392,40 +1398,12 @@ impl PreparedFlow {
             );
         }
         self.queue.submit([encoder.finish()]);
-        // The validity flag rides in vorticity.w; when vorticity is not
-        // selected it is still needed to mask the other outputs.
         let vorticity_flat = if outputs.vorticity {
-            Some({
-                let buffer = self.vorticity_readback.clone();
-                let count = self.point_count * 4;
-                self.read_counted(&buffer, count)?
-            })
+            let buffer = self.vorticity_readback.clone();
+            let count = self.point_count * 4;
+            Some(self.read_counted(&buffer, count)?)
         } else {
             None
-        };
-        let validity_flat;
-        let validity = if let Some(flat) = &vorticity_flat {
-            flat
-        } else {
-            let mut encoder = self
-                .device
-                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                    label: Some("point diagnostics validity encoder"),
-                });
-            encoder.copy_buffer_to_buffer(
-                &self.vorticity_buffer,
-                0,
-                &self.vorticity_readback,
-                0,
-                (self.point_count * 16) as u64,
-            );
-            self.queue.submit([encoder.finish()]);
-            validity_flat = {
-                let buffer = self.vorticity_readback.clone();
-                let count = self.point_count * 4;
-                self.read_counted(&buffer, count)?
-            };
-            &validity_flat
         };
         let mut fields: Vec<(Field, &str, &str)> = Vec::new();
         if let Some(flat) = &vorticity_flat {
@@ -1442,6 +1420,8 @@ impl PreparedFlow {
                 "1/s",
             ));
         }
+        // Unsupported points carry quiet NaN directly in `q_values` and `divergence`,
+        // so `validity::finish` recovers exact validity masks without reading `vorticity_buffer`.
         if outputs.q {
             let q = {
                 let buffer = self.q_readback.clone();
@@ -1473,7 +1453,9 @@ impl PreparedFlow {
             ));
         }
         Ok(append_diagnostics(&self.base, fields, |point| {
-            validity[point * 4 + 3] > 0.0
+            vorticity_flat
+                .as_ref()
+                .is_none_or(|flat| flat[point * 4 + 3] > 0.0)
         }))
     }
 
@@ -1577,11 +1559,53 @@ mod prepared_tests {
         assert!(out.field(Association::Point, "vorticity").is_none());
         assert!(out.field(Association::Point, "divergence").is_none());
         let q_only_bytes = prepared.readback_bytes();
-        assert!(q_only_bytes > 0);
+        assert_eq!(
+            q_only_bytes,
+            (prepared.point_count * 4) as u64,
+            "Q-only readback must NOT copy or read back the 16*P vorticity buffer"
+        );
         // Full diagnostics read back strictly more than Q alone.
         let out = prepared.diagnostics(None).unwrap();
         assert!(out.field(Association::Point, "vorticity").is_some());
         assert!(prepared.readback_bytes() > q_only_bytes);
+
+        // Verify exact CPU/GPU validity mask semantics when vorticity is omitted on masked input.
+        let mut masked_ds = ds.clone();
+        masked_ds.point_data[0].valid = Some(
+            (0..masked_ds.point_count())
+                .map(|i| i != 0 && i != 13)
+                .collect::<Vec<_>>()
+                .into(),
+        );
+        let mut masked_prep = PreparedFlow::new(&gpu, &masked_ds, "velocity").unwrap();
+        let q_div = masked_prep
+            .diagnostics_selected(
+                None,
+                FlowOutputs {
+                    vorticity: false,
+                    q: true,
+                    divergence: true,
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            masked_prep.readback_bytes(),
+            (masked_ds.point_count() * 8) as u64
+        );
+        let full = masked_prep.diagnostics(None).unwrap();
+        assert_eq!(
+            q_div.field(Association::Point, "q_criterion").unwrap().valid,
+            full.field(Association::Point, "q_criterion").unwrap().valid
+        );
+        assert_eq!(
+            q_div.field(Association::Point, "divergence").unwrap().valid,
+            full.field(Association::Point, "divergence").unwrap().valid
+        );
+        let cpu_q = crate::q_criterion(&masked_ds, "velocity", "q_criterion").unwrap();
+        assert_eq!(
+            q_div.field(Association::Point, "q_criterion").unwrap().valid,
+            cpu_q.field(Association::Point, "q_criterion").unwrap().valid
+        );
     }
 
     #[test]

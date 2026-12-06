@@ -1,6 +1,7 @@
 use super::super::bezier::{ObstacleRect, connection_path, connection_path_avoiding};
-use super::super::state::Position;
+use super::super::state::{Position, ViewportState};
 use gpui::{PathBuilder, Rgba, Window, point, px};
+use smallvec::SmallVec;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -98,6 +99,23 @@ fn obstacle_signature(obstacles: &[ObstacleRect]) -> u64 {
     hash
 }
 
+/// Filter obstacles to the horizontal corridor of `(from, to)` so unrelated
+/// node drags elsewhere on the canvas never invalidate cached connection paths.
+fn filter_corridor_obstacles(
+    from: Position,
+    to: Position,
+    obstacles: &[ObstacleRect],
+    margin: f32,
+) -> SmallVec<[ObstacleRect; 8]> {
+    let min_x = from.x.min(to.x) - margin * 2.0;
+    let max_x = from.x.max(to.x) + margin * 2.0;
+    obstacles
+        .iter()
+        .copied()
+        .filter(|obs| obs.x + obs.w >= min_x && obs.x <= max_x)
+        .collect()
+}
+
 /// Flattened connection path plus its exact bounding box, shared between
 /// painting and hit testing so a curve is flattened at most once per
 /// distinct geometry.
@@ -108,6 +126,7 @@ pub(crate) fn cached_connection_path_with_bounds(
     margin: f32,
     tolerance: f32,
 ) -> Arc<CachedConnectionPath> {
+    let relevant = filter_corridor_obstacles(from, to, obstacles, margin);
     let key = ConnectionPathCacheKey {
         from_x: from.x.to_bits(),
         from_y: from.y.to_bits(),
@@ -115,8 +134,8 @@ pub(crate) fn cached_connection_path_with_bounds(
         to_y: to.y.to_bits(),
         margin: margin.to_bits(),
         tolerance: tolerance.to_bits(),
-        obstacles_hash: obstacle_signature(obstacles),
-        obstacles_len: obstacles.len(),
+        obstacles_hash: obstacle_signature(&relevant),
+        obstacles_len: relevant.len(),
     };
     CONNECTION_PATH_CACHE.with(|cache| {
         let mut cache = cache.borrow_mut();
@@ -127,7 +146,7 @@ pub(crate) fn cached_connection_path_with_bounds(
             cache.clear();
         }
         let path: Arc<[Position]> =
-            connection_path_avoiding(from, to, obstacles, margin, tolerance).into();
+            connection_path_avoiding(from, to, &relevant, margin, tolerance).into();
         let entry = Arc::new(CachedConnectionPath::new(Arc::clone(&path)));
         cache.insert(key, Arc::clone(&entry));
         entry
@@ -144,8 +163,9 @@ fn cached_connection_path(
     Arc::clone(cached_connection_path_with_bounds(from, to, obstacles, margin, tolerance).path())
 }
 
-/// Draw a connection line between two ports, shortened at both ends by `port_radius`.
-/// Routes around `obstacles` (other node bounding rects) when necessary.
+/// Draw a connection line whose endpoints and obstacles are in world/canvas coordinates,
+/// translating cached world polyline vertices by `viewport` + `(origin_x, origin_y)` at paint time
+/// so canvas panning hits `CONNECTION_PATH_CACHE` 100%.
 #[allow(
     clippy::too_many_arguments,
     reason = "canvas drawing primitive takes geometry, style, and viewport offsets explicitly"
@@ -156,53 +176,59 @@ pub(super) fn draw_connection(
     to: Position,
     color: Rgba,
     width: f32,
-    port_radius: f32,
-    obstacles: &[ObstacleRect],
-    offset_x: f32,
-    offset_y: f32,
+    world_port_radius: f32,
+    world_obstacles: &[ObstacleRect],
+    viewport: ViewportState,
+    origin_x: f32,
+    origin_y: f32,
 ) {
-    // Shorten the line at both ends so it doesn't overlap with ports
+    // Shorten the line at both ends in world space so it doesn't overlap ports
     let dx = to.x - from.x;
     let dy = to.y - from.y;
     let length = (dx * dx + dy * dy).sqrt();
 
-    if length < port_radius * 2.5 {
+    if length < world_port_radius * 2.5 {
         return; // Too short to draw
     }
 
-    // Normalize direction
     let nx = dx / length;
     let ny = dy / length;
+    let shortened_from = Position::new(
+        from.x + nx * world_port_radius,
+        from.y + ny * world_port_radius,
+    );
+    let shortened_to = Position::new(
+        to.x - nx * world_port_radius,
+        to.y - ny * world_port_radius,
+    );
 
-    // Shorten both ends by port_radius
-    let shortened_from = Position::new(from.x + nx * port_radius, from.y + ny * port_radius);
-    let shortened_to = Position::new(to.x - nx * port_radius, to.y - ny * port_radius);
-
+    let world_tolerance = CONNECTION_FLATTEN_TOLERANCE / viewport.zoom.max(0.25);
     let path_points = cached_connection_path(
         shortened_from,
         shortened_to,
-        obstacles,
+        world_obstacles,
         CONNECTION_ROUTING_MARGIN,
-        CONNECTION_FLATTEN_TOLERANCE,
+        world_tolerance,
     );
 
     if path_points.len() < 2 {
         return;
     }
 
+    let zoom = viewport.zoom;
+    let tx = viewport.offset.x + origin_x;
+    let ty = viewport.offset.y + origin_y;
     let mut builder = PathBuilder::stroke(px(width));
 
-    // Move to first point
     builder.move_to(point(
-        px(path_points[0].x + offset_x),
-        px(path_points[0].y + offset_y),
+        px(path_points[0].x * zoom + tx),
+        px(path_points[0].y * zoom + ty),
     ));
 
-    // Line to remaining points
     for point_pos in path_points.iter().skip(1) {
         builder.line_to(point(
-            px(point_pos.x + offset_x),
-            px(point_pos.y + offset_y),
+            px(point_pos.x * zoom + tx),
+            px(point_pos.y * zoom + ty),
         ));
     }
 

@@ -873,7 +873,7 @@ impl Adder {
     }
 }
 
-fn polygon_contains(polygon: &[Vec<(f64, f64)>], point: (f64, f64)) -> bool {
+pub(crate) fn polygon_contains(polygon: &[Vec<(f64, f64)>], point: (f64, f64)) -> bool {
     let lambda = longitude(point.0);
     let phi = point.1;
     let sin_phi = phi.sin();

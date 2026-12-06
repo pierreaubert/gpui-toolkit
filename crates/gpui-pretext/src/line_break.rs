@@ -18,4 +18,5 @@ pub use count::*;
 pub use knuth_plass_params::*;
 pub use layout::*;
 pub use types::*;
+pub(crate) use types::KpItemCacheStore;
 pub use walk::*;

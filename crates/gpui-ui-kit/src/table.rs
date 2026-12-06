@@ -31,8 +31,8 @@ pub use column::Column;
 pub use pagination_state::PaginationState;
 pub use sort_direction::SortDirection;
 use table_build::{
-    TableBodyParams, TablePaddings, build_body, build_footer_row, build_header_row,
-    build_pagination_bar,
+    TableBodyParams, TableColumnResizeState, TablePaddings, build_body, build_footer_row,
+    build_header_row, build_pagination_bar,
 };
 pub use types::{SelectionMode, SortState, TableTheme};
 /// Table component
@@ -328,30 +328,19 @@ impl<T: 'static> Table<T> {
             resize_hit_width: px(design.interaction.min_touch_target * 0.25),
             control_radius: px(design.corners.sm),
         };
-        let focus_handle = self
-            .focus_handle
-            .clone()
-            .unwrap_or_else(|| cx.focus_handle());
+        let focus_handle = match self.focus_handle.clone() {
+            Some(handle) => handle,
+            None => window
+                .use_keyed_state((self.id.clone(), "focus"), cx, |_, cx| cx.focus_handle())
+                .read(cx)
+                .clone(),
+        };
         let row_count = self.rows.len();
-        // Resolve stable-id focus/selection to indices for this build.
-        let focused_index = self
-            .focused_id
-            .and_then(|id| {
-                self.row_key
-                    .as_ref()
-                    .and_then(|key| self.rows.iter().position(|row| key(row) == id))
-            })
-            .or_else(|| self.focused_index.filter(|index| *index < row_count));
-        let mut selected_indices = self.selected_indices.clone();
-        if let Some(key) = &self.row_key
-            && !self.selected_ids.is_empty()
-        {
-            for (index, row) in self.rows.iter().enumerate() {
-                if self.selected_ids.contains(&key(row)) {
-                    selected_indices.insert(index);
-                }
-            }
-        }
+        let focused_index = self.focused_index.filter(|index| *index < row_count);
+        let focused_id = self.focused_id;
+        let use_uniform_list =
+            self.pagination.is_none() && self.virtual_window.is_none() && row_count > 64;
+
         let mut container = div()
             .id(table_id.clone())
             .flex()
@@ -364,19 +353,30 @@ impl<T: 'static> Table<T> {
         // Move handler state first; section helpers then borrow the
         // remaining fields (disjoint from the moved ones).
         let on_sort = self.on_sort.map(std::rc::Rc::new);
+        let on_resize = self.on_resize.map(std::rc::Rc::new);
         let selection_mode = self.selection_mode;
-        let selected_indices = std::rc::Rc::new(selected_indices);
+        let selected_indices = std::rc::Rc::new(self.selected_indices);
+        let selected_ids = std::rc::Rc::new(self.selected_ids);
         let on_focus_change = self.on_focus_change.map(std::rc::Rc::new);
         let on_selection_change = self.on_selection_change.map(std::rc::Rc::new);
         let on_selection_ids_change = self.on_selection_ids_change.map(std::rc::Rc::new);
         let row_key = self.row_key.clone();
         let on_page_change = self.on_page_change.map(std::rc::Rc::new);
+        let columns: std::rc::Rc<[Column<T>]> = self.columns.into();
+
+        let resize_state = on_resize.as_ref().map(|_| {
+            window.use_keyed_state((self.id.clone(), "col-resize"), cx, |_, _| {
+                TableColumnResizeState::default()
+            })
+        });
 
         let header = build_header_row(
-            &self.columns,
+            &columns,
             &self.id,
             self.sort_state.as_ref(),
             on_sort.as_ref(),
+            on_resize.as_ref(),
+            resize_state.as_ref(),
             &theme,
             &pad,
             window,
@@ -385,20 +385,23 @@ impl<T: 'static> Table<T> {
         let body = build_body(
             TableBodyParams {
                 rows: &self.rows,
-                columns: &self.columns,
+                columns: &columns,
                 table_id: &self.id,
                 selection_mode,
                 focused_index,
+                focused_id,
                 selected_indices: &selected_indices,
+                selected_ids: &selected_ids,
                 on_selection_change: &on_selection_change,
                 on_selection_ids_change: &on_selection_ids_change,
-                row_key: row_key.as_deref(),
+                row_key: &row_key,
                 alternating_rows: self.alternating_rows,
                 virtual_window: self
                     .virtual_window
-                    .unwrap_or_else(|| DataVirtualWindow::full(self.rows.len()))
-                    .with_total(self.rows.len()),
+                    .unwrap_or_else(|| DataVirtualWindow::full(row_count))
+                    .with_total(row_count),
                 virtual_row_height: self.virtual_row_height,
+                use_uniform_list,
                 theme: &theme,
                 pad: &pad,
             },
@@ -407,7 +410,7 @@ impl<T: 'static> Table<T> {
         );
         let footer = self
             .show_footer
-            .then(|| build_footer_row(&self.columns, &theme, &pad, window, cx));
+            .then(|| build_footer_row(&columns, &theme, &pad, window, cx));
         let pagination = self.pagination.as_ref().map(|pagination| {
             build_pagination_bar(
                 pagination,
@@ -420,6 +423,22 @@ impl<T: 'static> Table<T> {
         });
         container = container.child(header);
 
+        if let (Some(on_resize_rc), Some(resize_entity)) = (on_resize, resize_state) {
+            let resize_for_move = resize_entity.clone();
+            let on_resize_for_move = on_resize_rc.clone();
+            container = container
+                .on_mouse_move(move |event, window, cx| {
+                    let active = resize_for_move.read(cx).active.clone();
+                    if let Some((col_id, start_x, initial_width, min_width)) = active {
+                        let new_width = (initial_width + (event.position.x - start_x)).max(min_width);
+                        on_resize_for_move(&col_id, new_width, window, cx);
+                    }
+                })
+                .on_mouse_up(gpui::MouseButton::Left, move |_event, _window, cx| {
+                    resize_entity.update(cx, |state, _| state.active = None);
+                });
+        }
+
         if on_focus_change.is_some()
             || on_selection_change.is_some()
             || on_selection_ids_change.is_some()
@@ -430,6 +449,7 @@ impl<T: 'static> Table<T> {
             let row_key_for_key = row_key.clone();
             let rows_for_key = self.rows.clone();
             let selected_indices_for_key = selected_indices.clone();
+            let selected_ids_for_key = selected_ids.clone();
             let focus_handle_for_key = focus_handle.clone();
             container = container.on_key_down(
                 move |event: &KeyDownEvent, window: &mut Window, cx: &mut App| {
@@ -442,15 +462,21 @@ impl<T: 'static> Table<T> {
                         return;
                     };
 
+                    let resolved_focus = focused_index.or_else(|| {
+                        let target_id = focused_id?;
+                        let key = row_key_for_key.as_ref()?;
+                        rows_for_key.iter().position(|row| key(row) == target_id)
+                    });
+
                     match action {
                         DataNavigationAction::Previous
                         | DataNavigationAction::Next
                         | DataNavigationAction::First
                         | DataNavigationAction::Last => {
                             let next = DataNavigationState::new(row_count)
-                                .selected_index(focused_index)
+                                .selected_index(resolved_focus)
                                 .move_selection(action);
-                            if next != focused_index {
+                            if next != resolved_focus {
                                 cx.stop_propagation();
                                 if let Some(ref handler) = on_focus_change_for_key {
                                     handler(next, window, cx);
@@ -458,38 +484,52 @@ impl<T: 'static> Table<T> {
                             }
                         }
                         DataNavigationAction::Activate => {
-                            if let Some(index) = focused_index
+                            if let Some(index) = resolved_focus
                                 && selection_mode != SelectionMode::None
                                 && (on_selection_change_for_key.is_some()
                                     || on_selection_ids_change_for_key.is_some())
                             {
-                                let mut next_selected = (*selected_indices_for_key).clone();
-                                match selection_mode {
-                                    SelectionMode::Single => {
-                                        next_selected.clear();
-                                        next_selected.insert(index);
-                                    }
-                                    SelectionMode::Multiple => {
-                                        if next_selected.contains(&index) {
-                                            next_selected.remove(&index);
-                                        } else {
-                                            next_selected.insert(index);
-                                        }
-                                    }
-                                    SelectionMode::None => {}
-                                }
                                 cx.stop_propagation();
                                 if let Some(ref handler) = on_selection_change_for_key {
+                                    let mut next_selected = (*selected_indices_for_key).clone();
+                                    match selection_mode {
+                                        SelectionMode::Single => {
+                                            next_selected.clear();
+                                            next_selected.insert(index);
+                                        }
+                                        SelectionMode::Multiple => {
+                                            if !next_selected.remove(&index) {
+                                                next_selected.insert(index);
+                                            }
+                                        }
+                                        SelectionMode::None => {}
+                                    }
                                     handler(&next_selected, window, cx);
                                 }
                                 if let Some(ref handler) = on_selection_ids_change_for_key
                                     && let Some(key) = &row_key_for_key
+                                    && let Some(row) = rows_for_key.get(index)
                                 {
-                                    let ids: HashSet<u64> = next_selected
-                                        .iter()
-                                        .filter_map(|&i| rows_for_key.get(i).map(|row| key(row)))
-                                        .collect();
-                                    handler(&ids, window, cx);
+                                    let row_id = key(row);
+                                    let mut next_ids = (*selected_ids_for_key).clone();
+                                    for &sel_idx in selected_indices_for_key.iter() {
+                                        if let Some(r) = rows_for_key.get(sel_idx) {
+                                            next_ids.insert(key(r));
+                                        }
+                                    }
+                                    match selection_mode {
+                                        SelectionMode::Single => {
+                                            next_ids.clear();
+                                            next_ids.insert(row_id);
+                                        }
+                                        SelectionMode::Multiple => {
+                                            if !next_ids.remove(&row_id) {
+                                                next_ids.insert(row_id);
+                                            }
+                                        }
+                                        SelectionMode::None => {}
+                                    }
+                                    handler(&next_ids, window, cx);
                                 }
                             }
                         }

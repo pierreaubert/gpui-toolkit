@@ -3,6 +3,7 @@
 use crate::color::D3Color;
 use crate::render2d::{Renderer2D, VelloBackend};
 use crate::scale::Scale;
+use crate::shape::SymbolType;
 #[cfg(feature = "gpui")]
 use gpui::prelude::*;
 #[cfg(feature = "gpui")]
@@ -16,6 +17,8 @@ pub struct ScatterConfig {
     pub fill_color: D3Color,
     /// Point radius in pixels
     pub point_radius: f32,
+    /// Marker symbol drawn at each point
+    pub point_symbol: SymbolType,
     /// Opacity of points (0.0 - 1.0)
     pub opacity: f32,
     /// Optional stroke color
@@ -26,6 +29,9 @@ pub struct ScatterConfig {
     pub renderer_2d: Renderer2D,
     /// Vello raster backend when `renderer_2d` is [`Renderer2D::Vello`].
     pub vello_backend: VelloBackend,
+    /// Optional explicit element identity for multi-series Vello retention.
+    #[cfg(feature = "gpui")]
+    pub id: Option<ElementId>,
 }
 
 impl Default for ScatterConfig {
@@ -33,11 +39,14 @@ impl Default for ScatterConfig {
         Self {
             fill_color: D3Color::from_hex(0xff6347), // Tomato
             point_radius: 4.0,
+            point_symbol: SymbolType::Circle,
             opacity: 0.7,
             stroke_color: Some(D3Color::from_hex(0xffffff)),
             stroke_width: 1.0,
             renderer_2d: Renderer2D::default(),
             vello_backend: VelloBackend::default(),
+            #[cfg(feature = "gpui")]
+            id: None,
         }
     }
 }
@@ -111,6 +120,24 @@ impl ScatterConfig {
     /// Set the stroke width
     pub fn stroke_width(mut self, width: f32) -> Self {
         self.stroke_width = width;
+        self
+    }
+
+    /// Set the marker symbol drawn at each point.
+    pub fn point_symbol(mut self, symbol: SymbolType) -> Self {
+        self.point_symbol = symbol;
+        self
+    }
+
+    /// Alias for [`Self::point_symbol`].
+    pub fn symbol(self, symbol: SymbolType) -> Self {
+        self.point_symbol(symbol)
+    }
+
+    /// Set an explicit GPUI element identity for multi-series Vello rendering.
+    #[cfg(feature = "gpui")]
+    pub fn id(mut self, id: impl Into<ElementId>) -> Self {
+        self.id = Some(id.into());
         self
     }
 }
@@ -411,6 +438,7 @@ where
     let radius = config.point_radius;
     let stroke = config.stroke_color;
     let stroke_width = config.stroke_width;
+    let point_symbol = config.point_symbol;
 
     canvas(
         move |_bounds, _window, _cx| {
@@ -437,8 +465,8 @@ where
                 for draw_point in &points {
                     let cx = origin_x + draw_point.x_rel * width;
                     let cy = origin_y + draw_point.y_rel * height;
-                    add_circle_to_path(&mut stroke_builder, cx, cy, stroke_radius);
-                    add_circle_to_path(&mut fill_builder, cx, cy, radius);
+                    add_symbol_to_path(&mut stroke_builder, point_symbol, cx, cy, stroke_radius);
+                    add_symbol_to_path(&mut fill_builder, point_symbol, cx, cy, radius);
                     fill_count += 1;
                 }
                 if let Ok(path) = stroke_builder.build() {
@@ -448,7 +476,7 @@ where
                 for draw_point in &points {
                     let cx = origin_x + draw_point.x_rel * width;
                     let cy = origin_y + draw_point.y_rel * height;
-                    add_circle_to_path(&mut fill_builder, cx, cy, radius);
+                    add_symbol_to_path(&mut fill_builder, point_symbol, cx, cy, radius);
                     fill_count += 1;
                 }
             }
@@ -481,7 +509,7 @@ fn scatter_points_scene(
     width: f32,
     height: f32,
 ) -> crate::vello2d::ChartScene {
-    use crate::vello2d::kurbo::{BezPath, Circle, Shape, Stroke};
+    use crate::vello2d::kurbo::{BezPath, Stroke};
     use crate::vello2d::peniko::{Brush, Color};
 
     let radius = f64::from(config.point_radius);
@@ -498,11 +526,7 @@ fn scatter_points_scene(
         ]));
         let stroke_radius = radius + f64::from(config.stroke_width) / 2.0;
         let mut stroke_path = BezPath::new();
-        for p in points {
-            let cx = f64::from(p.x_rel * width);
-            let cy = f64::from(p.y_rel * height);
-            stroke_path.extend(Circle::new((cx, cy), stroke_radius).to_path(0.1));
-        }
+        append_symbol_bezpath(&mut stroke_path, points, config.point_symbol, stroke_radius, width, height);
         scene.stroke_path(
             stroke_path,
             Stroke::new(f64::from(config.stroke_width)),
@@ -516,13 +540,73 @@ fn scatter_points_scene(
         config.fill_color.a * config.opacity,
     ]));
     let mut fill_path = BezPath::new();
-    for p in points {
-        let cx = f64::from(p.x_rel * width);
-        let cy = f64::from(p.y_rel * height);
-        fill_path.extend(Circle::new((cx, cy), radius).to_path(0.1));
-    }
+    append_symbol_bezpath(&mut fill_path, points, config.point_symbol, radius, width, height);
     scene.fill_path(fill_path, fill_brush);
     scene
+}
+
+#[cfg(feature = "vello")]
+fn append_symbol_bezpath(
+    path: &mut crate::vello2d::kurbo::BezPath,
+    points: &[ScatterDrawPoint],
+    symbol_type: SymbolType,
+    radius: f64,
+    width: f32,
+    height: f32,
+) {
+    use crate::vello2d::kurbo::{Circle, Shape};
+    if symbol_type == SymbolType::Circle {
+        for p in points {
+            let cx = f64::from(p.x_rel * width);
+            let cy = f64::from(p.y_rel * height);
+            path.extend(Circle::new((cx, cy), radius).to_path(0.1));
+        }
+    } else {
+        let size = radius * 2.0;
+        let symbol = crate::shape::Symbol::new(symbol_type, size * size);
+        for p in points {
+            let cx = f64::from(p.x_rel * width);
+            let cy = f64::from(p.y_rel * height);
+            for cmd in symbol.generate_at(cx, cy).commands() {
+                match *cmd {
+                    crate::shape::PathCommand::MoveTo { x, y } => path.move_to((x, y)),
+                    crate::shape::PathCommand::LineTo { x, y } => path.line_to((x, y)),
+                    crate::shape::PathCommand::ClosePath => path.close_path(),
+                    _ => {}
+                }
+            }
+        }
+    }
+}
+
+#[cfg(feature = "vello-gpui")]
+fn scatter_scene_cache_key(points: &[ScatterDrawPoint], config: &ScatterConfig) -> u64 {
+    let mut key = crate::vello2d::SceneCacheKey::new();
+    key.add(points.len());
+    key.add_f32(config.point_radius)
+        .add_f32(config.opacity)
+        .add_f32(config.stroke_width)
+        .add_f32(config.fill_color.r)
+        .add_f32(config.fill_color.g)
+        .add_f32(config.fill_color.b)
+        .add_f32(config.fill_color.a)
+        .add(config.point_symbol);
+    match config.stroke_color {
+        Some(stroke) => {
+            key.add(1_u8)
+                .add_f32(stroke.r)
+                .add_f32(stroke.g)
+                .add_f32(stroke.b)
+                .add_f32(stroke.a);
+        }
+        None => {
+            key.add(0_u8);
+        }
+    }
+    for pt in points {
+        key.add_f32(pt.x_rel).add_f32(pt.y_rel);
+    }
+    key.finish()
 }
 
 /// Build a backend-neutral vello scene for a scatter series, in
@@ -548,6 +632,7 @@ where
 /// the wgpu renderer is active, `vello_cpu` otherwise). The scene is rebuilt
 /// from the actual paint bounds on resize.
 #[cfg(feature = "vello-gpui")]
+#[track_caller]
 pub fn render_scatter_vello<XS, YS>(
     x_scale: &XS,
     y_scale: &YS,
@@ -560,10 +645,48 @@ where
     YS: Scale<f64, f64>,
 {
     let points = compute_scatter_points(x_scale, y_scale, data);
+    let cache_key = scatter_scene_cache_key(&points, config);
+    let explicit_id = config.id.clone();
+    let config = config.clone();
+    let mut element = crate::vello2d::VelloChartElement::with_builder(move |width, height| {
+        scatter_points_scene(&points, &config, width, height)
+    })
+    .cache_key(cache_key)
+    .backend(backend)
+    .absolute();
+    if let Some(id) = explicit_id {
+        element = element.id(id);
+    }
+    element
+}
+
+/// Render a scatter series through the Vello backend with an explicit element id.
+///
+/// Use this when multiple scatter series are built from the same call site
+/// (e.g., inside a loop over series) so retained backend state does not collide.
+#[cfg(feature = "vello-gpui")]
+#[track_caller]
+pub fn render_scatter_vello_with_id<XS, YS, ID>(
+    x_scale: &XS,
+    y_scale: &YS,
+    data: &[ScatterPoint],
+    config: &ScatterConfig,
+    backend: crate::vello2d::RasterBackend,
+    id: ID,
+) -> impl IntoElement + use<XS, YS, ID>
+where
+    XS: Scale<f64, f64>,
+    YS: Scale<f64, f64>,
+    ID: Into<ElementId>,
+{
+    let points = compute_scatter_points(x_scale, y_scale, data);
+    let cache_key = scatter_scene_cache_key(&points, config);
     let config = config.clone();
     crate::vello2d::VelloChartElement::with_builder(move |width, height| {
         scatter_points_scene(&points, &config, width, height)
     })
+    .id(id)
+    .cache_key(cache_key)
     .backend(backend)
     .absolute()
 }
@@ -571,6 +694,7 @@ where
 /// Dispatch a scatter series through the renderer selected on
 /// [`ScatterConfig`].
 #[cfg(feature = "gpui")]
+#[track_caller]
 pub fn render_scatter_selected<XS, YS>(
     x_scale: &XS,
     y_scale: &YS,
@@ -589,23 +713,110 @@ where
     render_scatter(x_scale, y_scale, data, config).into_any_element()
 }
 
-/// Append a circle outline to a GPUI path builder.
+/// Dispatch a scatter series through the renderer selected on [`ScatterConfig`],
+/// with an explicit element id for the Vello path.
+#[cfg(feature = "gpui")]
+#[track_caller]
+pub fn render_scatter_selected_with_id<XS, YS>(
+    x_scale: &XS,
+    y_scale: &YS,
+    data: &[ScatterPoint],
+    config: &ScatterConfig,
+    id: impl Into<ElementId>,
+) -> AnyElement
+where
+    XS: Scale<f64, f64> + 'static,
+    YS: Scale<f64, f64> + 'static,
+{
+    #[cfg(feature = "vello-gpui")]
+    if config.renderer_2d.is_vello() {
+        return render_scatter_vello_with_id(
+            x_scale,
+            y_scale,
+            data,
+            config,
+            config.vello_backend,
+            id,
+        )
+        .into_any_element();
+    }
+    #[cfg(not(feature = "vello-gpui"))]
+    {
+        let _ = id;
+    }
+    render_scatter(x_scale, y_scale, data, config).into_any_element()
+}
+
+/// Append a marker outline to a GPUI path builder.
+#[cfg(feature = "gpui")]
+fn add_symbol_to_path(
+    builder: &mut PathBuilder,
+    symbol_type: SymbolType,
+    cx: f32,
+    cy: f32,
+    r: f32,
+) {
+    if r <= 0.0 {
+        return;
+    }
+    if symbol_type == SymbolType::Circle {
+        add_circle_to_path(builder, cx, cy, r);
+        return;
+    }
+    let size = f64::from(r) * 2.0;
+    let symbol = crate::shape::Symbol::new(symbol_type, size * size);
+    for cmd in symbol.generate_at(f64::from(cx), f64::from(cy)).commands() {
+        match *cmd {
+            crate::shape::PathCommand::MoveTo { x, y } => {
+                builder.move_to(point(px(x as f32), px(y as f32)));
+            }
+            crate::shape::PathCommand::LineTo { x, y } => {
+                builder.line_to(point(px(x as f32), px(y as f32)));
+            }
+            crate::shape::PathCommand::ClosePath => builder.close(),
+            _ => {}
+        }
+    }
+}
+
+/// Append a true circle outline (4 cubic Bézier segments, radial error < 0.027%)
+/// to a GPUI path builder. Note GPUI's `cubic_bezier_to` takes `(to, ctrl_a, ctrl_b)`
+/// and `curve_to` takes `(to, ctrl)`.
 #[cfg(feature = "gpui")]
 fn add_circle_to_path(builder: &mut PathBuilder, cx: f32, cy: f32, r: f32) {
     if r <= 0.0 {
         return;
     }
 
-    // Start at the rightmost point and draw four quadratic arcs.
+    const KAPPA: f32 = 0.552_284_8;
+    let k = r * KAPPA;
+
+    // Start at rightmost point (cx + r, cy) and sweep 4 cubic Bézier quadrants.
     builder.move_to(point(px(cx + r), px(cy)));
-    // Top-right quadrant
-    builder.curve_to(point(px(cx + r), px(cy - r)), point(px(cx), px(cy - r)));
-    // Top-left quadrant
-    builder.curve_to(point(px(cx - r), px(cy - r)), point(px(cx - r), px(cy)));
-    // Bottom-left quadrant
-    builder.curve_to(point(px(cx - r), px(cy + r)), point(px(cx), px(cy + r)));
-    // Bottom-right quadrant
-    builder.curve_to(point(px(cx + r), px(cy + r)), point(px(cx + r), px(cy)));
+    // Top-right quadrant -> (cx, cy - r)
+    builder.cubic_bezier_to(
+        point(px(cx), px(cy - r)),
+        point(px(cx + r), px(cy - k)),
+        point(px(cx + k), px(cy - r)),
+    );
+    // Top-left quadrant -> (cx - r, cy)
+    builder.cubic_bezier_to(
+        point(px(cx - r), px(cy)),
+        point(px(cx - k), px(cy - r)),
+        point(px(cx - r), px(cy - k)),
+    );
+    // Bottom-left quadrant -> (cx, cy + r)
+    builder.cubic_bezier_to(
+        point(px(cx), px(cy + r)),
+        point(px(cx - r), px(cy + k)),
+        point(px(cx - k), px(cy + r)),
+    );
+    // Bottom-right quadrant -> (cx + r, cy)
+    builder.cubic_bezier_to(
+        point(px(cx + r), px(cy)),
+        point(px(cx + k), px(cy + r)),
+        point(px(cx + r), px(cy + k)),
+    );
     builder.close();
 }
 

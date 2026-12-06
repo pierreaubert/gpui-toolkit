@@ -1,5 +1,22 @@
 # Unreleased
 
+# 0.11.1
+
+## Fixed
+
+- Normalized modifier casing in `keybinding_hints` (`"Ctrl+K"` matches
+  `"ctrl+k"` while preserving bare `"G"` vs. `"g"`), fixed minus-key
+  splitting (`"ctrl--"` -> `"Ctrl+-"`), honored `context` in
+  `apply_user_overrides`, and separated `score_entry` rank tiers with a
+  word-subsequence fuzzy tier.
+
+## Performance
+
+- Switched `CommandPaletteEntry` fields to `Rc<str>`, removed duplicate
+  TLS caching in `KeybindingRegistry`, replaced `HashMap::keys().next()`
+  eviction with deterministic `FifoMap`, and replaced `Vec` cloning in
+  `keybinding_hints_cached` with zero-allocation pointer + FNV-1a hashing.
+
 # 0.11.0
 
 # 0.10.7 - 2026-10-09

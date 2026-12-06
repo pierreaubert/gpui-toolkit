@@ -77,42 +77,111 @@ impl<'m> MarchingTriangles<'m> {
         }
     }
 
-    /// Intersection on unique edge `ei` at `level`, computed once and cached.
-    fn edge_hit(&self, ei: u32, level: f64, cache: &mut [Option<[f64; 2]>]) -> Option<[f64; 2]> {
-        if let Some(p) = cache[ei as usize] {
-            return Some(p);
-        }
+    /// Deterministic intersection on unique edge `ei` at `level`.
+    /// Because `topo.unique_edges[ei]` is stored in canonical `min_vertex < max_vertex`
+    /// order, evaluating directly produces bitwise-identical points across all
+    /// adjacent triangles without allocating an $O(E)$ cache per level.
+    #[inline]
+    fn edge_hit_canonical(&self, ei: u32, level: f64) -> Option<[f64; 2]> {
         let [a, b] = self.topo.unique_edges[ei as usize];
         let (va, vb) = (self.values[a as usize], self.values[b as usize]);
         // straddle test with documented tie-break: on-level counts as above
-        let ha = va >= level;
-        let hb = vb >= level;
-        if ha == hb {
+        if (va >= level) == (vb >= level) {
             return None;
         }
         let t = (level - va) / (vb - va);
         let pa = self.point(a);
         let pb = self.point(b);
-        let p = [pa[0] + t * (pb[0] - pa[0]), pa[1] + t * (pb[1] - pa[1])];
-        cache[ei as usize] = Some(p);
-        Some(p)
+        Some([pa[0] + t * (pb[0] - pa[0]), pa[1] + t * (pb[1] - pa[1])])
+    }
+
+    /// Canonical interpolation along mesh edge `(u, w)` ordered `min(u, w) -> max(u, w)`.
+    #[inline]
+    fn interpolate_canonical_edge(&self, u: u32, w: u32, level: f64) -> [f64; 2] {
+        let (a, b) = if u <= w { (u, w) } else { (w, u) };
+        let va = self.values[a as usize];
+        let vb = self.values[b as usize];
+        let denom = vb - va;
+        if denom == 0.0 {
+            return self.point(a);
+        }
+        let t = ((level - va) / denom).clamp(0.0, 1.0);
+        let pa = self.point(a);
+        let pb = self.point(b);
+        [pa[0] + t * (pb[0] - pa[0]), pa[1] + t * (pb[1] - pa[1])]
     }
 
     pub fn isolines(&self, levels: &[f64]) -> Vec<IsolineSegment> {
-        let mut out = Vec::new();
-        for &level in levels {
-            let mut cache = vec![None; self.topo.unique_edges.len()];
+        if levels.is_empty() || self.mesh.triangles.is_empty() {
+            return Vec::new();
+        }
+
+        let sorted = levels.windows(2).all(|w| w[0] <= w[1]);
+        if sorted {
+            let mut per_level: Vec<Vec<IsolineSegment>> = vec![Vec::new(); levels.len()];
             for (t, tri) in self.mesh.triangles.iter().enumerate() {
                 if self.tri_masked(*tri) {
                     continue;
                 }
-                let mut hits = Vec::with_capacity(2);
-                for &ei in &self.topo.triangle_edges[t] {
-                    if let Some(p) = self.edge_hit(ei, level, &mut cache) {
-                        hits.push(p);
+                let v0 = self.values[tri[0] as usize];
+                let v1 = self.values[tri[1] as usize];
+                let v2 = self.values[tri[2] as usize];
+                let v_min = v0.min(v1).min(v2);
+                let v_max = v0.max(v1).max(v2);
+                if !(v_min.is_finite() && v_max.is_finite()) || v_min >= v_max {
+                    continue;
+                }
+                // An edge straddles `level` iff one endpoint `< level` and the other `>= level`,
+                // i.e. `v_min < level <= v_max`.
+                let lo_idx = levels.partition_point(|&l| l <= v_min);
+                let hi_idx = levels.partition_point(|&l| l <= v_max);
+                let tri_edges = self.topo.triangle_edges[t];
+                for (li, &level) in levels[lo_idx..hi_idx].iter().enumerate() {
+                    let mut hits = [[0.0_f64; 2]; 2];
+                    let mut count = 0usize;
+                    for &ei in &tri_edges {
+                        if let Some(p) = self.edge_hit_canonical(ei, level) {
+                            if count < 2 {
+                                hits[count] = p;
+                            }
+                            count += 1;
+                        }
+                    }
+                    if count == 2 {
+                        per_level[lo_idx + li].push(IsolineSegment {
+                            level,
+                            start: hits[0],
+                            end: hits[1],
+                        });
                     }
                 }
-                if hits.len() == 2 {
+            }
+            let total: usize = per_level.iter().map(Vec::len).sum();
+            let mut out = Vec::with_capacity(total);
+            for mut segs in per_level {
+                out.append(&mut segs);
+            }
+            return out;
+        }
+
+        // Unsorted fallback: still zero inner-loop heap allocations.
+        let mut out = Vec::new();
+        for &level in levels {
+            for (t, tri) in self.mesh.triangles.iter().enumerate() {
+                if self.tri_masked(*tri) {
+                    continue;
+                }
+                let mut hits = [[0.0_f64; 2]; 2];
+                let mut count = 0usize;
+                for &ei in &self.topo.triangle_edges[t] {
+                    if let Some(p) = self.edge_hit_canonical(ei, level) {
+                        if count < 2 {
+                            hits[count] = p;
+                        }
+                        count += 1;
+                    }
+                }
+                if count == 2 {
                     out.push(IsolineSegment {
                         level,
                         start: hits[0],
@@ -134,28 +203,127 @@ impl<'m> MarchingTriangles<'m> {
                 triangles: Vec::new(),
             })
             .collect();
+        if bands.is_empty() || self.mesh.triangles.is_empty() {
+            return bands;
+        }
+
+        let band_count = bands.len();
+        let sorted = levels.windows(2).all(|w| w[0] <= w[1]);
+
         for tri in self.mesh.triangles.iter() {
             if self.tri_masked(*tri) {
                 continue;
             }
-            let pts = [
-                (self.point(tri[0]), self.values[tri[0] as usize]),
-                (self.point(tri[1]), self.values[tri[1] as usize]),
-                (self.point(tri[2]), self.values[tri[2] as usize]),
+            let v0 = self.values[tri[0] as usize];
+            let v1 = self.values[tri[1] as usize];
+            let v2 = self.values[tri[2] as usize];
+            if !(v0.is_finite() && v1.is_finite() && v2.is_finite()) {
+                continue;
+            }
+            let p0 = self.point(tri[0]);
+            let p1 = self.point(tri[1]);
+            let p2 = self.point(tri[2]);
+            let v_min = v0.min(v1).min(v2);
+            let v_max = v0.max(v1).max(v2);
+
+            // Coplanar plateau handling: half-open `[lo, hi)` on interior bands,
+            // closed `[lo, hi]` on the final top band so `v == level` plateaus
+            // are emitted at most once instead of duplicated across adjacent bands.
+            if v_min == v_max {
+                let v = v_min;
+                if sorted {
+                    if v < levels[0] || v > levels[band_count] {
+                        continue;
+                    }
+                    let target_band = if v == levels[band_count] {
+                        band_count - 1
+                    } else {
+                        let idx = levels.partition_point(|&l| l <= v);
+                        if idx == 0 {
+                            continue;
+                        }
+                        (idx - 1).min(band_count - 1)
+                    };
+                    let band = &mut bands[target_band];
+                    if let (Some(lo), Some(hi)) = (band.lower, band.upper) {
+                        let in_band = if target_band + 1 == band_count {
+                            v >= lo && v <= hi
+                        } else {
+                            v >= lo && v < hi
+                        };
+                        if in_band {
+                            let base = band.positions.len() as u32;
+                            band.positions.extend_from_slice(&[p0, p1, p2]);
+                            band.triangles.push([base, base + 1, base + 2]);
+                        }
+                    }
+                } else {
+                    for (bi, band) in bands.iter_mut().enumerate() {
+                        let (Some(lo), Some(hi)) = (band.lower, band.upper) else {
+                            continue;
+                        };
+                        let in_band = if bi + 1 == band_count {
+                            v >= lo && v <= hi
+                        } else {
+                            v >= lo && v < hi
+                        };
+                        if in_band {
+                            let base = band.positions.len() as u32;
+                            band.positions.extend_from_slice(&[p0, p1, p2]);
+                            band.triangles.push([base, base + 1, base + 2]);
+                            break;
+                        }
+                    }
+                }
+                continue;
+            }
+
+            let seed = [
+                ClipVertex {
+                    pos: p0,
+                    val: v0,
+                    orig_a: tri[0],
+                    orig_b: tri[0],
+                },
+                ClipVertex {
+                    pos: p1,
+                    val: v1,
+                    orig_a: tri[1],
+                    orig_b: tri[1],
+                },
+                ClipVertex {
+                    pos: p2,
+                    val: v2,
+                    orig_a: tri[2],
+                    orig_b: tri[2],
+                },
             ];
-            for band in &mut bands {
+
+            let (b_start, b_end) = if sorted {
+                if v_max <= levels[0] || v_min >= levels[band_count] {
+                    continue;
+                }
+                let start = levels[1..].partition_point(|&u| u <= v_min);
+                let end = levels[..band_count].partition_point(|&l| l < v_max);
+                (start, end)
+            } else {
+                (0, band_count)
+            };
+
+            for band in &mut bands[b_start..b_end] {
                 let (Some(lo), Some(hi)) = (band.lower, band.upper) else {
-                    // `filled_bands` currently creates only closed bands, but
-                    // ContourBand intentionally also represents open-ended
-                    // ranges. Keep a malformed/open band inert instead of
-                    // turning a future producer change into a library panic.
                     continue;
                 };
-                let poly = clip_band(&pts, lo, hi);
-                if poly.len() >= 3 {
+                if lo == hi {
+                    continue;
+                }
+                let (poly, poly_len) = self.clip_band_stack(&seed, lo, hi);
+                if poly_len >= 3 {
                     let base = band.positions.len() as u32;
-                    band.positions.extend(poly.iter().map(|(p, _)| *p));
-                    for i in 1..poly.len() as u32 - 1 {
+                    for item in &poly[..poly_len] {
+                        band.positions.push(item.pos);
+                    }
+                    for i in 1..poly_len as u32 - 1 {
                         band.triangles.push([base, base + i, base + i + 1]);
                     }
                 }
@@ -163,48 +331,122 @@ impl<'m> MarchingTriangles<'m> {
         }
         bands
     }
-}
 
-/// Clip a value-carrying triangle to the slab lo <= v <= hi
-/// (Sutherland–Hodgman, two passes). On-boundary vertices are kept
-/// (documented tie-break: boundaries inclusive on both sides; the crack
-/// contract is carried by interpolation determinism).
-fn clip_band(tri: &[([f64; 2], f64); 3], lo: f64, hi: f64) -> Vec<([f64; 2], f64)> {
-    fn clip_against(
-        input: &[([f64; 2], f64)],
+    /// Clip a triangle to `lo <= v <= hi` in fixed stack buffers (`[ClipVertex; 8]`),
+    /// using canonical `min_vertex -> max_vertex` mesh-edge interpolation so shared
+    /// edges across adjacent triangles and bands agree to the last bit.
+    #[inline]
+    fn clip_band_stack(
+        &self,
+        tri: &[ClipVertex; 3],
+        lo: f64,
+        hi: f64,
+    ) -> ([ClipVertex; 8], usize) {
+        let mut stage1 = [ClipVertex::EMPTY; 8];
+        let stage1_len = self.clip_against_stack(tri, true, lo, &mut stage1);
+        let mut stage2 = [ClipVertex::EMPTY; 8];
+        let stage2_len = self.clip_against_stack(&stage1[..stage1_len], false, hi, &mut stage2);
+        (stage2, stage2_len)
+    }
+
+    #[inline]
+    fn clip_against_stack(
+        &self,
+        input: &[ClipVertex],
         keep_above: bool,
         level: f64,
-    ) -> Vec<([f64; 2], f64)> {
-        let mut out = Vec::new();
+        out: &mut [ClipVertex; 8],
+    ) -> usize {
         if input.is_empty() {
-            return out;
+            return 0;
         }
+        let mut len = 0usize;
         let inside = |v: f64| if keep_above { v >= level } else { v <= level };
-        let Some(mut prev) = input.last().copied() else {
-            return out;
-        };
+        let mut prev = input[input.len() - 1];
+        let mut prev_in = inside(prev.val);
         for &cur in input {
-            let cur_in = inside(cur.1);
-            let prev_in = inside(prev.1);
+            let cur_in = inside(cur.val);
             if cur_in != prev_in {
-                let t = (level - prev.1) / (cur.1 - prev.1);
-                out.push((
-                    [
-                        prev.0[0] + t * (cur.0[0] - prev.0[0]),
-                        prev.0[1] + t * (cur.0[1] - prev.0[1]),
-                    ],
-                    level,
-                ));
+                let cut = if let Some((u, w)) = shared_mesh_edge(prev, cur) {
+                    ClipVertex {
+                        pos: self.interpolate_canonical_edge(u, w, level),
+                        val: level,
+                        orig_a: u.min(w),
+                        orig_b: u.max(w),
+                    }
+                } else {
+                    let (a, b) = if prev.val <= cur.val {
+                        (prev, cur)
+                    } else {
+                        (cur, prev)
+                    };
+                    let t = ((level - a.val) / (b.val - a.val)).clamp(0.0, 1.0);
+                    ClipVertex {
+                        pos: [
+                            a.pos[0] + t * (b.pos[0] - a.pos[0]),
+                            a.pos[1] + t * (b.pos[1] - a.pos[1]),
+                        ],
+                        val: level,
+                        orig_a: u32::MAX,
+                        orig_b: u32::MAX,
+                    }
+                };
+                if len < 8 {
+                    out[len] = cut;
+                    len += 1;
+                }
             }
-            if cur_in {
-                out.push(cur);
+            if cur_in && len < 8 {
+                out[len] = cur;
+                len += 1;
             }
             prev = cur;
+            prev_in = cur_in;
         }
-        out
+        len
     }
-    let lower = clip_against(tri, true, lo);
-    clip_against(&lower, false, hi)
+}
+
+#[derive(Clone, Copy)]
+struct ClipVertex {
+    pos: [f64; 2],
+    val: f64,
+    orig_a: u32,
+    orig_b: u32,
+}
+
+impl ClipVertex {
+    const EMPTY: Self = Self {
+        pos: [0.0; 2],
+        val: 0.0,
+        orig_a: u32::MAX,
+        orig_b: u32::MAX,
+    };
+}
+
+/// Recover the original mesh edge `(u, w)` when `prev` and `cur` both lie on it.
+#[inline]
+fn shared_mesh_edge(prev: ClipVertex, cur: ClipVertex) -> Option<(u32, u32)> {
+    if prev.orig_a == u32::MAX || cur.orig_a == u32::MAX {
+        return None;
+    }
+    if prev.orig_a == prev.orig_b && cur.orig_a == cur.orig_b {
+        return (prev.orig_a != cur.orig_a).then_some((prev.orig_a, cur.orig_a));
+    }
+    if prev.orig_a == prev.orig_b {
+        let v = prev.orig_a;
+        if cur.orig_a == v || cur.orig_b == v {
+            return Some((cur.orig_a, cur.orig_b));
+        }
+    } else if cur.orig_a == cur.orig_b {
+        let v = cur.orig_a;
+        if prev.orig_a == v || prev.orig_b == v {
+            return Some((prev.orig_a, prev.orig_b));
+        }
+    } else if prev.orig_a == cur.orig_a && prev.orig_b == cur.orig_b {
+        return Some((prev.orig_a, prev.orig_b));
+    }
+    None
 }
 
 #[cfg(test)]
@@ -367,5 +609,20 @@ mod tests {
                 .err()
                 .unwrap();
         assert_eq!(err, MeshValidationError::ContoursRequireVertexField);
+    }
+
+    #[test]
+    fn coplanar_on_level_plateau_emitted_once_not_duplicated() {
+        let (mesh, field, topo) = fixture_with_values(&[0.5, 0.5, 0.5]);
+        let mt = MarchingTriangles::new(&mesh, &field, &topo, CoordinateAxis::X, CoordinateAxis::Y)
+            .unwrap();
+        let bands = mt.filled_bands(&[0.0, 0.5, 1.0]);
+        assert_eq!(bands.len(), 2);
+        assert_eq!(bands[0].triangles.len(), 0, "half-open [0.0, 0.5) skips 0.5 plateau");
+        assert_eq!(bands[1].triangles.len(), 1, "[0.5, 1.0] claims 0.5 plateau once");
+
+        let top_bands = mt.filled_bands(&[0.0, 0.25, 0.5]);
+        assert_eq!(top_bands[0].triangles.len(), 0);
+        assert_eq!(top_bands[1].triangles.len(), 1, "top band [0.25, 0.5] is closed");
     }
 }

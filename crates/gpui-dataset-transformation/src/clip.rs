@@ -5,28 +5,76 @@
 use crate::interp::{Weights, blend, interpolate_point_fields, single};
 use crate::{Plane, TransformError};
 use gpui_mesh::{CellType, Cells, DataSet};
+use smallvec::SmallVec;
 use std::collections::HashMap;
 
-/// A geometry vertex carrying interpolation provenance.
+/// Canonical vertex identity for topological deduplication without float-bit cracks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum VertexKey {
+    /// Original mesh node index.
+    Node(u32),
+    /// Canonical sorted mesh edge `(min_node, max_node)`.
+    Edge(u32, u32),
+}
+
+/// A geometry vertex carrying topological identity and interpolation provenance.
 #[derive(Debug, Clone)]
 struct V {
+    key: VertexKey,
     pos: [f64; 3],
     weights: Weights,
 }
 
-fn lerp_v(a: &V, b: &V, t: f64) -> V {
-    V {
-        pos: Plane::lerp(a.pos, b.pos, t),
-        weights: blend(&a.weights, &b.weights, t),
+impl V {
+    fn from_node(dataset: &DataSet, node: u32) -> Self {
+        Self {
+            key: VertexKey::Node(node),
+            pos: dataset.positions[node as usize],
+            weights: single(node),
+        }
     }
 }
 
-/// Builder that deduplicates output points by exact position bits.
+/// Interpolates canonically along `(min_node -> max_node)` so IEEE-754 rounding
+/// is 100% symmetric regardless of face/edge traversal order and `-0.0`/`+0.0` never cracks.
+fn cross_edge(a: &V, da_raw: f64, b: &V, db_raw: f64) -> V {
+    if let (VertexKey::Node(na), VertexKey::Node(nb)) = (a.key, b.key) {
+        if na == nb {
+            return a.clone();
+        }
+        let (lo, v_lo, d_lo, hi, v_hi, d_hi) = if na < nb {
+            (na, a, da_raw, nb, b, db_raw)
+        } else {
+            (nb, b, db_raw, na, a, da_raw)
+        };
+        let t = Plane::crossing(d_lo, d_hi);
+        if t <= 0.0 {
+            v_lo.clone()
+        } else if t >= 1.0 {
+            v_hi.clone()
+        } else {
+            V {
+                key: VertexKey::Edge(lo, hi),
+                pos: Plane::lerp(v_lo.pos, v_hi.pos, t),
+                weights: blend(&v_lo.weights, &v_hi.weights, t),
+            }
+        }
+    } else {
+        let t = Plane::crossing(da_raw, db_raw);
+        V {
+            key: a.key,
+            pos: Plane::lerp(a.pos, b.pos, t),
+            weights: blend(&a.weights, &b.weights, t),
+        }
+    }
+}
+
+/// Builder that deduplicates output points by canonical node/edge identity.
 struct Builder {
     positions: Vec<[f64; 3]>,
     weights: Vec<Weights>,
-    index: HashMap<[u64; 3], u32>,
-    cells: Vec<(CellType, Vec<u32>)>,
+    index: HashMap<VertexKey, u32>,
+    cells: Vec<(CellType, SmallVec<[u32; 4]>)>,
 }
 
 impl Builder {
@@ -40,15 +88,46 @@ impl Builder {
     }
 
     fn point(&mut self, v: &V) -> u32 {
-        let key = [v.pos[0].to_bits(), v.pos[1].to_bits(), v.pos[2].to_bits()];
-        if let Some(id) = self.index.get(&key) {
+        if let Some(id) = self.index.get(&v.key) {
             return *id;
         }
         let id = self.positions.len() as u32;
         self.positions.push(v.pos);
         self.weights.push(v.weights.clone());
+        self.index.insert(v.key, id);
+        id
+    }
+
+    fn node_point(&mut self, dataset: &DataSet, node: u32) -> u32 {
+        let key = VertexKey::Node(node);
+        if let Some(id) = self.index.get(&key) {
+            return *id;
+        }
+        let id = self.positions.len() as u32;
+        self.positions.push(dataset.positions[node as usize]);
+        self.weights.push(single(node));
         self.index.insert(key, id);
         id
+    }
+
+    fn node_triangle(&mut self, dataset: &DataSet, nodes: [u32; 3]) {
+        let positions = [
+            dataset.positions[nodes[0] as usize],
+            dataset.positions[nodes[1] as usize],
+            dataset.positions[nodes[2] as usize],
+        ];
+        if signed_area2(positions) <= 1e-30 {
+            return;
+        }
+        let ids = [
+            self.node_point(dataset, nodes[0]),
+            self.node_point(dataset, nodes[1]),
+            self.node_point(dataset, nodes[2]),
+        ];
+        if ids[0] != ids[1] && ids[1] != ids[2] && ids[0] != ids[2] {
+            self.cells
+                .push((CellType::Triangle, smallvec::smallvec![ids[0], ids[1], ids[2]]));
+        }
     }
 
     fn triangle(&mut self, tri: [&V; 3]) {
@@ -58,7 +137,8 @@ impl Builder {
         }
         let ids = [self.point(tri[0]), self.point(tri[1]), self.point(tri[2])];
         if ids[0] != ids[1] && ids[1] != ids[2] && ids[0] != ids[2] {
-            self.cells.push((CellType::Triangle, ids.to_vec()));
+            self.cells
+                .push((CellType::Triangle, smallvec::smallvec![ids[0], ids[1], ids[2]]));
         }
     }
 
@@ -92,22 +172,25 @@ fn signed_area2(tri: [[f64; 3]; 3]) -> f64 {
 }
 
 /// Clips a polygon (vertices in order) to the kept half-space.
-fn clip_polygon(poly: &[V], plane: &Plane, keep_positive: bool) -> Vec<V> {
+fn clip_polygon(poly: &[V], dists: &[f64], keep_positive: bool) -> SmallVec<[V; 6]> {
     if poly.is_empty() {
-        return Vec::new();
+        return SmallVec::new();
     }
     let sign = if keep_positive { 1.0 } else { -1.0 };
-    let mut out: Vec<V> = Vec::new();
+    let mut out: SmallVec<[V; 6]> = SmallVec::new();
     for i in 0..poly.len() {
+        let j = (i + 1) % poly.len();
         let a = &poly[i];
-        let b = &poly[(i + 1) % poly.len()];
-        let da = sign * plane.distance(a.pos);
-        let db = sign * plane.distance(b.pos);
+        let b = &poly[j];
+        let da_raw = dists[i];
+        let db_raw = dists[j];
+        let da = sign * da_raw;
+        let db = sign * db_raw;
         if da >= 0.0 {
             out.push(a.clone());
         }
         if (da >= 0.0) != (db >= 0.0) {
-            out.push(lerp_v(a, b, Plane::crossing(da, db)));
+            out.push(cross_edge(a, da_raw, b, db_raw));
         }
     }
     out
@@ -124,6 +207,30 @@ fn emit_polygon(builder: &mut Builder, poly: &[V]) {
 
 /// Faces of a tetrahedron as oriented triples of local indices.
 const TET_FACES: [[usize; 3]; 4] = [[0, 2, 1], [0, 1, 3], [1, 2, 3], [2, 0, 3]];
+
+const TET_FACE_SLICE: &[&[usize]] = &[&[0, 2, 1], &[0, 1, 3], &[1, 2, 3], &[2, 0, 3]];
+const HEX_FACE_SLICE: &[&[usize]] = &[
+    &[0, 3, 2, 1],
+    &[4, 5, 6, 7],
+    &[0, 1, 5, 4],
+    &[1, 2, 6, 5],
+    &[2, 3, 7, 6],
+    &[3, 0, 4, 7],
+];
+const WEDGE_FACE_SLICE: &[&[usize]] = &[
+    &[0, 2, 1],
+    &[3, 4, 5],
+    &[0, 1, 4, 3],
+    &[1, 2, 5, 4],
+    &[2, 0, 3, 5],
+];
+const PYRAMID_FACE_SLICE: &[&[usize]] = &[
+    &[0, 3, 2, 1],
+    &[0, 1, 4],
+    &[1, 2, 4],
+    &[2, 3, 4],
+    &[3, 0, 4],
+];
 
 /// Clips a dataset to one side of a plane.
 ///
@@ -151,45 +258,77 @@ pub fn clip_halfspace(
     let mut builder = Builder::new();
     for cell in 0..dataset.cell_count() {
         let kind = dataset.cells.types[cell];
+        match kind {
+            CellType::Vertex | CellType::Line => continue,
+            CellType::Triangle | CellType::Quad | CellType::Polygon | CellType::Tetra => {}
+            other => return Err(TransformError::UnsupportedCell(other)),
+        }
         let nodes = dataset.cells.cell(cell).unwrap_or(&[]);
-        let pts: Vec<V> = nodes
+        let dists: SmallVec<[f64; 8]> = nodes
             .iter()
-            .map(|&n| V {
-                pos: dataset.positions[n as usize],
-                weights: single(n),
-            })
+            .map(|&n| plane.distance(dataset.positions[n as usize]))
             .collect();
+        let all_pos = dists.iter().all(|&d| d > 0.0);
+        let all_neg = dists.iter().all(|&d| d < 0.0);
+        if (keep_positive && all_neg) || (!keep_positive && all_pos) {
+            continue;
+        }
+        if (keep_positive && all_pos) || (!keep_positive && all_neg) {
+            match kind {
+                CellType::Triangle | CellType::Quad | CellType::Polygon => {
+                    if nodes.len() >= 3 {
+                        for i in 1..nodes.len() - 1 {
+                            builder.node_triangle(dataset, [nodes[0], nodes[i], nodes[i + 1]]);
+                        }
+                    }
+                }
+                CellType::Tetra => {
+                    for [a, b, c] in TET_FACES {
+                        builder.node_triangle(dataset, [nodes[a], nodes[b], nodes[c]]);
+                    }
+                }
+                _ => {}
+            }
+            continue;
+        }
+        let pts: SmallVec<[V; 8]> = nodes.iter().map(|&n| V::from_node(dataset, n)).collect();
         match kind {
             CellType::Triangle | CellType::Quad | CellType::Polygon => {
-                emit_polygon(&mut builder, &clip_polygon(&pts, plane, keep_positive));
+                emit_polygon(&mut builder, &clip_polygon(&pts, &dists, keep_positive));
             }
             CellType::Tetra => {
-                clip_tetra(&mut builder, &pts, plane, keep_positive);
+                clip_tetra(&mut builder, &pts, &dists, plane, keep_positive);
             }
-            CellType::Vertex | CellType::Line => {}
-            other => return Err(TransformError::UnsupportedCell(other)),
+            _ => {}
         }
     }
     Ok(builder.finish(dataset, &format!("{}-clipped", dataset.id)))
 }
 
-fn clip_tetra(builder: &mut Builder, tet: &[V], plane: &Plane, keep_positive: bool) {
-    let mut cap: Vec<V> = Vec::new();
+fn clip_tetra(
+    builder: &mut Builder,
+    tet: &[V],
+    dists: &[f64],
+    plane: &Plane,
+    keep_positive: bool,
+) {
+    let mut cap: SmallVec<[V; 4]> = SmallVec::new();
     for face in TET_FACES {
-        let poly: Vec<V> = face.iter().map(|&i| tet[i].clone()).collect();
-        let clipped = clip_polygon(&poly, plane, keep_positive);
+        let poly = [tet[face[0]].clone(), tet[face[1]].clone(), tet[face[2]].clone()];
+        let face_dists = [dists[face[0]], dists[face[1]], dists[face[2]]];
+        let clipped = clip_polygon(&poly, &face_dists, keep_positive);
         emit_polygon(builder, &clipped);
     }
     const EDGES: [[usize; 2]; 6] = [[0, 1], [1, 2], [2, 0], [0, 3], [1, 3], [2, 3]];
     for [a, b] in EDGES {
-        let da = plane.distance(tet[a].pos);
-        let db = plane.distance(tet[b].pos);
+        let da = dists[a];
+        let db = dists[b];
         if (da >= 0.0) != (db >= 0.0) {
-            cap.push(lerp_v(&tet[a], &tet[b], Plane::crossing(da, db)));
+            cap.push(cross_edge(&tet[a], da, &tet[b], db));
         }
     }
     if cap.len() >= 3 {
-        let positions: Vec<[f64; 3]> = cap.iter().map(|v| v.pos).collect();
+        let positions: SmallVec<[[f64; 3]; 4]> = cap.iter().map(|v| v.pos).collect();
         let centre = centroid(&positions);
         let u = plane_basis(plane.normal);
         let v = cross(plane.normal, u);
@@ -198,7 +337,16 @@ fn clip_tetra(builder: &mut Builder, tet: &[V], plane: &Plane, keep_positive: bo
                 .partial_cmp(&angle(b.pos, centre, u, v))
                 .unwrap_or(std::cmp::Ordering::Equal)
         });
-        emit_polygon(builder, &cap);
+        // Sorting by atan2 in (u, v = normal x u) winds triangles with +plane.normal.
+        // When keep_positive == true, +plane.normal points into the kept solid, so
+        // reverse the fan winding so cap normals always point outward from the kept solid.
+        if keep_positive {
+            for i in 1..cap.len() - 1 {
+                builder.triangle([&cap[0], &cap[i + 1], &cap[i]]);
+            }
+        } else {
+            emit_polygon(builder, &cap);
+        }
     }
 }
 
@@ -256,36 +404,39 @@ fn angle(p: [f64; 3], centre: [f64; 3], u: [f64; 3], v: [f64; 3]) -> f64 {
 pub fn slice(dataset: &DataSet, plane: &Plane) -> Result<DataSet, TransformError> {
     dataset.validate()?;
     let mut builder = Builder::new();
-    let mut lines: Vec<(CellType, Vec<u32>)> = Vec::new();
+    let mut lines: Vec<(CellType, SmallVec<[u32; 4]>)> = Vec::new();
     for cell in 0..dataset.cell_count() {
         let kind = dataset.cells.types[cell];
+        if matches!(kind, CellType::Vertex | CellType::Line) {
+            continue;
+        }
         let nodes = dataset.cells.cell(cell).unwrap_or(&[]);
-        let pts: Vec<V> = nodes
+        let dists: SmallVec<[f64; 8]> = nodes
             .iter()
-            .map(|&n| V {
-                pos: dataset.positions[n as usize],
-                weights: single(n),
-            })
+            .map(|&n| plane.distance(dataset.positions[n as usize]))
             .collect();
+        if dists.iter().all(|&d| d >= 0.0) || dists.iter().all(|&d| d < 0.0) {
+            continue;
+        }
+        let pts: SmallVec<[V; 8]> = nodes.iter().map(|&n| V::from_node(dataset, n)).collect();
         match kind {
             CellType::Tetra | CellType::Hexahedron | CellType::Wedge | CellType::Pyramid => {
-                slice_volume_cell(&mut builder, &pts, kind, plane);
+                slice_volume_cell(&mut builder, &pts, &dists, kind, plane);
             }
             CellType::Triangle | CellType::Quad | CellType::Polygon => {
-                let mut hits: Vec<V> = Vec::new();
+                let mut hits: SmallVec<[V; 4]> = SmallVec::new();
                 for i in 0..pts.len() {
-                    let a = &pts[i];
-                    let b = &pts[(i + 1) % pts.len()];
-                    let da = plane.distance(a.pos);
-                    let db = plane.distance(b.pos);
+                    let j = (i + 1) % pts.len();
+                    let da = dists[i];
+                    let db = dists[j];
                     if (da >= 0.0) != (db >= 0.0) {
-                        hits.push(lerp_v(a, b, Plane::crossing(da, db)));
+                        hits.push(cross_edge(&pts[i], da, &pts[j], db));
                     }
                 }
                 if hits.len() == 2 {
                     let a = builder.point(&hits[0]);
                     let b = builder.point(&hits[1]);
-                    lines.push((CellType::Line, vec![a, b]));
+                    lines.push((CellType::Line, smallvec::smallvec![a, b]));
                 }
             }
             CellType::Vertex | CellType::Line => {}
@@ -295,32 +446,36 @@ pub fn slice(dataset: &DataSet, plane: &Plane) -> Result<DataSet, TransformError
     Ok(builder.finish(dataset, &format!("{}-slice", dataset.id)))
 }
 
-fn slice_volume_cell(builder: &mut Builder, pts: &[V], kind: CellType, plane: &Plane) {
+fn slice_volume_cell(
+    builder: &mut Builder,
+    pts: &[V],
+    dists: &[f64],
+    kind: CellType,
+    plane: &Plane,
+) {
     let faces = volume_face_list(kind);
-    let mut hits: Vec<V> = Vec::new();
-    let mut seen: Vec<([f64; 3], [f64; 3])> = Vec::new();
-    for face in &faces {
+    let mut hits: SmallVec<[V; 6]> = SmallVec::new();
+    let mut seen: SmallVec<[(usize, usize); 12]> = SmallVec::new();
+    for face in faces {
         for i in 0..face.len() {
-            let a = &pts[face[i]];
-            let b = &pts[face[(i + 1) % face.len()]];
-            if seen
-                .iter()
-                .any(|(x, y)| (*x == a.pos && *y == b.pos) || (*x == b.pos && *y == a.pos))
-            {
+            let ia = face[i];
+            let ib = face[(i + 1) % face.len()];
+            let edge_key = (ia.min(ib), ia.max(ib));
+            if seen.contains(&edge_key) {
                 continue;
             }
-            seen.push((a.pos, b.pos));
-            let da = plane.distance(a.pos);
-            let db = plane.distance(b.pos);
+            seen.push(edge_key);
+            let da = dists[ia];
+            let db = dists[ib];
             if (da >= 0.0) != (db >= 0.0) {
-                hits.push(lerp_v(a, b, Plane::crossing(da, db)));
+                hits.push(cross_edge(&pts[ia], da, &pts[ib], db));
             }
         }
     }
     if hits.len() < 3 {
         return;
     }
-    let positions: Vec<[f64; 3]> = hits.iter().map(|v| v.pos).collect();
+    let positions: SmallVec<[[f64; 3]; 6]> = hits.iter().map(|v| v.pos).collect();
     let centre = centroid(&positions);
     let u = plane_basis(plane.normal);
     let v = cross(plane.normal, u);
@@ -333,32 +488,13 @@ fn slice_volume_cell(builder: &mut Builder, pts: &[V], kind: CellType, plane: &P
 }
 
 /// Face node lists per volume kind, in dataset node ordering.
-fn volume_face_list(kind: CellType) -> Vec<Vec<usize>> {
+fn volume_face_list(kind: CellType) -> &'static [&'static [usize]] {
     match kind {
-        CellType::Tetra => TET_FACES.iter().map(|f| f.to_vec()).collect(),
-        CellType::Hexahedron => vec![
-            vec![0, 3, 2, 1],
-            vec![4, 5, 6, 7],
-            vec![0, 1, 5, 4],
-            vec![1, 2, 6, 5],
-            vec![2, 3, 7, 6],
-            vec![3, 0, 4, 7],
-        ],
-        CellType::Wedge => vec![
-            vec![0, 2, 1],
-            vec![3, 4, 5],
-            vec![0, 1, 4, 3],
-            vec![1, 2, 5, 4],
-            vec![2, 0, 3, 5],
-        ],
-        CellType::Pyramid => vec![
-            vec![0, 3, 2, 1],
-            vec![0, 1, 4],
-            vec![1, 2, 4],
-            vec![2, 3, 4],
-            vec![3, 0, 4],
-        ],
-        _ => Vec::new(),
+        CellType::Tetra => TET_FACE_SLICE,
+        CellType::Hexahedron => HEX_FACE_SLICE,
+        CellType::Wedge => WEDGE_FACE_SLICE,
+        CellType::Pyramid => PYRAMID_FACE_SLICE,
+        _ => &[],
     }
 }
 
@@ -472,5 +608,81 @@ mod tests {
         assert!(out.cell_count() >= 1);
         assert!(out.positions.iter().all(|p| p[2] >= 0.5 - 1e-12));
         assert_eq!(out.validate(), Ok(()));
+    }
+
+    #[test]
+    fn clip_tetra_cap_normals_point_outward_and_form_watertight_manifold() {
+        use std::collections::HashSet;
+
+        // Test both triangular cap (z = 0.5) and quadrilateral cap (x + y - z = 0.5).
+        let planes = [
+            Plane::axis(2, 0.5).unwrap(),
+            Plane::new([0.25, 0.25, 0.25], [1.0, 1.0, -1.0]).unwrap(),
+        ];
+        for plane in &planes {
+            for keep_positive in [true, false] {
+                let out = clip_halfspace(&tet_dataset(), plane, keep_positive).unwrap();
+                assert_eq!(out.validate(), Ok(()));
+                assert!(out.cell_count() >= 4);
+
+                // Compute solid centroid to verify every face normal points outward,
+                // and verify directed half-edges form a closed 2-manifold without cracks!
+                let solid_centroid = centroid(&out.positions);
+                let mut half_edges = HashSet::new();
+                let mut cap_triangles = 0usize;
+
+                for cell in 0..out.cell_count() {
+                    let tri = out.cells.cell(cell).unwrap();
+                    for i in 0..3 {
+                        let a = tri[i];
+                        let b = tri[(i + 1) % 3];
+                        assert!(
+                            half_edges.insert((a, b)),
+                            "duplicate directed half-edge ({a}, {b}) for keep_positive={keep_positive}"
+                        );
+                    }
+                    let p0 = out.positions[tri[0] as usize];
+                    let p1 = out.positions[tri[1] as usize];
+                    let p2 = out.positions[tri[2] as usize];
+                    let n = cross(
+                        [p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]],
+                        [p2[0] - p0[0], p2[1] - p0[1], p2[2] - p0[2]],
+                    );
+                    let face_c = centroid(&[p0, p1, p2]);
+                    let outward = [
+                        face_c[0] - solid_centroid[0],
+                        face_c[1] - solid_centroid[1],
+                        face_c[2] - solid_centroid[2],
+                    ];
+                    let dot_outward = n[0] * outward[0] + n[1] * outward[1] + n[2] * outward[2];
+                    assert!(
+                        dot_outward > 0.0,
+                        "face normal points inward for keep_positive={keep_positive}: dot={dot_outward}"
+                    );
+                    if [p0, p1, p2].iter().all(|&p| plane.distance(p).abs() < 1e-12) {
+                        cap_triangles += 1;
+                        let expected_cap_dir = if keep_positive {
+                            [-plane.normal[0], -plane.normal[1], -plane.normal[2]]
+                        } else {
+                            plane.normal
+                        };
+                        let dot_cap = n[0] * expected_cap_dir[0]
+                            + n[1] * expected_cap_dir[1]
+                            + n[2] * expected_cap_dir[2];
+                        assert!(
+                            dot_cap > 0.0,
+                            "cap normal wrong for keep_positive={keep_positive}: dot_cap={dot_cap}"
+                        );
+                    }
+                }
+                assert!(cap_triangles >= 1);
+                for &(a, b) in &half_edges {
+                    assert!(
+                        half_edges.contains(&(b, a)),
+                        "unpaired half-edge ({a}, {b}) indicates crack or flipped cap!"
+                    );
+                }
+            }
+        }
     }
 }

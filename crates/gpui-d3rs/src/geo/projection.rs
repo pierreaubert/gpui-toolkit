@@ -5,8 +5,10 @@
 
 mod albers;
 mod conic_equal_area;
+mod equal_earth;
 mod equirectangular;
 mod mercator;
+mod natural_earth1;
 mod orthographic;
 mod projection_config;
 mod sphere_rotation;
@@ -17,8 +19,10 @@ mod transverse_mercator;
 
 pub use albers::*;
 pub use conic_equal_area::*;
+pub use equal_earth::*;
 pub use equirectangular::*;
 pub use mercator::*;
+pub use natural_earth1::*;
 pub use orthographic::*;
 pub use projection_config::*;
 pub use sphere_rotation::*;

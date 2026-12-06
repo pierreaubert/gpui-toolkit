@@ -1,4 +1,4 @@
-use super::misc::percentile;
+use super::misc::quartiles_in_place;
 
 /// Statistics for a single box in a box plot
 #[derive(Debug, Clone)]
@@ -22,26 +22,21 @@ pub struct BoxStats {
 }
 
 impl BoxStats {
-    /// Calculate box statistics from a sorted slice of values.
-    pub(super) fn from_values(x: f64, values: &[f64]) -> Option<Self> {
+    /// Calculate box statistics from an unsorted mutable slice in expected `O(N)` time
+    /// via `select_nth_unstable_by`.
+    pub fn from_unsorted(x: f64, values: &mut [f64]) -> Option<Self> {
         if values.is_empty() {
             return None;
         }
 
-        // Calculate quartiles using linear interpolation on the sorted slice.
-        let q1 = percentile(values, 0.25);
-        let q2 = percentile(values, 0.50);
-        let q3 = percentile(values, 0.75);
-
+        let (q1, q2, q3) = quartiles_in_place(values);
         let iqr = q3 - q1;
         let whisker_low_limit = q1 - 1.5 * iqr;
         let whisker_high_limit = q3 + 1.5 * iqr;
 
-        // Find actual whisker positions (closest data points within limits)
-        // by scanning the unsorted values once.
         let mut whisker_low = f64::INFINITY;
         let mut whisker_high = f64::NEG_INFINITY;
-        for &v in values {
+        for &v in values.iter() {
             if v >= whisker_low_limit && v < whisker_low {
                 whisker_low = v;
             }
@@ -56,7 +51,6 @@ impl BoxStats {
             whisker_high = values.iter().copied().fold(f64::NEG_INFINITY, f64::max);
         }
 
-        // Collect outliers
         let outliers_low: Vec<f64> = values
             .iter()
             .copied()
@@ -79,6 +73,13 @@ impl BoxStats {
             outliers_low,
             outliers_high,
         })
+    }
+
+    /// Calculate box statistics from a slice of values.
+    #[cfg(test)]
+    pub(super) fn from_values(x: f64, values: &[f64]) -> Option<Self> {
+        let mut scratch = values.to_vec();
+        Self::from_unsorted(x, &mut scratch)
     }
 }
 

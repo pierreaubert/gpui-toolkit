@@ -15,9 +15,10 @@ use std::collections::hash_map::DefaultHasher;
 use std::f32::consts::PI;
 use std::hash::{Hash, Hasher};
 use std::panic;
+use std::sync::Arc;
 
 /// A projected triangle ready for painting.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub(super) struct ProjectedTriangle {
     /// Projected 2D vertices.
     pub points: [Point2D; 3],
@@ -55,8 +56,19 @@ struct PaintCache {
     axis_labels: Option<[(Point2D, String); 3]>,
 }
 
+#[derive(Clone, Default)]
+struct RetainedSurfaceState {
+    cache_generation: u64,
+    projected: Option<Arc<[ProjectedTriangle]>>,
+    paint_cache: Option<PaintCache>,
+}
+
 /// A custom GPUI element for rendering 3D surfaces
 pub struct SurfaceElement {
+    /// Element identity for cross-frame geometry retention.
+    pub(super) id: ElementId,
+    /// Caller source location.
+    pub(super) source_location: &'static panic::Location<'static>,
     /// The surface mesh
     pub(super) mesh: SurfaceMesh,
     /// The surface data (for range info)
@@ -71,6 +83,8 @@ pub struct SurfaceElement {
     pub(super) cache_generation: u64,
     /// Cached projected triangles, reused across `paint` calls.
     pub(super) cached_projected: Vec<ProjectedTriangle>,
+    /// Optional shared projected triangles loaded from cross-frame GPUI state.
+    pub(super) shared_projected: Option<Arc<[ProjectedTriangle]>>,
     /// Whether `cached_projected` is populated for the current generation.
     pub(super) has_cached_projected: bool,
     /// Cached axis endpoints, tick geometry, and pre-formatted tick labels.
@@ -79,7 +93,9 @@ pub struct SurfaceElement {
 
 impl SurfaceElement {
     /// Create a new surface element
+    #[track_caller]
     pub fn new(data: &SurfaceData, config: SurfaceConfig, width: f32, height: f32) -> Self {
+        let source_location = panic::Location::caller();
         // Normalize data to unit cube for consistent rendering
         let normalized = data.normalize();
 
@@ -90,6 +106,8 @@ impl SurfaceElement {
         mesh.apply_color_scale(normalized.t_range, |t| config.get_color(t));
 
         Self {
+            id: ElementId::CodeLocation(*source_location),
+            source_location,
             mesh,
             data: normalized,
             config,
@@ -97,9 +115,16 @@ impl SurfaceElement {
             height: px(height),
             cache_generation: u64::MAX,
             cached_projected: Vec::new(),
+            shared_projected: None,
             has_cached_projected: false,
             paint_cache: None,
         }
+    }
+
+    /// Override element identity when multiple surfaces share one call site.
+    pub fn id(mut self, id: impl Into<ElementId>) -> Self {
+        self.id = id.into();
+        self
     }
 
     /// Set element dimensions
@@ -259,19 +284,21 @@ impl SurfaceElement {
 
         let projection = self.create_projection(&bounds);
 
-        // Apply depth sorting using painter's algorithm
-        self.mesh.triangles.sort_by(|a, b| {
-            let centroid_a = a.centroid();
-            let centroid_b = b.centroid();
-
-            let depth_a = projection.point_depth(&centroid_a);
-            let depth_b = projection.point_depth(&centroid_b);
-
-            // Sort by depth: larger depth (further) should come first
-            depth_b
-                .partial_cmp(&depth_a)
-                .unwrap_or(std::cmp::Ordering::Equal)
-        });
+        // Precompute centroid depths once ($O(T)$) before sorting ($O(T \log T)$)
+        // instead of recomputing centroids + projections on every comparator call.
+        let mut order: Vec<(f64, usize)> = self
+            .mesh
+            .triangles
+            .iter()
+            .enumerate()
+            .map(|(idx, tri)| (projection.point_depth(&tri.centroid()), idx))
+            .collect();
+        order.sort_by(|a, b| b.0.total_cmp(&a.0));
+        let mut sorted_tris = Vec::with_capacity(self.mesh.triangles.len());
+        for (_, idx) in order {
+            sorted_tris.push(self.mesh.triangles[idx].clone());
+        }
+        self.mesh.triangles = sorted_tris;
 
         // Apply lighting if enabled
         if self.config.lighting {
@@ -311,14 +338,21 @@ impl SurfaceElement {
             });
         }
 
+        self.shared_projected = None;
         self.cache_generation = generation;
         self.has_cached_projected = true;
+    }
+
+    fn active_projected(&self) -> &[ProjectedTriangle] {
+        self.shared_projected
+            .as_deref()
+            .unwrap_or(&self.cached_projected)
     }
 
     /// Return the cached projected triangles for inspection (tests).
     #[cfg(test)]
     pub(super) fn projected_triangles(&self) -> &[ProjectedTriangle] {
-        &self.cached_projected
+        self.active_projected()
     }
 
     /// Return whether the projected triangle buffer is currently cached.
@@ -348,11 +382,11 @@ impl Element for SurfaceElement {
     type PrepaintState = ();
 
     fn id(&self) -> Option<ElementId> {
-        None
+        Some(self.id.clone())
     }
 
     fn source_location(&self) -> Option<&'static panic::Location<'static>> {
-        None
+        Some(self.source_location)
     }
 
     fn request_layout(
@@ -376,19 +410,47 @@ impl Element for SurfaceElement {
 
     fn prepaint(
         &mut self,
-        _id: Option<&GlobalElementId>,
+        id: Option<&GlobalElementId>,
         _inspector_id: Option<&InspectorElementId>,
         bounds: Bounds<Pixels>,
         _request_layout: &mut Self::RequestLayoutState,
-        _window: &mut Window,
+        window: &mut Window,
         _cx: &mut App,
     ) -> Self::PrepaintState {
-        self.prepare_geometry(bounds);
+        if let Some(global_id) = id {
+            let generation = self.compute_generation(&bounds);
+            let (projected, paint_cache) =
+                window.with_element_state::<RetainedSurfaceState, _>(global_id, |cached, _win| {
+                    if let Some(mut state) = cached
+                        && state.cache_generation == generation
+                        && let Some(ref proj) = state.projected
+                    {
+                        let cloned = Arc::clone(proj);
+                        let pcache = state.paint_cache.take();
+                        return ((cloned, pcache), state);
+                    }
+                    self.prepare_geometry(bounds);
+                    let built: Arc<[ProjectedTriangle]> =
+                        std::mem::take(&mut self.cached_projected).into();
+                    let state = RetainedSurfaceState {
+                        cache_generation: generation,
+                        projected: Some(Arc::clone(&built)),
+                        paint_cache: None,
+                    };
+                    ((built, None), state)
+                });
+            self.shared_projected = Some(projected);
+            self.paint_cache = paint_cache;
+            self.cache_generation = generation;
+            self.has_cached_projected = true;
+        } else {
+            self.prepare_geometry(bounds);
+        }
     }
 
     fn paint(
         &mut self,
-        _id: Option<&GlobalElementId>,
+        id: Option<&GlobalElementId>,
         _inspector_id: Option<&InspectorElementId>,
         bounds: Bounds<Pixels>,
         _request_layout: &mut Self::RequestLayoutState,
@@ -403,7 +465,7 @@ impl Element for SurfaceElement {
         }
 
         // Paint each triangle using the cached projected buffer
-        for tri in &self.cached_projected {
+        for tri in self.active_projected() {
             let [p0, p1, p2] = tri.points;
             let mut builder = PathBuilder::fill();
             builder.move_to(point(px(p0.x as f32), px(p0.y as f32)));
@@ -629,6 +691,15 @@ impl Element for SurfaceElement {
                     HorizontalTextAnchor::Middle,
                     VerticalTextAnchor::Middle,
                 );
+            }
+
+            if let Some(global_id) = id {
+                let pcache = self.paint_cache.take();
+                window.with_element_state::<RetainedSurfaceState, _>(global_id, |cached, _win| {
+                    let mut state = cached.unwrap_or_default();
+                    state.paint_cache = pcache;
+                    ((), state)
+                });
             }
         }
     }

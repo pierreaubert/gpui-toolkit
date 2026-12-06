@@ -5,6 +5,7 @@ use gpui::App;
 
 /// Translation keys
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(usize)]
 pub enum TranslationKey {
     // App
     AppTitle,
@@ -138,6 +139,10 @@ pub enum TranslationKey {
     AccordionGettingStarted,
     AccordionFeatures,
     AccordionConfiguration,
+}
+
+impl TranslationKey {
+    pub(super) const COUNT: usize = Self::AccordionConfiguration as usize + 1;
 }
 
 impl I18nExt for App {

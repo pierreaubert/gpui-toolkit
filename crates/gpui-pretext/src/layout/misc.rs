@@ -20,7 +20,12 @@ pub(super) fn with_line_text_scratch<R>(f: impl FnOnce(&mut String) -> R) -> R {
     LINE_TEXT_SCRATCH.with(|scratch| {
         let mut scratch = scratch.borrow_mut();
         scratch.clear();
-        f(&mut scratch)
+        let out = f(&mut scratch);
+        if scratch.capacity() > 64 * 1024 {
+            scratch.clear();
+            scratch.shrink_to(64 * 1024);
+        }
+        out
     })
 }
 

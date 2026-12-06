@@ -31,10 +31,9 @@ use d3rs::render2d::{Renderer2D, VelloBackend};
 use d3rs::text::{GlyphTextConfig, render_glyph_text};
 use gpui::prelude::*;
 use gpui::{
-    Bounds, IntoElement, MouseButton, PathBuilder, Pixels, Rgba, canvas, div, hsla, point, px, rgb,
+    ElementId, IntoElement, PathBuilder, Rgba, canvas, div, hsla, point, px, rgb,
 };
 use gpui_design::DesignSystem;
-use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::fmt::Write;
 use std::rc::Rc;
@@ -139,6 +138,28 @@ impl Treemap {
             &mut rects,
         );
         Ok(rects)
+    }
+
+    /// Compute layout rectangles paired with their resolved `[0.0, 1.0]` `Rgba` fill colors.
+    pub fn tile_fills(&self, width: f64, height: f64) -> Result<Vec<(TreemapRect, Rgba)>, ChartError> {
+        let rects = self.layout(width, height)?;
+        let color_scheme = self
+            .color_scheme
+            .clone()
+            .unwrap_or_else(ColorScheme::tableau10);
+        Ok(rects
+            .into_iter()
+            .map(|rect| {
+                let color = color_scheme.color(rect.category_index);
+                let fill = Rgba {
+                    r: color.r,
+                    g: color.g,
+                    b: color.b,
+                    a: 0.8,
+                };
+                (rect, fill)
+            })
+            .collect())
     }
 
     /// Select the high-level 2D renderer. Vello is the default when enabled.
@@ -435,9 +456,9 @@ impl Treemap {
         for rect in rects {
             let color = color_scheme.color(rect.category_index);
             let rgba = Rgba {
-                r: color.r / 255.0,
-                g: color.g / 255.0,
-                b: color.b / 255.0,
+                r: color.r,
+                g: color.g,
+                b: color.b,
                 a: 0.8,
             };
             let border = Rgba {
@@ -502,11 +523,6 @@ impl Treemap {
         let draw_data = Rc::new(draw_data);
         let groups = Rc::new(groups);
 
-        // Shared bounds updated by the canvas paint callback; used by the click
-        // handler to map mouse coordinates back to treemap rects.
-        let bounds: Rc<RefCell<Option<Bounds<Pixels>>>> = Rc::new(RefCell::new(None));
-        let bounds_for_paint = bounds.clone();
-        let bounds_for_click = bounds.clone();
         let draw_data_for_click = Rc::clone(&draw_data);
         let on_click = self.on_click;
         let renderer_2d = self.renderer_2d;
@@ -519,10 +535,6 @@ impl Treemap {
             move |bounds, (draw_data, groups), window, _cx| {
                 let origin_x: f32 = bounds.origin.x.into();
                 let origin_y: f32 = bounds.origin.y.into();
-
-                // Cache bounds for hit testing in event handlers.
-                // We only need to do this once per paint.
-                let _ = bounds_for_paint.borrow_mut().replace(bounds);
 
                 for indices in groups.values() {
                     if indices.is_empty() {
@@ -616,30 +628,34 @@ impl Treemap {
             plot_content = plot_content.child(label);
         }
 
-        // Click handler maps the mouse position to the treemap rect under the cursor.
+        // Attach interactive hit-test regions per tile so `.on_click(...)` works
+        // identically on both the default Vello path and the legacy GPUI path.
         if let Some(handler) = on_click {
-            let handler = Rc::clone(&handler);
-            let bounds_for_click_down = bounds_for_click.clone();
-            plot_content =
-                plot_content.on_mouse_down(MouseButton::Left, move |event, _window, _cx| {
-                    if let Some(bounds) = *bounds_for_click_down.borrow() {
-                        let origin_x: f32 = bounds.origin.x.into();
-                        let origin_y: f32 = bounds.origin.y.into();
-                        let local_x = f32::from(event.position.x) - origin_x;
-                        let local_y = f32::from(event.position.y) - origin_y;
-
-                        for rect in draw_data_for_click.iter() {
-                            if local_x >= rect.x0 as f32
-                                && local_x <= rect.x1 as f32
-                                && local_y >= rect.y0 as f32
-                                && local_y <= rect.y1 as f32
-                            {
-                                handler(&rect.name, rect.value);
-                                break;
-                            }
-                        }
-                    }
-                });
+            let hover_enabled = self.hover_enabled;
+            for (idx, rect) in draw_data_for_click.iter().enumerate() {
+                let w = (rect.x1 - rect.x0).max(0.0) as f32;
+                let h = (rect.y1 - rect.y0).max(0.0) as f32;
+                if w <= 0.0 || h <= 0.0 {
+                    continue;
+                }
+                let handler = Rc::clone(&handler);
+                let name = rect.name.clone();
+                let value = rect.value;
+                let mut hit = div()
+                    .id(ElementId::NamedInteger("treemap-tile".into(), idx as u64))
+                    .absolute()
+                    .left(px(rect.x0 as f32))
+                    .top(px(rect.y0 as f32))
+                    .w(px(w))
+                    .h(px(h))
+                    .on_click(move |_event, _window, _cx| {
+                        handler(&name, value);
+                    });
+                if hover_enabled {
+                    hit = hit.cursor_pointer();
+                }
+                plot_content = plot_content.child(hit);
+            }
         }
 
         // Build container

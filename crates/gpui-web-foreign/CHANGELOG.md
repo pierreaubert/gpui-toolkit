@@ -1,5 +1,12 @@
 # Unreleased
 
+# 0.11.2
+
+## Performance
+
+- Tracked `last_modifiers` on `WebForeignEditor` to suppress redundant
+  `ModifiersChanged` events before every keystroke.
+
 # 0.11.1
 
 ## Changed

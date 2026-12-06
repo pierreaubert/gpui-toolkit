@@ -18,37 +18,80 @@ pub struct ContrastIssue {
 /// Search lightness around `foreground` for the nearest color reaching
 /// `WCAG_AA_MIN_RATIO` against `background`.
 ///
-/// Scans both directions in HSL space and keeps the smallest lightness
-/// delta that passes, so the suggestion stays visually close to the input.
-/// Preserves the input alpha channel. Returns `None` when no lightness
-/// adjustment (in 1% steps) reaches the target, e.g. mid-grey on mid-grey
-/// can still fail at the extremes — although black/white always pass.
+/// Uses binary search over both `[l, 1.0]` and `[0.0, l]` (explicitly checking
+/// endpoints `0.0` and `1.0`) and keeps the smallest lightness delta that
+/// passes, preserving the input alpha channel. Returns `None` when no lightness
+/// adjustment reaches the target (e.g. a translucent foreground with very low
+/// alpha).
 pub fn nearest_passing_color(foreground: Color, background: Color) -> Option<Color> {
-    if contrast_ratio(foreground, background) >= WCAG_AA_MIN_RATIO {
+    nearest_passing_color_all(foreground, &[background])
+}
+
+fn passes_all(candidate: Color, backgrounds: &[Color]) -> bool {
+    backgrounds
+        .iter()
+        .all(|&bg| contrast_ratio(candidate, bg) >= WCAG_AA_MIN_RATIO)
+}
+
+fn candidate_at_lightness(h: f32, s: f32, l: f32, alpha: u8) -> Color {
+    let mut c = Color::from_hsl(h, s, l.clamp(0.0, 1.0));
+    c.a = alpha;
+    c
+}
+
+/// Find the color with the same `(h, s, alpha)` as `foreground` and minimum
+/// `|L - l_orig|` in `[0.0, 1.0]` that achieves `WCAG_AA_MIN_RATIO` against
+/// every background in `backgrounds` simultaneously.
+fn nearest_passing_color_all(foreground: Color, backgrounds: &[Color]) -> Option<Color> {
+    if backgrounds.is_empty() || passes_all(foreground, backgrounds) {
         return Some(foreground);
     }
+
     let (h, s, l) = foreground.to_hsl();
+    let alpha = foreground.a;
     let mut best: Option<(f32, Color)> = None;
-    let mut step = 1;
-    while step <= 100 {
-        let delta = step as f32 / 100.0;
-        for candidate_l in [l + delta, l - delta] {
-            if !(0.0..=1.0).contains(&candidate_l) {
-                continue;
-            }
-            let mut candidate = Color::from_hsl(h, s, candidate_l);
-            candidate.a = foreground.a;
-            if contrast_ratio(candidate, background) >= WCAG_AA_MIN_RATIO
-                && best.is_none_or(|(best_delta, _)| delta < best_delta)
-            {
-                best = Some((delta, candidate));
+
+    // Search lighter branch `[l, 1.0]`, explicitly testing endpoint `L = 1.0`.
+    let white_end = candidate_at_lightness(h, s, 1.0, alpha);
+    if passes_all(white_end, backgrounds) {
+        let mut lo = l;
+        let mut hi = 1.0_f32;
+        let mut passing = white_end;
+        for _ in 0..24 {
+            let mid = f32::midpoint(lo, hi);
+            let cand = candidate_at_lightness(h, s, mid, alpha);
+            if passes_all(cand, backgrounds) {
+                hi = mid;
+                passing = cand;
+            } else {
+                lo = mid;
             }
         }
-        if best.is_some() {
-            break;
-        }
-        step += 1;
+        best = Some(((hi - l).abs(), passing));
     }
+
+    // Search darker branch `[0.0, l]`, explicitly testing endpoint `L = 0.0`.
+    let black_end = candidate_at_lightness(h, s, 0.0, alpha);
+    if passes_all(black_end, backgrounds) {
+        let mut lo = 0.0_f32;
+        let mut hi = l;
+        let mut passing = black_end;
+        for _ in 0..24 {
+            let mid = f32::midpoint(lo, hi);
+            let cand = candidate_at_lightness(h, s, mid, alpha);
+            if passes_all(cand, backgrounds) {
+                lo = mid;
+                passing = cand;
+            } else {
+                hi = mid;
+            }
+        }
+        let delta = (l - lo).abs();
+        if best.is_none_or(|(best_delta, _)| delta < best_delta) {
+            best = Some((delta, passing));
+        }
+    }
+
     best.map(|(_, color)| color)
 }
 
@@ -93,18 +136,21 @@ impl EditorTheme {
     }
 
     /// Return a copy with each failing foreground replaced by its nearest
-    /// passing color. Pairs with no reachable fix are left unchanged.
+    /// passing color. `text_primary` is solved jointly against both
+    /// `background` and `surface` so fixing one never clobbers the other.
     pub fn auto_fix_contrast(mut self) -> Self {
-        for issue in self.accessibility_issues() {
-            match issue.pair {
-                "text_primary/background" | "text_primary/surface" => {
-                    self.text_primary = issue.suggested;
-                }
-                "text_on_accent/accent" => {
-                    self.text_on_accent = issue.suggested;
-                }
-                _ => {}
-            }
+        if (contrast_ratio(self.text_primary, self.background) < WCAG_AA_MIN_RATIO
+            || contrast_ratio(self.text_primary, self.surface) < WCAG_AA_MIN_RATIO)
+            && let Some(fixed_text) =
+                nearest_passing_color_all(self.text_primary, &[self.background, self.surface])
+        {
+            self.text_primary = fixed_text;
+        }
+        if contrast_ratio(self.text_on_accent, self.accent) < WCAG_AA_MIN_RATIO
+            && let Some(fixed_accent_text) =
+                nearest_passing_color(self.text_on_accent, self.accent)
+        {
+            self.text_on_accent = fixed_accent_text;
         }
         self
     }

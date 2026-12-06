@@ -10,7 +10,7 @@ fn test_state() -> IosTextSystemState {
         font_ids_by_postscript_name: HashMap::default(),
         font_ids_by_font_key: HashMap::default(),
         postscript_names_by_font_id: HashMap::default(),
-        layout_cache: HashMap::default(),
+        layout_cache: Default::default(),
     }
 }
 

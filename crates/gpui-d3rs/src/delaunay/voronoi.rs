@@ -63,7 +63,10 @@ impl<'a> Voronoi<'a> {
     /// Render all Voronoi cells into `buf`.
     pub fn render_to_path_into(&self, buf: &mut String) {
         for cell in self.cell_polygons() {
-            polygon_to_path_into(&cell, buf);
+            if !cell.is_empty() {
+                polygon_to_path_into(&cell, buf);
+                buf.push('Z');
+            }
         }
     }
 
@@ -79,7 +82,14 @@ impl<'a> Voronoi<'a> {
 
     /// Render one Voronoi cell as SVG path data.
     pub fn render_cell_to_path(&self, i: usize) -> Option<String> {
-        self.cell_polygon(i).map(|cell| polygon_to_path(&cell))
+        let cell = self.cell_polygon(i)?;
+        Some(with_path_scratch(|scratch| {
+            if !cell.is_empty() {
+                polygon_to_path_into(&cell, scratch);
+                scratch.push('Z');
+            }
+            scratch.clone()
+        }))
     }
 
     /// Render one Voronoi cell into `buf`.
@@ -89,7 +99,10 @@ impl<'a> Voronoi<'a> {
         let Some(cell) = self.cell_polygon(i) else {
             return false;
         };
-        polygon_to_path_into(&cell, buf);
+        if !cell.is_empty() {
+            polygon_to_path_into(&cell, buf);
+            buf.push('Z');
+        }
         true
     }
 
@@ -162,8 +175,9 @@ mod tests {
         let mut path = String::new();
 
         assert!(voronoi.render_cell_to_path_into(*cell_index, &mut path));
+        assert!(path.ends_with('Z'));
         assert_eq!(Some(path.clone()), voronoi.render_cell_to_path(*cell_index));
-        assert_eq!(path, super::polygon_to_path(cell));
+        assert_eq!(path, format!("{}Z", super::polygon_to_path(cell)));
         assert_eq!(voronoi.render_cell_to_path(voronoi.cell_count()), None);
         assert!(!voronoi.render_cell_to_path_into(voronoi.cell_count(), &mut path));
         assert_eq!(voronoi.cell_polygon(voronoi.cell_count()), None);

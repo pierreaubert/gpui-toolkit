@@ -10,6 +10,7 @@
 
 use std::collections::HashMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
+#[cfg(not(target_family = "wasm"))]
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
 use std::time::Duration;
@@ -91,18 +92,22 @@ struct ScheduledTask {
     next_tick: Instant,
 }
 
+#[cfg(not(target_family = "wasm"))]
 enum SchedulerCommand {
     Schedule(ScheduledTask),
     Cancel(u64),
     CallbackResult { task: TaskSpec, keep_running: bool },
 }
 
+#[cfg(not(target_family = "wasm"))]
 struct Scheduler {
     sender: Sender<SchedulerCommand>,
 }
 
+#[cfg(not(target_family = "wasm"))]
 static SCHEDULER: OnceLock<Scheduler> = OnceLock::new();
 
+#[cfg(not(target_family = "wasm"))]
 fn scheduler() -> &'static Scheduler {
     SCHEDULER.get_or_init(|| {
         let (sender, receiver) = mpsc::channel();
@@ -115,6 +120,101 @@ fn scheduler() -> &'static Scheduler {
     })
 }
 
+#[cfg(target_family = "wasm")]
+static WASM_TASKS: OnceLock<Mutex<HashMap<u64, ScheduledTask>>> = OnceLock::new();
+
+#[cfg(target_family = "wasm")]
+fn wasm_tasks() -> &'static Mutex<HashMap<u64, ScheduledTask>> {
+    WASM_TASKS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn schedule_task(scheduled: ScheduledTask) {
+    #[cfg(not(target_family = "wasm"))]
+    {
+        scheduler()
+            .sender
+            .send(SchedulerCommand::Schedule(scheduled))
+            .expect("d3 timer scheduler has stopped");
+    }
+    #[cfg(target_family = "wasm")]
+    {
+        {
+            let mut tasks = wasm_tasks()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            tasks.insert(scheduled.task.id, scheduled);
+        }
+        if let Some(dispatcher) = ui_dispatcher() {
+            dispatcher(Box::new(flush_due_timers));
+        }
+    }
+}
+
+fn cancel_task(id: u64) {
+    #[cfg(not(target_family = "wasm"))]
+    {
+        let _ = scheduler().sender.send(SchedulerCommand::Cancel(id));
+    }
+    #[cfg(target_family = "wasm")]
+    {
+        let removed = {
+            let mut tasks = wasm_tasks()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            tasks.remove(&id)
+        };
+        if let Some(task) = removed {
+            finish_task(&task.task);
+        }
+    }
+}
+
+pub(super) fn flush_due_timers() {
+    #[cfg(target_family = "wasm")]
+    {
+        let now_inst = Instant::now();
+        let due: Vec<ScheduledTask> = {
+            let mut tasks = wasm_tasks()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let due_ids: Vec<u64> = tasks
+                .iter()
+                .filter_map(|(&id, t)| (t.next_tick <= now_inst).then_some(id))
+                .collect();
+            due_ids
+                .into_iter()
+                .filter_map(|id| tasks.remove(&id))
+                .collect()
+        };
+
+        for scheduled in due {
+            let task = scheduled.task;
+            if task.stopped.load(std::sync::atomic::Ordering::Acquire) {
+                finish_task(&task);
+                continue;
+            }
+            let keep_running = invoke_callback(&task);
+            if keep_running && !task.stopped.load(std::sync::atomic::Ordering::Acquire) {
+                let mut tasks = wasm_tasks()
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                tasks.insert(
+                    task.id,
+                    ScheduledTask {
+                        next_tick: Instant::now() + task.period,
+                        task,
+                    },
+                );
+            } else {
+                task.stopped
+                    .store(true, std::sync::atomic::Ordering::Release);
+                finish_task(&task);
+            }
+        }
+    }
+}
+
+#[cfg(not(target_family = "wasm"))]
 fn scheduler_loop(receiver: Receiver<SchedulerCommand>, sender: Sender<SchedulerCommand>) {
     let mut tasks = HashMap::<u64, ScheduledTask>::new();
     let mut due_ids = Vec::new();
@@ -153,6 +253,7 @@ fn scheduler_loop(receiver: Receiver<SchedulerCommand>, sender: Sender<Scheduler
     }
 }
 
+#[cfg(not(target_family = "wasm"))]
 fn handle_command(command: SchedulerCommand, tasks: &mut HashMap<u64, ScheduledTask>) {
     match command {
         SchedulerCommand::Schedule(task) => {
@@ -181,6 +282,7 @@ fn handle_command(command: SchedulerCommand, tasks: &mut HashMap<u64, ScheduledT
     }
 }
 
+#[cfg(not(target_family = "wasm"))]
 fn dispatch_due_task(task: ScheduledTask, sender: &Sender<SchedulerCommand>) {
     let task = task.task;
     if task.stopped.load(std::sync::atomic::Ordering::Acquire) {
@@ -324,20 +426,17 @@ impl Timer {
         };
 
         let next_tick = Instant::now() + period_from_ms(delay, Duration::ZERO);
-        scheduler()
-            .sender
-            .send(SchedulerCommand::Schedule(ScheduledTask {
-                next_tick,
-                task: TaskSpec {
-                    id,
-                    callback,
-                    stopped,
-                    completion,
-                    start_time,
-                    period,
-                },
-            }))
-            .expect("d3 timer scheduler has stopped");
+        schedule_task(ScheduledTask {
+            next_tick,
+            task: TaskSpec {
+                id,
+                callback,
+                stopped,
+                completion,
+                start_time,
+                period,
+            },
+        });
         timer
     }
 
@@ -353,7 +452,7 @@ impl Timer {
             start_time: self.start_time,
             period: Duration::ZERO,
         });
-        let _ = scheduler().sender.send(SchedulerCommand::Cancel(self.id));
+        cancel_task(self.id);
     }
 
     /// Returns true if the timer has been stopped or completed.
@@ -393,14 +492,21 @@ impl Timer {
     /// the queued callback needs that same queue to complete. Use
     /// [`Self::try_join`] there instead.
     pub fn join(self) {
-        let (lock, condvar) = &*self.completion;
-        let mut done = lock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        while !*done {
-            done = condvar
-                .wait(done)
+        #[cfg(target_family = "wasm")]
+        {
+            flush_due_timers();
+        }
+        #[cfg(not(target_family = "wasm"))]
+        {
+            let (lock, condvar) = &*self.completion;
+            let mut done = lock
+                .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
+            while !*done {
+                done = condvar
+                    .wait(done)
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+            }
         }
     }
 
@@ -410,17 +516,29 @@ impl Timer {
     /// elapsed. From a UI queue whose callbacks are dispatched through
     /// [`set_ui_dispatcher`], this prevents an unbounded self-deadlock.
     pub fn try_join(&self, timeout: Duration) -> bool {
-        let (lock, condvar) = &*self.completion;
-        let done = lock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if *done {
-            return true;
+        #[cfg(target_family = "wasm")]
+        {
+            let _ = timeout;
+            flush_due_timers();
+            let (lock, _) = &*self.completion;
+            *lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
         }
-        let (done, _) = condvar
-            .wait_timeout_while(done, timeout, |done| !*done)
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        *done
+        #[cfg(not(target_family = "wasm"))]
+        {
+            let (lock, condvar) = &*self.completion;
+            let done = lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if *done {
+                return true;
+            }
+            let (done, _) = condvar
+                .wait_timeout_while(done, timeout, |done| !*done)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            *done
+        }
     }
 }
 

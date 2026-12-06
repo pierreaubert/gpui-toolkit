@@ -17,6 +17,12 @@ use std::fmt::{Display, Formatter};
 /// stack. Legitimate layouts never approach it.
 const MAX_DEPTH: usize = 256;
 
+/// Maximum total expanded node count allowed across an expression.
+///
+/// Guards both `parse_layout` and `validate_layout` against combinatorial
+/// repeat bombs such as `((((B"x")*100)*100)*100)*100` or `(B"x")*9999999999`.
+pub const MAX_EXPANDED_NODES: usize = 4096;
+
 /// Syntax failure with source position.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParseError {
@@ -80,7 +86,7 @@ pub fn parse_layout(text: &str) -> Result<Vec<LayoutNode>, ParseError> {
     if parser.at_end() {
         return Err(parser.error("empty expression"));
     }
-    let nodes = parser.parse_seq()?;
+    let (nodes, _) = parser.parse_seq()?;
     parser.skip_ws();
     if !parser.at_end() {
         return Err(parser.error("unexpected trailing input"));
@@ -96,10 +102,11 @@ struct Parser<'a> {
     text: &'a str,
 }
 
-/// One parsed atom: spliced nodes plus singularity.
+/// One parsed atom: spliced nodes, singularity, and expanded node count.
 struct Atom {
     nodes: Vec<LayoutNode>,
     single: bool,
+    expanded: usize,
 }
 
 impl Parser<'_> {
@@ -148,19 +155,28 @@ impl Parser<'_> {
         Ok(())
     }
 
-    /// Parses `chain ("+" chain)*`.
-    fn parse_seq(&mut self) -> Result<Vec<LayoutNode>, ParseError> {
-        let mut nodes = self.parse_chain()?;
+    /// Parses `chain ("+" chain)*`, tracking checked expanded node count.
+    fn parse_seq(&mut self) -> Result<(Vec<LayoutNode>, usize), ParseError> {
+        let (mut nodes, mut total) = self.parse_chain()?;
         loop {
             self.skip_ws();
             if !self.eat(b'+') {
-                return Ok(nodes);
+                return Ok((nodes, total));
             }
             self.skip_ws();
             if self.at_end() || matches!(self.peek(), Some(b')')) {
                 return Err(self.error("expected node after '+'"));
             }
-            nodes.extend(self.parse_chain()?);
+            let (more, more_expanded) = self.parse_chain()?;
+            total = total
+                .checked_add(more_expanded)
+                .filter(|&n| n <= MAX_EXPANDED_NODES)
+                .ok_or_else(|| {
+                    self.error(format!(
+                        "expanded layout exceeds maximum of {MAX_EXPANDED_NODES} nodes"
+                    ))
+                })?;
+            nodes.extend(more);
         }
     }
 
@@ -169,11 +185,11 @@ impl Parser<'_> {
     /// The right-hand side is a full sequence, so `A > B + C` gives A
     /// the children [B, C]; right-nesting (`A > B > C` is A(B(C)))
     /// falls out of the recursion.
-    fn parse_chain(&mut self) -> Result<Vec<LayoutNode>, ParseError> {
+    fn parse_chain(&mut self) -> Result<(Vec<LayoutNode>, usize), ParseError> {
         let first = self.parse_atom()?;
         self.skip_ws();
         if !self.eat(b'>') {
-            return Ok(first.nodes);
+            return Ok((first.nodes, first.expanded));
         }
         if !first.single {
             return Err(self.error("only single nodes take children with '>'"));
@@ -181,10 +197,19 @@ impl Parser<'_> {
         self.descend()?;
         let mut node = first.nodes.into_iter().next().expect("single atom");
         self.skip_ws();
-        let mut children = self.parse_seq()?;
+        let (mut children, children_expanded) = self.parse_seq()?;
+        let expanded = 1usize
+            .checked_add(children_expanded)
+            .and_then(|c| c.checked_mul(node.repeat))
+            .filter(|&n| n <= MAX_EXPANDED_NODES)
+            .ok_or_else(|| {
+                self.error(format!(
+                    "expanded layout exceeds maximum of {MAX_EXPANDED_NODES} nodes"
+                ))
+            })?;
         node.children.append(&mut children);
         self.depth -= 1;
-        Ok(vec![node])
+        Ok((vec![node], expanded))
     }
 
     /// Parses one atom: a node or a parenthesized group.
@@ -196,26 +221,41 @@ impl Parser<'_> {
             if matches!(self.peek(), Some(b')')) {
                 return Err(self.error("empty group"));
             }
-            let mut nodes = self.parse_seq()?;
+            let (mut nodes, seq_expanded) = self.parse_seq()?;
             self.skip_ws();
             if !self.eat(b')') {
                 return Err(self.error("expected ')'"));
             }
             self.depth -= 1;
             let repeat = self.parse_repeat_suffix()?;
+            let expanded = seq_expanded
+                .checked_mul(repeat)
+                .filter(|&n| n <= MAX_EXPANDED_NODES)
+                .ok_or_else(|| {
+                    self.error(format!(
+                        "expanded layout exceeds maximum of {MAX_EXPANDED_NODES} nodes"
+                    ))
+                })?;
             if repeat > 1 {
                 let base = nodes.clone();
+                nodes.reserve(base.len() * (repeat - 1));
                 for _ in 1..repeat {
                     nodes.extend(base.iter().cloned());
                 }
             }
             let single = nodes.len() == 1;
-            return Ok(Atom { nodes, single });
+            return Ok(Atom {
+                nodes,
+                single,
+                expanded,
+            });
         }
         let node = self.parse_node()?;
+        let expanded = node.repeat;
         Ok(Atom {
             nodes: vec![node],
             single: true,
+            expanded,
         })
     }
 
@@ -238,6 +278,11 @@ impl Parser<'_> {
             .map_err(|_| self.error("repeat count out of range"))?;
         if count < 1 {
             return Err(self.error("repeat count must be at least 1"));
+        }
+        if count > MAX_EXPANDED_NODES {
+            return Err(self.error(format!(
+                "repeat count {count} exceeds maximum of {MAX_EXPANDED_NODES} expanded nodes"
+            )));
         }
         Ok(count)
     }
@@ -473,5 +518,31 @@ mod tests {
     fn reports_columns() {
         let error = parse_layout("V > *").unwrap_err();
         assert_eq!(error.column, 5);
+    }
+
+    #[test]
+    fn rejects_adversarial_nested_and_huge_repeats_without_oom() {
+        use super::MAX_EXPANDED_NODES;
+
+        // Exact cap succeeds.
+        let ok = parse_layout(&format!("(B\"x\")*{MAX_EXPANDED_NODES}")).unwrap();
+        assert_eq!(ok.len(), MAX_EXPANDED_NODES);
+
+        // Adversarial inputs fail fast with a clean ParseError.
+        for hostile in [
+            "((((B\"x\")*100)*100)*100)*100",
+            "(B\"x\")*9999999999",
+            "B\"x\"*9999999999",
+            "B\"x\"*4097",
+            "(B\"x\"*64)*65",
+            "V*100 > V*100 > B\"x\"*100",
+            "(B\"x\")*2048 + (B\"y\")*2049",
+        ] {
+            let err = parse_layout(hostile).unwrap_err();
+            assert!(
+                err.message.contains("exceeds maximum") || err.message.contains("out of range"),
+                "unexpected error for {hostile}: {err}"
+            );
+        }
     }
 }

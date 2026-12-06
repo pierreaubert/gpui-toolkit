@@ -1,6 +1,10 @@
 //! Binning/histogram functions
 //!
-//! Provides functions for binning continuous data into discrete intervals.
+//! Provides functions for binning continuous data into discrete intervals (`d3.bin`).
+
+use std::any::Any;
+
+const MAX_AUTO_BIN_COUNT: usize = 16_384;
 
 /// A bin containing values within a range.
 #[derive(Debug, Clone, PartialEq)]
@@ -59,14 +63,15 @@ pub enum ThresholdStrategy {
     Scott,
 }
 
-impl<T: Clone> Default for BinGenerator<T> {
+impl<T: Clone + 'static> Default for BinGenerator<T> {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl<T: Clone> BinGenerator<T> {
-    /// Creates a new bin generator.
+impl<T: Clone + 'static> BinGenerator<T> {
+    /// Creates a new bin generator. For `BinGenerator<f64>`, defaults the value accessor
+    /// to the identity function `|&x| x` (`d3.bin()`).
     pub fn new() -> Self {
         Self {
             value: None,
@@ -84,7 +89,7 @@ impl<T: Clone> BinGenerator<T> {
         self
     }
 
-    /// Sets the domain (min, max) for binning.
+    /// Sets the domain `(min, max)` for binning. Values strictly outside `[min, max]` are ignored.
     pub fn domain(mut self, min: f64, max: f64) -> Self {
         self.domain = Some((min, max));
         self
@@ -126,49 +131,70 @@ impl<T: Clone> BinGenerator<T> {
             return vec![];
         }
 
-        // Extract values using accessor or default identity for f64
-        let values: Vec<f64> = data
-            .iter()
-            .map(|x| {
-                if let Some(ref accessor) = self.value {
-                    accessor(x)
-                } else {
-                    // This will fail for non-f64 types without accessor
-                    // but that's expected behavior
-                    0.0
-                }
-            })
-            .collect();
+        // Extract values using explicit accessor or identity when `T = f64` (`d3.bin()`).
+        let values: Vec<f64> = if let Some(ref accessor) = self.value {
+            data.iter().map(accessor).collect()
+        } else {
+            data.iter()
+                .map(|x| {
+                    (x as &dyn Any)
+                        .downcast_ref::<f64>()
+                        .copied()
+                        .or_else(|| (x as &dyn Any).downcast_ref::<f32>().map(|&v| f64::from(v)))
+                        .unwrap_or(0.0)
+                })
+                .collect()
+        };
 
-        // Determine domain
-        let (min, max) = self.domain.unwrap_or_else(|| {
-            let min = values.iter().copied().fold(f64::INFINITY, f64::min);
-            let max = values.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-            (min, max)
-        });
+        // Determine domain over finite values when unspecified.
+        let (min, max) = if let Some((d0, d1)) = self.domain {
+            (d0, d1)
+        } else {
+            let mut lo = f64::INFINITY;
+            let mut hi = f64::NEG_INFINITY;
+            for &v in &values {
+                if v.is_finite() {
+                    lo = lo.min(v);
+                    hi = hi.max(v);
+                }
+            }
+            if lo > hi {
+                return vec![];
+            }
+            (lo, hi)
+        };
+
+        if !min.is_finite() || !max.is_finite() || min > max {
+            return vec![];
+        }
+
+        let in_domain_items = || -> Vec<T> {
+            values
+                .iter()
+                .zip(data.iter())
+                .filter(|&(&v, _)| v.is_finite() && v >= min && v <= max)
+                .map(|(_, item)| item.clone())
+                .collect()
+        };
 
         if min == max {
-            // All values are the same, return single bin
             return vec![Bin {
                 x0: min,
                 x1: max,
-                values: data.to_vec(),
+                values: in_domain_items(),
             }];
         }
 
-        // Determine thresholds
         let thresholds = self.compute_thresholds(&values, min, max);
 
         if thresholds.len() < 2 {
-            // Not enough thresholds to form bins; return single bin
             return vec![Bin {
                 x0: min,
                 x1: max,
-                values: data.to_vec(),
+                values: in_domain_items(),
             }];
         }
 
-        // Create bins
         let mut bins: Vec<Bin<T>> = Vec::with_capacity(thresholds.len() - 1);
         for i in 0..thresholds.len() - 1 {
             bins.push(Bin {
@@ -178,11 +204,15 @@ impl<T: Clone> BinGenerator<T> {
             });
         }
 
-        // Assign values to bins
-        for (value, item) in values.iter().zip(data.iter()) {
-            let idx = self.find_bin_index(&thresholds, *value);
-            if idx < bins.len() {
-                bins[idx].values.push(item.clone());
+        // Assign values inside `[min, max]` via `partition_point` (`O(log B)`), discarding out-of-domain values.
+        let inner_splits = &thresholds[1..thresholds.len() - 1];
+        for (&value, item) in values.iter().zip(data.iter()) {
+            if !value.is_finite() || value < min || value > max {
+                continue;
+            }
+            let idx = inner_splits.partition_point(|&t| t <= value);
+            if let Some(target_bin) = bins.get_mut(idx) {
+                target_bin.values.push(item.clone());
             }
         }
 
@@ -190,114 +220,99 @@ impl<T: Clone> BinGenerator<T> {
     }
 
     fn compute_thresholds(&self, values: &[f64], min: f64, max: f64) -> Vec<f64> {
-        let n = values.len();
         let range = max - min;
+        let finite: Vec<f64> = values
+            .iter()
+            .copied()
+            .filter(|v| v.is_finite() && *v >= min && *v <= max)
+            .collect();
+        let m = finite.len();
+        let sturges_fallback = || {
+            if m <= 1 {
+                1usize
+            } else {
+                (((m as f64).log2() + 1.0).ceil() as usize).clamp(1, MAX_AUTO_BIN_COUNT)
+            }
+        };
 
         let count = match &self.thresholds {
             ThresholdStrategy::Count(c) => *c,
             ThresholdStrategy::Values(v) => return v.clone(),
-            ThresholdStrategy::Sturges => {
-                // Sturges' formula: ceil(log2(n) + 1)
-                ((n as f64).log2() + 1.0).ceil() as usize
-            }
+            ThresholdStrategy::Sturges => sturges_fallback(),
             ThresholdStrategy::FreedmanDiaconis => {
-                // Need IQR for Freedman-Diaconis. Ignore non-finite values so
-                // NaN/infinities cannot poison the quartiles, and use
-                // `total_cmp` for a total, panic-free order.
-                let mut sorted: Vec<f64> =
-                    values.iter().copied().filter(|v| v.is_finite()).collect();
-                if sorted.is_empty() {
-                    ((n as f64).log2() + 1.0).ceil() as usize
+                if m < 2 {
+                    1
                 } else {
-                    sorted.sort_by(f64::total_cmp);
-                    let m = sorted.len();
-                    let q1 = sorted[m / 4];
-                    let q3 = sorted[3 * m / 4];
+                    let mut sorted = finite;
+                    let q1 = crate::array::statistics::quantile(&mut sorted, 0.25).unwrap_or(0.0);
+                    let q3 = crate::array::statistics::quantile(&mut sorted, 0.75).unwrap_or(0.0);
                     let iqr = q3 - q1;
-                    if iqr > 0.0 {
-                        let bin_width = 2.0 * iqr / (m as f64).powf(1.0 / 3.0);
-                        (range / bin_width).ceil() as usize
+                    let bin_width = 2.0 * iqr / (m as f64).cbrt();
+                    if bin_width.is_finite() && bin_width > 0.0 {
+                        let raw = (range / bin_width).ceil();
+                        if raw.is_finite() && raw >= 1.0 {
+                            (raw.min(MAX_AUTO_BIN_COUNT as f64) as usize).clamp(1, MAX_AUTO_BIN_COUNT)
+                        } else {
+                            sturges_fallback()
+                        }
                     } else {
-                        ((n as f64).log2() + 1.0).ceil() as usize
+                        sturges_fallback()
                     }
                 }
             }
             ThresholdStrategy::Scott => {
-                // Scott's rule: 3.5 * std / n^(1/3)
-                let mean: f64 = values.iter().sum::<f64>() / n as f64;
-                let variance: f64 =
-                    values.iter().map(|x| (x - mean).powi(2)).sum::<f64>() / (n - 1) as f64;
-                let std = variance.sqrt();
-                if std > 0.0 {
-                    let bin_width = 3.5 * std / (n as f64).powf(1.0 / 3.0);
-                    (range / bin_width).ceil() as usize
+                if m < 2 {
+                    1
+                } else if let Some(std) = crate::array::statistics::deviation(&finite) {
+                    let bin_width = 3.5 * std / (m as f64).cbrt();
+                    if bin_width.is_finite() && bin_width > 0.0 {
+                        let raw = (range / bin_width).ceil();
+                        if raw.is_finite() && raw >= 1.0 {
+                            (raw.min(MAX_AUTO_BIN_COUNT as f64) as usize).clamp(1, MAX_AUTO_BIN_COUNT)
+                        } else {
+                            sturges_fallback()
+                        }
+                    } else {
+                        sturges_fallback()
+                    }
                 } else {
-                    ((n as f64).log2() + 1.0).ceil() as usize
+                    sturges_fallback()
                 }
             }
         };
 
-        // Generate evenly spaced thresholds
-        let step = range / count as f64;
-        (0..=count).map(|i| min + i as f64 * step).collect()
-    }
+        if count == 0 {
+            return vec![min];
+        }
 
-    fn find_bin_index(&self, thresholds: &[f64], value: f64) -> usize {
-        // Binary search for the appropriate bin
-        if thresholds.len() < 2 {
-            return 0;
-        }
-        let mut lo = 0;
-        let mut hi = thresholds.len() - 1;
-        while lo < hi {
-            let mid = lo + (hi - lo) / 2;
-            if thresholds[mid + 1] <= value {
-                lo = mid + 1;
-            } else {
-                hi = mid;
-            }
-        }
-        // Clamp to valid bin range
-        lo.min(thresholds.len().saturating_sub(2))
+        let step = range / count as f64;
+        (0..=count)
+            .map(|i| {
+                if i == count {
+                    max
+                } else {
+                    min + i as f64 * step
+                }
+            })
+            .collect()
     }
 }
 
-/// Convenience function to create bins from f64 data with default settings.
-///
-/// # Example
-///
-/// ```
-/// use d3rs::array::bin;
-///
-/// let data = vec![1.0, 2.0, 2.5, 3.0, 3.5, 4.0, 4.5, 5.0, 6.0, 7.0, 8.0, 9.0];
-/// let bins = bin(&data, 4);
-///
-/// assert_eq!(bins.len(), 4);
-/// assert!(bins[0].x0 < bins[0].x1);
-/// ```
+/// Convenience function to create bins from `f64` data with default settings.
 pub fn bin(data: &[f64], count: usize) -> Vec<Bin<f64>> {
-    BinGenerator::new()
-        .value(|x: &f64| *x)
-        .thresholds_count(count)
-        .generate(data)
+    BinGenerator::new().thresholds_count(count).generate(data)
 }
 
 /// Computes the recommended number of bins using Sturges' formula.
 pub fn threshold_sturges(n: usize) -> usize {
-    ((n as f64).log2() + 1.0).ceil() as usize
+    if n == 0 {
+        1
+    } else {
+        ((n as f64).log2() + 1.0).ceil() as usize
+    }
 }
 
 /// Computes nice bin edges that span the given extent.
-///
-/// # Example
-///
-/// ```
-/// use d3rs::array::nice_bin_edges;
-///
-/// let edges = nice_bin_edges(0.3, 9.7, 5);
-/// assert!(edges[0] <= 0.3);
-/// assert!(*edges.last().unwrap() >= 9.7);
-/// ```
 pub fn nice_bin_edges(min: f64, max: f64, count: usize) -> Vec<f64> {
     if min == max || count == 0 {
         return vec![min, max];
@@ -306,7 +321,6 @@ pub fn nice_bin_edges(min: f64, max: f64, count: usize) -> Vec<f64> {
     let range = max - min;
     let rough_step = range / count as f64;
 
-    // Find a nice step size
     let exp = rough_step.log10().floor();
     let fraction = rough_step / 10_f64.powf(exp);
     let nice_fraction = if fraction <= 1.0 {
@@ -324,11 +338,9 @@ pub fn nice_bin_edges(min: f64, max: f64, count: usize) -> Vec<f64> {
         return vec![min, max];
     }
 
-    // Compute nice bounds
     let nice_min = (min / step).floor() * step;
     let nice_max = (max / step).ceil() * step;
 
-    // Generate edges
     let mut edges = Vec::new();
     let mut edge = nice_min;
     while edge <= nice_max + step * 0.5 {
@@ -351,9 +363,21 @@ mod tests {
         assert_eq!(bins.len(), 4);
         assert!(bins[0].x0 < bins[0].x1);
 
-        // All values should be assigned
         let total: usize = bins.iter().map(|b| b.values.len()).sum();
         assert_eq!(total, data.len());
+    }
+
+    #[test]
+    fn test_bin_default_identity_and_domain_exclusion() {
+        let data = vec![-5.0, 0.0, 2.5, 5.0, 10.0, 15.0];
+        let bins = BinGenerator::new()
+            .domain(0.0, 10.0)
+            .thresholds_count(2)
+            .generate(&data);
+        assert_eq!(bins.len(), 2);
+        // `-5.0` and `15.0` are strictly outside `[0, 10]` and must be excluded!
+        assert_eq!(bins[0].values, vec![0.0, 2.5]);
+        assert_eq!(bins[1].values, vec![5.0, 10.0]);
     }
 
     #[test]
@@ -389,7 +413,6 @@ mod tests {
 
     #[test]
     fn test_nice_bin_edges_zero_step_guard() {
-        // Very small range can cause step to underflow to 0.0
         let edges = nice_bin_edges(0.0, 1e-320, 10);
         assert_eq!(edges.len(), 2);
         assert_eq!(edges[0], 0.0);
@@ -398,7 +421,6 @@ mod tests {
 
     #[test]
     fn test_bin_zero_thresholds() {
-        // Zero thresholds should return a single bin instead of panicking
         let data = vec![1.0, 2.0, 3.0];
         let bins = BinGenerator::new().thresholds_count(0).generate(&data);
         assert_eq!(bins.len(), 1);
@@ -407,16 +429,16 @@ mod tests {
 
     #[test]
     fn test_bin_len_and_is_empty() {
-        let mut bin = Bin {
+        let mut b = Bin {
             x0: 0.0,
             x1: 1.0,
             values: vec![],
         };
-        assert_eq!(bin.len(), 0);
-        assert!(bin.is_empty());
-        bin.values.push(1.0);
-        assert_eq!(bin.len(), 1);
-        assert!(!bin.is_empty());
+        assert_eq!(b.len(), 0);
+        assert!(b.is_empty());
+        b.values.push(1.0);
+        assert_eq!(b.len(), 1);
+        assert!(!b.is_empty());
     }
 
     #[test]
@@ -460,19 +482,22 @@ mod tests {
         let data: Vec<f64> = (1..=100).map(f64::from).collect();
 
         let sturges = BinGenerator::new().thresholds_sturges().generate(&data);
-        assert!(!sturges.is_empty());
+        assert_eq!(sturges.len(), 8);
 
         let fd = BinGenerator::new()
-            .value(|x: &f64| *x)
             .thresholds_freedman_diaconis()
             .generate(&data);
-        assert!(!fd.is_empty());
+        assert!(fd.len() > 1);
 
-        let scott = BinGenerator::new()
-            .value(|x: &f64| *x)
+        let scott = BinGenerator::new().thresholds_scott().generate(&data);
+        assert!(scott.len() > 1);
+
+        // Single-element Scott/FD must not divide by zero `(n - 1 == 0)`!
+        let single_scott = BinGenerator::new()
+            .domain(0.0, 10.0)
             .thresholds_scott()
-            .generate(&data);
-        assert!(!scott.is_empty());
+            .generate(&[5.0]);
+        assert_eq!(single_scott.len(), 1);
     }
 
     #[test]

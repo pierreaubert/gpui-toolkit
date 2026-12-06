@@ -76,22 +76,45 @@ pub(crate) fn subset(dataset: &DataSet, keep: &[bool]) -> Result<DataSet, Transf
     debug_assert_eq!(keep.len(), dataset.cell_count());
     // A common identity selection shares all storage. A first-visit sequence
     // reaches the next index exactly; lower indices were already encountered.
-    if keep.iter().all(|keep| *keep) {
-        let mut next = 0usize;
-        let ordered = dataset.cells.connectivity.iter().all(|&node| {
-            let node = node as usize;
-            if node == next {
-                next += 1;
-                true
-            } else {
-                node < next
-            }
-        });
-        if ordered && next == dataset.point_count() {
-            return Ok(dataset.clone());
-        }
+    if keep.iter().all(|keep| *keep) && is_point_order_identity(dataset) {
+        return Ok(dataset.clone());
     }
-    let count = keep.iter().filter(|&&kept| kept).count();
+    let kept: Vec<usize> = keep
+        .iter()
+        .enumerate()
+        .filter_map(|(cell, &kept)| kept.then_some(cell))
+        .collect();
+    subset_cells_unchecked(dataset, &kept)
+}
+
+/// Extracts an ordered slice of kept cell indices without scattering into a boolean mask.
+#[cfg(feature = "gpu")]
+pub(crate) fn subset_indices(dataset: &DataSet, kept: &[usize]) -> Result<DataSet, TransformError> {
+    if kept.len() == dataset.cell_count()
+        && kept.iter().enumerate().all(|(i, &cell)| i == cell)
+        && is_point_order_identity(dataset)
+    {
+        return Ok(dataset.clone());
+    }
+    subset_cells_unchecked(dataset, kept)
+}
+
+fn is_point_order_identity(dataset: &DataSet) -> bool {
+    let mut next = 0usize;
+    let ordered = dataset.cells.connectivity.iter().all(|&node| {
+        let node = node as usize;
+        if node == next {
+            next += 1;
+            true
+        } else {
+            node < next
+        }
+    });
+    ordered && next == dataset.point_count()
+}
+
+fn subset_cells_unchecked(dataset: &DataSet, kept: &[usize]) -> Result<DataSet, TransformError> {
+    let count = kept.len();
     if count == 0 {
         let mut result = DataSet::new(dataset.id.clone(), Vec::new(), Cells::from_cells(&[]));
         result.point_data = dataset
@@ -108,22 +131,15 @@ pub(crate) fn subset(dataset: &DataSet, keep: &[bool]) -> Result<DataSet, Transf
     }
     let mut remap = vec![usize::MAX; dataset.point_count()];
     let mut order = Vec::new();
-    let mut kept = Vec::with_capacity(count);
-    let connectivity_count = keep
+    let connectivity_count: usize = kept
         .iter()
-        .enumerate()
-        .filter(|(_, kept)| **kept)
-        .map(|(cell, _)| dataset.cells.cell(cell).unwrap().len())
+        .map(|&cell| dataset.cells.cell(cell).unwrap().len())
         .sum();
     let mut types = Vec::with_capacity(count);
     let mut offsets = Vec::with_capacity(count + 1);
     let mut connectivity = Vec::with_capacity(connectivity_count);
     offsets.push(0);
-    for (cell, &keep) in keep.iter().enumerate() {
-        if !keep {
-            continue;
-        }
-        kept.push(cell);
+    for &cell in kept {
         types.push(dataset.cells.types[cell]);
         for &node in dataset.cells.cell(cell).unwrap() {
             let source = node as usize;
@@ -157,7 +173,7 @@ pub(crate) fn subset(dataset: &DataSet, keep: &[bool]) -> Result<DataSet, Transf
     result.cell_data = dataset
         .cell_data
         .iter()
-        .map(|field| pick(field, &kept))
+        .map(|field| pick(field, kept))
         .collect();
     Ok(result)
 }

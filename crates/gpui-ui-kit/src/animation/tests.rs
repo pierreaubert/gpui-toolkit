@@ -137,6 +137,29 @@ fn test_spring_settling() {
 }
 
 #[test]
+fn test_spring_large_dt_analytical_stability() {
+    // Semi-Implicit Euler previously diverged to NaN/overshoot on frame drops (dt > 2/omega_0).
+    let stiff = Spring::stiff();
+    let mut pos = 0.0;
+    let mut vel = 0.0;
+    for _ in 0..8 {
+        (pos, vel) = stiff.step(pos, 100.0, vel, 0.25);
+        assert!(pos.is_finite() && vel.is_finite());
+    }
+    assert!((pos - 100.0).abs() < 1e-3, "expected convergence, got {pos}");
+    assert!(vel.abs() < 1e-3, "expected zero velocity, got {vel}");
+
+    // Test critical and overdamped regimes via with_damping_ratio
+    let critical = Spring::with_damping_ratio(200.0, 1.0, 1.0);
+    let (cp, cv) = critical.step(0.0, 50.0, 0.0, 1.5);
+    assert!((cp - 50.0).abs() < 1e-4 && cv.abs() < 1e-4);
+
+    let overdamped = Spring::with_damping_ratio(200.0, 2.0, 1.0);
+    let (op, ov) = overdamped.step(0.0, 50.0, 0.0, 3.0);
+    assert!((op - 50.0).abs() < 1e-2 && ov.abs() < 1e-2);
+}
+
+#[test]
 fn test_interpolate() {
     let result = interpolate(0.0, 100.0, Easing::Linear, 0.5);
     assert_eq!(result, 50.0);

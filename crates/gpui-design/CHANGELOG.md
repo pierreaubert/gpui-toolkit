@@ -1,5 +1,14 @@
 # Unreleased
 
+# 0.11.1
+
+## Performance
+
+- Added zero-allocation `visit_style_dictionary_tokens` and
+  `style_dictionary_token_count()` used by `conformance_report` so
+  verifying the 60-token count avoids allocating temporary `DesignToken`
+  vectors and strings.
+
 # 0.11.0
 
 # 0.10.7

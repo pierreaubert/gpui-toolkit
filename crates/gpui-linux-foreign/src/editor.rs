@@ -26,12 +26,16 @@ pub(crate) struct LinuxForeignEditor {
     /// Newest host geometry; updated synchronously on every resize while
     /// the surface reconfigure is debounced.
     pub bounds: Cell<ForeignBounds>,
-    /// Common frame policy: host pumps invalidate, the scheduler
-    /// throttles/coalesces, resizes debounce through it.
+    /// Common frame policy: input, resize, and guest notifications
+    /// invalidate; the scheduler throttles/coalesces and debounces resizes.
     pub scheduler: FrameScheduler<(u32, u32, f32)>,
+    /// Set by GPUI observers (e.g. `cx.observe` on the root view) when guest
+    /// state mutates outside explicit FFI input calls.
+    pub guest_dirty: Rc<Cell<bool>>,
     pub dropped_frames: AtomicUsize,
     pub active: TransitionCell,
     pub hovered: TransitionCell,
+    pub pressed_button: Cell<Option<gpui::MouseButton>>,
     // Host-forwarded click tracking (contract §7 click counts).
     pub last_click_ms: Cell<u64>,
     pub last_click_button: Cell<Option<gpui::MouseButton>>,
@@ -119,6 +123,7 @@ pub(crate) fn with_editor<R>(
 /// Forwards normalized input while retaining its editor and app state.
 pub(crate) fn forward_input(id: u64, backend: ForeignBackend, input: PlatformInput) {
     with_editor(id, backend, |editor| {
+        editor.scheduler.invalidate();
         editor.platform.input_foreign(editor.window, input);
     });
 }

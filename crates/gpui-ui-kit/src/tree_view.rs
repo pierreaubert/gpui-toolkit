@@ -20,7 +20,7 @@
 
 use crate::ComponentTheme;
 use crate::accessibility::{AccessibilityExt, AccessibilityNode, AriaProps, AriaRole};
-use crate::data_navigation::{DataNavigationAction, DataVirtualWindow, move_key};
+use crate::data_navigation::{DataNavigationAction, DataVirtualWindow};
 use crate::theme::ThemeExt;
 use gpui::prelude::{
     InteractiveElement, IntoElement, ParentElement, RenderOnce, StatefulInteractiveElement, Styled,
@@ -263,13 +263,14 @@ impl TreeView {
             &std::rc::Rc<Box<dyn Fn(SharedString, bool, &mut Window, &mut App) + 'static>>,
         >,
         indent_size: Pixels,
-        _show_guides: bool,
+        show_guides: bool,
         theme: &TreeViewTheme,
         apply_hover: F,
         elements: &mut Vec<AnyElement>,
     ) where
         F: Fn(StyleRefinement) -> StyleRefinement + Copy,
     {
+        let indent_px = f32::from(indent_size);
         for node in nodes {
             let is_selected = selected == Some(&node.id);
             let is_focused = focused == Some(&node.id);
@@ -280,12 +281,13 @@ impl TreeView {
             let row_id = ElementId::from((parent_id.clone(), node.id.clone()));
 
             let mut row = div()
-                .id(row_id)
+                .id(row_id.clone())
+                .relative()
                 .w_full()
                 .flex()
                 .items_center()
                 .gap_1()
-                .pl(px(f32::from(indent_size) * node.depth as f32 + 8.0))
+                .pl(px(indent_px * node.depth as f32 + 8.0))
                 .pr_2()
                 .py(px(3.0))
                 .text_sm()
@@ -310,14 +312,27 @@ impl TreeView {
                 row = row.text_color(theme.text);
             }
 
+            if show_guides && node.depth > 0 {
+                for level in 0..node.depth {
+                    row = row.child(
+                        div()
+                            .absolute()
+                            .top_0()
+                            .bottom_0()
+                            .left(px(8.0 + indent_px * level as f32 + 6.5))
+                            .w(px(1.0))
+                            .bg(theme.guide_color),
+                    );
+                }
+            }
+
             if node.has_children {
                 let arrow = if node.expanded {
                     "\u{25BE}" // ▾
                 } else {
                     "\u{25B8}" // ▸
                 };
-                let toggle_id =
-                    ElementId::from((parent_id.clone(), format!("tree-toggle-{}", node.id)));
+                let toggle_id = ElementId::from((row_id, "toggle"));
                 let node_id = node.id.clone();
                 let focus_handle_for_toggle = focus_handle.clone();
                 let on_focus_change_for_toggle = on_focus_change.cloned();
@@ -364,32 +379,35 @@ impl TreeView {
         let on_focus_change = self.on_focus_change.map(std::rc::Rc::new);
         let on_select = self.on_select.map(std::rc::Rc::new);
         let on_toggle = self.on_toggle.map(std::rc::Rc::new);
-        // Count the expanded rows without materializing the whole flattened
-        // tree. Rendering only needs the requested window; keyboard handling
-        // below retains the full list only when navigation callbacks are in
-        // use.
-        let visible_count = visible_tree_node_count(&self.nodes, &self.expanded);
+
+        let candidate_focus = self.focused.clone().or_else(|| self.selected.clone());
+        let (req_start, req_end) = match self.virtual_window {
+            Some(w) => (w.start, w.end),
+            None => (0, usize::MAX),
+        };
+
+        // Single-pass expanded traversal: computes visible count, slices only
+        // `[req_start, req_end)`, and records O(1) neighbor metadata around
+        // `candidate_focus` for keyboard navigation without cloning the whole tree.
+        let scan = scan_visible_tree(
+            &self.nodes,
+            &self.expanded,
+            req_start,
+            req_end,
+            candidate_focus.as_ref(),
+        );
+        let visible_count = scan.visible_count;
         let virtual_window = self
             .virtual_window
             .unwrap_or_else(|| DataVirtualWindow::full(visible_count))
             .with_total(visible_count);
-        let visible_nodes = visible_tree_node_window(
-            &self.nodes,
-            &self.expanded,
-            virtual_window.start,
-            virtual_window.end,
-        );
-        let focused = self
-            .focused
-            .clone()
-            .or_else(|| self.selected.clone())
-            .filter(|id| visible_tree_node_exists(&self.nodes, &self.expanded, id));
+        let focused = scan.focused_id.clone();
         let virtual_row_height = self.virtual_row_height;
         let hover_bg = theme.hover_bg;
         let apply_hover = move |s: StyleRefinement| s.bg(hover_bg);
-        let mut elements = Vec::new();
+        let mut elements = Vec::with_capacity(scan.window_nodes.len());
         Self::render_visible_nodes(
-            &visible_nodes,
+            &scan.window_nodes,
             self.selected.as_ref(),
             focused.as_ref(),
             &focus_handle,
@@ -414,12 +432,13 @@ impl TreeView {
 
         if on_focus_change.is_some() || on_select.is_some() || on_toggle.is_some() {
             let focus_handle_for_key = focus_handle.clone();
-            let visible_nodes_for_key = visible_tree_nodes(&self.nodes, &self.expanded);
-            let visible_ids_for_key: Vec<SharedString> = visible_nodes_for_key
-                .iter()
-                .map(|node| node.id.clone())
-                .collect();
-            let focused_for_key = focused.clone();
+            let first_id = scan.first_id;
+            let last_id = scan.last_id;
+            let prev_id = scan.prev_id;
+            let next_id = scan.next_id;
+            let focused_for_key = scan.focused_id;
+            let focused_has_children = scan.focused_has_children;
+            let focused_expanded = scan.focused_expanded;
             let on_focus_change = on_focus_change.clone();
             let on_select = on_select.clone();
             let on_toggle = on_toggle.clone();
@@ -439,12 +458,27 @@ impl TreeView {
                         | DataNavigationAction::Next
                         | DataNavigationAction::First
                         | DataNavigationAction::Last => {
-                            let next = move_key(
-                                &visible_ids_for_key,
-                                focused_for_key.as_ref(),
-                                action,
-                                false,
-                            );
+                            let next = if visible_count == 0 {
+                                None
+                            } else {
+                                match action {
+                                    DataNavigationAction::First => first_id.clone(),
+                                    DataNavigationAction::Last => last_id.clone(),
+                                    DataNavigationAction::Previous => match &focused_for_key {
+                                        Some(curr) => {
+                                            prev_id.clone().or_else(|| Some(curr.clone()))
+                                        }
+                                        None => last_id.clone(),
+                                    },
+                                    DataNavigationAction::Next => match &focused_for_key {
+                                        Some(curr) => {
+                                            next_id.clone().or_else(|| Some(curr.clone()))
+                                        }
+                                        None => first_id.clone(),
+                                    },
+                                    _ => focused_for_key.clone(),
+                                }
+                            };
                             if next != focused_for_key {
                                 cx.stop_propagation();
                                 if let Some(ref handler) = on_focus_change {
@@ -462,10 +496,8 @@ impl TreeView {
                         }
                         DataNavigationAction::Expand | DataNavigationAction::Collapse => {
                             if let Some(id) = focused_for_key.clone()
-                                && let Some(node) =
-                                    visible_nodes_for_key.iter().find(|node| node.id == id)
-                                && node.has_children
-                                && node.expanded != (action == DataNavigationAction::Expand)
+                                && focused_has_children
+                                && focused_expanded != (action == DataNavigationAction::Expand)
                                 && let Some(ref handler) = on_toggle
                             {
                                 cx.stop_propagation();
@@ -522,6 +554,89 @@ struct VisibleTreeNode {
     expanded: bool,
 }
 
+#[derive(Default)]
+struct TreeScanResult {
+    visible_count: usize,
+    window_nodes: Vec<VisibleTreeNode>,
+    first_id: Option<SharedString>,
+    last_id: Option<SharedString>,
+    prev_id: Option<SharedString>,
+    next_id: Option<SharedString>,
+    focused_id: Option<SharedString>,
+    focused_has_children: bool,
+    focused_expanded: bool,
+}
+
+fn scan_visible_tree(
+    nodes: &[TreeNode],
+    expanded: &HashSet<SharedString>,
+    start: usize,
+    end: usize,
+    candidate_focus: Option<&SharedString>,
+) -> TreeScanResult {
+    struct ScanCtx<'a> {
+        expanded: &'a HashSet<SharedString>,
+        start: usize,
+        end: usize,
+        candidate_focus: Option<&'a SharedString>,
+        just_saw_focus: bool,
+        res: TreeScanResult,
+    }
+
+    fn walk(nodes: &[TreeNode], depth: usize, ctx: &mut ScanCtx<'_>) {
+        for node in nodes {
+            let row_index = ctx.res.visible_count;
+            ctx.res.visible_count += 1;
+
+            let has_children = !node.children.is_empty() && !node.leaf;
+            let is_expanded = ctx.expanded.contains(&node.id);
+
+            if row_index == 0 {
+                ctx.res.first_id = Some(node.id.clone());
+            }
+            if ctx.just_saw_focus {
+                ctx.res.next_id = Some(node.id.clone());
+                ctx.just_saw_focus = false;
+            }
+            if ctx.res.focused_id.is_none() && ctx.candidate_focus == Some(&node.id) {
+                ctx.res.prev_id = ctx.res.last_id.clone();
+                ctx.res.focused_id = Some(node.id.clone());
+                ctx.res.focused_has_children = has_children;
+                ctx.res.focused_expanded = is_expanded;
+                ctx.just_saw_focus = true;
+            }
+            ctx.res.last_id = Some(node.id.clone());
+
+            if row_index >= ctx.start && row_index < ctx.end {
+                ctx.res.window_nodes.push(VisibleTreeNode {
+                    id: node.id.clone(),
+                    label: node.label.clone(),
+                    icon: node.icon.clone(),
+                    depth,
+                    has_children,
+                    expanded: is_expanded,
+                });
+            }
+
+            if has_children && is_expanded {
+                walk(&node.children, depth + 1, ctx);
+            }
+        }
+    }
+
+    let mut ctx = ScanCtx {
+        expanded,
+        start,
+        end,
+        candidate_focus,
+        just_saw_focus: false,
+        res: TreeScanResult::default(),
+    };
+    walk(nodes, 0, &mut ctx);
+    ctx.res
+}
+
+#[cfg(test)]
 fn visible_tree_nodes(
     nodes: &[TreeNode],
     expanded: &HashSet<SharedString>,
@@ -579,6 +694,7 @@ fn visible_tree_node_count(nodes: &[TreeNode], expanded: &HashSet<SharedString>)
 /// does not allocate or clone rows outside the viewport. This keeps virtual
 /// rendering proportional to the visible window instead of the full expanded
 /// tree.
+#[cfg(test)]
 fn visible_tree_node_window(
     nodes: &[TreeNode],
     expanded: &HashSet<SharedString>,
@@ -629,36 +745,22 @@ fn visible_tree_node_window(
     out
 }
 
-fn visible_tree_node_exists(
-    nodes: &[TreeNode],
-    expanded: &HashSet<SharedString>,
-    id: &SharedString,
-) -> bool {
-    fn contains(nodes: &[TreeNode], expanded: &HashSet<SharedString>, id: &SharedString) -> bool {
-        for node in nodes {
-            if &node.id == id {
-                return true;
-            }
-            let has_children = !node.children.is_empty() && !node.leaf;
-            if has_children && expanded.contains(&node.id) && contains(&node.children, expanded, id)
-            {
-                return true;
-            }
-        }
-        false
-    }
-
-    contains(nodes, expanded, id)
-}
-
 impl RenderOnce for TreeView {
-    fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
+    fn render(mut self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         // Register in accessibility tree
         cx.register_accessible(AccessibilityNode {
             element_id: self.id.clone(),
             label: self.aria_label.clone().unwrap_or_default(),
             props: AriaProps::with_role(self.aria_role.unwrap_or(AriaRole::Tree)),
         });
+
+        if self.focus_handle.is_none() {
+            let handle = window
+                .use_keyed_state((self.id.clone(), "focus"), cx, |_, cx| cx.focus_handle())
+                .read(cx)
+                .clone();
+            self.focus_handle = Some(handle);
+        }
 
         let global_theme = cx.theme();
         let theme = TreeViewTheme::from(global_theme);

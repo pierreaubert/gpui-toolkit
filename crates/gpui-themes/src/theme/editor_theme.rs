@@ -126,8 +126,11 @@ impl EditorTheme {
     }
 
     /// Infer whether the theme is visually light or dark from the main background.
+    ///
+    /// Uses the WCAG relative-luminance contrast midpoint (`sqrt(1.05 * 0.05) - 0.05 ≈ 0.1791`)
+    /// where black and white achieve equal contrast against the background.
     pub fn appearance(&self) -> ThemeAppearance {
-        if relative_luminance(self.background) >= 0.5 {
+        if relative_luminance(self.background) >= 0.1791 {
             ThemeAppearance::Light
         } else {
             ThemeAppearance::Dark

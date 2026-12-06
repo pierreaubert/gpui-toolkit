@@ -30,8 +30,11 @@ impl ThemeState {
         }
     }
 
-    /// Set theme variant
+    /// Set theme variant (no-op when `variant` already matches the active theme).
     pub fn set_variant(&mut self, variant: ThemeVariant) {
+        if self.theme.variant == variant {
+            return;
+        }
         self.theme = Arc::new(Theme::for_variant(variant));
     }
 

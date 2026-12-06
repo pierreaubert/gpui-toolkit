@@ -1,6 +1,6 @@
 use std::borrow::Cow;
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 
 use super::compute::compute_adjustment_ratio;
@@ -26,6 +26,87 @@ use crate::analysis::SegmentBreakKind;
 use crate::layout::KpItemCacheKey;
 use crate::measurement::EngineProfile;
 
+/// Maximum retained capacity in bytes per thread-local Knuth-Plass scratch buffer.
+const MAX_KP_SCRATCH_BYTES: usize = 64 * 1024;
+/// Maximum cached Knuth-Plass item lists per prepared text.
+const MAX_KP_CACHE_ENTRIES: usize = 256;
+/// Maximum retained bytes across cached `KPItem` slices per prepared text (1 MiB).
+const MAX_KP_CACHE_BYTES: usize = 1024 * 1024;
+
+fn trim_scratch<T>(vec: &mut Vec<T>) {
+    let max_cap = MAX_KP_SCRATCH_BYTES / std::mem::size_of::<T>().max(1);
+    if vec.capacity() > max_cap {
+        vec.clear();
+        vec.shrink_to(max_cap);
+    }
+}
+
+/// Bounded FIFO cache for `KPItem` slices keyed by `(segment_range, penalties, profile)`.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct KpItemCacheStore {
+    map: HashMap<KpItemCacheKey, Arc<[KPItem]>>,
+    order: VecDeque<KpItemCacheKey>,
+    retained_bytes: usize,
+}
+
+impl KpItemCacheStore {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.map.is_empty()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.map.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn retained_bytes(&self) -> usize {
+        self.retained_bytes
+    }
+
+    pub(crate) fn get(&self, key: &KpItemCacheKey) -> Option<Arc<[KPItem]>> {
+        self.map.get(key).cloned()
+    }
+
+    pub(crate) fn insert(&mut self, key: KpItemCacheKey, items: Arc<[KPItem]>) {
+        let item_bytes = items
+            .len()
+            .saturating_mul(std::mem::size_of::<KPItem>())
+            .saturating_add(64);
+        if item_bytes > MAX_KP_CACHE_BYTES {
+            return;
+        }
+        if let Some(old) = self.map.remove(&key) {
+            let old_bytes = old
+                .len()
+                .saturating_mul(std::mem::size_of::<KPItem>())
+                .saturating_add(64);
+            self.retained_bytes = self.retained_bytes.saturating_sub(old_bytes);
+            self.order.retain(|k| k != &key);
+        }
+        while (self.map.len() >= MAX_KP_CACHE_ENTRIES
+            || self.retained_bytes.saturating_add(item_bytes) > MAX_KP_CACHE_BYTES)
+            && let Some(oldest) = self.order.pop_front()
+        {
+            if let Some(evicted) = self.map.remove(&oldest) {
+                let evicted_bytes = evicted
+                    .len()
+                    .saturating_mul(std::mem::size_of::<KPItem>())
+                    .saturating_add(64);
+                self.retained_bytes = self.retained_bytes.saturating_sub(evicted_bytes);
+            }
+        }
+        self.retained_bytes = self.retained_bytes.saturating_add(item_bytes);
+        self.order.push_back(key);
+        self.map.insert(key, items);
+    }
+}
+
 thread_local! {
     /// Reusable scratch buffer for Knuth-Plass active nodes.
     static KP_NODES_SCRATCH: RefCell<Vec<ActiveNode>> = const { RefCell::new(Vec::new()) };
@@ -37,7 +118,7 @@ thread_local! {
     static KP_DEACTIVATE_SCRATCH: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
 }
 
-pub(crate) type KpItemCache<'a> = Option<&'a RefCell<HashMap<KpItemCacheKey, Arc<[KPItem]>>>>;
+pub(crate) type KpItemCache<'a> = Option<&'a RefCell<KpItemCacheStore>>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LineBreakCursor {
@@ -285,10 +366,13 @@ impl Drop for KpBreaks {
     fn drop(&mut self) {
         let mut returned = std::mem::take(&mut self.0);
         returned.clear();
+        trim_scratch(&mut returned);
         KP_BREAKS_SCRATCH.with(|scratch| {
             let mut scratch = scratch.borrow_mut();
             if returned.capacity() > scratch.capacity() {
                 *scratch = returned;
+            } else {
+                trim_scratch(&mut scratch);
             }
         });
     }
@@ -342,7 +426,7 @@ pub(super) fn build_kp_items(
     if let Some(cache) = prepared.kp_item_cache
         && let Some(cached) = cache.borrow().get(&cache_key)
     {
-        return Arc::clone(cached);
+        return cached;
     }
 
     let mut items = Vec::new();
@@ -603,7 +687,7 @@ pub(super) fn knuth_plass_chunk(
         return Some(KpBreaks(Vec::new()));
     }
 
-    KP_NODES_SCRATCH.with(|nodes_scratch| {
+    let result = KP_NODES_SCRATCH.with(|nodes_scratch| {
         KP_ACTIVE_SCRATCH.with(|active_scratch| {
             KP_BREAKS_SCRATCH.with(|breaks_scratch| {
                 KP_DEACTIVATE_SCRATCH.with(|deactivate_scratch| {
@@ -758,7 +842,15 @@ pub(super) fn knuth_plass_chunk(
                 })
             })
         })
-    })
+    });
+
+    // Shrink oversized TLS scratch buffers after outlier paragraphs.
+    KP_NODES_SCRATCH.with(|s| trim_scratch(&mut s.borrow_mut()));
+    KP_ACTIVE_SCRATCH.with(|s| trim_scratch(&mut s.borrow_mut()));
+    KP_BREAKS_SCRATCH.with(|s| trim_scratch(&mut s.borrow_mut()));
+    KP_DEACTIVATE_SCRATCH.with(|s| trim_scratch(&mut s.borrow_mut()));
+
+    result
 }
 
 /// Convert Knuth-Plass breakpoints into `InternalLayoutLine` entries.
@@ -891,4 +983,12 @@ pub(super) fn breakpoints_to_lines(
 #[cfg(test)]
 pub(super) fn knuth_plass_chunk_breaks_scratch_capacity() -> usize {
     KP_BREAKS_SCRATCH.with(|scratch| scratch.borrow().capacity())
+}
+
+#[cfg(test)]
+pub(super) fn knuth_plass_total_scratch_bytes() -> usize {
+    KP_NODES_SCRATCH.with(|s| s.borrow().capacity() * std::mem::size_of::<ActiveNode>())
+        + KP_ACTIVE_SCRATCH.with(|s| s.borrow().capacity() * std::mem::size_of::<usize>())
+        + KP_BREAKS_SCRATCH.with(|s| s.borrow().capacity() * std::mem::size_of::<(usize, usize)>())
+        + KP_DEACTIVATE_SCRATCH.with(|s| s.borrow().capacity() * std::mem::size_of::<usize>())
 }

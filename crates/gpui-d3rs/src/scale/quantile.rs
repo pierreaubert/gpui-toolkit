@@ -169,12 +169,15 @@ impl<R: Clone> Scale<f64, R> for QuantileScale<R> {
             return self.range_values[0].clone();
         }
 
-        // Find which bucket the value falls into
+        if self.thresholds_cache.is_empty() {
+            return self.range_values[n - 1].clone();
+        }
+
+        // Binary-search quantile thresholds in O(log K).
         let index = self
             .thresholds_cache
-            .iter()
-            .position(|&t| value < t)
-            .unwrap_or(n - 1);
+            .partition_point(|&t| t <= value)
+            .min(n - 1);
 
         self.range_values[index].clone()
     }

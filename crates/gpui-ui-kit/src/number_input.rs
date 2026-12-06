@@ -54,7 +54,7 @@ use gpui::{
     AnyElement, App, AppContext, Bounds, ClipboardItem, Context, DispatchPhase, Element, ElementId,
     Entity, FocusHandle, FontWeight, GlobalElementId, InspectorElementId, KeyDownEvent, LayoutId,
     MouseButton, MouseDownEvent, MouseUpEvent, Pixels, Render, ScrollDelta, ScrollWheelEvent,
-    SharedString, Subscription, WeakEntity, Window, div, px,
+    SharedString, Subscription, WeakEntity, Window, WindowId, div, px,
 };
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -67,7 +67,10 @@ thread_local! {
     static NUMBER_INPUT_EDIT_STATES: RefCell<HashMap<ElementId, Rc<RefCell<NumberEditState>>>> = RefCell::new(HashMap::new());
 }
 thread_local! {
-    static NUMBER_INPUT_FOCUS_SUBS: RefCell<HashMap<ElementId, Subscription>> = RefCell::new(HashMap::new());
+    static NUMBER_INPUT_FOCUS_SUBS: RefCell<HashMap<ElementId, (WindowId, Subscription)>> = RefCell::new(HashMap::new());
+}
+thread_local! {
+    static NUMBER_INPUT_TEXT_ORIGINS: RefCell<HashMap<ElementId, f32>> = RefCell::new(HashMap::new());
 }
 thread_local! {
     // Cached render entities so repeated renders reuse the same GPUI entity.
@@ -981,18 +984,22 @@ impl Element for NumberInputElement {
         window: &mut Window,
         cx: &mut App,
     ) {
-        let entity = self.entity.clone();
-        let focus_handle = self.focus_handle.clone();
-        window.on_mouse_event(move |event: &MouseDownEvent, phase, window, cx| {
-            if phase == DispatchPhase::Capture
-                && focus_handle.is_focused(window)
-                && !bounds.contains(&event.position)
-            {
-                entity.update(cx, |model, cx| {
-                    model.handle_blur(window, cx);
-                });
-            }
-        });
+        if self.focus_handle.is_focused(window)
+            || self.entity.read(cx).edit_state.borrow().editing
+        {
+            let entity = self.entity.clone();
+            let focus_handle = self.focus_handle.clone();
+            window.on_mouse_event(move |event: &MouseDownEvent, phase, window, cx| {
+                if phase == DispatchPhase::Capture
+                    && focus_handle.is_focused(window)
+                    && !bounds.contains(&event.position)
+                {
+                    entity.update(cx, |model, cx| {
+                        model.handle_blur(window, cx);
+                    });
+                }
+            });
+        }
         self.child.paint(window, cx);
     }
 }
@@ -1050,16 +1057,23 @@ impl RenderOnce for NumberInput {
         // Replace the subscription on every render so an element moved to a
         // different window cannot retain the old window's blur listener.
         // Replacing the map entry drops the old subscription.
+        let window_id = window.window_handle().window_id();
         NUMBER_INPUT_FOCUS_SUBS.with(|subs| {
-            let entity_weak = entity.downgrade();
-            let sub = window.on_focus_out(&focus_handle, cx, move |_event, window, cx| {
-                if let Some(entity) = entity_weak.upgrade() {
-                    entity.update(cx, |model, cx| {
-                        model.handle_blur(window, cx);
-                    });
-                }
-            });
-            subs.borrow_mut().insert(id.clone(), sub);
+            let mut subs = subs.borrow_mut();
+            let needs_sub = subs
+                .get(&id)
+                .is_none_or(|(stored_wid, _)| *stored_wid != window_id);
+            if needs_sub {
+                let entity_weak = entity.downgrade();
+                let sub = window.on_focus_out(&focus_handle, cx, move |_event, window, cx| {
+                    if let Some(entity) = entity_weak.upgrade() {
+                        entity.update(cx, |model, cx| {
+                            model.handle_blur(window, cx);
+                        });
+                    }
+                });
+                subs.insert(id.clone(), (window_id, sub));
+            }
         });
 
         entity.update(cx, |model, _cx| {

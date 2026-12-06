@@ -4,6 +4,8 @@
 use gpui::Rgba;
 
 use crate::color::hcl::{Hcl, Lab};
+use crate::color::parse::parse_css_color;
+use crate::color::spaces::{Cubehelix, Oklab, Oklch};
 
 /// RGB color with alpha channel and interpolation support
 ///
@@ -398,21 +400,74 @@ impl D3Color {
     }
 
     /// Create a color from HCL color space
-    ///
-    /// # Arguments
-    /// * `h` - Hue in degrees [0, 360)
-    /// * `c` - Chroma (color intensity)
-    /// * `l` - Luminance [0, 100]
-    ///
-    /// # Example
-    ///
-    /// ```
-    /// use d3rs::color::D3Color;
-    ///
-    /// let color = D3Color::from_hcl(0.0, 80.0, 50.0);
-    /// ```
     pub fn from_hcl(h: f64, c: f64, l: f64) -> D3Color {
         Hcl::new(h, c, l).to_rgb()
+    }
+
+    /// Parse a CSS color string (`#rgb`, `#rgba`, `#rrggbb`, `#rrggbbaa`, `rgb(...)`,
+    /// `rgba(...)`, `hsl(...)`, `hsla(...)`, `"transparent"`, and CSS named colors) (`d3.color()`).
+    pub fn parse(specifier: &str) -> Option<D3Color> {
+        parse_css_color(specifier)
+    }
+
+    /// Return `true` when all RGBA channels are finite and within `[0.0, 1.0]` (`d3.color.displayable()`).
+    pub fn displayable(&self) -> bool {
+        self.r.is_finite()
+            && self.g.is_finite()
+            && self.b.is_finite()
+            && self.a.is_finite()
+            && (0.0..=1.0).contains(&self.r)
+            && (0.0..=1.0).contains(&self.g)
+            && (0.0..=1.0).contains(&self.b)
+            && (0.0..=1.0).contains(&self.a)
+    }
+
+    /// Clamp all RGBA channels into `[0.0, 1.0]` (`d3.rgb.clamp()`).
+    pub fn clamp(&self) -> D3Color {
+        Self {
+            r: if self.r.is_nan() { 0.0 } else { self.r.clamp(0.0, 1.0) },
+            g: if self.g.is_nan() { 0.0 } else { self.g.clamp(0.0, 1.0) },
+            b: if self.b.is_nan() { 0.0 } else { self.b.clamp(0.0, 1.0) },
+            a: if self.a.is_nan() { 1.0 } else { self.a.clamp(0.0, 1.0) },
+        }
+    }
+
+    /// Convert to Cubehelix color space (`d3.cubehelix()`).
+    pub fn to_cubehelix(&self) -> Cubehelix {
+        Cubehelix::from_rgb(self)
+    }
+
+    /// Create from Cubehelix color space.
+    pub fn from_cubehelix(h: f64, s: f64, l: f64) -> D3Color {
+        Cubehelix::new(h, s, l).to_rgb()
+    }
+
+    /// Convert to Oklab color space.
+    pub fn to_oklab(&self) -> Oklab {
+        Oklab::from_rgb(self)
+    }
+
+    /// Create from Oklab color space.
+    pub fn from_oklab(l: f64, a: f64, b: f64) -> D3Color {
+        Oklab::new(l, a, b).to_rgb()
+    }
+
+    /// Convert to Oklch color space.
+    pub fn to_oklch(&self) -> Oklch {
+        Oklch::from_rgb(self)
+    }
+
+    /// Create from Oklch color space.
+    pub fn from_oklch(l: f64, c: f64, h: f64) -> D3Color {
+        Oklch::new(l, c, h).to_rgb()
+    }
+}
+
+impl std::str::FromStr for D3Color {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::parse(s).ok_or_else(|| format!("invalid CSS color specifier: {s:?}"))
     }
 }
 

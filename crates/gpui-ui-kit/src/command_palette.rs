@@ -342,14 +342,56 @@ impl CommandPalette {
                         | DataNavigationAction::Next
                         | DataNavigationAction::First
                         | DataNavigationAction::Last => {
-                            let selected_visible_index = filtered_for_key
+                            let enabled_visible: Vec<usize> = filtered_for_key
                                 .iter()
-                                .position(|index| *index == selected_index);
-                            if let Some(next_visible_index) =
-                                DataNavigationState::new(filtered_for_key.len())
-                                    .selected_index(selected_visible_index)
+                                .copied()
+                                .filter(|&idx| !disabled.get(idx).copied().unwrap_or(true))
+                                .collect();
+                            let selected_enabled_pos = enabled_visible
+                                .iter()
+                                .position(|&idx| idx == selected_index);
+                            let next_index = if let Some(pos) = selected_enabled_pos {
+                                DataNavigationState::new(enabled_visible.len())
+                                    .selected_index(Some(pos))
                                     .move_selection(action)
-                                && let Some(&next_index) = filtered_for_key.get(next_visible_index)
+                                    .and_then(|next_pos| enabled_visible.get(next_pos).copied())
+                            } else {
+                                // Current selection is disabled or outside filtered results:
+                                // jump to the nearest enabled item in the movement direction.
+                                match action {
+                                    DataNavigationAction::First => enabled_visible.first().copied(),
+                                    DataNavigationAction::Last => enabled_visible.last().copied(),
+                                    DataNavigationAction::Next => {
+                                        let cur_vis = filtered_for_key
+                                            .iter()
+                                            .position(|&idx| idx == selected_index);
+                                        cur_vis
+                                            .and_then(|v| {
+                                                filtered_for_key[v + 1..]
+                                                    .iter()
+                                                    .copied()
+                                                    .find(|&idx| !disabled.get(idx).copied().unwrap_or(true))
+                                            })
+                                            .or_else(|| enabled_visible.first().copied())
+                                    }
+                                    DataNavigationAction::Previous => {
+                                        let cur_vis = filtered_for_key
+                                            .iter()
+                                            .position(|&idx| idx == selected_index);
+                                        cur_vis
+                                            .and_then(|v| {
+                                                filtered_for_key[..v]
+                                                    .iter()
+                                                    .rev()
+                                                    .copied()
+                                                    .find(|&idx| !disabled.get(idx).copied().unwrap_or(true))
+                                            })
+                                            .or_else(|| enabled_visible.last().copied())
+                                    }
+                                    _ => None,
+                                }
+                            };
+                            if let Some(next_index) = next_index
                                 && next_index != selected_index
                             {
                                 cx.stop_propagation();
@@ -398,8 +440,11 @@ impl CommandPalette {
             .overflow_hidden()
             .flex()
             .flex_col()
-            .on_mouse_down(MouseButton::Left, |_event, _window, _cx| {
-                // Stop propagation to prevent backdrop dismiss
+            .on_mouse_down(MouseButton::Left, |_event, _window, cx| {
+                cx.stop_propagation();
+            })
+            .on_mouse_up(MouseButton::Left, |_event, _window, cx| {
+                cx.stop_propagation();
             });
 
         // Search input area
@@ -428,7 +473,12 @@ impl CommandPalette {
         palette = palette.child(input_area);
 
         // Results list
-        let mut results = div().flex_1().flex().flex_col().overflow_y_hidden();
+        let mut results = div()
+            .id((palette_id.clone(), "results"))
+            .flex_1()
+            .flex()
+            .flex_col()
+            .overflow_y_scroll();
 
         let mut current_category: Option<SharedString> = None;
 
@@ -516,7 +566,16 @@ impl CommandPalette {
 }
 
 impl RenderOnce for CommandPalette {
-    fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
+    fn render(mut self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        if self.focus_handle.is_none() {
+            let handle = window
+                .use_keyed_state((self.id.clone(), "palette-focus"), cx, |_, cx| {
+                    cx.focus_handle()
+                })
+                .read(cx)
+                .clone();
+            self.focus_handle = Some(handle);
+        }
         let global_theme = cx.theme();
         let theme = CommandPaletteTheme::from(global_theme);
         self.build_with_theme(&theme, cx)

@@ -22,15 +22,19 @@ use gpui::prelude::{
 };
 use gpui::{
     App, Div, ElementId, FocusHandle, FontWeight, MouseButton, ScrollHandle, SharedString,
-    Subscription, Window, deferred, div, px,
+    Subscription, Window, WindowId, deferred, div, px,
 };
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::rc::Rc;
+
+type SelectToggleHandler = Rc<Box<dyn Fn(bool, &mut Window, &mut App) + 'static>>;
+type SelectFocusSubEntry = (WindowId, Rc<RefCell<Option<SelectToggleHandler>>>, Subscription);
 
 thread_local! {
     static SELECT_FOCUS_HANDLES: RefCell<HashMap<ElementId, FocusHandle>> =
         RefCell::new(HashMap::new());
-    static SELECT_FOCUS_SUBS: RefCell<HashMap<ElementId, Subscription>> =
+    static SELECT_FOCUS_SUBS: RefCell<HashMap<ElementId, SelectFocusSubEntry>> =
         RefCell::new(HashMap::new());
     static SELECT_SCROLL_HANDLES: RefCell<HashMap<ElementId, ScrollHandle>> =
         RefCell::new(HashMap::new());
@@ -142,11 +146,12 @@ impl Select {
 
     /// Refresh the stable element IDs for each option.
     fn refresh_option_ids(&mut self) {
-        self.option_ids = self
-            .options
-            .iter()
-            .enumerate()
-            .map(|(idx, _)| (self.id.clone(), idx.to_string()).into())
+        let base: SharedString = match &self.id {
+            ElementId::Name(name) => name.clone(),
+            other => other.to_string().into(),
+        };
+        self.option_ids = (0..self.options.len())
+            .map(|idx| ElementId::named_usize(base.clone(), idx))
             .collect();
     }
 
@@ -387,29 +392,45 @@ impl Select {
         let on_change_rc = self.on_change.map(std::rc::Rc::new);
         let on_highlight_rc = self.on_highlight.map(std::rc::Rc::new);
 
-        // Replace the subscription on every render so a select moved to a
-        // different window, or supplied a new toggle callback, cannot retain
-        // a stale blur listener. Replacing the map entry drops the old one.
+        // Reuse the focus-out subscription across renders on the same window,
+        // updating only the shared callback cell so no Subscription churn occurs.
         if let Some(ref toggle_handler) = on_toggle_rc {
-            let toggle_for_blur = toggle_handler.clone();
-            let sub = window.on_focus_out(&focus_handle, cx, move |_event, window, cx| {
-                toggle_for_blur(false, window, cx);
-            });
+            let window_id = window.window_handle().window_id();
             SELECT_FOCUS_SUBS.with(|subs| {
                 let mut subs = subs.borrow_mut();
-                if !subs.contains_key(&dropdown_id) && subs.len() >= MAX_SELECT_FOCUS_ENTRIES {
-                    subs.clear();
+                if let Some((stored_wid, slot, _)) = subs.get(&dropdown_id)
+                    && *stored_wid == window_id
+                {
+                    *slot.borrow_mut() = Some(toggle_handler.clone());
+                    return;
                 }
-                subs.insert(dropdown_id.clone(), sub);
+                if !subs.contains_key(&dropdown_id)
+                    && subs.len() >= MAX_SELECT_FOCUS_ENTRIES
+                    && let Some(evict) = subs.keys().next().cloned()
+                {
+                    subs.remove(&evict);
+                }
+                let slot: Rc<RefCell<Option<SelectToggleHandler>>> =
+                    Rc::new(RefCell::new(Some(toggle_handler.clone())));
+                let slot_for_blur = Rc::clone(&slot);
+                let sub = window.on_focus_out(&focus_handle, cx, move |_event, window, cx| {
+                    let cb = slot_for_blur.borrow().clone();
+                    if let Some(handler) = cb {
+                        handler(false, window, cx);
+                    }
+                });
+                subs.insert(dropdown_id.clone(), (window_id, slot, sub));
             });
         } else {
             SELECT_FOCUS_SUBS.with(|subs| {
-                subs.borrow_mut().remove(&dropdown_id);
+                if let Some((_, slot, _)) = subs.borrow().get(&dropdown_id) {
+                    *slot.borrow_mut() = None;
+                }
             });
         }
 
         let currently_open = self.is_open;
-        let num_options = self.options.len();
+        let disabled_flags: Vec<bool> = self.options.iter().map(|o| o.disabled).collect();
         let initial_highlight = self
             .options
             .iter()
@@ -502,24 +523,26 @@ impl Select {
                             true
                         }
                         "down" | "up" if currently_open => {
-                            let delta = if event.keystroke.key == "down" {
-                                1
+                            let len = disabled_flags.len();
+                            let step_down = event.keystroke.key == "down";
+                            let new_idx = if len == 0 {
+                                None
                             } else {
-                                -1_i32
-                            };
-                            let new_idx = if let Some(idx) = current_highlight {
-                                let new = idx as i32 + delta;
-                                if new < 0 {
-                                    Some(num_options.saturating_sub(1))
-                                } else if new >= num_options as i32 {
-                                    Some(0)
-                                } else {
-                                    Some(new as usize)
-                                }
-                            } else if delta > 0 {
-                                Some(0)
-                            } else {
-                                Some(num_options.saturating_sub(1))
+                                let start = match current_highlight {
+                                    Some(idx) if step_down => (idx + 1) % len,
+                                    Some(idx) => (idx + len - 1) % len,
+                                    None if step_down => 0,
+                                    None => len - 1,
+                                };
+                                (0..len)
+                                    .map(|offset| {
+                                        if step_down {
+                                            (start + offset) % len
+                                        } else {
+                                            (start + len - (offset % len)) % len
+                                        }
+                                    })
+                                    .find(|&candidate| !disabled_flags[candidate])
                             };
                             if let Some(ref highlight_handler) = highlight_rc {
                                 highlight_handler(new_idx, window, cx);

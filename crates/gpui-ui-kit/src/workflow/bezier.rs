@@ -130,9 +130,61 @@ impl ObstacleRect {
     }
 }
 
-/// Check whether any sampled point of a polyline falls inside a rect.
+/// Exact Liang–Barsky segment vs. open-interior AABB intersection test.
+fn segment_intersects_rect(p0: &Position, p1: &Position, rect: &ObstacleRect) -> bool {
+    const EPS: f32 = 1e-4;
+    let min_x = rect.x + EPS;
+    let max_x = rect.right() - EPS;
+    let min_y = rect.y + EPS;
+    let max_y = rect.bottom() - EPS;
+    if min_x >= max_x || min_y >= max_y {
+        return false;
+    }
+
+    let dx = p1.x - p0.x;
+    let dy = p1.y - p0.y;
+    let mut t0 = 0.0_f32;
+    let mut t1 = 1.0_f32;
+
+    for (p, q) in [
+        (-dx, p0.x - min_x),
+        (dx, max_x - p0.x),
+        (-dy, p0.y - min_y),
+        (dy, max_y - p0.y),
+    ] {
+        if p.abs() < 1e-8 {
+            if q < 0.0 {
+                return false;
+            }
+        } else {
+            let t = q / p;
+            if p < 0.0 {
+                if t > t1 {
+                    return false;
+                }
+                if t > t0 {
+                    t0 = t;
+                }
+            } else {
+                if t < t0 {
+                    return false;
+                }
+                if t < t1 {
+                    t1 = t;
+                }
+            }
+        }
+    }
+    t0 <= t1
+}
+
+/// Check whether any segment (or vertex) of a polyline intersects a rect's interior.
 fn path_hits_rect(path: &[Position], rect: &ObstacleRect) -> bool {
-    path.iter().any(|p| rect.contains(p))
+    if path.len() == 1 {
+        return rect.contains(&path[0]);
+    }
+    path.windows(2)
+        .any(|seg| segment_intersects_rect(&seg[0], &seg[1], rect))
 }
 
 /// Generate a connection path that detours around obstacle nodes.
@@ -180,14 +232,22 @@ pub fn connection_path_avoiding(
         below_y
     };
 
-    // Waypoint X: enter before first obstacle, exit after last
-    let enter_x = (obs_left - margin).max(from.x);
-    let exit_x = (obs_right + margin).min(to.x);
-
-    // Degenerate case — fall back to direct path
-    if enter_x >= exit_x {
-        return direct;
-    }
+    // Waypoint X: support both left-to-right (from.x <= to.x) and right-to-left (from.x > to.x)
+    let (enter_x, exit_x) = if from.x <= to.x {
+        let enter = (obs_left - margin).max(from.x);
+        let exit = (obs_right + margin).min(to.x);
+        if enter >= exit {
+            return direct;
+        }
+        (enter, exit)
+    } else {
+        let enter = (obs_right + margin).min(from.x);
+        let exit = (obs_left - margin).max(to.x);
+        if enter <= exit {
+            return direct;
+        }
+        (enter, exit)
+    };
 
     let wp1 = Position::new(enter_x, route_y);
     let wp2 = Position::new(exit_x, route_y);
@@ -332,5 +392,32 @@ mod tests {
         assert!(rect.contains(&Position::new(15.0, 15.0)));
         assert!(!rect.contains(&Position::new(5.0, 15.0)));
         assert!(!rect.contains(&Position::new(35.0, 15.0)));
+    }
+
+    #[test]
+    fn test_liang_barsky_catches_long_segment_and_rtl_detour() {
+        // Straight horizontal connection jumps from x=0 to x=200 in 1 segment;
+        // sample-only `contains` missed thin obstacles when no sample fell inside.
+        let obstacle = ObstacleRect::new(95.0, 30.0, 10.0, 40.0);
+        let ltr = connection_path_avoiding(
+            Position::new(0.0, 50.0),
+            Position::new(200.0, 50.0),
+            &[obstacle],
+            12.0,
+            2.0,
+        );
+        assert!(!path_hits_rect(&ltr, &obstacle));
+
+        // Right-to-left connection also detours cleanly around the obstacle.
+        let rtl = connection_path_avoiding(
+            Position::new(200.0, 50.0),
+            Position::new(0.0, 50.0),
+            &[obstacle],
+            12.0,
+            2.0,
+        );
+        assert!(!path_hits_rect(&rtl, &obstacle));
+        assert!((rtl.first().unwrap().x - 200.0).abs() < 0.1);
+        assert!((rtl.last().unwrap().x - 0.0).abs() < 0.1);
     }
 }

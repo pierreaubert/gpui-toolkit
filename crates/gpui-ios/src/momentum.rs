@@ -8,6 +8,7 @@ const MIN_VELOCITY: f32 = 30.0;
 const MAX_VELOCITY: f32 = 16000.0;
 const MAX_SAMPLES: usize = 20;
 const VELOCITY_WINDOW_SECS: f64 = 0.10;
+const HOLD_BEFORE_LIFT_MAX_SECS: f64 = 0.045;
 const MIN_SAMPLES_FOR_VELOCITY: usize = 2;
 
 #[derive(Clone, Copy, Debug)]
@@ -39,21 +40,25 @@ impl VelocityTracker {
     }
 
     pub fn record(&mut self, x: f32, y: f32) {
-        self.samples[self.index] = Some(Sample {
-            x,
-            y,
-            time: Instant::now(),
-        });
+        self.record_at(x, y, Instant::now());
+    }
+
+    pub fn record_at(&mut self, x: f32, y: f32, time: Instant) {
+        self.samples[self.index] = Some(Sample { x, y, time });
         self.index = (self.index + 1) % MAX_SAMPLES;
         self.count += 1;
     }
 
     pub fn velocity(&self) -> (f32, f32) {
-        let now = Instant::now();
+        self.velocity_at(Instant::now())
+    }
+
+    pub fn velocity_at(&self, now: Instant) -> (f32, f32) {
         let mut recent: SmallVec<[&Sample; MAX_SAMPLES]> = SmallVec::new();
         for s in self.samples.iter().flatten() {
-            let age = now.duration_since(s.time).as_secs_f64();
-            if age <= VELOCITY_WINDOW_SECS {
+            if let Some(age) = now.checked_duration_since(s.time)
+                && age.as_secs_f64() <= VELOCITY_WINDOW_SECS
+            {
                 recent.push(s);
             }
         }
@@ -61,12 +66,16 @@ impl VelocityTracker {
             return (0.0, 0.0);
         }
         recent.sort_by_key(|a| a.time);
+        let newest = recent[recent.len() - 1];
+        if now.saturating_duration_since(newest.time).as_secs_f64() > HOLD_BEFORE_LIFT_MAX_SECS {
+            return (0.0, 0.0);
+        }
         if recent.len() >= 3 {
             let (wvx, wvy) = weighted_velocity(&recent);
             return (clamp_velocity(wvx), clamp_velocity(wvy));
         }
         let first = recent[0];
-        let last = recent[recent.len() - 1];
+        let last = newest;
         let dt = last.time.duration_since(first.time).as_secs_f64();
         if dt < 1e-6 {
             return (0.0, 0.0);
@@ -88,6 +97,7 @@ fn weighted_velocity(samples: &[&Sample]) -> (f32, f32) {
         return (0.0, 0.0);
     }
     let t0 = samples[0].time;
+    let newest_t = samples[samples.len() - 1].time;
     let n = samples.len();
     let mut sum_w = 0.0_f64;
     let mut sum_wt = 0.0_f64;
@@ -96,9 +106,10 @@ fn weighted_velocity(samples: &[&Sample]) -> (f32, f32) {
     let mut sum_wy = 0.0_f64;
     let mut sum_wtx = 0.0_f64;
     let mut sum_wty = 0.0_f64;
-    for (i, s) in samples.iter().enumerate() {
+    for s in samples {
         let t = s.time.duration_since(t0).as_secs_f64();
-        let w = (2.0 * i as f64 / n as f64).exp();
+        let age = newest_t.duration_since(s.time).as_secs_f64();
+        let w = (-2.0 * age / VELOCITY_WINDOW_SECS).exp();
         sum_w += w;
         sum_wt += w * t;
         sum_wt2 += w * t * t;
@@ -157,6 +168,10 @@ impl MomentumScroller {
     }
 
     pub fn fling(&mut self, vx: f32, vy: f32, last_x: f32, last_y: f32) {
+        self.fling_at(vx, vy, last_x, last_y, Instant::now());
+    }
+
+    pub fn fling_at(&mut self, vx: f32, vy: f32, last_x: f32, last_y: f32, now: Instant) {
         let speed = (vx * vx + vy * vy).sqrt();
         if speed < MIN_VELOCITY {
             self.active = false;
@@ -167,20 +182,23 @@ impl MomentumScroller {
         self.last_x = last_x;
         self.last_y = last_y;
         self.active = true;
-        self.last_time = Instant::now();
+        self.last_time = now;
     }
 
     pub fn step(&mut self) -> Option<MomentumDelta> {
+        self.step_at(Instant::now())
+    }
+
+    pub fn step_at(&mut self, now: Instant) -> Option<MomentumDelta> {
         if !self.active {
             return None;
         }
-        let now = Instant::now();
-        let dt = now.duration_since(self.last_time).as_secs_f64() as f32;
-        self.last_time = now;
-        let dt = dt.min(0.033);
+        let dt = now.saturating_duration_since(self.last_time).as_secs_f64() as f32;
         if dt < 1e-6 {
             return None;
         }
+        self.last_time = now;
+        let dt = dt.min(0.033);
         let dt_ms = dt * 1000.0;
         let decay = DECELERATION_RATE.powf(dt_ms);
         let ln_r = DECELERATION_RATE.ln();
@@ -305,5 +323,40 @@ mod tests {
         assert!(vx > 0.0, "velocity should be positive after rightward drag");
         assert_eq!(vy, 0.0);
         assert!(vx.abs() <= MAX_VELOCITY);
+    }
+
+    #[test]
+    fn velocity_tracker_hold_then_lift_suppresses_phantom_fling() {
+        let mut tracker = VelocityTracker::new();
+        let t0 = Instant::now();
+        tracker.record_at(0.0, 0.0, t0);
+        tracker.record_at(0.0, -80.0, t0 + Duration::from_millis(8));
+        tracker.record_at(0.0, -160.0, t0 + Duration::from_millis(16));
+
+        // Finger lifts promptly (8ms after last move): should report strong velocity.
+        let (_, vy_prompt) = tracker.velocity_at(t0 + Duration::from_millis(24));
+        assert!(vy_prompt < -1_000.0);
+
+        // Finger holds stationary for 55ms (> 45ms threshold, still within 100ms window):
+        // must suppress phantom fling and return zero!
+        let (vx_held, vy_held) = tracker.velocity_at(t0 + Duration::from_millis(16 + 55));
+        assert_eq!((vx_held, vy_held), (0.0, 0.0));
+    }
+
+    #[test]
+    fn sub_microsecond_steps_do_not_starve_last_time_progression() {
+        let mut scroller = MomentumScroller::new();
+        let t0 = Instant::now();
+        scroller.fling_at(1_000.0, 0.0, 10.0, 20.0, t0);
+
+        // Sub-microsecond poll at +400ns returns None AND keeps `last_time == t0`.
+        assert!(scroller.step_at(t0 + Duration::from_nanos(400)).is_none());
+        assert!(scroller.step_at(t0 + Duration::from_nanos(800)).is_none());
+        // At +1.2us cumulative from `t0`, `dt >= 1e-6` so physics steps cleanly!
+        let delta = scroller
+            .step_at(t0 + Duration::from_nanos(1_200))
+            .expect("cumulative time >= 1us must step");
+        assert!(delta.dx > 0.0);
+        assert_eq!((delta.position_x, delta.position_y), (10.0, 20.0));
     }
 }

@@ -1,5 +1,26 @@
 # Unreleased
 
+# 0.11.2
+
+## Fixed
+
+- Replaced single-slot `AU_WINDOW` TLS with multi-instance `EditorHandle`
+  slot isolation and stored `Arc<AuParameterTree>` directly on `AuContext`
+  so multiple AUv3 instances stay isolated and audio/automation threads
+  never touch `!Send` `AuWindow`.
+- Replaced `AuParameterTree` mutex reads with lock-free
+  `AtomicPtr<ParamLookup>` storage and snapshotted observer `Arc`s into a
+  `SmallVec` before releasing `observers.lock()` to eliminate reentrant
+  `observe`/`remove_observer` deadlocks.
+- Rounded bounds (`round() as i32`) and guarded non-finite dimensions in
+  `au_window.rs`.
+
+## Performance
+
+- Added bidirectional $O(N)$ `StringIndexConverter`, read-lock hit path
+  on `AuTextSystem`, 2-generation `LayoutCache` / `TwoGenCache`, and
+  bounded per-window $O(1)$ LRU `FallbackAtlas`.
+
 # 0.11.1
 
 ## Changed

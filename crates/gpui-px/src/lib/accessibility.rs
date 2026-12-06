@@ -132,7 +132,11 @@ pub(crate) fn indexed_label(label: Option<&String>, fallback: &str, index: usize
 pub(crate) fn format_scale(scale: ScaleType) -> &'static str {
     match scale {
         ScaleType::Linear => "linear",
-        ScaleType::Log => "log",
+        ScaleType::Log | ScaleType::LogBase(_) => "log",
+        ScaleType::Symlog { .. } => "symlog",
+        ScaleType::Pow { .. } => "pow",
+        ScaleType::Sqrt => "sqrt",
+        ScaleType::Time => "time",
     }
 }
 

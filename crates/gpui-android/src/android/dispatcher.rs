@@ -25,11 +25,12 @@
 #![allow(unsafe_code)]
 
 use std::{
-    collections::VecDeque,
+    cmp::Reverse,
+    collections::{BinaryHeap, VecDeque},
     os::unix::io::RawFd,
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -46,8 +47,10 @@ use crate::lifecycle::mark_main_thread_wake_pending;
 const ALOOPER_POLL_CALLBACK: i32 = -2;
 
 /// `ALOOPER_EVENT_INPUT` — data is available to read on the fd.
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
 const ALOOPER_EVENT_INPUT: i32 = 1;
 
+#[cfg(target_os = "android")]
 unsafe extern "C" {
     /// Returns the looper associated with the calling thread, or null.
     fn ALooper_forThread() -> *mut libc_looper_opaque;
@@ -82,9 +85,50 @@ type BoxedTask = Box<dyn FnOnce() + Send + 'static>;
 
 /// Shared state between the dispatcher and the looper callback.
 struct MainQueue {
-    tasks: VecDeque<BoxedTask>,
+    tasks: Mutex<VecDeque<BoxedTask>>,
     /// Write end of the wake pipe.
     write_fd: RawFd,
+    /// Coalesces redundant `wake_pipe` syscalls while a wake byte is already
+    /// pending in the pipe before the looper drains it.
+    pipe_signaled: AtomicBool,
+    #[cfg(test)]
+    pipe_writes: AtomicU64,
+}
+
+impl MainQueue {
+    fn new(write_fd: RawFd) -> Self {
+        Self {
+            tasks: Mutex::new(VecDeque::new()),
+            write_fd,
+            pipe_signaled: AtomicBool::new(false),
+            #[cfg(test)]
+            pipe_writes: AtomicU64::new(0),
+        }
+    }
+
+    #[inline]
+    fn signal_wake_pipe(&self) {
+        if !self.pipe_signaled.swap(true, Ordering::AcqRel) {
+            #[cfg(test)]
+            self.pipe_writes.fetch_add(1, Ordering::Relaxed);
+            wake_pipe(self.write_fd);
+        }
+    }
+
+    fn drain_wake_pipe(&self, read_fd: RawFd) {
+        // Clear `pipe_signaled` before draining tasks so any task enqueued
+        // concurrently while callbacks run will write a fresh wake byte.
+        self.pipe_signaled.store(false, Ordering::Release);
+        let mut buf = [0u8; 64];
+        loop {
+            // SAFETY: `read_fd` is a valid non-blocking pipe fd owned by `AndroidDispatcher`
+            // and `buf` is a stack array valid for `buf.len()` bytes.
+            let n = unsafe { libc_read(read_fd, buf.as_mut_ptr().cast(), buf.len()) };
+            if n <= 0 {
+                break;
+            }
+        }
+    }
 }
 
 // ── thread-pool ───────────────────────────────────────────────────────────────
@@ -102,7 +146,7 @@ impl ThreadPool {
         for i in 0..threads {
             let rx = Arc::clone(&receiver);
             std::thread::Builder::new()
-                .name(format!("gpui-bg-{}", i))
+                .name(format!("gpui-bg-{i}"))
                 .spawn(move || {
                     loop {
                         let task = {
@@ -131,7 +175,28 @@ impl ThreadPool {
 
 struct DelayedTask {
     due: Instant,
+    seq: u64,
     task: BoxedTask,
+}
+
+impl PartialEq for DelayedTask {
+    fn eq(&self, other: &Self) -> bool {
+        self.due == other.due && self.seq == other.seq
+    }
+}
+
+impl Eq for DelayedTask {}
+
+impl PartialOrd for DelayedTask {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for DelayedTask {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        (self.due, self.seq).cmp(&(other.due, other.seq))
+    }
 }
 
 // ── AndroidDispatcher ─────────────────────────────────────────────────────────
@@ -142,17 +207,20 @@ struct DelayedTask {
 /// * Background tasks run on a Rust thread-pool.
 /// * Delayed tasks are checked on each `tick()` call (driven by the main loop).
 pub struct AndroidDispatcher {
-    /// Shared task queue + wake pipe for the main thread.
-    main_queue: Arc<Mutex<MainQueue>>,
+    /// Shared task queue + coalesced wake pipe for the main thread.
+    main_queue: Arc<MainQueue>,
     /// Read end of the wake pipe (owned here for clean shutdown).
     read_fd: RawFd,
     /// Raw pointer to the main-thread `ALooper` (not `Send` — used only on the
     /// main thread).
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
     looper: *mut libc_looper_opaque,
     /// Background thread-pool.
     pool: ThreadPool,
-    /// Delayed background tasks sorted by due time.
-    delayed: Mutex<Vec<DelayedTask>>,
+    /// Delayed background tasks in a min-heap ordered by `(due, seq)`.
+    delayed: Mutex<BinaryHeap<Reverse<DelayedTask>>>,
+    /// Monotonic tie-breaker preserving FIFO order for equal `due` instants.
+    next_delayed_seq: AtomicU64,
     /// Set whenever a foreground task wakes the looper. The event loop uses
     /// this after `poll_events` to schedule a GPUI frame even when the looper
     /// callback drained the task before yielding `PollEvent::Wake`.
@@ -165,6 +233,8 @@ pub struct AndroidDispatcher {
 // (in `register_with_looper` and `unregister`).  The rest of the fields are
 // `Send`-safe via `Mutex` / `Arc`.
 unsafe impl Send for AndroidDispatcher {}
+// SAFETY: All shared fields are synchronized via `Mutex`, `Arc`, and atomics;
+// `looper` is only accessed on the Android main thread.
 unsafe impl Sync for AndroidDispatcher {}
 
 impl AndroidDispatcher {
@@ -178,6 +248,7 @@ impl AndroidDispatcher {
     /// Panics if:
     /// * `pipe(2)` fails.
     /// * `ALooper_forThread()` returns null (i.e. not called on main thread).
+    #[cfg(target_os = "android")]
     pub fn new() -> Arc<Self> {
         // Create wake pipe.
         let (read_fd, write_fd) = create_pipe().expect("failed to create wake pipe");
@@ -195,21 +266,18 @@ impl AndroidDispatcher {
         unsafe { ALooper_acquire(looper) };
 
         let pool_threads = std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(4)
+            .map_or(4, std::num::NonZero::get)
             .max(2);
 
-        let main_queue = Arc::new(Mutex::new(MainQueue {
-            tasks: VecDeque::new(),
-            write_fd,
-        }));
+        let main_queue = Arc::new(MainQueue::new(write_fd));
 
         let dispatcher = Arc::new(Self {
             main_queue: Arc::clone(&main_queue),
             read_fd,
             looper,
             pool: ThreadPool::new(pool_threads),
-            delayed: Mutex::new(Vec::new()),
+            delayed: Mutex::new(BinaryHeap::new()),
+            next_delayed_seq: AtomicU64::new(0),
             main_thread_wake_pending: AtomicBool::new(false),
             shutdown: AtomicBool::new(false),
         });
@@ -232,21 +300,18 @@ impl AndroidDispatcher {
         let (read_fd, write_fd) = create_pipe().expect("failed to create wake pipe");
 
         let pool_threads = std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(2)
+            .map_or(2, std::num::NonZero::get)
             .max(1);
 
-        let main_queue = Arc::new(Mutex::new(MainQueue {
-            tasks: VecDeque::new(),
-            write_fd,
-        }));
+        let main_queue = Arc::new(MainQueue::new(write_fd));
 
         Arc::new(Self {
             main_queue,
             read_fd,
             looper: std::ptr::null_mut(), // no real looper in headless mode
             pool: ThreadPool::new(pool_threads),
-            delayed: Mutex::new(Vec::new()),
+            delayed: Mutex::new(BinaryHeap::new()),
+            next_delayed_seq: AtomicU64::new(0),
             main_thread_wake_pending: AtomicBool::new(false),
             shutdown: AtomicBool::new(false),
         })
@@ -256,11 +321,18 @@ impl AndroidDispatcher {
 
     /// Returns `true` if the calling thread is the main/UI thread.
     pub fn is_main_thread(&self) -> bool {
-        // On Android the main thread is the one that owns the looper we
-        // registered with.  `ALooper_forThread()` returns the *same* pointer
-        // if we're on that thread, or a *different* (or null) pointer otherwise.
-        let current = unsafe { ALooper_forThread() };
-        !current.is_null() && current == self.looper
+        #[cfg(target_os = "android")]
+        {
+            // On Android the main thread is the one that owns the looper we
+            // registered with.  `ALooper_forThread()` returns the *same* pointer
+            // if we're on that thread, or a *different* (or null) pointer otherwise.
+            let current = unsafe { ALooper_forThread() };
+            !current.is_null() && current == self.looper
+        }
+        #[cfg(not(target_os = "android"))]
+        {
+            false
+        }
     }
 
     /// Enqueue a task to run on the **main** (foreground) thread.
@@ -271,13 +343,13 @@ impl AndroidDispatcher {
         if self.shutdown.load(Ordering::Relaxed) {
             return;
         }
-        let mut q = self.main_queue.lock();
-        q.tasks.push_back(Box::new(f));
+        self.main_queue.tasks.lock().push_back(Box::new(f));
         mark_main_thread_wake_pending(&self.main_thread_wake_pending);
-        wake_pipe(q.write_fd);
+        self.main_queue.signal_wake_pipe();
     }
 
     /// Enqueue a task on the **background** thread-pool.
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
     pub fn dispatch<F>(&self, f: F)
     where
         F: FnOnce() + Send + 'static,
@@ -293,21 +365,26 @@ impl AndroidDispatcher {
     where
         F: FnOnce() + Send + 'static,
     {
+        self.enqueue_delayed(delay, Box::new(f));
+    }
+
+    fn enqueue_delayed(&self, delay: Duration, task: BoxedTask) {
         if self.shutdown.load(Ordering::Relaxed) {
             return;
         }
         let due = Instant::now() + delay;
-        let mut delayed = self.delayed.lock();
-        delayed.push(DelayedTask {
-            due,
-            task: Box::new(f),
-        });
-        // Keep sorted by ascending due time.
-        delayed.sort_by_key(|d| d.due);
+        let seq = self.next_delayed_seq.fetch_add(1, Ordering::Relaxed);
+        let became_earliest = {
+            let mut delayed = self.delayed.lock();
+            let is_earliest = delayed.peek().is_none_or(|Reverse(top)| due < top.due);
+            delayed.push(Reverse(DelayedTask { due, seq, task }));
+            is_earliest
+        };
         // Make a blocking looper recompute its timeout if this is the new
         // earliest deadline.
-        let write_fd = self.main_queue.lock().write_fd;
-        wake_pipe(write_fd);
+        if became_earliest {
+            self.main_queue.signal_wake_pipe();
+        }
     }
 
     /// Time until the earliest delayed task is due. `None` means the main
@@ -315,8 +392,8 @@ impl AndroidDispatcher {
     pub fn next_delayed_task_in(&self, now: Instant) -> Option<Duration> {
         self.delayed
             .lock()
-            .first()
-            .map(|task| task.due.saturating_duration_since(now))
+            .peek()
+            .map(|Reverse(task)| task.due.saturating_duration_since(now))
     }
 
     /// Returns whether a foreground task woke the looper since the last call.
@@ -333,8 +410,10 @@ impl AndroidDispatcher {
         let mut ready: Vec<BoxedTask> = Vec::new();
         {
             let mut delayed = self.delayed.lock();
-            while delayed.first().map(|d| d.due <= now).unwrap_or(false) {
-                ready.push(delayed.remove(0).task);
+            while delayed.peek().is_some_and(|Reverse(d)| d.due <= now) {
+                if let Some(Reverse(d)) = delayed.pop() {
+                    ready.push(d.task);
+                }
             }
         }
         for task in ready {
@@ -346,11 +425,9 @@ impl AndroidDispatcher {
     ///
     /// Useful in tests or when the looper callback is not set up.
     pub fn flush_main_thread_tasks(&self) {
+        self.main_queue.drain_wake_pipe(self.read_fd);
         loop {
-            let task = {
-                let mut q = self.main_queue.lock();
-                q.tasks.pop_front()
-            };
+            let task = self.main_queue.tasks.lock().pop_front();
             match task {
                 Some(f) => f(),
                 None => break,
@@ -359,6 +436,7 @@ impl AndroidDispatcher {
     }
 
     /// Stop accepting new tasks and signal the thread-pool to wind down.
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
     pub fn shutdown(&self) {
         self.shutdown.store(true, Ordering::SeqCst);
         self.unregister_from_looper();
@@ -366,6 +444,7 @@ impl AndroidDispatcher {
 
     // ── private helpers ───────────────────────────────────────────────────────
 
+    #[cfg(target_os = "android")]
     fn register_with_looper(&self) {
         // We pass `main_queue` as the callback data pointer.  The callback
         // is a free `extern "C"` function that reconstructs the Arc from the
@@ -396,13 +475,16 @@ impl AndroidDispatcher {
     }
 
     fn unregister_from_looper(&self) {
-        if self.looper.is_null() {
-            return;
-        }
-        // SAFETY: `new` acquired a reference on this looper, so it is
-        // alive until the release in `Drop`.
-        unsafe {
-            ALooper_removeFd(self.looper, self.read_fd);
+        #[cfg(target_os = "android")]
+        {
+            if self.looper.is_null() {
+                return;
+            }
+            // SAFETY: `new` acquired a reference on this looper, so it is
+            // alive until the release in `Drop`.
+            unsafe {
+                ALooper_removeFd(self.looper, self.read_fd);
+            }
         }
     }
 }
@@ -420,14 +502,16 @@ impl Drop for AndroidDispatcher {
     fn drop(&mut self) {
         self.shutdown.store(true, Ordering::SeqCst);
         self.unregister_from_looper();
+        #[cfg(target_os = "android")]
         if !self.looper.is_null() {
             // SAFETY: balanced with the `ALooper_acquire` in `new`.
             unsafe { ALooper_release(self.looper) };
         }
-        // Close file descriptors.
+        // SAFETY: `read_fd` and `write_fd` are owned exclusively by this dispatcher
+        // and closed once here in `Drop`.
         unsafe {
             libc_close(self.read_fd);
-            libc_close(self.main_queue.lock().write_fd);
+            libc_close(self.main_queue.write_fd);
         }
     }
 }
@@ -437,25 +521,18 @@ impl Drop for AndroidDispatcher {
 /// Called by `ALooper` on the main thread when the wake pipe becomes readable.
 ///
 /// Drains the entire task queue before returning 1 (keep the fd registered).
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
 unsafe extern "C" fn looper_callback(fd: RawFd, _events: i32, data: *mut std::ffi::c_void) -> i32 {
-    // Reconstruct the Arc without dropping it (we'll re-leak at the end).
-    let queue_arc = unsafe { Arc::from_raw(data as *const Mutex<MainQueue>) };
+    // SAFETY: `data` was created by `Arc::into_raw(Arc::clone(&self.main_queue))`
+    // in `register_with_looper` and is forgotten below so the Arc count stays unchanged.
+    let queue_arc = unsafe { Arc::from_raw(data as *const MainQueue) };
 
-    // Drain the wake pipe (ignore errors — just consume the byte(s)).
-    let mut buf = [0u8; 64];
-    loop {
-        let n = unsafe { libc_read(fd, buf.as_mut_ptr() as *mut std::ffi::c_void, buf.len()) };
-        if n <= 0 {
-            break;
-        }
-    }
+    // Clear `pipe_signaled` and drain all pending wake bytes.
+    queue_arc.drain_wake_pipe(fd);
 
     // Run all queued tasks.
     loop {
-        let task = {
-            let mut q = queue_arc.lock();
-            q.tasks.pop_front()
-        };
+        let task = queue_arc.tasks.lock().pop_front();
         match task {
             Some(f) => f(),
             None => break,
@@ -473,6 +550,7 @@ unsafe extern "C" fn looper_callback(fd: RawFd, _events: i32, data: *mut std::ff
 
 fn create_pipe() -> std::io::Result<(RawFd, RawFd)> {
     let mut fds = [0i32; 2];
+    // SAFETY: `fds` points to a valid 2-element `i32` array as required by `pipe(2)`.
     let ret = unsafe { libc_pipe(fds.as_mut_ptr()) };
     if ret != 0 {
         return Err(std::io::Error::last_os_error());
@@ -484,6 +562,7 @@ fn create_pipe() -> std::io::Result<(RawFd, RawFd)> {
 }
 
 fn set_nonblocking(fd: RawFd) {
+    // SAFETY: `fd` is a freshly created pipe descriptor; `F_GETFL`/`F_SETFL` are safe on valid fds.
     unsafe {
         let flags = libc_fcntl(fd, LIBC_F_GETFL, 0);
         if flags >= 0 {
@@ -495,8 +574,9 @@ fn set_nonblocking(fd: RawFd) {
 /// Write a single wake byte to the pipe.
 fn wake_pipe(write_fd: RawFd) {
     let buf = [1u8; 1];
+    // SAFETY: `write_fd` is the live non-blocking write end of the dispatcher pipe and `buf` has 1 byte.
     unsafe {
-        libc_write(write_fd, buf.as_ptr() as *const std::ffi::c_void, 1);
+        libc_write(write_fd, buf.as_ptr().cast::<std::ffi::c_void>(), 1);
     }
 }
 
@@ -507,6 +587,9 @@ fn wake_pipe(write_fd: RawFd) {
 
 const LIBC_F_GETFL: i32 = 3;
 const LIBC_F_SETFL: i32 = 4;
+#[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
+const LIBC_O_NONBLOCK: i32 = 0x0004;
+#[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "tvos")))]
 const LIBC_O_NONBLOCK: i32 = 0o4000;
 
 unsafe extern "C" {
@@ -517,24 +600,29 @@ unsafe extern "C" {
     fn fcntl(fd: i32, cmd: i32, ...) -> i32;
 }
 
-#[inline(always)]
+#[inline]
 unsafe fn libc_pipe(fds: *mut i32) -> i32 {
+    // SAFETY: caller guarantees `fds` points to 2 writable `i32`s.
     unsafe { pipe(fds) }
 }
-#[inline(always)]
+#[inline]
 unsafe fn libc_read(fd: i32, buf: *mut std::ffi::c_void, count: usize) -> isize {
+    // SAFETY: caller guarantees `fd` is open and `buf` is writable for `count` bytes.
     unsafe { read(fd, buf, count) }
 }
-#[inline(always)]
+#[inline]
 unsafe fn libc_write(fd: i32, buf: *const std::ffi::c_void, count: usize) -> isize {
+    // SAFETY: caller guarantees `fd` is open and `buf` is readable for `count` bytes.
     unsafe { write(fd, buf, count) }
 }
-#[inline(always)]
+#[inline]
 unsafe fn libc_close(fd: i32) -> i32 {
+    // SAFETY: caller guarantees `fd` is an owned open descriptor closed once.
     unsafe { close(fd) }
 }
-#[inline(always)]
+#[inline]
 unsafe fn libc_fcntl(fd: i32, cmd: i32, arg: i32) -> i32 {
+    // SAFETY: caller passes a valid descriptor and integer `F_GETFL`/`F_SETFL` command.
     unsafe { fcntl(fd, cmd, arg) }
 }
 
@@ -559,30 +647,20 @@ impl PlatformDispatcher for AndroidDispatcher {
         if self.shutdown.load(Ordering::Relaxed) {
             return;
         }
-        let mut q = self.main_queue.lock();
-        q.tasks.push_back(Box::new(move || {
+        self.main_queue.tasks.lock().push_back(Box::new(move || {
             runnable.run();
         }));
         mark_main_thread_wake_pending(&self.main_thread_wake_pending);
-        wake_pipe(q.write_fd);
+        self.main_queue.signal_wake_pipe();
     }
 
     fn dispatch_after(&self, duration: Duration, runnable: RunnableVariant) {
-        if self.shutdown.load(Ordering::Relaxed) {
-            return;
-        }
-        let due = Instant::now() + duration;
-        let mut delayed = self.delayed.lock();
-        delayed.push(DelayedTask {
-            due,
-            task: Box::new(move || {
+        self.enqueue_delayed(
+            duration,
+            Box::new(move || {
                 runnable.run();
             }),
-        });
-        delayed.sort_by_key(|d| d.due);
-        drop(delayed);
-        let write_fd = self.main_queue.lock().write_fd;
-        wake_pipe(write_fd);
+        );
     }
 
     fn spawn_realtime(&self, f: Box<dyn FnOnce() + Send>) {
@@ -628,23 +706,7 @@ mod tests {
     /// Verify that delayed tasks are not dispatched before their due time.
     #[test]
     fn delayed_tasks_not_early() {
-        // Build a dispatcher without a real looper by constructing state manually.
-        let (read_fd, write_fd) = create_pipe().unwrap();
-
-        let main_queue = Arc::new(Mutex::new(MainQueue {
-            tasks: VecDeque::new(),
-            write_fd,
-        }));
-
-        let dispatcher = AndroidDispatcher {
-            main_queue,
-            read_fd,
-            looper: std::ptr::null_mut(),
-            pool: ThreadPool::new(1),
-            delayed: Mutex::new(Vec::new()),
-            main_thread_wake_pending: AtomicBool::new(false),
-            shutdown: AtomicBool::new(false),
-        };
+        let dispatcher = AndroidDispatcher::new_headless();
 
         let ran = Arc::new(AtomicBool::new(false));
         let ran2 = Arc::clone(&ran);
@@ -655,14 +717,53 @@ mod tests {
 
         dispatcher.tick();
         assert!(!ran.load(Ordering::Relaxed), "task should not run yet");
+    }
 
-        // Cleanup — prevent Drop from calling ALooper_removeFd with a null pointer.
-        dispatcher.shutdown.store(true, Ordering::SeqCst);
-        std::mem::forget(dispatcher); // skip Drop (null looper)
-        unsafe {
-            libc_close(read_fd);
-            libc_close(write_fd);
+    #[test]
+    fn delayed_heap_executes_in_due_order_and_coalesces_wake_pipe() {
+        let dispatcher = AndroidDispatcher::new_headless();
+
+        // Multiple foreground enqueues before draining coalesce into 1 pipe write.
+        for _ in 0..8 {
+            dispatcher.dispatch_on_main_thread(|| {});
         }
+        assert_eq!(dispatcher.main_queue.pipe_writes.load(Ordering::Relaxed), 1);
+
+        // Flushing drains the pipe and resets `pipe_signaled`, allowing a fresh wake.
+        dispatcher.flush_main_thread_tasks();
+        dispatcher.dispatch_on_main_thread(|| {});
+        assert_eq!(dispatcher.main_queue.pipe_writes.load(Ordering::Relaxed), 2);
+        dispatcher.flush_main_thread_tasks();
+
+        // Schedule delayed tasks out of order; min-heap must track the earliest due time
+        // and refrain from waking the pipe when a later task is pushed after an earlier one.
+        let order = Arc::new(Mutex::new(Vec::new()));
+        let o1 = Arc::clone(&order);
+        dispatcher.dispatch_after(Duration::from_millis(30), move || o1.lock().push(30));
+        let writes_after_first = dispatcher.main_queue.pipe_writes.load(Ordering::Relaxed);
+        assert_eq!(writes_after_first, 3);
+
+        // Pushing a later deadline (60ms > 30ms) should not signal the wake pipe.
+        dispatcher.flush_main_thread_tasks();
+        let o2 = Arc::clone(&order);
+        dispatcher.dispatch_after(Duration::from_millis(60), move || o2.lock().push(60));
+        assert_eq!(
+            dispatcher.main_queue.pipe_writes.load(Ordering::Relaxed),
+            writes_after_first
+        );
+
+        // Pushing an earlier deadline (5ms < 30ms) becomes the new min and signals once.
+        let o3 = Arc::clone(&order);
+        dispatcher.dispatch_after(Duration::from_millis(5), move || o3.lock().push(5));
+        assert_eq!(
+            dispatcher.main_queue.pipe_writes.load(Ordering::Relaxed),
+            writes_after_first + 1
+        );
+
+        std::thread::sleep(Duration::from_millis(12));
+        dispatcher.tick();
+        std::thread::sleep(Duration::from_millis(10));
+        assert_eq!(&*order.lock(), &[5]);
     }
 
     #[test]
@@ -683,6 +784,7 @@ mod tests {
     #[test]
     fn pipe_creation() {
         let (r, w) = create_pipe().expect("pipe");
+        // SAFETY: `r` and `w` were just created by `create_pipe` above and are closed once here.
         unsafe {
             libc_close(r);
             libc_close(w);

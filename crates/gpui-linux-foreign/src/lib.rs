@@ -16,6 +16,9 @@
 pub mod geometry;
 pub mod input;
 
+#[cfg(not(any(target_os = "linux", test)))]
+use gpui_foreign_parent as _;
+
 #[cfg(any(target_os = "linux", test))]
 mod lifecycle;
 

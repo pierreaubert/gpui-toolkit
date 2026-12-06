@@ -127,6 +127,40 @@ pub(super) fn allocate_main_axis(
     distribute_remaining(children, nodes, remaining, axis, prefs);
 }
 
+/// Small inline bitset / vec tracker for iterative Flexbox-style freeze loops
+/// (zero heap allocation for typical containers with <= 64 children).
+struct FreezeMask {
+    inline: u64,
+    spill: Vec<bool>,
+}
+
+impl FreezeMask {
+    fn new(len: usize) -> Self {
+        Self {
+            inline: 0,
+            spill: if len > 64 { vec![false; len] } else { Vec::new() },
+        }
+    }
+
+    #[inline]
+    fn is_frozen(&self, idx: usize) -> bool {
+        if idx < 64 {
+            (self.inline >> idx) & 1 != 0
+        } else {
+            self.spill[idx]
+        }
+    }
+
+    #[inline]
+    fn freeze(&mut self, idx: usize) {
+        if idx < 64 {
+            self.inline |= 1u64 << idx;
+        } else {
+            self.spill[idx] = true;
+        }
+    }
+}
+
 pub(super) fn distribute_remaining(
     children: &mut [ChildInfo],
     nodes: &[LayoutNode<'_>],
@@ -160,82 +194,210 @@ pub(super) fn distribute_remaining(
 
     let distributable = (remaining - used_by_fixed).max(0.0);
 
-    // Collect fractional and flex demands
-    let mut fractional_demand = 0.0_f32;
-    let mut flex_total_weight = 0.0_f32;
-
+    // Phase 1: Iterative freeze loop for Fractional children so clamped Fractional
+    // min/max bounds subtract cleanly from remaining space without overflowing `distributable`.
+    let mut frac_min_sum = 0.0_f32;
+    let mut has_fractional = false;
     for child in children.iter() {
         if child.user_collapsed || child.solver_collapsed {
             continue;
         }
-        let node = &nodes[child.node_index];
-        match node.sizing() {
-            Sizing::Fractional { initial, .. } => {
-                let ratio = sanitize_ratio(prefs.ratio_for(node.id(), axis).unwrap_or(initial));
-                fractional_demand += ratio;
-            }
-            Sizing::Flex { weight, .. } => {
-                flex_total_weight += weight;
-            }
-            Sizing::Fixed(_) | Sizing::Text { .. } => {}
+        if let Sizing::Fractional { min, max, .. } = nodes[child.node_index].sizing() {
+            has_fractional = true;
+            let (min_b, _) = fractional_bounds(min, max);
+            frac_min_sum += min_b;
         }
     }
 
-    // If total fractional ratios > 1.0, scale them down proportionally
-    let ratio_scale = if fractional_demand > 1.0 {
-        1.0 / fractional_demand
-    } else {
-        1.0
-    };
-
-    // Allocate fractional children their share
     let mut used_by_fractional = 0.0_f32;
-    for child in children.iter_mut() {
+    if has_fractional {
+        if frac_min_sum > distributable && frac_min_sum > 0.0 {
+            // Even minimums exceed distributable space: scale minimums proportionally.
+            for child in children.iter_mut() {
+                if child.user_collapsed || child.solver_collapsed {
+                    continue;
+                }
+                if let Sizing::Fractional { min, max, .. } = nodes[child.node_index].sizing() {
+                    let (min_b, _) = fractional_bounds(min, max);
+                    let alloc = distributable * (min_b / frac_min_sum);
+                    child.allocated_size = alloc;
+                    used_by_fractional += alloc;
+                }
+            }
+        } else {
+            let mut frozen = FreezeMask::new(children.len());
+            let mut frac_pool = distributable;
+            loop {
+                let mut unfrozen_ratio = 0.0_f32;
+                let mut unfrozen_count = 0usize;
+                for (idx, child) in children.iter().enumerate() {
+                    if child.user_collapsed || child.solver_collapsed || frozen.is_frozen(idx) {
+                        continue;
+                    }
+                    let node = &nodes[child.node_index];
+                    if let Sizing::Fractional { initial, .. } = node.sizing() {
+                        let ratio =
+                            sanitize_ratio(prefs.ratio_for(node.id(), axis).unwrap_or(initial));
+                        unfrozen_ratio += ratio;
+                        unfrozen_count += 1;
+                    }
+                }
+                if unfrozen_count == 0 {
+                    break;
+                }
+                let unfrozen_desired = unfrozen_ratio * distributable;
+                let mut any_clamped = false;
+                for (idx, child) in children.iter_mut().enumerate() {
+                    if child.user_collapsed || child.solver_collapsed || frozen.is_frozen(idx) {
+                        continue;
+                    }
+                    let node = &nodes[child.node_index];
+                    if let Sizing::Fractional { initial, min, max } = node.sizing() {
+                        let ratio =
+                            sanitize_ratio(prefs.ratio_for(node.id(), axis).unwrap_or(initial));
+                        let (min_b, max_b) = fractional_bounds(min, max);
+                        let raw = if unfrozen_desired > frac_pool && unfrozen_ratio > 0.0 {
+                            frac_pool * (ratio / unfrozen_ratio)
+                        } else {
+                            ratio * distributable
+                        };
+                        if raw < min_b {
+                            child.allocated_size = min_b;
+                            frozen.freeze(idx);
+                            frac_pool = (frac_pool - min_b).max(0.0);
+                            used_by_fractional += min_b;
+                            any_clamped = true;
+                        } else if raw > max_b {
+                            child.allocated_size = max_b;
+                            frozen.freeze(idx);
+                            frac_pool = (frac_pool - max_b).max(0.0);
+                            used_by_fractional += max_b;
+                            any_clamped = true;
+                        }
+                    }
+                }
+                if !any_clamped {
+                    for (idx, child) in children.iter_mut().enumerate() {
+                        if child.user_collapsed || child.solver_collapsed || frozen.is_frozen(idx) {
+                            continue;
+                        }
+                        let node = &nodes[child.node_index];
+                        if let Sizing::Fractional { initial, .. } = node.sizing() {
+                            let ratio =
+                                sanitize_ratio(prefs.ratio_for(node.id(), axis).unwrap_or(initial));
+                            let alloc = if unfrozen_desired > frac_pool && unfrozen_ratio > 0.0 {
+                                frac_pool * (ratio / unfrozen_ratio)
+                            } else {
+                                ratio * distributable
+                            };
+                            child.allocated_size = alloc;
+                            used_by_fractional += alloc;
+                        }
+                    }
+                    break;
+                }
+            }
+        }
+    }
+
+    // Phase 2: CSS-Flexbox-style iterative freeze loop for Flex children so Flex items
+    // never violate `min` when `flex_remaining >= sum(flex_mins)`.
+    let flex_remaining = (distributable - used_by_fractional).max(0.0);
+    let mut flex_min_sum = 0.0_f32;
+    let mut has_flex = false;
+    for child in children.iter() {
         if child.user_collapsed || child.solver_collapsed {
             continue;
         }
-        let node = &nodes[child.node_index];
-        if let Sizing::Fractional { initial, min, max } = node.sizing() {
-            let ratio = sanitize_ratio(prefs.ratio_for(node.id(), axis).unwrap_or(initial));
-            let (min, max) = fractional_bounds(min, max);
-            let target = (ratio * ratio_scale * distributable).max(min).min(max);
-            child.allocated_size = target;
-            used_by_fractional += target;
+        if let Sizing::Flex { min, .. } = nodes[child.node_index].sizing() {
+            has_flex = true;
+            let min_clean = if min.is_finite() { min.max(0.0) } else { 0.0 };
+            flex_min_sum += min_clean;
         }
     }
 
-    // Flex children split leftover (clamped to available, not unbounded)
-    let flex_remaining = (distributable - used_by_fractional).max(0.0);
-    if flex_total_weight > 0.0 {
-        // First pass: compute proportional shares with min floor.
-        let mut total_flex = 0.0_f32;
-        for child in children.iter() {
-            if child.user_collapsed || child.solver_collapsed {
-                continue;
-            }
-            if let Sizing::Flex { min, weight } = nodes[child.node_index].sizing() {
-                let proportional = flex_remaining * (weight / flex_total_weight);
-                let share = proportional.max(min).min(flex_remaining);
-                total_flex += share;
-            }
-        }
+    if !has_flex {
+        return;
+    }
 
-        // Second pass: if total exceeds available space, scale proportionally.
-        let scale = if total_flex > flex_remaining && total_flex > 0.0 {
-            flex_remaining / total_flex
-        } else {
-            1.0
-        };
-
+    if flex_min_sum >= flex_remaining {
         for child in children.iter_mut() {
             if child.user_collapsed || child.solver_collapsed {
                 continue;
             }
-            if let Sizing::Flex { min, weight } = nodes[child.node_index].sizing() {
-                let proportional = flex_remaining * (weight / flex_total_weight);
-                let share = proportional.max(min).min(flex_remaining);
-                child.allocated_size = share * scale;
+            if let Sizing::Flex { min, .. } = nodes[child.node_index].sizing() {
+                let min_clean = if min.is_finite() { min.max(0.0) } else { 0.0 };
+                child.allocated_size = if flex_min_sum > 0.0 {
+                    flex_remaining * (min_clean / flex_min_sum)
+                } else {
+                    0.0
+                };
             }
+        }
+        return;
+    }
+
+    let mut frozen = FreezeMask::new(children.len());
+    let mut flex_pool = flex_remaining;
+
+    // Zero-weight or non-finite-weight Flex items freeze immediately at their `min`.
+    for (idx, child) in children.iter_mut().enumerate() {
+        if child.user_collapsed || child.solver_collapsed {
+            continue;
+        }
+        if let Sizing::Flex { min, weight } = nodes[child.node_index].sizing() {
+            let min_clean = if min.is_finite() { min.max(0.0) } else { 0.0 };
+            if !weight.is_finite() || weight <= 0.0 {
+                child.allocated_size = min_clean;
+                frozen.freeze(idx);
+                flex_pool = (flex_pool - min_clean).max(0.0);
+            }
+        }
+    }
+
+    loop {
+        let mut unfrozen_weight = 0.0_f32;
+        let mut unfrozen_count = 0usize;
+        for (idx, child) in children.iter().enumerate() {
+            if child.user_collapsed || child.solver_collapsed || frozen.is_frozen(idx) {
+                continue;
+            }
+            if let Sizing::Flex { weight, .. } = nodes[child.node_index].sizing() {
+                unfrozen_weight += weight;
+                unfrozen_count += 1;
+            }
+        }
+        if unfrozen_count == 0 || unfrozen_weight <= 0.0 {
+            break;
+        }
+
+        let mut any_clamped = false;
+        for (idx, child) in children.iter_mut().enumerate() {
+            if child.user_collapsed || child.solver_collapsed || frozen.is_frozen(idx) {
+                continue;
+            }
+            if let Sizing::Flex { min, weight } = nodes[child.node_index].sizing() {
+                let min_clean = if min.is_finite() { min.max(0.0) } else { 0.0 };
+                let tentative = flex_pool * (weight / unfrozen_weight);
+                if tentative < min_clean {
+                    child.allocated_size = min_clean;
+                    frozen.freeze(idx);
+                    flex_pool = (flex_pool - min_clean).max(0.0);
+                    any_clamped = true;
+                }
+            }
+        }
+
+        if !any_clamped {
+            for (idx, child) in children.iter_mut().enumerate() {
+                if child.user_collapsed || child.solver_collapsed || frozen.is_frozen(idx) {
+                    continue;
+                }
+                if let Sizing::Flex { weight, .. } = nodes[child.node_index].sizing() {
+                    child.allocated_size = flex_pool * (weight / unfrozen_weight);
+                }
+            }
+            break;
         }
     }
 }
@@ -382,5 +544,54 @@ mod tests {
         let mut children = infos(1);
         distribute_remaining(&mut children, &nodes, 100.0, Axis::Horizontal, &prefs);
         assert_eq!(children[0].allocated_size, 40.0);
+    }
+
+    #[test]
+    fn flex_freeze_loop_never_violates_min_when_space_permits() {
+        // Previously, two-pass scaling gave "a" 50*(100/125) = 40.0 < min=50.0!
+        let nodes = [
+            flex_slot("a", 50.0, 1.0),
+            flex_slot("b", 0.0, 3.0),
+        ];
+        let prefs = LayoutPreferences::default();
+        let mut children = infos(2);
+        distribute_remaining(&mut children, &nodes, 100.0, Axis::Horizontal, &prefs);
+        assert!(
+            (children[0].allocated_size - 50.0).abs() < 1e-5,
+            "got {}",
+            children[0].allocated_size
+        );
+        assert!(
+            (children[1].allocated_size - 50.0).abs() < 1e-5,
+            "got {}",
+            children[1].allocated_size
+        );
+
+        // Cascading multi-step freeze: a freezes at 60, leaving 40 for b (w=1, min=25) + c (w=3, min=0);
+        // then b's tentative 10 < 25 freezes b at 25, leaving 15 for c!
+        let nodes3 = [
+            flex_slot("a", 60.0, 1.0),
+            flex_slot("b", 25.0, 1.0),
+            flex_slot("c", 0.0, 3.0),
+        ];
+        let mut children3 = infos(3);
+        distribute_remaining(&mut children3, &nodes3, 100.0, Axis::Horizontal, &prefs);
+        assert!((children3[0].allocated_size - 60.0).abs() < 1e-5);
+        assert!((children3[1].allocated_size - 25.0).abs() < 1e-5);
+        assert!((children3[2].allocated_size - 15.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn clamped_fractional_minimum_subtracts_cleanly_without_overflow() {
+        // "a" clamps at min=60; "b" (0.9) must get the remaining 40 instead of overflowing to 90.
+        let nodes = [
+            fractional_slot("a", 0.1, 60.0, f32::MAX),
+            fractional_slot("b", 0.9, 0.0, f32::MAX),
+        ];
+        let prefs = LayoutPreferences::default();
+        let mut children = infos(2);
+        distribute_remaining(&mut children, &nodes, 100.0, Axis::Horizontal, &prefs);
+        assert!((children[0].allocated_size - 60.0).abs() < 1e-5);
+        assert!((children[1].allocated_size - 40.0).abs() < 1e-5);
     }
 }

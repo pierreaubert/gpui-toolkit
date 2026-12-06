@@ -1,5 +1,48 @@
 # Unreleased
 
+# 0.11.2
+
+## Added
+
+- Added 19 new Plotly Express-style chart builders in `gpui_px::express`
+  (re-exported at crate root) with Vello + legacy GPUI `canvas` rendering,
+  deterministic `.to_svg()` export, and accessibility summaries:
+  `histogram`, `violin`, `ridgeline`, `hexbin`, `density_contour`,
+  `voronoi`, `sankey`, `chord`, `network`, `sunburst`, `icicle`, `pack`,
+  `tree`, `dendrogram`, `polar`, `radar`, `choropleth`, `scatter_geo`,
+  `line3d`, `scatter3d`, `surface_isometric`, and `facet_grid`.
+- Expanded `ScaleType` with `LogBase(f64)`, `Symlog { constant }`,
+  `Pow { exponent }`, `Sqrt`, and `Time`, and expanded `ColorScale` with
+  `Cividis`, `Turbo`, `Warm`, `Cool`, `YlGnBu`, `YlOrRd`, `RdBu`,
+  `Spectral`, and `Sinebow`.
+- Added `BarMode::{Grouped, Stacked, Percent}`, `BarOrientation::{Vertical, Horizontal}`,
+  `AreaMode::{Overlay, Stacked, Percent, Streamgraph}`, `ScatterChart`
+  symbols/bubble `.sizes`/`.point_colors`, `PieChart` labels/legend and
+  `corner_radius`, `ColorbarOrientation::Horizontal`, `ChartAnnotationShape`
+  (`Text`, `HLine`, `VLine`, `HRect`, `VRect`, `Arrow`) rendered in GPUI
+  and SVG, X/Y error bars, custom tick formatters, and hover tooltips.
+
+## Fixed
+
+- Fixed `Treemap` `/ 255.0` double color division, missing Vello click
+  hit-boxes, and greedy `tile_squarify` (replaced with $O(N)$ area-scaled
+  Bruls–Huizing–van Wijk squarification).
+- Fixed `decimate_scatter_points` to perform 2D grid-bin deduplication
+  preserving spatial clusters; filtered `LineChart` viewport prior to LTTB.
+- Fixed multi-series `ScatterChart` Vello `ElementId` collisions, live
+  `BarChart` categorical `BandScale` X-axis labels and `BarSeries::opacity`,
+  `LineChart` hidden/custom-X auto-domains, `BoxPlot` multiplicative log
+  padding and log-X binning, and `InteractiveChart` brush-end callbacks,
+  brush overlays, dynamic margins, `zoom_back`, and log-scale
+  `nearest_point_index`.
+
+## Performance
+
+- Shared `z: Arc<[f64]>` across `HeatmapChart`, `ContourChart`,
+  `IsolineChart`, and `Surface3DChart`, memoized Marching Squares output
+  across builds/SVG exports, and switched `BoxStats` quartiles to $O(N)$
+  `select_nth_unstable_by`.
+
 # 0.11.1
 
 ## Changed

@@ -1,5 +1,18 @@
 # Unreleased
 
+# 0.11.2
+
+## Fixed
+
+- Tracked `pressed_button` on `LinuxForeignEditor` so `MouseMoveEvent`
+  forwards the active mouse button during pointer drags.
+
+## Performance
+
+- Removed unconditional `scheduler.invalidate()` inside `request_frame`
+  and wired invalidation directly to input events, root/appearance
+  observers, focus/hover transitions, editor creation, and resize.
+
 # 0.11.1
 
 ## Changed

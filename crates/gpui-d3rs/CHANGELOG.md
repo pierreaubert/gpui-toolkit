@@ -1,5 +1,69 @@
 # Unreleased
 
+# 0.11.4
+
+## Added
+
+- D3.js v7 parity additions across modules:
+  - `hierarchy`: Wang et al. $O(N)$ front-chain tangent circle packing
+    (`pack_siblings`, `pack_enclose`, padded `PackLayout`),
+    `TreemapTileMethod::{Squarify, Resquarify, Binary, Slice, Dice, SliceDice}`
+    with inner/outer padding, `stratify`, `ancestors`, `descendants`,
+    `leaves`, `links`, `path`, `find`, `each_before`, `each_after`.
+  - `shape` & `chord`: tangent `Arc::corner_radius` and `pad_radius`,
+    `PathBuilder::arc_to`, `Path::round`, `Path::from_svg_path`,
+    `ChordLayout::directed`/`transpose`, and `RibbonGenerator::arrow_head_radius`.
+  - `array` & `scale`: Shewchuk `Adder`/`fsum`/`fcumsum`, `quickselect`,
+    `blur_1d`/`blur_2d`, `mode`, `rank`, `least`, `greatest`, `bisect_center`,
+    `flat_group`, `flat_rollup`, `transpose`, `permute`, `zip`, `range`,
+    `IdentityScale`, `RadialScale`, and `PiecewiseScale`.
+  - `color` & `interpolate`: CSS4 `D3Color::parse` / `FromStr`, `Cubehelix`,
+    `Oklab`, `Oklch`, `observable10`/`set1..3`/`dark2`/`paired`/`accent`/
+    `pastel1..2`/`cividis`/`yl_gn_bu`/`yl_or_rd`/`warm`/`cool`/`sinebow`/
+    `greys` palettes, `interpolate_hue`, `interpolate_rgb_gamma`,
+    `interpolate_rgb_basis`, `interpolate_cubehelix_long`, and
+    `interpolate_round_f64`.
+  - `format` & `time`: `precision_fixed`/`precision_prefix`/`precision_round`,
+    `q/r/R/Q` SI prefixes, `TimeFormat::parse`, `utc_parse`, `iso_parse`,
+    and multi-step UTC calendar `TimeScale::time_ticks`/`nice`.
+  - `geo`, `force`, `brush`, `zoom`: `EqualEarth` and `NaturalEarth1`
+    projections, `geo_circle`, antimeridian-aware spherical `geo_bounds`/
+    `geo_contains`/`geo_area`/`geo_centroid`, `ForceManyBody::barnes_hut`,
+    `Simulation::find`, `BrushMode::{TwoD, X, Y}`, `ZoomTransform`, and
+    wasm-safe `timer` with `timer_flush`.
+- Distinct per-series `ScatterConfig::id`, `ScatterConfig::point_symbol`,
+  `LineConfig::id`, `render_scatter_vello_with_id`, `render_line_vello_with_id`,
+  and `DensityEstimator::contours` / `contours_weighted` / `contours_from_grid`.
+
+## Fixed
+
+- Fixed `DensityEstimator` double bandwidth division and out-of-range index
+  overflow; fixed bidirectional open-boundary Marching Squares tracing and
+  saddle cases 5 & 10 disambiguation; fixed `HeatmapElement` `width == 1`
+  underflow and Y-axis orientation; fixed `add_circle_to_path` to 4 cubic
+  Bézier quadrants; fixed `HierarchyNode::count`/`height`, `StackOrder` /
+  `StackOffset::Wiggle`, `RibbonGenerator` winding & self-chords, global
+  Sankey scaling & cycle breaking, Voronoi closed `'Z'` paths,
+  `interpolate_zoom` pure-pan endpoint, `format_si` significant figures,
+  `QuadTree::cover` overflow & depth cap, and `ForceCollide` zero-radius
+  handling.
+
+## Performance
+
+- Pooled `(wgpu::Texture, wgpu::Buffer, Vec<u8>)` in `GpuSceneSnapshotter`
+  with fused premultiply + `RGBA -> BGRA` swizzle; called `window.drop_image`
+  on `MeshSceneElement` fallback eviction; added `Weak::ptr_eq` cached GPU
+  mesh compute inputs and 32 MiB chunked `MAP_READ` staging.
+- Eliminated dead 2× `triangle_indices` prefix and upgraded `MeshBvh` to
+  in-place 16-bin SAH (200k triangles: `113.8 ms` -> `83.8 ms`, 1.36×);
+  upgraded `MarchingTriangles` to $O(T \log B + K)$ zero-inner-alloc stack
+  Sutherland–Hodgman (200k triangles: `20.38 ms` -> `8.44 ms`, 2.41×);
+  flattened `TriGridIndex` to CSR; upgraded `DensityEstimator` to
+  $O(N + WH)$ bilinear binning + 4-pass separable blur; accelerated
+  `ForceCollide` via `QuadTree`, `TreeLayout` to linear $O(N)$,
+  `quantile`/`median` to $O(N)$ `select_nth_unstable_by`, and
+  `wrap_source_line` to $O(W)$.
+
 # 0.11.3
 
 ## Fixed

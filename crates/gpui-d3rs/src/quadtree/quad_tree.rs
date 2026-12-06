@@ -55,6 +55,8 @@ impl<T: Clone> Default for QuadTree<T> {
     }
 }
 
+const MAX_QUADTREE_DEPTH: u8 = 64;
+
 impl<T: Clone> QuadTree<T> {
     /// Create a new empty quadtree
     pub fn new() -> Self {
@@ -150,6 +152,13 @@ impl<T: Clone> QuadTree<T> {
                 while x < x0 || x >= x1 || y < y0 || y >= y1 {
                     let i = usize::from(y < y0) << 1 | usize::from(x < x0);
                     let z = x1 - x0;
+                    if !z.is_finite() || z <= 0.0 || z > f64::MAX / 4.0 {
+                        x0 = x0.min(x);
+                        y0 = y0.min(y);
+                        x1 = x1.max(x);
+                        y1 = y1.max(y);
+                        break;
+                    }
 
                     match i {
                         0 => {
@@ -220,6 +229,7 @@ impl<T: Clone> QuadTree<T> {
             ext.y0,
             ext.x1,
             ext.y1,
+            0,
         ));
 
         self
@@ -232,6 +242,10 @@ impl<T: Clone> QuadTree<T> {
         Ok(self.add(x, y, data))
     }
 
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "quadtree insertion carries bounds and explicit depth cap"
+    )]
     pub(super) fn add_to_node(
         node: QuadNode<T>,
         point: QuadPoint<T>,
@@ -239,25 +253,25 @@ impl<T: Clone> QuadTree<T> {
         y0: f64,
         x1: f64,
         y1: f64,
+        depth: u8,
     ) -> QuadNode<T> {
         match node {
             QuadNode::Leaf(mut existing) => {
-                // Check for coincident point
-                if (existing.x - point.x).abs() < 1e-12 && (existing.y - point.y).abs() < 1e-12 {
-                    // Add to linked list
+                let xm = f64::midpoint(x0, x1);
+                let ym = f64::midpoint(y0, y1);
+                let cannot_subdivide = depth >= MAX_QUADTREE_DEPTH
+                    || ((xm == x0 || xm == x1) && (ym == y0 || ym == y1));
+                // Chain only exact coincident coordinates (or when MAX_QUADTREE_DEPTH / f64 ULP limit is reached)
+                if (existing.x == point.x && existing.y == point.y) || cannot_subdivide {
                     let mut new_point = point;
                     new_point.next = existing.next.take();
                     existing.next = Some(Box::new(new_point));
                     QuadNode::Leaf(existing)
                 } else {
-                    // Split into internal node
                     let mut internal = QuadNode::new_internal();
-
-                    // Insert existing point
-                    internal = Self::insert_into_internal(internal, existing, x0, y0, x1, y1);
-                    // Insert new point
-                    internal = Self::insert_into_internal(internal, point, x0, y0, x1, y1);
-
+                    internal =
+                        Self::insert_into_internal(internal, existing, x0, y0, x1, y1, depth);
+                    internal = Self::insert_into_internal(internal, point, x0, y0, x1, y1, depth);
                     internal
                 }
             }
@@ -270,7 +284,9 @@ impl<T: Clone> QuadTree<T> {
 
                 children[i] = Some(match children[i].take() {
                     None => QuadNode::Leaf(point),
-                    Some(child) => Self::add_to_node(child, point, nx0, ny0, nx1, ny1),
+                    Some(child) => {
+                        Self::add_to_node(child, point, nx0, ny0, nx1, ny1, depth.saturating_add(1))
+                    }
                 });
 
                 QuadNode::Internal(children, None)
@@ -285,6 +301,7 @@ impl<T: Clone> QuadTree<T> {
         y0: f64,
         x1: f64,
         y1: f64,
+        depth: u8,
     ) -> QuadNode<T> {
         match node {
             QuadNode::Internal(mut children, _) => {
@@ -296,7 +313,9 @@ impl<T: Clone> QuadTree<T> {
 
                 children[i] = Some(match children[i].take() {
                     None => QuadNode::Leaf(point),
-                    Some(child) => Self::add_to_node(child, point, nx0, ny0, nx1, ny1),
+                    Some(child) => {
+                        Self::add_to_node(child, point, nx0, ny0, nx1, ny1, depth.saturating_add(1))
+                    }
                 });
 
                 QuadNode::Internal(children, None)
@@ -433,15 +452,31 @@ impl<T: Clone> QuadTree<T> {
     ) -> (Option<QuadNode<T>>, bool) {
         match node {
             QuadNode::Leaf(mut point) => {
+                // Match exact coordinates first so distinct nearby points in a max-depth leaf
+                // are never confused, falling back to 1e-12 only if no exact match exists.
+                if point.x == x && point.y == y {
+                    if let Some(next) = point.next.take() {
+                        return (Some(QuadNode::Leaf(*next)), true);
+                    }
+                    return (None, true);
+                }
+                {
+                    let mut current = &mut point.next;
+                    while let Some(next) = current {
+                        if next.x == x && next.y == y {
+                            *current = next.next.take();
+                            return (Some(QuadNode::Leaf(point)), true);
+                        }
+                        current = &mut current.as_mut().unwrap().next;
+                    }
+                }
                 if (point.x - x).abs() < 1e-12 && (point.y - y).abs() < 1e-12 {
-                    // Found the point - check for linked list
                     if let Some(next) = point.next.take() {
                         (Some(QuadNode::Leaf(*next)), true)
                     } else {
                         (None, true)
                     }
                 } else {
-                    // Check linked list for coincident points
                     let mut removed = false;
                     let mut current = &mut point.next;
 
@@ -753,6 +788,48 @@ impl<T: Clone> QuadTree<T> {
                 }
             }
             node.set_aggregate(aggregate.unwrap_or(Aggregate::new(0.0, 0.0, 0.0)));
+        }
+    }
+
+    /// Compute subtree maximum scalar (e.g. collision radius) for every internal node,
+    /// storing `max_val` in `Aggregate.mass` for $O(N \log N)$ broad-phase pruning.
+    pub fn compute_max_by<F>(&mut self, f: F)
+    where
+        F: Fn(&T) -> f64,
+    {
+        if let Some(root) = self.root.as_mut() {
+            Self::compute_max_recursive(root, &f);
+        }
+    }
+
+    fn compute_max_recursive<F>(node: &mut QuadNode<T>, f: &F) -> f64
+    where
+        F: Fn(&T) -> f64,
+    {
+        match node {
+            QuadNode::Leaf(point) => {
+                let mut max_v = 0.0_f64;
+                let mut cur: Option<&QuadPoint<T>> = Some(&*point);
+                while let Some(p) = cur {
+                    let v = f(&p.data);
+                    if v > max_v {
+                        max_v = v;
+                    }
+                    cur = p.next.as_deref();
+                }
+                max_v
+            }
+            QuadNode::Internal(children, agg) => {
+                let mut max_v = 0.0_f64;
+                for c in children.iter_mut().flatten() {
+                    let cv = Self::compute_max_recursive(c, f);
+                    if cv > max_v {
+                        max_v = cv;
+                    }
+                }
+                *agg = Some(Aggregate::new(max_v, 0.0, 0.0));
+                max_v
+            }
         }
     }
 
@@ -1278,5 +1355,22 @@ mod tests {
         assert_eq!(agg.mass, 3.0);
         assert!((agg.x - 1.0).abs() < 1e-12);
         assert!((agg.y - 1.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn test_nearby_sub_1e12_points_remove_and_extreme_cover_no_hang() {
+        let mut tree = QuadTree::new();
+        tree.add(0.5, 0.5, 1);
+        tree.add(0.5 + 1e-13, 0.5, 2);
+        assert_eq!(tree.size(), 2);
+        assert!(tree.remove(0.5 + 1e-13, 0.5));
+        assert_eq!(tree.size(), 1);
+        assert_eq!(tree.find(0.5, 0.5, None), Some(&1));
+
+        // Extreme coordinates near f64::MAX must not hang in cover()
+        let mut huge = QuadTree::new();
+        huge.add(-1e308, -1e308, "min");
+        huge.add(1e308, 1e308, "max");
+        assert_eq!(huge.size(), 2);
     }
 }

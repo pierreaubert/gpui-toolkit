@@ -74,10 +74,10 @@ pub enum DragListOrientation {
     Horizontal,
 }
 
-// Thread-local drag state keyed by list element ID.
-// Stores the source index of the item being dragged.
+// Thread-local drag state keyed by list element ID: `(source_index, hover_target_index)`.
 thread_local! {
-    static DRAG_LIST_DRAG_STATE: RefCell<HashMap<ElementId, usize>> = RefCell::new(HashMap::new());
+    static DRAG_LIST_DRAG_STATE: RefCell<HashMap<ElementId, (usize, Option<usize>)>> =
+        RefCell::new(HashMap::new());
 }
 
 /// A reorderable drag list component
@@ -212,6 +212,9 @@ impl DragList {
             None => None,
         };
 
+        let active_drag = DRAG_LIST_DRAG_STATE.with(|s| s.borrow().get(&self.id).copied());
+        let orientation = self.orientation;
+
         for (offset, item) in self
             .items
             .into_iter()
@@ -220,6 +223,21 @@ impl DragList {
             .take(end.saturating_sub(start))
         {
             let idx = offset;
+            let is_dragging_source = active_drag.is_some_and(|(src, _)| src == idx);
+            let show_drop_before = active_drag.is_some_and(|(src, hover)| {
+                hover == Some(idx) && src != idx && idx < src
+            });
+            let show_drop_after = active_drag.is_some_and(|(src, hover)| {
+                hover == Some(idx) && src != idx && idx > src
+            });
+
+            if show_drop_before {
+                container = container.child(match orientation {
+                    DragListOrientation::Vertical => div().w_full().h(px(2.0)).bg(theme.drop_indicator),
+                    DragListOrientation::Horizontal => div().h_full().w(px(2.0)).bg(theme.drop_indicator),
+                });
+            }
+
             let mut row = div()
                 .id(ElementId::from((self.id.clone(), item.id)))
                 .flex()
@@ -227,10 +245,18 @@ impl DragList {
                 .gap_2()
                 .px_2()
                 .py_1()
-                .bg(theme.item_bg)
+                .bg(if is_dragging_source {
+                    theme.dragging_bg
+                } else {
+                    theme.item_bg
+                })
                 .rounded(px(4.0))
                 .border_1()
-                .border_color(theme.border)
+                .border_color(if is_dragging_source {
+                    theme.drop_indicator
+                } else {
+                    theme.border
+                })
                 .cursor_pointer()
                 .hover(apply_hover);
 
@@ -249,10 +275,33 @@ impl DragList {
             // Attach drag logic when a reorder handler is provided.
             if let Some(ref handler) = on_reorder {
                 let list_id_down = list_id.clone();
-                row = row.on_mouse_down(MouseButton::Left, move |_event, _window, _cx| {
+                row = row.on_mouse_down(MouseButton::Left, move |_event, window, _cx| {
                     DRAG_LIST_DRAG_STATE.with(|state| {
-                        state.borrow_mut().insert((*list_id_down).clone(), idx);
+                        state
+                            .borrow_mut()
+                            .insert((*list_id_down).clone(), (idx, None));
                     });
+                    window.refresh();
+                });
+
+                let list_id_move = list_id.clone();
+                row = row.on_mouse_move(move |event, window, _cx| {
+                    if event.pressed_button != Some(MouseButton::Left) {
+                        return;
+                    }
+                    let changed = DRAG_LIST_DRAG_STATE.with(|state| {
+                        let mut state = state.borrow_mut();
+                        if let Some(entry) = state.get_mut(&*list_id_move)
+                            && entry.1 != Some(idx)
+                        {
+                            entry.1 = Some(idx);
+                            return true;
+                        }
+                        false
+                    });
+                    if changed {
+                        window.refresh();
+                    }
                 });
 
                 let handler_up = handler.clone();
@@ -260,18 +309,25 @@ impl DragList {
                 row = row.on_mouse_up(MouseButton::Left, move |_event, window, cx| {
                     DRAG_LIST_DRAG_STATE.with(|state| {
                         let mut state = state.borrow_mut();
-                        if let Some(source_idx) = state.get(&*list_id_up).copied() {
-                            if source_idx != idx {
-                                handler_up(source_idx, idx, window, cx);
-                            }
-                            state.remove(&*list_id_up);
+                        if let Some((source_idx, _)) = state.remove(&*list_id_up)
+                            && source_idx != idx
+                        {
+                            handler_up(source_idx, idx, window, cx);
                         }
                     });
+                    window.refresh();
                     cx.stop_propagation();
                 });
             }
 
             container = container.child(row);
+
+            if show_drop_after {
+                container = container.child(match orientation {
+                    DragListOrientation::Vertical => div().w_full().h(px(2.0)).bg(theme.drop_indicator),
+                    DragListOrientation::Horizontal => div().h_full().w(px(2.0)).bg(theme.drop_indicator),
+                });
+            }
         }
 
         if let Some(spacer) = bottom_spacer {

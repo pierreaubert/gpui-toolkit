@@ -280,6 +280,7 @@ impl PreparedGeometry {
                 }
             }
             chunks.push(GpuChunk {
+                bounds: chunk.bounds,
                 origin: chunk.origin,
                 positions: chunk.positions.clone(),
                 normals: chunk.normals.clone(),

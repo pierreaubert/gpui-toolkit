@@ -253,17 +253,16 @@ impl Stack {
                 });
             }
             StackOrder::Appearance => {
-                // Find first non-zero appearance for each series
-                let first_appearance: Vec<usize> = (0..m)
-                    .map(|i| {
-                        data.iter()
-                            .position(|row| row.get(i).copied().unwrap_or(0.0) != 0.0)
-                            .unwrap_or(usize::MAX)
-                    })
-                    .collect();
-                order.sort_by_key(|&i| first_appearance[i]);
+                // Sort by the index of each series' maximum value (`d3.stackOrderAppearance`).
+                let peaks: Vec<usize> = (0..m).map(|i| series_peak_index(data, i)).collect();
+                order.sort_by_key(|&i| peaks[i]);
             }
             StackOrder::InsideOut => {
+                // Take appearance order, then greedily balance cumulative sums between
+                // `top` and `bottom` (`d3.stackOrderInsideOut`).
+                let peaks: Vec<usize> = (0..m).map(|i| series_peak_index(data, i)).collect();
+                order.sort_by_key(|&i| peaks[i]);
+
                 let sums: Vec<f64> = (0..m)
                     .map(|i| {
                         data.iter()
@@ -271,31 +270,25 @@ impl Stack {
                             .sum()
                     })
                     .collect();
-                order.sort_by(|&a, &b| {
-                    sums[b]
-                        .partial_cmp(&sums[a])
-                        .unwrap_or(std::cmp::Ordering::Equal)
-                });
 
-                // Interleave: place largest in middle, then alternate sides
-                let mut result = Vec::with_capacity(m);
-                let mut top = Vec::new();
-                let mut bottom = Vec::new();
-                let mut use_top = true;
+                let mut top = Vec::with_capacity(m);
+                let mut bottom = Vec::with_capacity(m);
+                let mut top_sum = 0.0_f64;
+                let mut bottom_sum = 0.0_f64;
 
                 for &i in &order {
-                    if use_top {
+                    if top_sum < bottom_sum {
+                        top_sum += sums[i];
                         top.push(i);
                     } else {
+                        bottom_sum += sums[i];
                         bottom.push(i);
                     }
-                    use_top = !use_top;
                 }
 
                 bottom.reverse();
-                result.extend(bottom);
-                result.extend(top);
-                order = result;
+                bottom.extend(top);
+                order = bottom;
             }
             StackOrder::Reverse => {
                 order.reverse();
@@ -352,19 +345,21 @@ impl Stack {
                 }
             }
             StackOffset::Wiggle => {
-                // Minimize weighted wiggle (streamgraph offset)
-                // Matches D3.js stackOffsetWiggle exactly:
-                // Track a running baseline offset y for series[0], then restack.
+                // Minimize weighted wiggle (`d3.stackOffsetWiggle`):
+                // `s1` accumulates current layer thickness `sij0`, and `s2` accumulates
+                // `s3 * sij0`, so constant-sum streamgraphs produce smooth baselines.
                 if n == 0 || series.is_empty() {
                     return;
                 }
 
                 let num_series = series.len();
                 let mut y = 0.0_f64;
+                series[0].values[0][0] += y;
+                series[0].values[0][1] += y;
 
                 for j in 1..n {
-                    let mut s1 = 0.0; // sum of (sij - si(j-1)) across all series
-                    let mut s2 = 0.0; // weighted sum
+                    let mut s1 = 0.0;
+                    let mut s2 = 0.0;
 
                     for i in 0..num_series {
                         let sij0 = series[i].values[j][1] - series[i].values[j][0];
@@ -377,20 +372,16 @@ impl Stack {
                             s3 += skj0 - skj1;
                         }
 
-                        s1 += sij0 - sij1;
-                        s2 += s3 * (sij0 - sij1);
+                        s1 += sij0;
+                        s2 += s3 * sij0;
                     }
 
-                    series[0].values[j - 1][1] += y;
-                    series[0].values[j - 1][0] += y;
                     if s1 != 0.0 {
                         y -= s2 / s1;
                     }
+                    series[0].values[j][0] += y;
+                    series[0].values[j][1] += y;
                 }
-                // Apply to last column
-                let last = n - 1;
-                series[0].values[last][1] += y;
-                series[0].values[last][0] += y;
 
                 // Restack: apply StackOffset::None (cumulative from series[0] baseline)
                 for j in 0..n {
@@ -405,6 +396,20 @@ impl Stack {
             }
         }
     }
+}
+
+/// Find the row index of the maximum finite value for column `series_idx` (`d3.stackOrderAppearance`).
+fn series_peak_index(data: &[Vec<f64>], series_idx: usize) -> usize {
+    let mut best_val = f64::NEG_INFINITY;
+    let mut best_idx = 0usize;
+    for (j, row) in data.iter().enumerate() {
+        let v = row.get(series_idx).copied().unwrap_or(0.0);
+        if v > best_val {
+            best_val = v;
+            best_idx = j;
+        }
+    }
+    best_idx
 }
 
 /// Simple stack function for basic use cases.

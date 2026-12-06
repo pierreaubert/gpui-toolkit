@@ -3,14 +3,14 @@
 use core_graphics::geometry::CGRect;
 use gpui::{Bounds, DisplayId, Pixels, PlatformDisplay, px, size};
 use objc::{class, msg_send, runtime::Object, sel, sel_impl};
-use std::cell::Cell;
+use std::sync::OnceLock;
 use std::time::Duration;
 use uuid::Uuid;
 
 #[derive(Debug)]
 pub(crate) struct IosDisplay {
     screen: *mut Object,
-    cached_uuid: Cell<Option<Uuid>>,
+    cached_uuid: OnceLock<Uuid>,
 }
 
 unsafe impl Send for IosDisplay {}
@@ -43,7 +43,7 @@ impl IosDisplay {
         }
         Self {
             screen,
-            cached_uuid: Cell::new(None),
+            cached_uuid: OnceLock::new(),
         }
     }
 
@@ -95,19 +95,17 @@ impl PlatformDisplay for IosDisplay {
     }
 
     fn uuid(&self) -> anyhow::Result<Uuid> {
-        if let Some(uuid) = self.cached_uuid.get() {
-            return Ok(uuid);
-        }
-        let bounds = self.bounds_in_points();
-        let scale = self.native_scale();
-        let bytes = format!(
-            "ios-screen-{}-{}-{}",
-            bounds.size.width as u32,
-            bounds.size.height as u32,
-            (scale * 100.0) as u32
-        );
-        let uuid = Uuid::new_v5(&Uuid::NAMESPACE_OID, bytes.as_bytes());
-        self.cached_uuid.set(Some(uuid));
+        let uuid = *self.cached_uuid.get_or_init(|| {
+            let bounds = self.bounds_in_points();
+            let scale = self.native_scale();
+            let bytes = format!(
+                "ios-screen-{}-{}-{}",
+                bounds.size.width as u32,
+                bounds.size.height as u32,
+                (scale * 100.0) as u32
+            );
+            Uuid::new_v5(&Uuid::NAMESPACE_OID, bytes.as_bytes())
+        });
         Ok(uuid)
     }
 

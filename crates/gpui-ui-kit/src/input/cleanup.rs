@@ -1,6 +1,8 @@
 use super::EDIT_STATES;
 use super::FOCUS_HANDLES;
 use super::FOCUS_SUBS;
+use super::INPUT_ENTITIES;
+use super::TEXT_ORIGINS;
 use gpui::ElementId;
 
 /// Clean up thread-local state for an Input element.
@@ -22,6 +24,12 @@ pub fn cleanup_input_state(id: &ElementId) {
     });
     FOCUS_SUBS.with(|subs| {
         subs.borrow_mut().remove(id);
+    });
+    TEXT_ORIGINS.with(|origins| {
+        origins.borrow_mut().remove(id);
+    });
+    INPUT_ENTITIES.with(|entities| {
+        entities.borrow_mut().remove(id);
     });
 }
 
@@ -54,5 +62,15 @@ pub fn cleanup_stale_input_states<S: std::hash::BuildHasher>(
     });
     FOCUS_SUBS.with(|subs| {
         subs.borrow_mut().retain(|id, _| retained_ids.contains(id));
+    });
+    TEXT_ORIGINS.with(|origins| {
+        origins
+            .borrow_mut()
+            .retain(|id, _| retained_ids.contains(id));
+    });
+    INPUT_ENTITIES.with(|entities| {
+        entities
+            .borrow_mut()
+            .retain(|id, _| retained_ids.contains(id));
     });
 }

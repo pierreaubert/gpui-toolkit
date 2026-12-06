@@ -72,10 +72,6 @@ pub struct Potentiometer {
     focus_handle: Option<FocusHandle>,
     aria_label: Option<SharedString>,
     aria_role: Option<AriaRole>,
-    /// Cached formatted label with keyboard shortcut indicator.
-    formatted_label: SharedString,
-    /// Cached formatted value display (without unit).
-    formatted_value_only: SharedString,
     value_editor: Option<AnyElement>,
 }
 
@@ -108,8 +104,6 @@ impl Potentiometer {
             focus_handle: None,
             aria_label: None,
             aria_role: None,
-            formatted_label: SharedString::default(),
-            formatted_value_only: SharedString::default(),
             value_editor: None,
         }
     }
@@ -122,7 +116,6 @@ impl Potentiometer {
     /// Set the current value (clamped to min/max during render)
     pub fn value(mut self, value: f64) -> Self {
         self.value = value;
-        self.formatted_value_only = self.format_value_only();
         self
     }
 
@@ -135,35 +128,30 @@ impl Potentiometer {
     /// Set the minimum value
     pub fn min(mut self, min: f64) -> Self {
         self.min = min;
-        self.formatted_value_only = self.format_value_only();
         self
     }
 
     /// Set the maximum value
     pub fn max(mut self, max: f64) -> Self {
         self.max = max;
-        self.formatted_value_only = self.format_value_only();
         self
     }
 
     /// Set the unit label (e.g., "dB", "Hz", "%", ":1")
     pub fn unit(mut self, unit: impl Into<SharedString>) -> Self {
         self.unit = unit.into();
-        self.formatted_value_only = self.format_value_only();
         self
     }
 
     /// Set the display label
     pub fn label(mut self, label: impl Into<SharedString>) -> Self {
         self.label = Some(label.into());
-        self.formatted_label = self.format_label();
         self
     }
 
     /// Set the keyboard shortcut key for the label
     pub fn shortcut_key(mut self, key: char) -> Self {
         self.shortcut_key = Some(key);
-        self.formatted_label = self.format_label();
         self
     }
 
@@ -1355,8 +1343,8 @@ impl RenderOnce for Potentiometer {
         let arc_color = self.accent_color.unwrap_or(theme.accent);
         let arc_spec = self.arc_spec(&metrics, arc_color, normalized);
 
-        let formatted_label = self.formatted_label;
-        let value_str_only = self.formatted_value_only;
+        let formatted_label = self.format_label();
+        let value_str_only = self.format_value_only();
         let unit_str = self.unit.clone();
         let min_width = self.size.min_width();
 

@@ -3,10 +3,231 @@ use gpui_pretext::{
     EngineProfile, PrepareOptions, PreparedText, PreparedTextWithSegments, TextMeasure, layout,
     prepare, prepare_with_segments, walk_line_ranges,
 };
+use std::borrow::Borrow;
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::hash::Hash;
 use std::rc::Rc;
 use std::sync::Arc;
+
+/// Deterministic Second-Chance (Clock) associative map.
+///
+/// Unlike `HashMap::keys().next()`, eviction order depends strictly on insertion
+/// and access history rather than randomized hash seeds: cold unreferenced entries
+/// evict in exact FIFO order while recently accessed entries receive a second chance.
+#[derive(Debug)]
+pub(crate) struct ClockMap<K, V> {
+    index: HashMap<K, usize>,
+    slots: Vec<Option<ClockSlot<K, V>>>,
+    free: Vec<usize>,
+    hand: usize,
+}
+
+#[derive(Debug)]
+struct ClockSlot<K, V> {
+    key: K,
+    value: V,
+    referenced: bool,
+}
+
+impl<K, V> Default for ClockMap<K, V> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<K, V> ClockMap<K, V> {
+    fn new() -> Self {
+        Self {
+            index: HashMap::new(),
+            slots: Vec::new(),
+            free: Vec::new(),
+            hand: 0,
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.index.len()
+    }
+
+    fn is_empty(&self) -> bool {
+        self.index.is_empty()
+    }
+
+    fn clear(&mut self) {
+        self.index.clear();
+        self.slots.clear();
+        self.free.clear();
+        self.hand = 0;
+    }
+
+    fn shrink_to_fit(&mut self)
+    where
+        K: Eq + Hash,
+    {
+        self.index.shrink_to_fit();
+        self.slots.shrink_to_fit();
+        self.free.shrink_to_fit();
+    }
+
+    fn contains_key<Q>(&self, key: &Q) -> bool
+    where
+        K: Borrow<Q> + Eq + Hash,
+        Q: Eq + Hash + ?Sized,
+    {
+        self.index.contains_key(key)
+    }
+
+    fn get_touch<Q>(&mut self, key: &Q) -> Option<&V>
+    where
+        K: Borrow<Q> + Eq + Hash,
+        Q: Eq + Hash + ?Sized,
+    {
+        let &slot_idx = self.index.get(key)?;
+        let slot = self.slots[slot_idx].as_mut()?;
+        slot.referenced = true;
+        Some(&slot.value)
+    }
+
+    fn get_mut_touch<Q>(&mut self, key: &Q) -> Option<&mut V>
+    where
+        K: Borrow<Q> + Eq + Hash,
+        Q: Eq + Hash + ?Sized,
+    {
+        let &slot_idx = self.index.get(key)?;
+        let slot = self.slots[slot_idx].as_mut()?;
+        slot.referenced = true;
+        Some(&mut slot.value)
+    }
+
+    fn entry_or_insert_with(&mut self, key: K, make: impl FnOnce() -> V) -> &mut V
+    where
+        K: Clone + Eq + Hash,
+    {
+        if let Some(&slot_idx) = self.index.get(&key) {
+            let slot = self.slots[slot_idx].as_mut().expect("indexed slot present");
+            slot.referenced = true;
+            return &mut slot.value;
+        }
+        let value = make();
+        let slot_idx = if let Some(idx) = self.free.pop() {
+            self.slots[idx] = Some(ClockSlot {
+                key: key.clone(),
+                value,
+                referenced: false,
+            });
+            idx
+        } else {
+            let idx = self.slots.len();
+            self.slots.push(Some(ClockSlot {
+                key: key.clone(),
+                value,
+                referenced: false,
+            }));
+            idx
+        };
+        self.index.insert(key, slot_idx);
+        &mut self.slots[slot_idx].as_mut().expect("inserted slot").value
+    }
+
+    fn insert(&mut self, key: K, value: V) -> Option<V>
+    where
+        K: Clone + Eq + Hash,
+    {
+        if let Some(&slot_idx) = self.index.get(&key) {
+            let slot = self.slots[slot_idx].as_mut().expect("indexed slot present");
+            slot.referenced = true;
+            return Some(std::mem::replace(&mut slot.value, value));
+        }
+        let slot_idx = if let Some(idx) = self.free.pop() {
+            self.slots[idx] = Some(ClockSlot {
+                key: key.clone(),
+                value,
+                referenced: false,
+            });
+            idx
+        } else {
+            let idx = self.slots.len();
+            self.slots.push(Some(ClockSlot {
+                key: key.clone(),
+                value,
+                referenced: false,
+            }));
+            idx
+        };
+        self.index.insert(key, slot_idx);
+        None
+    }
+
+    /// Evicts one entry using deterministic Clock (Second-Chance FIFO) sweep.
+    fn evict_one(&mut self) -> Option<(K, V)>
+    where
+        K: Eq + Hash,
+    {
+        if self.index.is_empty() || self.slots.is_empty() {
+            return None;
+        }
+        let n = self.slots.len();
+        for _ in 0..=(n * 2) {
+            let idx = self.hand % n;
+            self.hand = (idx + 1) % n;
+            if let Some(slot) = &mut self.slots[idx] {
+                if slot.referenced {
+                    slot.referenced = false;
+                } else {
+                    let evicted = self.slots[idx].take().expect("occupied slot");
+                    self.index.remove(&evicted.key);
+                    self.free.push(idx);
+                    return Some((evicted.key, evicted.value));
+                }
+            }
+        }
+        None
+    }
+
+    fn keys(&self) -> impl Iterator<Item = &K> {
+        self.slots.iter().flatten().map(|slot| &slot.key)
+    }
+
+    #[cfg(test)]
+    fn values(&self) -> impl Iterator<Item = &V> {
+        self.slots.iter().flatten().map(|slot| &slot.value)
+    }
+}
+
+fn evict_nested_one<OuterK, InnerK, InnerV>(
+    outer: &mut ClockMap<OuterK, ClockMap<InnerK, InnerV>>,
+) -> Option<(InnerK, InnerV)>
+where
+    OuterK: Eq + Hash,
+    InnerK: Eq + Hash,
+{
+    if outer.is_empty() || outer.slots.is_empty() {
+        return None;
+    }
+    let n = outer.slots.len();
+    for _ in 0..=(n * 2) {
+        let idx = outer.hand % n;
+        outer.hand = (idx + 1) % n;
+        let Some(slot) = &mut outer.slots[idx] else {
+            continue;
+        };
+        if slot.referenced {
+            slot.referenced = false;
+            continue;
+        }
+        let evicted = slot.value.evict_one();
+        if slot.value.is_empty() {
+            let empty_outer = outer.slots[idx].take().expect("occupied outer slot");
+            outer.index.remove(&empty_outer.key);
+            outer.free.push(idx);
+        }
+        if evicted.is_some() {
+            return evicted;
+        }
+    }
+    None
+}
 
 /// Persistent cache for `Sizing::Text` measurements and their underlying
 /// [`PreparedText`] data.
@@ -35,11 +256,11 @@ pub struct TextMeasureCacheStats {
 #[derive(Debug)]
 pub struct TextMeasureCache {
     /// `measure_key` → `text` → prepared text without segment strings.
-    prepared_vertical: HashMap<MeasureCacheKey, HashMap<Arc<str>, PreparedText>>,
+    prepared_vertical: ClockMap<MeasureCacheKey, ClockMap<Arc<str>, PreparedText>>,
     /// `measure_key` → `text` → prepared text with segment strings.
-    prepared_horizontal: HashMap<MeasureCacheKey, HashMap<Arc<str>, PreparedTextWithSegments>>,
+    prepared_horizontal: ClockMap<MeasureCacheKey, ClockMap<Arc<str>, PreparedTextWithSegments>>,
     /// `(measure_key, cross_size, line_height, axis)` → `text` → computed size.
-    sizes: HashMap<TextSizeKey, TextSizeMap>,
+    sizes: ClockMap<TextSizeKey, TextSizeMap>,
     solve_epoch: u64,
     retained_bytes: usize,
     high_water_bytes: usize,
@@ -53,7 +274,7 @@ pub(crate) struct MeasureCacheKey {
 }
 
 pub(crate) type TextSizeKey = (MeasureCacheKey, u32, u32, Axis);
-pub(crate) type TextSizeMap = HashMap<Arc<str>, f32>;
+pub(crate) type TextSizeMap = ClockMap<Arc<str>, f32>;
 
 const TEXT_MEASURE_CACHE_MEASURE_CAPACITY: usize = 64;
 const TEXT_MEASURE_CACHE_TEXT_CAPACITY: usize = 128;
@@ -79,9 +300,9 @@ impl TextMeasureCache {
     /// Create a new, empty text-measurement cache.
     pub fn new() -> Self {
         Self {
-            prepared_vertical: HashMap::new(),
-            prepared_horizontal: HashMap::new(),
-            sizes: HashMap::new(),
+            prepared_vertical: ClockMap::new(),
+            prepared_horizontal: ClockMap::new(),
+            sizes: ClockMap::new(),
             solve_epoch: 0,
             retained_bytes: 0,
             high_water_bytes: 0,
@@ -129,45 +350,19 @@ impl TextMeasureCache {
         self.evictions = self.evictions.saturating_add(entries);
     }
 
-    /// Evict prepared entries (largest charges first by construction)
-    /// and then size entries until the byte budget holds.
+    /// Evict prepared entries and then size entries in deterministic Clock order
+    /// until the byte budget holds.
     fn enforce_byte_budget(&mut self) {
         while self.retained_bytes > TEXT_MEASURE_CACHE_MAX_BYTES {
-            if let Some((&key, map)) = self.prepared_vertical.iter().next()
-                && let Some(text) = map.keys().next().cloned()
-            {
-                let charge = prepared_charge(&text);
-                if let Some(map) = self.prepared_vertical.get_mut(&key) {
-                    map.remove(&text);
-                    if map.is_empty() {
-                        self.prepared_vertical.remove(&key);
-                    }
-                }
-                self.uncharge(charge);
+            if let Some((text, _)) = evict_nested_one(&mut self.prepared_vertical) {
+                self.uncharge(prepared_charge(&text));
                 continue;
             }
-            if let Some((&key, map)) = self.prepared_horizontal.iter().next()
-                && let Some(text) = map.keys().next().cloned()
-            {
-                let charge = prepared_charge(&text);
-                if let Some(map) = self.prepared_horizontal.get_mut(&key) {
-                    map.remove(&text);
-                    if map.is_empty() {
-                        self.prepared_horizontal.remove(&key);
-                    }
-                }
-                self.uncharge(charge);
+            if let Some((text, _)) = evict_nested_one(&mut self.prepared_horizontal) {
+                self.uncharge(prepared_charge(&text));
                 continue;
             }
-            if let Some((&key, map)) = self.sizes.iter().next()
-                && let Some(text) = map.keys().next().cloned()
-            {
-                if let Some(map) = self.sizes.get_mut(&key) {
-                    map.remove(&text);
-                    if map.is_empty() {
-                        self.sizes.remove(&key);
-                    }
-                }
+            if evict_nested_one(&mut self.sizes).is_some() {
                 self.uncharge(SIZE_ENTRY_CHARGE);
                 continue;
             }
@@ -250,9 +445,9 @@ pub(super) fn compute_text_size(
     let params_key = (measure_key, cross_bits, line_bits, input.axis);
 
     // Fast-path: probe the size cache using the borrowed `&str` key so cache
-    // hits do not allocate an `Arc<str>`.
-    if let Some(by_text) = cache.sizes.get(&params_key)
-        && let Some(&size) = by_text.get(input.text)
+    // hits do not allocate an `Arc<str>` while marking the Clock slot referenced.
+    if let Some(by_text) = cache.sizes.get_mut_touch(&params_key)
+        && let Some(&size) = by_text.get_touch(input.text)
     {
         return size.max(input.min);
     }
@@ -270,24 +465,24 @@ pub(super) fn compute_text_size(
         Axis::Vertical => {
             if !cache.prepared_vertical.contains_key(&measure_key)
                 && cache.prepared_vertical.len() >= TEXT_MEASURE_CACHE_MEASURE_CAPACITY
-                && let Some(evicted_key) = cache.prepared_vertical.keys().next().copied()
-                && let Some(evicted) = cache.prepared_vertical.remove(&evicted_key)
+                && let Some((_, evicted)) = cache.prepared_vertical.evict_one()
             {
                 for text in evicted.keys() {
                     cache.uncharge(prepared_charge(text));
                 }
             }
-            let prepared = cache.prepared_vertical.entry(measure_key).or_default();
+            let prepared = cache
+                .prepared_vertical
+                .entry_or_insert_with(measure_key, ClockMap::new);
             let is_new = !prepared.contains_key(input.text);
             if is_new
                 && prepared.len() >= TEXT_MEASURE_CACHE_TEXT_CAPACITY
-                && let Some(evicted_text) = prepared.keys().next().cloned()
+                && let Some((evicted_text, _)) = prepared.evict_one()
             {
-                prepared.remove(&evicted_text);
                 evicted_charge = evicted_charge.saturating_add(prepared_charge(&evicted_text));
                 evicted_entries = evicted_entries.saturating_add(1);
             }
-            let prepared = prepared.entry(Arc::clone(&text_arc)).or_insert_with(|| {
+            let prepared = prepared.entry_or_insert_with(Arc::clone(&text_arc), || {
                 prepare(input.text, input.measure, input.profile, input.options)
             });
             if is_new {
@@ -304,24 +499,24 @@ pub(super) fn compute_text_size(
         Axis::Horizontal => {
             if !cache.prepared_horizontal.contains_key(&measure_key)
                 && cache.prepared_horizontal.len() >= TEXT_MEASURE_CACHE_MEASURE_CAPACITY
-                && let Some(evicted_key) = cache.prepared_horizontal.keys().next().copied()
-                && let Some(evicted) = cache.prepared_horizontal.remove(&evicted_key)
+                && let Some((_, evicted)) = cache.prepared_horizontal.evict_one()
             {
                 for text in evicted.keys() {
                     cache.uncharge(prepared_charge(text));
                 }
             }
-            let prepared = cache.prepared_horizontal.entry(measure_key).or_default();
+            let prepared = cache
+                .prepared_horizontal
+                .entry_or_insert_with(measure_key, ClockMap::new);
             let is_new = !prepared.contains_key(input.text);
             if is_new
                 && prepared.len() >= TEXT_MEASURE_CACHE_TEXT_CAPACITY
-                && let Some(evicted_text) = prepared.keys().next().cloned()
+                && let Some((evicted_text, _)) = prepared.evict_one()
             {
-                prepared.remove(&evicted_text);
                 evicted_charge = evicted_charge.saturating_add(prepared_charge(&evicted_text));
                 evicted_entries = evicted_entries.saturating_add(1);
             }
-            let prepared = prepared.entry(Arc::clone(&text_arc)).or_insert_with(|| {
+            let prepared = prepared.entry_or_insert_with(Arc::clone(&text_arc), || {
                 prepare_with_segments(input.text, input.measure, input.profile, input.options)
             });
             if is_new {
@@ -337,23 +532,18 @@ pub(super) fn compute_text_size(
 
     if !cache.sizes.contains_key(&params_key)
         && cache.sizes.len() >= TEXT_MEASURE_CACHE_SIZE_KEY_CAPACITY
-        && let Some(evicted_key) = cache.sizes.keys().next().copied()
-        && let Some(evicted) = cache.sizes.remove(&evicted_key)
+        && let Some((_, evicted)) = cache.sizes.evict_one()
     {
-        for _ in evicted.values() {
+        for _ in evicted.keys() {
             cache.uncharge(SIZE_ENTRY_CHARGE);
         }
     }
-    let is_new_size = !cache
-        .sizes
-        .get(&params_key)
-        .is_some_and(|sizes| sizes.contains_key(input.text));
-    let sizes = cache.sizes.entry(params_key).or_default();
+    let sizes = cache.sizes.entry_or_insert_with(params_key, ClockMap::new);
+    let is_new_size = !sizes.contains_key(input.text);
     if is_new_size
         && sizes.len() >= TEXT_MEASURE_CACHE_TEXT_CAPACITY
-        && let Some(evicted_text) = sizes.keys().next().cloned()
+        && sizes.evict_one().is_some()
     {
-        sizes.remove(&evicted_text);
         evicted_charge = evicted_charge.saturating_add(SIZE_ENTRY_CHARGE);
         evicted_entries = evicted_entries.saturating_add(1);
     }
@@ -516,5 +706,21 @@ mod tests {
                 .values()
                 .all(|texts| texts.len() <= TEXT_MEASURE_CACHE_TEXT_CAPACITY)
         );
+    }
+
+    #[test]
+    fn clock_eviction_is_deterministic_fifo_and_gives_hits_second_chance() {
+        let mut map: ClockMap<u32, &'static str> = ClockMap::new();
+        map.insert(10, "ten");
+        map.insert(20, "twenty");
+        map.insert(30, "thirty");
+
+        // Touch key 10 so it gets a second chance; key 20 is now the oldest unreferenced entry.
+        assert_eq!(map.get_touch(&10), Some(&"ten"));
+        assert_eq!(map.evict_one(), Some((20, "twenty")));
+        // Next eviction drops key 30 (still unreferenced), preserving key 10 until the second sweep.
+        assert_eq!(map.evict_one(), Some((30, "thirty")));
+        assert_eq!(map.evict_one(), Some((10, "ten")));
+        assert_eq!(map.evict_one(), None);
     }
 }

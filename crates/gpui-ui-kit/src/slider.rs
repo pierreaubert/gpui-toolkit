@@ -37,6 +37,7 @@ use std::sync::Arc;
 struct SliderInteractionState {
     focus: FocusHandle,
     value: f32,
+    track_origin_x: Option<f32>,
 }
 
 mod slider_size;
@@ -404,12 +405,12 @@ impl RenderOnce for Slider {
             f64::from(self.max),
         ) as f32;
 
-        let fill_width = (width * progress).max(0.0);
-        let thumb_left = (width * progress) - (thumb_size / 2.0);
+        let fill_width = (width * progress).clamp(0.0, width);
+        let max_thumb_left = (width - thumb_size).max(0.0);
+        let thumb_left = ((width * progress) - (thumb_size / 2.0)).clamp(0.0, max_thumb_left);
         let thumb_id = ElementId::from((self.id.clone(), "thumb"));
-        let value_label = format!("{:.1}", self.value);
 
-        // Keep focus across value-driven panel redraws, like other stateful controls.
+        // Keep focus and measured track origin across value-driven panel redraws.
         let initial_value = self.value;
         let interaction_state = window.use_keyed_state(
             ElementId::from((self.id.clone(), "slider-focus")),
@@ -417,6 +418,7 @@ impl RenderOnce for Slider {
             move |_, cx| SliderInteractionState {
                 focus: cx.focus_handle(),
                 value: initial_value,
+                track_origin_x: None,
             },
         );
         // Consecutive gestures can arrive before the application's next render.
@@ -441,6 +443,7 @@ impl RenderOnce for Slider {
             }
 
             if self.show_value {
+                let value_label = format!("{:.1}", self.value);
                 label_row = label_row.child(div().text_color(value_color).child(value_label));
             }
 
@@ -483,7 +486,7 @@ impl RenderOnce for Slider {
                 let mut thumb = div()
                     .id(thumb_id)
                     .absolute()
-                    .left(px(thumb_left.max(0.0)))
+                    .left(px(thumb_left))
                     .w(px(thumb_size))
                     .h(px(thumb_size))
                     .rounded_full()
@@ -536,19 +539,66 @@ impl RenderOnce for Slider {
                 on_reset: None,
                 ..self.clone_for_calculation()
             };
+            let snap_down = snap_slider.clone_for_calculation();
             let snap_drag = snap_slider.clone_for_calculation();
             let snap_drag_end = snap_slider.clone_for_calculation();
             let snap_scroll = snap_slider.clone_for_calculation();
             let snap_key = snap_slider.clone_for_calculation();
             let focus_down = focus_handle.clone();
             let focus_hover = focus_handle.clone();
+            let state_for_bounds = interaction_state.clone();
 
             track = track
+                .child(
+                    gpui::canvas(
+                        move |bounds, _, cx| {
+                            let ox: f32 = bounds.origin.x.into();
+                            state_for_bounds.update(cx, |s, _| s.track_origin_x = Some(ox));
+                        },
+                        |_, (), _, _| {},
+                    )
+                    .absolute()
+                    .inset_0(),
+                )
                 .on_mouse_down(MouseButton::Left, move |event, window, cx| {
                     cx.stop_propagation();
                     focus_down.focus(window, cx);
                     let click_x: f32 = event.position.x.into();
-                    let value_at_press = state_down.read(cx).value;
+                    let (mut value_at_press, track_ox) = {
+                        let s = state_down.read(cx);
+                        (s.value, s.track_origin_x)
+                    };
+
+                    // Jump immediately when clicking the track outside the current thumb.
+                    if let Some(origin_x) = track_ox
+                        && width > 0.0
+                    {
+                        let local_x = click_x - origin_x;
+                        let cur_norm = snap_down.effective_scale().value_to_normalized(
+                            f64::from(value_at_press),
+                            f64::from(snap_down.min),
+                            f64::from(snap_down.max),
+                        ) as f32;
+                        let cur_thumb =
+                            ((width * cur_norm) - (thumb_size / 2.0)).clamp(0.0, max_thumb_left);
+                        let on_thumb = local_x >= cur_thumb && local_x <= cur_thumb + thumb_size;
+                        if !on_thumb && (0.0..=width).contains(&local_x) {
+                            let norm = f64::from((local_x / width).clamp(0.0, 1.0));
+                            let raw = snap_down.effective_scale().normalized_to_value(
+                                norm,
+                                f64::from(snap_down.min),
+                                f64::from(snap_down.max),
+                            ) as f32;
+                            let jumped = snap_down.snap_value(raw);
+                            if (jumped - value_at_press).abs() > f32::EPSILON {
+                                value_at_press = jumped;
+                                state_down.update(cx, |s, _| s.value = jumped);
+                                if let Some(ref handler) = on_change_down {
+                                    handler(jumped, window, cx);
+                                }
+                            }
+                        }
+                    }
 
                     if let Some(ref handler) = on_drag_start {
                         handler(click_x, value_at_press, window, cx);

@@ -15,6 +15,9 @@ unsafe extern "C" {
 
 #[inline(never)]
 pub(crate) fn request_frame_for_window(window: &super::super::window::IosWindow) {
+    if crate::accessibility::take_accessibility_snapshot_dirty() {
+        crate::ios::ffi::gpui_ios_refresh_accessibility();
+    }
     window.pump_momentum();
     let text_dirty = crate::TEXT_INPUT_DIRTY.swap(false, Ordering::AcqRel);
     let forced_frame = window.forced_frame_pending.replace(false);

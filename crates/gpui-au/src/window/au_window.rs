@@ -24,14 +24,29 @@ use std::{
     ptr::NonNull,
     rc::Rc,
     sync::{
-        Arc, OnceLock,
+        Arc,
         atomic::{AtomicUsize, Ordering},
     },
 };
 
-/// Single shared fallback atlas used when no wgpu renderer is available.
-/// Avoids allocating a fresh `Mutex`+`HashMap` on every `sprite_atlas()` call.
-static FALLBACK_ATLAS: OnceLock<Arc<FallbackAtlas>> = OnceLock::new();
+fn sanitize_geometry(width: f32, height: f32, scale: f32) -> Option<(f32, f32, f32)> {
+    if !width.is_finite()
+        || !height.is_finite()
+        || !scale.is_finite()
+        || width <= 0.0
+        || height <= 0.0
+        || scale <= 0.0
+    {
+        return None;
+    }
+    Some((width, height, scale))
+}
+
+fn drawable_pixels(width: f32, height: f32, scale: f32) -> (i32, i32) {
+    let pixel_w = ((f64::from(width) * f64::from(scale)).round() as i32).max(1);
+    let pixel_h = ((f64::from(height) * f64::from(scale)).round() as i32).max(1);
+    (pixel_w, pixel_h)
+}
 
 fn previous_utf16_code_point_start(caret: usize, suffix: &str) -> usize {
     suffix.chars().last().map_or(caret, |character| {
@@ -74,8 +89,11 @@ pub(crate) struct AuWindow {
     frame_throttle: FrameThrottle,
     /// Frames dropped because the renderer was busy (`try_lock` failed).
     dropped_frames: AtomicUsize,
-    /// Minimal host parameter bridge (`AUParameterTree` analogue).
-    parameters: AuParameterTree,
+    /// Per-window bounded fallback atlas used before wgpu initialization or under contention.
+    fallback_atlas: Arc<FallbackAtlas>,
+    /// Shared host parameter bridge (`AUParameterTree` analogue), also held on `AuContext`
+    /// so audio/automation threads can access parameters without touching `!Send` `AuWindow`.
+    parameters: Arc<AuParameterTree>,
 }
 
 /// Deferred arguments for lazy wgpu renderer construction.
@@ -89,16 +107,35 @@ impl AuWindow {
     ///
     /// The `NSView` must have been set in the `PENDING_VIEW` thread-local by
     /// `gpui_au_create` before calling `app.run()` / `open_window()`.
-    pub fn new(_handle: AnyWindowHandle, _params: WindowParams) -> Self {
+    pub(crate) fn with_parameters(
+        _handle: AnyWindowHandle,
+        _params: WindowParams,
+        parameters: Arc<AuParameterTree>,
+    ) -> Self {
         nslog_verbose(b"SOTF AuWindow::new: entry");
 
         let view_info = PENDING_VIEW.with(|pv| pv.borrow_mut().take());
         let (ns_view, width, height, scale) = if let Some(info) = view_info {
             nslog_verbose(b"SOTF AuWindow::new: PENDING_VIEW found");
-            (info.ns_view, info.width, info.height, info.scale)
+            let width = if info.width.is_finite() && info.width > 0.0 {
+                info.width
+            } else {
+                600.0
+            };
+            let height = if info.height.is_finite() && info.height > 0.0 {
+                info.height
+            } else {
+                400.0
+            };
+            let scale = if info.scale.is_finite() && info.scale > 0.0 {
+                info.scale
+            } else {
+                2.0
+            };
+            (info.ns_view, width, height, scale)
         } else {
             nslog_verbose(b"SOTF AuWindow::new: No PENDING_VIEW -- creating without renderer");
-            return Self::without_view();
+            return Self::without_view_with_parameters(parameters);
         };
 
         // Configure the NSView with a CAMetalLayer for wgpu rendering.
@@ -123,8 +160,7 @@ impl AuWindow {
         // Defer the blocking wgpu device/surface creation to the first frame
         // (see `ensure_renderer_initialized`): AU instantiation must return
         // to the host quickly with only the placeholder layer in place.
-        let pixel_w = ((width * scale) as i32).max(1);
-        let pixel_h = ((height * scale) as i32).max(1);
+        let (pixel_w, pixel_h) = drawable_pixels(width, height, scale);
 
         Self {
             view: ns_view,
@@ -155,14 +191,15 @@ impl AuWindow {
             surface_debounce: ResizeDebounce::default(),
             frame_throttle: FrameThrottle::default(),
             dropped_frames: AtomicUsize::new(0),
-            parameters: AuParameterTree::with_default_plugin_params(),
+            fallback_atlas: Arc::new(FallbackAtlas::new()),
+            parameters,
         }
     }
 
-    /// Window without a host view (no `PENDING_VIEW)`: placeholder bounds and
-    /// no renderer. Drawing falls back to the shared CPU atlas stub and all
-    /// surface work is skipped until a view arrives via `handle_resize`.
-    fn without_view() -> Self {
+    /// Window without a host view (no `PENDING_VIEW`): placeholder bounds and
+    /// no renderer. Drawing falls back to the per-window bounded CPU atlas stub
+    /// and all surface work is skipped until a view arrives via `handle_resize`.
+    pub(crate) fn without_view_with_parameters(parameters: Arc<AuParameterTree>) -> Self {
         Self {
             view: std::ptr::null_mut(),
             bounds: Cell::new(Bounds {
@@ -189,8 +226,13 @@ impl AuWindow {
             surface_debounce: ResizeDebounce::default(),
             frame_throttle: FrameThrottle::default(),
             dropped_frames: AtomicUsize::new(0),
-            parameters: AuParameterTree::with_default_plugin_params(),
+            fallback_atlas: Arc::new(FallbackAtlas::new()),
+            parameters,
         }
+    }
+
+    pub(crate) fn parameters_arc(&self) -> Arc<AuParameterTree> {
+        Arc::clone(&self.parameters)
     }
 
     /// Construct the wgpu renderer on first use, not on the AU instantiation
@@ -290,6 +332,9 @@ impl AuWindow {
 
     /// Handle resize from the host (called from Swift via FFI)
     pub fn handle_resize(&self, width: f32, height: f32, scale: f32) {
+        let Some((width, height, scale)) = sanitize_geometry(width, height, scale) else {
+            return;
+        };
         let new_size = size(px(width), px(height));
         self.bounds.set(Bounds {
             origin: Default::default(),
@@ -318,8 +363,7 @@ impl AuWindow {
 
         // Update wgpu surface (debounced; bounds/layer/callback above already
         // track the newest host size immediately).
-        let pixel_w = ((width * scale) as i32).max(1);
-        let pixel_h = ((height * scale) as i32).max(1);
+        let (pixel_w, pixel_h) = drawable_pixels(width, height, scale);
         let drawable = size(DevicePixels(pixel_w), DevicePixels(pixel_h));
         if !self.view.is_null() && self.renderer.lock().is_none() {
             // No renderer yet (lazy init pending or a previous attempt
@@ -415,22 +459,26 @@ impl AuWindow {
     }
 
     /// Number of parameters in the plugin's parameter tree.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn parameter_count(&self) -> usize {
         self.parameters.parameter_count()
     }
 
     /// Current value of a parameter, or `None` for an unknown id.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn parameter_value(&self, id: u32) -> Option<f32> {
         self.parameters.get_value(id)
     }
 
     /// Store a clamped parameter value. Returns false for an unknown id.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn set_parameter_value(&self, id: u32, value: f32) -> bool {
         self.parameters.set_value(id, value).is_ok()
     }
 
     /// Register a host parameter. Returns false on duplicate ids or
     /// invalid ranges.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn register_parameter(
         &self,
         id: u32,
@@ -445,11 +493,13 @@ impl AuWindow {
     }
 
     /// Serialize the plugin state (`fullState` analogue).
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn capture_plugin_state(&self) -> Vec<u8> {
         self.parameters.capture_state()
     }
 
     /// Restore plugin state. Returns false on a corrupt payload.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn restore_plugin_state(&self, bytes: &[u8]) -> bool {
         self.parameters.restore_state(bytes).is_ok()
     }
@@ -674,9 +724,7 @@ impl PlatformWindow for AuWindow {
         {
             return inner.sprite_atlas().clone();
         }
-        FALLBACK_ATLAS
-            .get_or_init(|| Arc::new(FallbackAtlas::new()))
-            .clone()
+        Arc::clone(&self.fallback_atlas) as Arc<dyn PlatformAtlas>
     }
 
     fn is_subpixel_rendering_supported(&self) -> bool {
@@ -702,34 +750,9 @@ mod tests {
     use crate::window::with_au_window;
 
     fn empty_window() -> AuWindow {
-        AuWindow {
-            view: std::ptr::null_mut(),
-            bounds: Cell::new(Bounds {
-                origin: Default::default(),
-                size: size(px(600.0), px(400.0)),
-            }),
-            scale_factor: Cell::new(2.0),
-            input_handler: RefCell::new(None),
-            request_frame_callback: CallbackSlot::new(),
-            input_callback: CallbackSlot::new(),
-            active: TransitionCell::new(true),
-            hovered: TransitionCell::new(false),
-            resize_callback: CallbackSlot::new(),
-            moved_callback: CallbackSlot::new(),
-            should_close_callback: CallbackSlot::new(),
-            hit_test_callback: CallbackSlot::new(),
-            close_callback: RefCell::new(None),
-            appearance_changed_callback: CallbackSlot::new(),
-            mouse_position: Cell::new(Point::default()),
-            modifiers: Cell::new(Modifiers::default()),
-            renderer: Mutex::new(None),
-            gpu_context: Rc::new(RefCell::new(None)),
-            pending_gpu_init: Mutex::new(None),
-            surface_debounce: ResizeDebounce::default(),
-            frame_throttle: FrameThrottle::default(),
-            dropped_frames: AtomicUsize::new(0),
-            parameters: AuParameterTree::with_default_plugin_params(),
-        }
+        AuWindow::without_view_with_parameters(Arc::new(
+            AuParameterTree::with_default_plugin_params(),
+        ))
     }
 
     #[test]

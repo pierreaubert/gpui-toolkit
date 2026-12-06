@@ -1,6 +1,7 @@
-use super::consts::IOS_WINDOW_LIST;
+use super::consts::ensure_window_list;
 use super::consts::register_window;
 use super::consts::unregister_window;
+use super::consts::window_snapshot;
 use super::gpui_mod::{
     gpui_ios_attach_to_view, gpui_ios_detach_view, gpui_ios_did_become_active,
     gpui_ios_did_enter_background, gpui_ios_did_finish_launching, gpui_ios_finish_launching,
@@ -14,18 +15,17 @@ use super::gpui_mod::{
     gpui_ios_scene_will_connect, gpui_ios_will_enter_foreground, gpui_ios_will_resign_active,
     gpui_ios_will_terminate,
 };
-use super::window_list_wrapper::WindowListWrapper;
 
 #[test]
 fn test_register_and_unregister_window() {
-    let _ = IOS_WINDOW_LIST.set(WindowListWrapper(std::cell::UnsafeCell::new(Vec::new())));
+    let _ = ensure_window_list();
 
     let dummy: *const crate::ios::window::IosWindow = 0x1234 as *const _;
     register_window(dummy);
-    assert_eq!(unsafe { &*IOS_WINDOW_LIST.get().unwrap().0.get() }.len(), 1);
+    assert!(window_snapshot().contains(&(dummy as usize)));
 
     unregister_window(dummy);
-    assert!(unsafe { &*IOS_WINDOW_LIST.get().unwrap().0.get() }.is_empty());
+    assert!(!window_snapshot().contains(&(dummy as usize)));
 }
 
 #[test]

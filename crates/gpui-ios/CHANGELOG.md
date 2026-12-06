@@ -1,5 +1,30 @@
 # Unreleased
 
+# 0.11.2
+
+## Fixed
+
+- Replaced `Cell<Option<Uuid>>` on `IosDisplay` with `OnceLock<Uuid>` for
+  `Sync` soundness.
+- Replaced `UnsafeCell<Vec<*const IosWindow>>` window registry with
+  `parking_lot::Mutex<SmallVec<[usize; 4]>>` snapshotting window addresses
+  before dispatching callbacks, and guarded off-main-thread UIKit calls in
+  `set_accessibility_snapshot` via `pthread_main_np() != 0`.
+- Fixed glyph `raster_bounds` width padding to `2 * pad`, set
+  `click_count: 0` on horizontal-scroll touch cancellation, and fixed
+  `VelocityTracker` >45ms hold reset, exponential timestamp weighting, and
+  `last_time` ordering.
+
+## Performance
+
+- Flattened `IosAccessibilitySnapshot` in $O(N)$ via `shallow_clone`,
+  added $O(1)$ ASCII fast path + backward char stepping in
+  `StringIndexConverter`, switched `IosTextSystem` cache hits to
+  `RwLock::read()`, replaced `.clear()` cliffs with 2-generation
+  `LayoutCache` / `TwoGenCache`, upgraded `FallbackAtlas` to an $O(1)$
+  intrusive arena LRU, cached `GPUI_IOS_INPUT_DIAG` in `OnceLock`, and
+  gated signpost `format!` behind `AtomicBool`.
+
 # 0.11.1
 
 ## Added

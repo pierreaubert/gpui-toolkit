@@ -23,7 +23,7 @@
 
 use crate::TransformError;
 use crate::gpu::{GpuError, GpuFlow, checked_storage_bytes, dispatch_plan};
-use crate::threshold::{ThresholdMode, subset};
+use crate::threshold::{ThresholdMode, subset_indices};
 use gpui_mesh::{Association, DataSet};
 
 const CLASSIFY_WGSL: &str = r"
@@ -131,14 +131,46 @@ struct Uniforms {
 @group(0) @binding(2) var<storage, read_write> block_offsets: array<u32>;
 @group(0) @binding(3) var<storage, read_write> total: array<u32>;
 
-@compute @workgroup_size(1)
-fn main() {
-    var acc = 0u;
-    for (var b: u32 = 0u; b < uniforms.block_count; b = b + 1u) {
-        block_offsets[b] = acc;
-        acc = acc + block_sums[b];
+var<workgroup> shared_vals: array<u32, 256>;
+var<workgroup> carry: u32;
+
+@compute @workgroup_size(256)
+fn main(@builtin(local_invocation_id) local_id: vec3<u32>) {
+    let tid = local_id.x;
+    if (tid == 0u) {
+        carry = 0u;
     }
-    total[0] = acc;
+    workgroupBarrier();
+    let chunks = (uniforms.block_count + 255u) / 256u;
+    for (var chunk: u32 = 0u; chunk < chunks; chunk = chunk + 1u) {
+        let idx = chunk * 256u + tid;
+        let val = select(0u, block_sums[idx], idx < uniforms.block_count);
+        shared_vals[tid] = val;
+        workgroupBarrier();
+
+        for (var offset: u32 = 1u; offset < 256u; offset = offset << 1u) {
+            var addend = 0u;
+            if (tid >= offset) {
+                addend = shared_vals[tid - offset];
+            }
+            workgroupBarrier();
+            shared_vals[tid] = shared_vals[tid] + addend;
+            workgroupBarrier();
+        }
+
+        let chunk_base = carry;
+        if (idx < uniforms.block_count) {
+            block_offsets[idx] = chunk_base + shared_vals[tid] - val;
+        }
+        workgroupBarrier();
+        if (tid == 255u) {
+            carry = chunk_base + shared_vals[255u];
+        }
+        workgroupBarrier();
+    }
+    if (tid == 0u) {
+        total[0] = carry;
+    }
 }
 ";
 
@@ -592,11 +624,19 @@ pub fn threshold_gpu(
     mode: ThresholdMode,
 ) -> Result<DataSet, TransformError> {
     let cells = gpu.threshold_cells(dataset, field_name, association, lower, upper, mode)?;
-    let mut keep = vec![false; dataset.cell_count()];
-    for cell in cells {
-        keep[cell] = true;
+    for window in cells.windows(2) {
+        if window[0] >= window[1] {
+            return Err(TransformError::Degenerate(
+                "GPU threshold produced unsorted or duplicate cell indices".into(),
+            ));
+        }
     }
-    subset(dataset, &keep)
+    if cells.last().is_some_and(|&cell| cell >= dataset.cell_count()) {
+        return Err(TransformError::Degenerate(
+            "GPU threshold produced an out-of-bounds cell index".into(),
+        ));
+    }
+    subset_indices(dataset, &cells)
 }
 
 #[cfg(test)]
@@ -710,5 +750,57 @@ mod tests {
         )
         .unwrap();
         assert_same(&cpu, &gpu_ds);
+
+        // Multi-block (> 4096 cells -> multiple scan blocks) and multi-chunk (> 256 blocks -> > 1,048,576 cells).
+        let multi_block = DataSet::structured_grid("mb", [20, 20, 16], [0.0; 3], [0.1; 3]).unwrap();
+        let mb_vals: Vec<f64> = (0..multi_block.cell_count())
+            .map(|c| (c % 11) as f64)
+            .collect();
+        let multi_block = multi_block.with_field(Field::scalar("c", mb_vals).on_cells());
+        assert!(multi_block.cell_count() > 4096);
+        let cpu_mb = threshold(&multi_block, "c", Association::Cell, 3.0, 7.0, ThresholdMode::All)
+            .unwrap();
+        let gpu_mb = threshold_gpu(
+            &gpu,
+            &multi_block,
+            "c",
+            Association::Cell,
+            3.0,
+            7.0,
+            ThresholdMode::All,
+        )
+        .unwrap();
+        assert_same(&cpu_mb, &gpu_mb);
+
+        // Multi-chunk SCAN_TOTALS_WGSL (> 256 * 4096 = 1,048,576 cells -> >= 257 blocks).
+        // Build compact vertex cells so connectivity stays ~4.4 MB while exercising 260 blocks!
+        let vertex_count = 260 * 4096 + 137;
+        let positions = vec![[0.0, 0.0, 0.0]; 1];
+        let offsets: Vec<u64> = (0..=vertex_count as u64).collect();
+        let connectivity = vec![0u32; vertex_count];
+        let types = vec![gpui_mesh::CellType::Vertex; vertex_count];
+        let big = DataSet::new(
+            "big",
+            positions,
+            gpui_mesh::Cells {
+                types: types.into(),
+                offsets: offsets.into(),
+                connectivity: connectivity.into(),
+            },
+        )
+        .with_field(
+            Field::scalar(
+                "c",
+                (0..vertex_count).map(|i| (i % 5) as f64).collect::<Vec<_>>(),
+            )
+            .on_cells(),
+        );
+        let kept_gpu = gpu
+            .threshold_cells(&big, "c", Association::Cell, 1.0, 3.0, ThresholdMode::All)
+            .unwrap();
+        let kept_cpu: Vec<usize> = (0..vertex_count)
+            .filter(|&i| (1..=3).contains(&(i % 5)))
+            .collect();
+        assert_eq!(kept_gpu, kept_cpu);
     }
 }

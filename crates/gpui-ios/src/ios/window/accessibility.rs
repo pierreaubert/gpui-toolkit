@@ -82,13 +82,15 @@ impl IosWindow {
         use crate::accessibility::compute_accessibility_diff_into;
 
         let snapshot = crate::accessibility::accessibility_snapshot();
-        let element_count = snapshot
-            .as_ref()
-            .map(|snapshot| snapshot.flattened_node_slice().len())
-            .unwrap_or_default();
-        crate::instrumentation::emit_signpost(
+        crate::instrumentation::emit_signpost_with(
             crate::instrumentation::IosSignpostCategory::Accessibility,
-            format!("accessibility_nodes={element_count}"),
+            || {
+                let element_count = snapshot
+                    .as_ref()
+                    .map(|snapshot| snapshot.flattened_node_slice().len())
+                    .unwrap_or_default();
+                format!("accessibility_nodes={element_count}")
+            },
         );
 
         let prev_snapshot = self.prev_accessibility_snapshot.borrow().clone();
@@ -253,7 +255,7 @@ impl IosWindow {
                 }
                 let _: () = msg_send![self.view, setAccessibilityElements: elements];
 
-                if element_count > 0 {
+                if !ordered_elements.is_empty() {
                     let first_element: *mut Object = msg_send![elements, firstObject];
                     UIAccessibilityPostNotification(
                         UIAccessibilityLayoutChangedNotification,

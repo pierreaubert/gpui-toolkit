@@ -1,5 +1,7 @@
 # Unreleased
 
+# 0.11.2
+
 ## Fixed
 
 - Restored compilation against the pinned GPUI release: implemented the
@@ -12,6 +14,22 @@
   retained across `term_window` and recovered onto the new surface, so
   the sprite atlas GPUI captured at window creation stays the one the
   renderer draws with; a forced resize repaint re-rasterizes text.
+- Kept lift-off `(last_x, last_y)` coordinates anchored during momentum
+  fling so `ScrollWheelEvent` stays over the scroll container, added >45ms
+  hold reset, exponential timestamp weighting, and fixed `last_time`
+  ordering in `momentum.rs`.
+- Woke the main thread in `enqueue_ime_event` and probed GPUI with
+  `MouseDown`/`MouseMove` (`AndroidTouchGesture::Dragging`) before
+  transitioning `Pending -> Scrolling` so sliders and knobs remain
+  draggable.
+
+## Performance
+
+- Replaced `Vec<DelayedTask>` sort/shift with a min-heap
+  (`BinaryHeap<Reverse<DelayedTask>>`) and coalesced `wake_pipe()` writes
+  via `AtomicBool` in `dispatcher.rs`.
+- Skipped `retain_reachable_nodes` in `accessibility.rs` when no child
+  list shrank and the root was unchanged.
 
 # 0.11.1
 

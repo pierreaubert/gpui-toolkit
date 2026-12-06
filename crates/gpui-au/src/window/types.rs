@@ -12,7 +12,34 @@ pub struct PendingViewInfo {
     pub scale: f32,
 }
 
+pub(super) struct FallbackAtlasEntry {
+    pub(super) key: AtlasKey,
+    pub(super) tile: AtlasTile,
+    pub(super) prev: u32,
+    pub(super) next: u32,
+}
+
 pub(super) struct FallbackAtlasState {
     pub(super) next_id: u32,
-    pub(super) tiles: HashMap<AtlasKey, AtlasTile>,
+    pub(super) index: HashMap<AtlasKey, u32>,
+    pub(super) entries: Vec<Option<FallbackAtlasEntry>>,
+    pub(super) free: Vec<u32>,
+    pub(super) head: u32,
+    pub(super) tail: u32,
+}
+
+impl FallbackAtlasState {
+    pub(super) const NONE: u32 = u32::MAX;
+    pub(super) const MAX_TILES: usize = 4096;
+
+    pub(super) fn new() -> Self {
+        Self {
+            next_id: 1,
+            index: HashMap::new(),
+            entries: Vec::new(),
+            free: Vec::new(),
+            head: Self::NONE,
+            tail: Self::NONE,
+        }
+    }
 }

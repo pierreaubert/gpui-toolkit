@@ -282,16 +282,10 @@ struct VelloChartContentKey {
 #[cfg(feature = "gpu-2d")]
 fn vello_color_scale_key(scale: &ColorScale) -> VelloColorScaleKey {
     match scale {
-        ColorScale::Viridis => VelloColorScaleKey::Builtin(0),
-        ColorScale::Plasma => VelloColorScaleKey::Builtin(1),
-        ColorScale::Inferno => VelloColorScaleKey::Builtin(2),
-        ColorScale::Magma => VelloColorScaleKey::Builtin(3),
-        ColorScale::Heat => VelloColorScaleKey::Builtin(4),
-        ColorScale::Coolwarm => VelloColorScaleKey::Builtin(5),
-        ColorScale::Greys => VelloColorScaleKey::Builtin(6),
         ColorScale::Custom(mapper) => {
             VelloColorScaleKey::Custom(Arc::as_ptr(mapper).cast::<()>() as usize)
         }
+        builtin => VelloColorScaleKey::Builtin(builtin.to_colormap_index() as u8),
     }
 }
 

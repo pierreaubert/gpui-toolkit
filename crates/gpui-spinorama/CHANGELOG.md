@@ -1,5 +1,19 @@
 # Unreleased
 
+# 0.11.7
+
+## Performance
+
+- Gated 3D sphere and `Surface3DData::from_grid` rebuilds behind
+  `contour_data_revision` + `sphere_freq_idx` checks, precomputed sorted
+  1D `h_profile`/`v_profile` arrays with `partition_point` + `ln(freq)`
+  interpolation outside the `73 x 37` loop, and removed redundant
+  `cx.notify()` calls on mouse down/up.
+- Wrapped `ContourGeometryCache` fields in `Arc`, added revision-keyed
+  `DirectivityGeometryCache` for `render_contour_old.rs`, and precomputed
+  1D radial/angular brackets with quantized color-bin wedge batching in
+  `render_contour_polar.rs`.
+
 # 0.11.6
 
 ## Fixed

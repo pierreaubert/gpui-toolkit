@@ -125,15 +125,11 @@ impl<R: Clone> Scale<f64, R> for ThresholdScale<R> {
             return self.range_values[0].clone();
         }
 
-        // Find which bucket the value falls into
+        // Binary-search thresholds in O(log K).
         let index = self
             .thresholds
-            .iter()
-            .position(|&t| value < t)
-            .unwrap_or(self.thresholds.len());
-
-        // Clamp to valid range index
-        let index = index.min(self.range_values.len() - 1);
+            .partition_point(|&t| t <= value)
+            .min(self.range_values.len() - 1);
         self.range_values[index].clone()
     }
 

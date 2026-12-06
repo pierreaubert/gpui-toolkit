@@ -6,18 +6,20 @@ use gpui_mesh::{CellType, DataSet, tetrahedra};
 
 const LEAF_CELLS: usize = 32;
 
+type StencilHit = ([u32; 4], [f64; 4]);
+
 #[derive(Clone, Copy, Default)]
 struct Node {
     min: [f64; 3],
     max: [f64; 3],
-    first: usize,
-    count: usize,
+    first: u32,
+    count: u32,
 }
 
 pub(crate) struct StencilLocator<'a> {
     dataset: &'a DataSet,
     valid: Option<&'a [bool]>,
-    cells: Vec<usize>,
+    cells: Vec<u32>,
     nodes: Vec<Node>,
     has_volume: bool,
     first_cell: usize,
@@ -83,78 +85,208 @@ impl<'a> StencilLocator<'a> {
                 .filter(|&cell| supported(cell))
                 .count()
         };
-        let mut cells = Vec::with_capacity(count);
+        let mut cells: Vec<u32> = Vec::with_capacity(count);
         if count > 0 {
-            cells.extend((0..dataset.cell_count()).filter(|&cell| supported(cell)));
+            cells.extend(
+                (0..dataset.cell_count())
+                    .filter(|&cell| supported(cell))
+                    .filter_map(|cell| u32::try_from(cell).ok()),
+            );
         }
-        let first_cell = cells.first().copied().unwrap_or(usize::MAX);
-        let mut locator = Self {
+        let count = cells.len();
+        let first_cell = cells.first().map_or(usize::MAX, |&c| c as usize);
+        let mut nodes = Vec::with_capacity(if count > 0 { node_count(count) } else { 0 });
+        if count > 0 {
+            nodes.push(Node::default());
+            if count <= LEAF_CELLS {
+                let _ = Self::build_leaf(dataset, &cells, &mut nodes, 0, 0, count);
+            } else {
+                // Pack 10-bit quantized 3D cell centroids into one u32 alongside cell id
+                // (`(u32, u32)` = 8 bytes/cell) so `select_nth_unstable_by` never recomputes
+                // `bounds(dataset, cell)` while staying inside the strict 16B/cell alloc contract.
+                let mut gmin = [f64::INFINITY; 3];
+                let mut gmax = [f64::NEG_INFINITY; 3];
+                for p in dataset.positions.iter() {
+                    for axis in 0..3 {
+                        gmin[axis] = gmin[axis].min(p[axis]);
+                        gmax[axis] = gmax[axis].max(p[axis]);
+                    }
+                }
+                let inv_span: [f64; 3] = std::array::from_fn(|axis| {
+                    let span = gmax[axis] - gmin[axis];
+                    if span.is_finite() && span > 0.0 {
+                        1023.0 / span
+                    } else {
+                        0.0
+                    }
+                });
+                let quantize = |lo: [f64; 3], hi: [f64; 3]| -> u32 {
+                    let mut packed = 0u32;
+                    for axis in 0..3 {
+                        let c = f64::midpoint(lo[axis], hi[axis]);
+                        let q = if inv_span[axis] > 0.0 {
+                            ((c - gmin[axis]) * inv_span[axis]).clamp(0.0, 1023.0) as u32
+                        } else {
+                            0
+                        };
+                        packed |= q << (axis * 10);
+                    }
+                    packed
+                };
+                let mut keys: Vec<(u32, u32)> = Vec::with_capacity(count);
+                for &cell in &cells {
+                    let (lo, hi) = bounds(dataset, cell as usize);
+                    keys.push((quantize(lo, hi), cell));
+                }
+                let _ = Self::build(dataset, &mut keys, &mut cells, &mut nodes, 0, 0, count);
+            }
+        }
+        Self {
             dataset,
             valid,
             cells,
-            nodes: Vec::with_capacity(if count > 0 { node_count(count) } else { 0 }),
+            nodes,
             has_volume,
             first_cell,
-        };
-        if count > 0 {
-            locator.nodes.push(Node::default());
-            locator.build(0, 0, count);
         }
-        locator
     }
 
-    fn build(&mut self, node: usize, first: usize, count: usize) {
+    fn build_leaf(
+        dataset: &DataSet,
+        cells: &[u32],
+        nodes: &mut [Node],
+        node: usize,
+        first: usize,
+        count: usize,
+    ) -> ([f64; 3], [f64; 3]) {
         let mut min = [f64::INFINITY; 3];
         let mut max = [f64::NEG_INFINITY; 3];
-        for &cell in &self.cells[first..first + count] {
-            let (lo, hi) = bounds(self.dataset, cell);
+        for &cell in &cells[first..first + count] {
+            let (lo, hi) = bounds(dataset, cell as usize);
             for axis in 0..3 {
                 min[axis] = min[axis].min(lo[axis]);
                 max[axis] = max[axis].max(hi[axis]);
             }
         }
         let (lo, hi) = expanded(min, max);
-        if count <= LEAF_CELLS {
-            self.nodes[node] = Node {
-                min: lo,
-                max: hi,
-                first,
-                count,
-            };
-            return;
-        }
-        let axis = (0..3)
-            .max_by(|&a, &b| (max[a] - min[a]).total_cmp(&(max[b] - min[b])))
-            .unwrap_or(0);
-        let dataset = self.dataset;
-        let center = |cell: usize| {
-            let (min, max) = bounds(dataset, cell);
-            f64::midpoint(min[axis], max[axis])
-        };
-        let mid = count / 2;
-        let _ = self.cells[first..first + count].select_nth_unstable_by(mid, |&a, &b| {
-            center(a).total_cmp(&center(b)).then_with(|| a.cmp(&b))
-        });
-        let left = self.nodes.len();
-        self.nodes.extend([Node::default(); 2]);
-        self.nodes[node] = Node {
+        nodes[node] = Node {
             min: lo,
             max: hi,
-            first: left,
+            first: first as u32,
+            count: count as u32,
+        };
+        (min, max)
+    }
+
+    fn build(
+        dataset: &DataSet,
+        keys: &mut [(u32, u32)],
+        cells: &mut [u32],
+        nodes: &mut Vec<Node>,
+        node: usize,
+        first: usize,
+        count: usize,
+    ) -> ([f64; 3], [f64; 3]) {
+        if count <= LEAF_CELLS {
+            for (dst, &(_, cell)) in cells[first..first + count]
+                .iter_mut()
+                .zip(&keys[first..first + count])
+            {
+                *dst = cell;
+            }
+            return Self::build_leaf(dataset, cells, nodes, node, first, count);
+        }
+        let mut qmin = [1023u32; 3];
+        let mut qmax = [0u32; 3];
+        for &(packed, _) in &keys[first..first + count] {
+            for axis in 0..3 {
+                let q = (packed >> (axis * 10)) & 0x3ff;
+                qmin[axis] = qmin[axis].min(q);
+                qmax[axis] = qmax[axis].max(q);
+            }
+        }
+        let axis = (0..3).max_by_key(|&a| qmax[a] - qmin[a]).unwrap_or(0);
+        let shift = axis * 10;
+        let mid = count / 2;
+        let _ = keys[first..first + count].select_nth_unstable_by(mid, |&(pa, ca), &(pb, cb)| {
+            ((pa >> shift) & 0x3ff)
+                .cmp(&((pb >> shift) & 0x3ff))
+                .then_with(|| ca.cmp(&cb))
+        });
+        let left = nodes.len();
+        nodes.extend([Node::default(); 2]);
+        let (min_l, max_l) = Self::build(dataset, keys, cells, nodes, left, first, mid);
+        let (min_r, max_r) =
+            Self::build(dataset, keys, cells, nodes, left + 1, first + mid, count - mid);
+        let min = std::array::from_fn(|a| min_l[a].min(min_r[a]));
+        let max = std::array::from_fn(|a| max_l[a].max(max_r[a]));
+        let (lo, hi) = expanded(min, max);
+        nodes[node] = Node {
+            min: lo,
+            max: hi,
+            first: left as u32,
             count: 0,
         };
-        self.build(left, first, mid);
-        self.build(left + 1, first + mid, count - mid);
+        (min, max)
     }
 
     pub(crate) fn has_volume(&self) -> bool {
         self.has_volume
     }
 
+    fn eval_cell(&self, cell: usize, p: [f64; 3]) -> Option<([u32; 4], [f64; 4])> {
+        let kind = *self.dataset.cells.types.get(cell)?;
+        if !kind.is_volume() {
+            return None;
+        }
+        if kind != CellType::Tetra {
+            let (min, max) = bounds(self.dataset, cell);
+            let (min, max) = expanded(min, max);
+            if !contains(min, max, p) {
+                return None;
+            }
+        }
+        for tet in tetrahedra(kind, self.dataset.cells.cell(cell).unwrap_or(&[])) {
+            if self
+                .valid
+                .is_some_and(|mask| tet.iter().any(|&node| !mask[node as usize]))
+            {
+                continue;
+            }
+            let corners = tet.map(|node| self.dataset.positions[node as usize]);
+            if let Some(weights) = barycentric(corners, p) {
+                return Some((tet, weights));
+            }
+        }
+        None
+    }
+
+    pub(crate) fn weights_with_hint(
+        &self,
+        p: [f64; 3],
+        last_cell: &mut Option<usize>,
+    ) -> Option<([u32; 4], [f64; 4])> {
+        if self.nodes.is_empty() || !p.iter().all(|v| v.is_finite()) {
+            return None;
+        }
+        if let Some(cell) = *last_cell
+            && let Some(hit) = self.eval_cell(cell, p)
+        {
+            return Some(hit);
+        }
+        let (hit, found_cell) = self.search_bvh(p);
+        *last_cell = found_cell;
+        hit
+    }
+
     pub(crate) fn weights(&self, p: [f64; 3]) -> Option<([u32; 4], [f64; 4])> {
         if self.nodes.is_empty() || !p.iter().all(|v| v.is_finite()) {
             return None;
         }
+        self.search_bvh(p).0
+    }
+
+    fn search_bvh(&self, p: [f64; 3]) -> (Option<StencilHit>, Option<usize>) {
         // Median splits bound depth by log2(cell count). An allocatable usize
         // slice cannot reach depth 64, including the pending sibling stack.
         let mut stack = [0usize; 64];
@@ -168,12 +300,16 @@ impl<'a> StencilLocator<'a> {
                 continue;
             }
             if node.count == 0 {
-                stack[len] = node.first + 1;
-                stack[len + 1] = node.first;
+                let first = node.first as usize;
+                stack[len] = first + 1;
+                stack[len + 1] = first;
                 len += 2;
                 continue;
             }
-            for &cell in &self.cells[node.first..node.first + node.count] {
+            let first = node.first as usize;
+            let count = node.count as usize;
+            for &cell_u32 in &self.cells[first..first + count] {
+                let cell = cell_u32 as usize;
                 if cell >= best_cell {
                     continue;
                 }
@@ -197,14 +333,14 @@ impl<'a> StencilLocator<'a> {
                         best = Some((tet, weights));
                         best_cell = cell;
                         if cell == self.first_cell {
-                            return best;
+                            return (best, Some(best_cell));
                         }
                         break;
                     }
                 }
             }
         }
-        best
+        (best, (best_cell != usize::MAX).then_some(best_cell))
     }
 }
 
@@ -431,7 +567,7 @@ mod tests {
         );
         let locator = StencilLocator::new(&dataset, None);
         let bytes = std::mem::size_of_val(&locator)
-            + locator.cells.capacity() * std::mem::size_of::<usize>()
+            + locator.cells.capacity() * std::mem::size_of::<u32>()
             + locator.nodes.capacity() * std::mem::size_of::<Node>();
         assert!(bytes < dataset.cell_count() * std::mem::size_of::<[u32; 4]>());
         let missing = [false; 4];

@@ -117,3 +117,58 @@ pub(crate) fn validate_range_log(
     }
     Ok(())
 }
+
+/// Validate scale configuration parameters and domain constraints on `values`.
+pub(crate) fn validate_scale_values(
+    values: &[f64],
+    scale: crate::ScaleType,
+    field: &'static str,
+) -> Result<(), ChartError> {
+    validate_scale_params(scale, field)?;
+    if scale.requires_positive() {
+        validate_positive(values, field)?;
+    }
+    Ok(())
+}
+
+/// Validate scale configuration parameters and explicit `[min, max]` range bounds.
+pub(crate) fn validate_scale_range(
+    min: f64,
+    max: f64,
+    scale: crate::ScaleType,
+    field: &'static str,
+) -> Result<(), ChartError> {
+    validate_scale_params(scale, field)?;
+    if scale.requires_positive() {
+        validate_range_log(min, max, field)
+    } else {
+        validate_range(min, max, field)
+    }
+}
+
+pub(crate) fn validate_scale_params(
+    scale: crate::ScaleType,
+    field: &'static str,
+) -> Result<(), ChartError> {
+    match scale {
+        crate::ScaleType::LogBase(base) if !base.is_finite() || base <= 0.0 || base == 1.0 => {
+            Err(ChartError::InvalidData {
+                field,
+                reason: "log scale base must be finite, positive, and not 1.0",
+            })
+        }
+        crate::ScaleType::Symlog { constant } if !constant.is_finite() || constant <= 0.0 => {
+            Err(ChartError::InvalidData {
+                field,
+                reason: "symlog constant must be finite and positive",
+            })
+        }
+        crate::ScaleType::Pow { exponent } if !exponent.is_finite() || exponent == 0.0 => {
+            Err(ChartError::InvalidData {
+                field,
+                reason: "pow scale exponent must be finite and non-zero",
+            })
+        }
+        _ => Ok(()),
+    }
+}

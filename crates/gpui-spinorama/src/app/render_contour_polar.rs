@@ -55,146 +55,171 @@ impl SpinoramaApp {
             (72_usize, 50_usize) // 5° steps
         };
 
-        // Build wedge data for canvas rendering
-        #[derive(Clone)]
-        struct WedgeData {
-            r_inner: f32,
-            r_outer: f32,
-            theta1: f32,
-            theta2: f32,
-            color: Rgba,
-        }
-
-        let mut wedges: Vec<WedgeData> = Vec::with_capacity(angular_resolution * radial_resolution);
+        // Precompute 1D radial & angular brackets + trig once, and batch wedge quads
+        // by quantized color bin (<= 256 batched PathBuilder draws instead of 19,800).
+        const COLOR_BINS: usize = 256;
 
         let angle_min_data = contour_data.angles.first().copied().unwrap_or(-180.0);
         let angle_max_data = contour_data.angles.last().copied().unwrap_or(180.0);
         let log_freqs: Vec<f64> = contour_data.freq.iter().map(|f| f.ln()).collect();
+        let w = contour_data.freq_count;
+        let h_angles = contour_data.angle_count;
 
-        for r_idx in 0..radial_resolution {
-            for a_idx in 0..angular_resolution {
-                // Calculate frequency for this radial position (logarithmic)
+        struct RadialSample {
+            flo: usize,
+            fhi: usize,
+            tf: f64,
+            r_inner: f32,
+            r_outer: f32,
+        }
+
+        struct AngularSample {
+            alo: usize,
+            ahi: usize,
+            ta: f64,
+            cos1: f32,
+            sin1: f32,
+            cos2: f32,
+            sin2: f32,
+        }
+
+        let radial_lut: Vec<RadialSample> = (0..radial_resolution)
+            .map(|r_idx| {
                 let r_t = r_idx as f64 / radial_resolution as f64;
                 let r_t_next = (r_idx + 1) as f64 / radial_resolution as f64;
-
                 let log_freq = log_freq_min + r_t * (log_freq_max - log_freq_min);
-                let freq = log_freq.exp();
-
-                // Calculate angle (0-360)
-                let angle_t = a_idx as f64 / angular_resolution as f64;
-                let angle_t_next = (a_idx + 1) as f64 / angular_resolution as f64;
-
-                // Map to data angle range
-                let angle = angle_min_data + angle_t * (angle_max_data - angle_min_data);
-
-                // Bilinear sample in (log-frequency, angle) so the
-                // disc is a smooth field, like the 2D contour raster.
-                let (flo, tf) = axis_bracket(&log_freqs, freq.ln());
-                let (alo, ta) = axis_bracket(&contour_data.angles, angle);
-                let w = contour_data.freq_count;
-                let at = |a: usize, f: usize| contour_data.spl.get(a * w + f).copied().unwrap_or(0.0);
+                let (flo, tf) = axis_bracket(&log_freqs, log_freq);
                 let fhi = (flo + 1).min(w.saturating_sub(1));
-                let ahi = (alo + 1).min(contour_data.angle_count.saturating_sub(1));
-                let top = at(alo, flo) + (at(alo, fhi) - at(alo, flo)) * tf;
-                let bottom = at(ahi, flo) + (at(ahi, fhi) - at(ahi, flo)) * tf;
-                let spl = top + (bottom - top) * ta;
-
-                // Normalize SPL to color
-                let color_t = ((spl - spl_min) / spl_range).clamp(0.0, 1.0);
-                let color = color_scale(color_t);
-
-                // Calculate radii (inner and outer). The outer edge
-                // and the second angle extend slightly past the cell
-                // so abutting wedges leave no hairline seams.
                 let r_inner = (r_t * f64::from(outer_radius)) as f32;
                 let r_outer = (r_t_next * f64::from(outer_radius)) as f32 + 1.0;
-
-                // Calculate angles (convert to radians, 0° at top)
-                let theta_step = (angle_t_next - angle_t) * 360.0;
-                let theta1 = ((angle_t * 360.0 - 90.0).to_radians()) as f32;
-                let theta2 = ((angle_t_next * 360.0 - 90.0 + theta_step * 0.2).to_radians()) as f32;
-
-                wedges.push(WedgeData {
+                RadialSample {
+                    flo,
+                    fhi,
+                    tf,
                     r_inner,
                     r_outer,
-                    theta1,
-                    theta2,
-                    color: color.to_rgba(),
-                });
+                }
+            })
+            .collect();
+
+        let angular_lut: Vec<AngularSample> = (0..angular_resolution)
+            .map(|a_idx| {
+                let angle_t = a_idx as f64 / angular_resolution as f64;
+                let angle_t_next = (a_idx + 1) as f64 / angular_resolution as f64;
+                let angle = angle_min_data + angle_t * (angle_max_data - angle_min_data);
+                let (alo, ta) = axis_bracket(&contour_data.angles, angle);
+                let ahi = (alo + 1).min(h_angles.saturating_sub(1));
+                let theta_step = (angle_t_next - angle_t) * 360.0;
+                let theta1 = ((angle_t * 360.0 - 90.0).to_radians()) as f32;
+                let theta2 =
+                    ((angle_t_next * 360.0 - 90.0 + theta_step * 0.2).to_radians()) as f32;
+                let (sin1, cos1) = theta1.sin_cos();
+                let (sin2, cos2) = theta2.sin_cos();
+                AngularSample {
+                    alo,
+                    ahi,
+                    ta,
+                    cos1,
+                    sin1,
+                    cos2,
+                    sin2,
+                }
+            })
+            .collect();
+
+        let palette: [Rgba; COLOR_BINS] = std::array::from_fn(|b| {
+            color_scale(b as f64 / (COLOR_BINS - 1) as f64).to_rgba()
+        });
+        let mut bins: Vec<Vec<[f32; 8]>> = (0..COLOR_BINS).map(|_| Vec::new()).collect();
+        let spl_slice = contour_data.spl.as_slice();
+        let at = |a: usize, f: usize| spl_slice.get(a * w + f).copied().unwrap_or(0.0);
+
+        for r in &radial_lut {
+            for a in &angular_lut {
+                let top = at(a.alo, r.flo) + (at(a.alo, r.fhi) - at(a.alo, r.flo)) * r.tf;
+                let bottom = at(a.ahi, r.flo) + (at(a.ahi, r.fhi) - at(a.ahi, r.flo)) * r.tf;
+                let spl = top + (bottom - top) * a.ta;
+                let color_t = ((spl - spl_min) / spl_range).clamp(0.0, 1.0);
+                let bin = ((color_t * (COLOR_BINS - 1) as f64).round() as usize)
+                    .min(COLOR_BINS - 1);
+                bins[bin].push([
+                    r.r_inner * a.cos1,
+                    r.r_inner * a.sin1,
+                    r.r_outer * a.cos1,
+                    r.r_outer * a.sin1,
+                    r.r_outer * a.cos2,
+                    r.r_outer * a.sin2,
+                    r.r_inner * a.cos2,
+                    r.r_inner * a.sin2,
+                ]);
             }
         }
 
+        let wedge_batches: Arc<[(Rgba, Vec<[f32; 8]>)]> = bins
+            .into_iter()
+            .enumerate()
+            .filter_map(|(b, quads)| (!quads.is_empty()).then_some((palette[b], quads)))
+            .collect::<Vec<_>>()
+            .into();
+
         // Grid frequencies for overlay
         let grid_frequencies = [100.0_f64, 1000.0, 10000.0];
-        let grid_radii: Vec<f32> = grid_frequencies
+        let grid_radii: Arc<[f32]> = grid_frequencies
             .iter()
             .filter(|&&f| f >= freq_min && f <= freq_max)
             .map(|&f| {
                 let t = (f.ln() - log_freq_min) / (log_freq_max - log_freq_min);
                 (t * f64::from(outer_radius)) as f32
             })
-            .collect();
+            .collect::<Vec<_>>()
+            .into();
 
-        let grid_angles: Vec<f32> = (0..12)
+        let grid_angles: Arc<[f32]> = (0..12)
             .map(|i| ((f64::from(i) * 30.0).to_radians()) as f32)
-            .collect();
-
-        // Clone data for canvas closure
-        let wedges_clone = wedges.clone();
-        let grid_radii_clone = grid_radii.clone();
-        let grid_angles_clone = grid_angles.clone();
+            .collect::<Vec<_>>()
+            .into();
 
         // Canvas-based polar contour plot
         let polar_canvas = canvas(
             move |_bounds, _window, _cx| {
                 (
-                    wedges_clone.clone(),
-                    grid_radii_clone.clone(),
-                    grid_angles_clone.clone(),
+                    Arc::clone(&wedge_batches),
+                    Arc::clone(&grid_radii),
+                    Arc::clone(&grid_angles),
                     center_x,
                     center_y,
                     outer_radius,
                 )
             },
-            move |bounds, (wedge_data, radii, angles, cx_f, cy_f, outer_r), window, cx| {
+            move |bounds, (batches, radii, angles, cx_f, cy_f, outer_r), window, cx| {
                 let theme = cx.theme();
                 let grid_color = Hsla::from(theme.border);
-                let origin_x: f32 = bounds.origin.x.into();
-                let origin_y: f32 = bounds.origin.y.into();
+                let cx_abs = f32::from(bounds.origin.x) + cx_f;
+                let cy_abs = f32::from(bounds.origin.y) + cy_f;
 
-                // Draw wedges (filled quads approximating arcs)
-                for wedge in &wedge_data {
-                    // For small angular segments, approximate with a quad
-                    let x1_inner = origin_x + cx_f + wedge.r_inner * wedge.theta1.cos();
-                    let y1_inner = origin_y + cy_f + wedge.r_inner * wedge.theta1.sin();
-                    let x2_inner = origin_x + cx_f + wedge.r_inner * wedge.theta2.cos();
-                    let y2_inner = origin_y + cy_f + wedge.r_inner * wedge.theta2.sin();
-                    let x1_outer = origin_x + cx_f + wedge.r_outer * wedge.theta1.cos();
-                    let y1_outer = origin_y + cy_f + wedge.r_outer * wedge.theta1.sin();
-                    let x2_outer = origin_x + cx_f + wedge.r_outer * wedge.theta2.cos();
-                    let y2_outer = origin_y + cy_f + wedge.r_outer * wedge.theta2.sin();
-
-                    // Build a filled quad path
+                // Draw batched wedges (one filled path per quantized color bin)
+                for (color, quads) in batches.iter() {
                     let mut builder = PathBuilder::fill();
-                    builder.move_to(point(px(x1_inner), px(y1_inner)));
-                    builder.line_to(point(px(x1_outer), px(y1_outer)));
-                    builder.line_to(point(px(x2_outer), px(y2_outer)));
-                    builder.line_to(point(px(x2_inner), px(y2_inner)));
-                    builder.line_to(point(px(x1_inner), px(y1_inner))); // Close
-
+                    for q in quads {
+                        builder.move_to(point(px(cx_abs + q[0]), px(cy_abs + q[1])));
+                        builder.line_to(point(px(cx_abs + q[2]), px(cy_abs + q[3])));
+                        builder.line_to(point(px(cx_abs + q[4]), px(cy_abs + q[5])));
+                        builder.line_to(point(px(cx_abs + q[6]), px(cy_abs + q[7])));
+                        builder.line_to(point(px(cx_abs + q[0]), px(cy_abs + q[1])));
+                    }
                     if let Ok(path) = builder.build() {
-                        window.paint_path(path, wedge.color);
+                        window.paint_path(path, *color);
                     }
                 }
 
                 // Draw grid circles
-                for &r in &radii {
+                for &r in radii.iter() {
                     let num_segments = 72;
                     let mut builder = PathBuilder::stroke(px(1.0));
                     for i in 0..=num_segments {
                         let theta = (i as f32 / num_segments as f32) * std::f32::consts::TAU;
-                        let x = origin_x + cx_f + r * theta.cos();
-                        let y = origin_y + cy_f + r * theta.sin();
+                        let x = cx_abs + r * theta.cos();
+                        let y = cy_abs + r * theta.sin();
                         if i == 0 {
                             builder.move_to(point(px(x), px(y)));
                         } else {
@@ -207,13 +232,11 @@ impl SpinoramaApp {
                 }
 
                 // Draw grid rays
-                for &angle in &angles {
+                for &angle in angles.iter() {
                     let mut builder = PathBuilder::stroke(px(1.0));
-                    let x1 = origin_x + cx_f;
-                    let y1 = origin_y + cy_f;
-                    let x2 = origin_x + cx_f + outer_r * angle.cos();
-                    let y2 = origin_y + cy_f + outer_r * angle.sin();
-                    builder.move_to(point(px(x1), px(y1)));
+                    let x2 = cx_abs + outer_r * angle.cos();
+                    let y2 = cy_abs + outer_r * angle.sin();
+                    builder.move_to(point(px(cx_abs), px(cy_abs)));
                     builder.line_to(point(px(x2), px(y2)));
                     if let Ok(path) = builder.build() {
                         window.paint_path(path, grid_color);

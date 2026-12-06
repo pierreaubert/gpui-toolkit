@@ -341,6 +341,96 @@ where
     data.iter().map(f).collect()
 }
 
+/// Groups elements into `(key, Vec<&T>)` pairs preserving first-seen key order (`d3.flatGroup`).
+pub fn flat_group<'a, T, K, F>(data: &'a [T], key: F) -> Vec<(K, Vec<&'a T>)>
+where
+    K: Eq + Hash + Clone,
+    F: Fn(&T) -> K,
+{
+    let mut positions: HashMap<K, usize> = HashMap::new();
+    let mut out: Vec<(K, Vec<&'a T>)> = Vec::new();
+    for item in data {
+        let k = key(item);
+        if let Some(&idx) = positions.get(&k) {
+            out[idx].1.push(item);
+        } else {
+            let idx = out.len();
+            positions.insert(k.clone(), idx);
+            out.push((k, vec![item]));
+        }
+    }
+    out
+}
+
+/// Groups elements and reduces each group into `(key, value)` pairs preserving first-seen key order (`d3.flatRollup`).
+pub fn flat_rollup<T, K, V, F, R>(data: &[T], key: F, reduce: R) -> Vec<(K, V)>
+where
+    K: Eq + Hash + Clone,
+    F: Fn(&T) -> K,
+    R: Fn(&[&T]) -> V,
+{
+    flat_group(data, key)
+        .into_iter()
+        .map(|(k, group_items)| (k, reduce(&group_items)))
+        .collect()
+}
+
+/// Transposes a 2D matrix, truncating to the shortest row length (`d3.transpose`).
+pub fn transpose<T: Clone>(matrix: &[Vec<T>]) -> Vec<Vec<T>> {
+    let Some(cols) = matrix.iter().map(std::vec::Vec::len).min() else {
+        return Vec::new();
+    };
+    let rows = matrix.len();
+    let mut out = Vec::with_capacity(cols);
+    for c in 0..cols {
+        let mut col = Vec::with_capacity(rows);
+        for row in matrix {
+            col.push(row[c].clone());
+        }
+        out.push(col);
+    }
+    out
+}
+
+/// Extracts elements from `source` in the order specified by `keys` (`d3.permute`).
+pub fn permute<T: Clone>(source: &[T], keys: &[usize]) -> Vec<T> {
+    keys.iter()
+        .filter_map(|&idx| source.get(idx).cloned())
+        .collect()
+}
+
+/// Zips multiple slices into rows up to the shortest slice length (`d3.zip`).
+pub fn zip<T: Clone>(arrays: &[&[T]]) -> Vec<Vec<T>> {
+    let Some(len) = arrays.iter().map(|a| a.len()).min() else {
+        return Vec::new();
+    };
+    let mut out = Vec::with_capacity(len);
+    for i in 0..len {
+        out.push(arrays.iter().map(|arr| arr[i].clone()).collect());
+    }
+    out
+}
+
+/// Generates an arithmetic progression `[start, start + step, ...)` stopping before `stop` (`d3.range`).
+pub fn range(start: f64, stop: f64, step: f64) -> Vec<f64> {
+    if !start.is_finite() || !stop.is_finite() || !step.is_finite() || step == 0.0 {
+        return Vec::new();
+    }
+    let raw_n = ((stop - start) / step).ceil();
+    if !raw_n.is_finite() || raw_n <= 0.0 {
+        return Vec::new();
+    }
+    let n = (raw_n as usize).min(10_000_000);
+    let mut out = Vec::with_capacity(n);
+    for i in 0..n {
+        let val = start + i as f64 * step;
+        if (step > 0.0 && val < stop) || (step < 0.0 && val > stop) {
+            out.push(val);
+        }
+    }
+    out
+}
+
 /// Reduces elements to a single value.
 ///
 /// # Example

@@ -1,5 +1,6 @@
 /// Available languages
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[repr(usize)]
 pub enum Language {
     /// English (default)
     #[default]

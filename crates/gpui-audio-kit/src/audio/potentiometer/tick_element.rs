@@ -40,9 +40,10 @@ struct GeometryCacheKey {
 }
 
 #[cfg(feature = "vello")]
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct TickSceneCacheKey {
-    ticks_hash: u64,
+    ticks_ptr: usize,
+    ticks_len: usize,
     major_tick_width: u32,
     minor_tick_width: u32,
     major_color: [u32; 4],
@@ -51,7 +52,13 @@ struct TickSceneCacheKey {
 
 #[cfg(feature = "vello")]
 impl TickSceneCacheKey {
-    fn new(element: &PotentiometerTickLinesElement) -> Self {
+    fn from_ticks_and_style(
+        ticks: &Arc<[PotentiometerTickLine]>,
+        major_tick_width: f32,
+        minor_tick_width: f32,
+        major_tick_color: Rgba,
+        minor_tick_color: Rgba,
+    ) -> Self {
         let rgba_bits = |color: Rgba| {
             [
                 color.r.to_bits(),
@@ -61,26 +68,24 @@ impl TickSceneCacheKey {
             ]
         };
         Self {
-            ticks_hash: tick_content_hash(&element.ticks),
-            major_tick_width: element.major_tick_width.to_bits(),
-            minor_tick_width: element.minor_tick_width.to_bits(),
-            major_color: rgba_bits(element.major_tick_color),
-            minor_color: rgba_bits(element.minor_tick_color),
+            ticks_ptr: Arc::as_ptr(ticks).cast::<PotentiometerTickLine>() as usize,
+            ticks_len: ticks.len(),
+            major_tick_width: major_tick_width.to_bits(),
+            minor_tick_width: minor_tick_width.to_bits(),
+            major_color: rgba_bits(major_tick_color),
+            minor_color: rgba_bits(minor_tick_color),
         }
     }
-}
 
-#[cfg(feature = "vello")]
-fn tick_content_hash(ticks: &[PotentiometerTickLine]) -> u64 {
-    let mut hash = fxhash::hash64(&[]);
-    for tick in ticks {
-        hash = fxhash::hash64_with_seed(hash, &[u8::from(tick.is_major)]);
-        hash = fxhash::hash64_with_seed(hash, &tick.inner_x.to_bits().to_ne_bytes());
-        hash = fxhash::hash64_with_seed(hash, &tick.inner_y.to_bits().to_ne_bytes());
-        hash = fxhash::hash64_with_seed(hash, &tick.outer_x.to_bits().to_ne_bytes());
-        hash = fxhash::hash64_with_seed(hash, &tick.outer_y.to_bits().to_ne_bytes());
+    fn new(element: &PotentiometerTickLinesElement) -> Self {
+        Self::from_ticks_and_style(
+            &element.ticks,
+            element.major_tick_width,
+            element.minor_tick_width,
+            element.major_tick_color,
+            element.minor_tick_color,
+        )
     }
-    hash
 }
 
 impl GeometryCacheKey {
@@ -125,8 +130,11 @@ thread_local! {
     static GEOMETRY_CACHE: RefCell<HashMap<GeometryCacheKey, Arc<PotentiometerTickGeometry>>> =
         RefCell::new(HashMap::new());
     #[cfg(feature = "vello")]
-    static TICK_SCENE_CACHE: RefCell<HashMap<TickSceneCacheKey, Arc<d3rs::vello2d::ChartScene>>> =
-        RefCell::new(HashMap::new());
+    // Retain a strong `Arc<[PotentiometerTickLine]>` alongside each cached scene so
+    // `Arc::as_ptr` in `TickSceneCacheKey` can never suffer ABA address reuse while cached.
+    static TICK_SCENE_CACHE: RefCell<
+        HashMap<TickSceneCacheKey, (Arc<[PotentiometerTickLine]>, Arc<d3rs::vello2d::ChartScene>)>,
+    > = RefCell::new(HashMap::new());
 }
 
 const GEOMETRY_CACHE_CAPACITY: usize = 64;
@@ -405,8 +413,8 @@ impl Element for PotentiometerTickLinesElement {
             use d3rs::vello2d::kurbo::{BezPath, PathEl};
             use d3rs::vello2d::peniko::{Brush, Color};
             let scene_key = TickSceneCacheKey::new(self);
-            if let Some(scene) =
-                TICK_SCENE_CACHE.with(|cache| cache.borrow().get(&scene_key).cloned())
+            if let Some(scene) = TICK_SCENE_CACHE
+                .with(|cache| cache.borrow().get(&scene_key).map(|(_, scene)| Arc::clone(scene)))
             {
                 self.painter.set_backend(self.vello_backend);
                 self.painter
@@ -464,7 +472,7 @@ impl Element for PotentiometerTickLinesElement {
                 {
                     cache.remove(&evicted_key);
                 }
-                cache.insert(scene_key, Arc::clone(&scene));
+                cache.insert(scene_key, (Arc::clone(&self.ticks), Arc::clone(&scene)));
             });
             self.painter.set_backend(self.vello_backend);
             self.painter
@@ -623,8 +631,9 @@ mod tests {
 
     #[cfg(feature = "vello")]
     #[test]
-    fn equivalent_tick_geometry_has_the_same_scene_cache_hash() {
-        use super::{PotentiometerTickLine, tick_content_hash};
+    fn shared_tick_arc_produces_o1_scene_cache_key_match() {
+        use super::{PotentiometerTickLine, TickSceneCacheKey};
+        use gpui::rgba;
         use std::sync::Arc;
 
         let first: Arc<[PotentiometerTickLine]> = Arc::from([PotentiometerTickLine {
@@ -634,7 +643,8 @@ mod tests {
             outer_x: 3.0,
             outer_y: 4.0,
         }]);
-        let second: Arc<[PotentiometerTickLine]> = Arc::from([PotentiometerTickLine {
+        let cloned = Arc::clone(&first);
+        let distinct: Arc<[PotentiometerTickLine]> = Arc::from([PotentiometerTickLine {
             is_major: true,
             inner_x: 1.0,
             inner_y: 2.0,
@@ -642,7 +652,14 @@ mod tests {
             outer_y: 4.0,
         }]);
 
-        assert_ne!(first.as_ptr(), second.as_ptr());
-        assert_eq!(tick_content_hash(&first), tick_content_hash(&second));
+        let c = rgba(0xffffffff);
+        assert_eq!(
+            TickSceneCacheKey::from_ticks_and_style(&first, 3.0, 1.5, c, c),
+            TickSceneCacheKey::from_ticks_and_style(&cloned, 3.0, 1.5, c, c),
+        );
+        assert_ne!(
+            TickSceneCacheKey::from_ticks_and_style(&first, 3.0, 1.5, c, c),
+            TickSceneCacheKey::from_ticks_and_style(&distinct, 3.0, 1.5, c, c),
+        );
     }
 }

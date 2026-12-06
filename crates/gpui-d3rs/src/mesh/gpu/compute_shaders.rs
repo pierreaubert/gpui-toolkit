@@ -246,6 +246,18 @@ fn triangle_bands(@builtin(global_invocation_id) id: vec3<u32>) {
         outputs[id.x].count = 0u;
         return;
     }
+    if (a == b && b == c) {
+        let in_band = select(
+            a >= levels.lower && a < levels.upper,
+            a >= levels.lower && a <= levels.upper,
+            levels._padding0 >= 0.5,
+        );
+        if (!in_band) {
+            outputs[id.x].valid = 0u;
+            outputs[id.x].count = 0u;
+            return;
+        }
+    }
     var polygon: BandPolygon;
     polygon.count = 3u;
     polygon.vertices[0] = BandVertex(positions[triangle.e0], a);

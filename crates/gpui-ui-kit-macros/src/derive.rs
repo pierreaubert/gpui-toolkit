@@ -213,27 +213,31 @@ fn parse_string_attribute(
 // gate in `THEME_SOURCES` uses this so fields consumed indirectly — for
 // example via `from_expr = "with_alpha(theme.accent, 0.2)"` — are still
 // attributed to the component theme.
+fn is_ident_continue_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || byte == b'_'
+}
+
 fn theme_refs_in_expr(expr: &str) -> Vec<String> {
-    let chars: Vec<char> = expr.chars().collect();
+    const PREFIX: &[u8] = b"theme.";
+    let bytes = expr.as_bytes();
     let mut refs = Vec::new();
     let mut index = 0;
-    while index < chars.len() {
-        let rest: String = chars[index..].iter().collect();
-        if let Some(stripped) = rest.strip_prefix("theme.") {
-            let end: usize = stripped
-                .chars()
-                .take_while(|ch| ch.is_ascii_alphanumeric() || *ch == '_')
-                .map(char::len_utf8)
-                .sum();
-            if end > 0 {
-                refs.push(stripped[..end].to_string());
-                index += "theme.".len() + end;
-            } else {
-                index += chars[index].len_utf8();
+    while index + PREFIX.len() <= bytes.len() {
+        let prev_is_ident =
+            index > 0 && (is_ident_continue_byte(bytes[index - 1]) || !bytes[index - 1].is_ascii());
+        if !prev_is_ident && bytes[index..].starts_with(PREFIX) {
+            let field_start = index + PREFIX.len();
+            let mut field_end = field_start;
+            while field_end < bytes.len() && is_ident_continue_byte(bytes[field_end]) {
+                field_end += 1;
             }
-        } else {
-            index += chars[index].len_utf8();
+            if field_end > field_start {
+                refs.push(expr[field_start..field_end].to_string());
+                index = field_end;
+                continue;
+            }
         }
+        index += 1;
     }
     refs
 }
@@ -973,6 +977,15 @@ mod tests {
         assert!(out.contains("\"surface\""), "{out}");
         // Deduplicated: accent appears once despite two `from = accent` fields.
         assert_eq!(out.matches("\"accent\"").count(), 1, "{out}");
+    }
+
+    #[test]
+    fn theme_refs_in_expr_handles_multibyte_utf8_and_ident_boundaries() {
+        assert_eq!(
+            theme_refs_in_expr("/* café 🎵 */ blend(my_theme.accent, theme.surface_hover, subtheme.border, theme.accent)"),
+            vec!["surface_hover".to_string(), "accent".to_string()]
+        );
+        assert!(theme_refs_in_expr("my_theme.accent + _theme.bg + theme1.fg").is_empty());
     }
 
     #[test]

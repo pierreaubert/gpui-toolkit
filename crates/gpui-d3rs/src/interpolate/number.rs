@@ -72,6 +72,11 @@ pub fn interpolate_round_i32(a: i32, b: i32) -> impl Fn(f64) -> i32 {
     move |t| (a_f + (b_f - a_f) * t).round() as i32
 }
 
+/// Creates a floating-point interpolator that rounds to the nearest integer (`d3.interpolateRound`).
+pub fn interpolate_round_f64(a: f64, b: f64) -> impl Fn(f64) -> f64 {
+    move |t| (a + (b - a) * t).round()
+}
+
 /// Interpolation trait for generic types.
 pub trait Interpolate: Clone {
     /// Interpolate between self and other at parameter t.

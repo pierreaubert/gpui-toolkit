@@ -1,32 +1,40 @@
 use super::language::Language;
 use super::types::TranslationKey;
-use std::collections::HashMap;
 
-/// Translations storage
-pub struct Translations {
-    pub(super) translations: HashMap<(Language, TranslationKey), &'static str>,
+const LANG_COUNT: usize = 5;
+const KEY_COUNT: usize = TranslationKey::COUNT;
+
+type RawTranslationTable = [[Option<&'static str>; KEY_COUNT]; LANG_COUNT];
+
+struct TableBuilder(RawTranslationTable);
+
+impl TableBuilder {
+    const fn insert(&mut self, (lang, key): (Language, TranslationKey), value: &'static str) {
+        self.0[lang as usize][key as usize] = Some(value);
+    }
 }
 
+const TRANSLATION_TABLE: RawTranslationTable = {
+    let mut t = TableBuilder([[None; KEY_COUNT]; LANG_COUNT]);
+    Translations::add_english(&mut t);
+    Translations::add_french(&mut t);
+    Translations::add_german(&mut t);
+    Translations::add_spanish(&mut t);
+    Translations::add_japanese(&mut t);
+    t.0
+};
+
+/// Zero-allocation compile-time translations lookup table.
+#[derive(Debug, Clone, Copy)]
+pub struct Translations;
+
 impl Translations {
-    /// Create new translations with all built-in strings
-    pub fn new() -> Self {
-        let mut translations = HashMap::new();
-
-        // English translations
-        Self::add_english(&mut translations);
-        // French translations
-        Self::add_french(&mut translations);
-        // German translations
-        Self::add_german(&mut translations);
-        // Spanish translations
-        Self::add_spanish(&mut translations);
-        // Japanese translations
-        Self::add_japanese(&mut translations);
-
-        Self { translations }
+    /// Create new translations handle (zero-cost; backed by static `TRANSLATION_TABLE`).
+    pub const fn new() -> Self {
+        Self
     }
 
-    pub(super) fn add_english(t: &mut HashMap<(Language, TranslationKey), &'static str>) {
+    const fn add_english(t: &mut TableBuilder) {
         use Language::English as L;
 
         t.insert((L, TranslationKey::AppTitle), "GPUI UI Kit Showcase");
@@ -198,7 +206,7 @@ impl Translations {
         t.insert((L, TranslationKey::AccordionConfiguration), "Configuration");
     }
 
-    pub(super) fn add_french(t: &mut HashMap<(Language, TranslationKey), &'static str>) {
+    const fn add_french(t: &mut TableBuilder) {
         use Language::French as L;
 
         t.insert((L, TranslationKey::AppTitle), "Vitrine du UI Kit GPUI");
@@ -397,7 +405,7 @@ impl Translations {
         t.insert((L, TranslationKey::AccordionConfiguration), "Configuration");
     }
 
-    pub(super) fn add_german(t: &mut HashMap<(Language, TranslationKey), &'static str>) {
+    const fn add_german(t: &mut TableBuilder) {
         use Language::German as L;
 
         t.insert((L, TranslationKey::AppTitle), "GPUI UI Kit Showcase");
@@ -572,7 +580,7 @@ impl Translations {
         t.insert((L, TranslationKey::AccordionConfiguration), "Konfiguration");
     }
 
-    pub(super) fn add_spanish(t: &mut HashMap<(Language, TranslationKey), &'static str>) {
+    const fn add_spanish(t: &mut TableBuilder) {
         use Language::Spanish as L;
 
         t.insert((L, TranslationKey::AppTitle), "Galeria del UI Kit GPUI");
@@ -768,7 +776,7 @@ impl Translations {
         t.insert((L, TranslationKey::AccordionConfiguration), "Configuracion");
     }
 
-    pub(super) fn add_japanese(t: &mut HashMap<(Language, TranslationKey), &'static str>) {
+    const fn add_japanese(t: &mut TableBuilder) {
         use Language::Japanese as L;
 
         t.insert((L, TranslationKey::AppTitle), "GPUI UI Kit Showcase");
@@ -955,13 +963,16 @@ impl Translations {
         t.insert((L, TranslationKey::AccordionConfiguration), "設定");
     }
 
-    /// Get translation for a key
-    pub fn get(&self, lang: Language, key: TranslationKey) -> &'static str {
-        self.translations
-            .get(&(lang, key))
-            .copied()
-            .or_else(|| self.translations.get(&(Language::English, key)).copied())
-            .unwrap_or("???")
+    /// Get translation for a key in $O(1)$ with English fallback
+    #[inline]
+    pub const fn get(&self, lang: Language, key: TranslationKey) -> &'static str {
+        if let Some(val) = TRANSLATION_TABLE[lang as usize][key as usize] {
+            return val;
+        }
+        if let Some(val) = TRANSLATION_TABLE[Language::English as usize][key as usize] {
+            return val;
+        }
+        "???"
     }
 }
 

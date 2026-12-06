@@ -156,3 +156,38 @@ fn test_contour_zero_dimension_returns_empty() {
     assert_eq!(generator.contour(&[], 0.5).coordinates.len(), 0);
     assert!(generator.contour_bands(&[], &[0.0, 1.0]).is_empty());
 }
+
+#[test]
+fn test_open_boundary_isoline_stays_open_and_reaches_both_boundaries() {
+    // Linear ramp x across 4x4 grid: isoline at 1.5 crosses bottom (y=0) to top (y=3)
+    // and must NOT close back to (1.5, 0.0) with a false chord.
+    let mut values = Vec::with_capacity(16);
+    for _y in 0..4 {
+        for x in 0..4 {
+            values.push(f64::from(x));
+        }
+    }
+    let generator = ContourGenerator::new(4, 4).x(0.0, 3.0).y(0.0, 3.0);
+    let contour = generator.contour(&values, 1.5);
+    assert_eq!(contour.coordinates.len(), 1);
+    let ring = &contour.coordinates[0];
+    assert!(!ring.is_closed(), "boundary-crossing isoline must remain open");
+    assert!((ring.points.first().unwrap().x - 1.5).abs() < 1e-9);
+    assert!((ring.points.last().unwrap().x - 1.5).abs() < 1e-9);
+    let min_y = ring.points.iter().map(|p| p.y).fold(f64::INFINITY, f64::min);
+    let max_y = ring.points.iter().map(|p| p.y).fold(f64::NEG_INFINITY, f64::max);
+    assert!((min_y - 0.0).abs() < 1e-9);
+    assert!((max_y - 3.0).abs() < 1e-9);
+}
+
+#[test]
+fn test_tiny_scientific_values_below_1e_10_contour_accurately() {
+    let values = vec![0.0, 1e-15, 0.0, 1e-15];
+    let generator = ContourGenerator::new(2, 2).x(0.0, 1.0).y(0.0, 1.0);
+    let contour = generator.contour(&values, 0.5e-15);
+    assert_eq!(contour.coordinates.len(), 1);
+    let ring = &contour.coordinates[0];
+    assert_eq!(ring.points.len(), 2);
+    assert!((ring.points[0].x - 0.5).abs() < 1e-9);
+    assert!((ring.points[1].x - 0.5).abs() < 1e-9);
+}

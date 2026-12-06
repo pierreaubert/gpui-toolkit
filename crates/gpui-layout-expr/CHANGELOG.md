@@ -1,5 +1,13 @@
 # Unreleased
 
+# 0.11.3
+
+## Fixed
+
+- Enforced `MAX_EXPANDED_NODES: usize = 4096` with `checked_mul` /
+  `checked_add` across group/node repeats, chains, sequences, and
+  validation to prevent exponential repeat-bomb allocations and overflow.
+
 # 0.11.0
 
 # 0.10.33

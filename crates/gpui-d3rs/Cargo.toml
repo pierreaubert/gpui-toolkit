@@ -1,6 +1,6 @@
 [package]
 name = "gpui-d3rs"
-version = "0.11.3"
+version = "0.11.4"
 edition.workspace = true
 rust-version.workspace = true
 repository.workspace = true

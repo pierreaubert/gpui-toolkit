@@ -2,7 +2,7 @@
 
 use super::duration;
 
-fn civil_from_days(days_since_epoch: i64) -> (i64, u32, u32) {
+pub(crate) fn civil_from_days(days_since_epoch: i64) -> (i64, u32, u32) {
     // Howard Hinnant's proleptic-Gregorian civil calendar algorithm.
     let z = i128::from(days_since_epoch) + 719_468;
     let era = z.div_euclid(146_097);
@@ -18,7 +18,7 @@ fn civil_from_days(days_since_epoch: i64) -> (i64, u32, u32) {
     (year as i64, month as u32, day as u32)
 }
 
-fn days_from_civil(mut year: i64, month: u32, day: u32) -> i64 {
+pub(crate) fn days_from_civil(mut year: i64, month: u32, day: u32) -> i64 {
     year -= i64::from(month <= 2);
     let era = year.div_euclid(400);
     let year_of_era = year - era * 400;
@@ -28,11 +28,11 @@ fn days_from_civil(mut year: i64, month: u32, day: u32) -> i64 {
     era * 146_097 + day_of_era - 719_468
 }
 
-fn is_leap_year(year: i64) -> bool {
+pub(crate) fn is_leap_year(year: i64) -> bool {
     year.rem_euclid(4) == 0 && (year.rem_euclid(100) != 0 || year.rem_euclid(400) == 0)
 }
 
-fn days_in_month(year: i64, month: u32) -> u32 {
+pub(crate) fn days_in_month(year: i64, month: u32) -> u32 {
     match month {
         2 if is_leap_year(year) => 29,
         2 => 28,
@@ -41,7 +41,7 @@ fn days_in_month(year: i64, month: u32) -> u32 {
     }
 }
 
-fn timestamp_from_civil(year: i64, month: u32, day: u32, seconds_in_day: i64) -> i64 {
+pub(crate) fn timestamp_from_civil(year: i64, month: u32, day: u32, seconds_in_day: i64) -> i64 {
     days_from_civil(year, month, day)
         .saturating_mul(duration::DAY)
         .saturating_add(seconds_in_day)
@@ -223,6 +223,7 @@ impl TimeInterval {
 
     /// Find the best interval for a given time span
     pub fn for_span(span_seconds: i64) -> Self {
+        let span_seconds = span_seconds.abs();
         if span_seconds < 60 {
             TimeInterval::Second
         } else if span_seconds < 3600 {
@@ -237,6 +238,65 @@ impl TimeInterval {
             TimeInterval::Month
         } else {
             TimeInterval::Year
+        }
+    }
+
+    /// Floor `timestamp` to a stepped UTC calendar boundary (`interval.every(step).floor`).
+    pub fn floor_step(&self, timestamp: i64, step: i64) -> i64 {
+        let step = step.max(1);
+        if step == 1 {
+            return self.floor(timestamp);
+        }
+        match self {
+            TimeInterval::Second => {
+                let unit = step.saturating_mul(duration::SECOND);
+                timestamp.div_euclid(unit) * unit
+            }
+            TimeInterval::Minute => {
+                let unit = step.saturating_mul(duration::MINUTE);
+                timestamp.div_euclid(unit) * unit
+            }
+            TimeInterval::Hour => {
+                let unit = step.saturating_mul(duration::HOUR);
+                timestamp.div_euclid(unit) * unit
+            }
+            TimeInterval::Day => {
+                let days = timestamp.div_euclid(duration::DAY);
+                days.div_euclid(step) * step * duration::DAY
+            }
+            TimeInterval::Week | TimeInterval::Monday => {
+                let base = self.floor(0);
+                let unit = step.saturating_mul(duration::WEEK);
+                base + (timestamp - base).div_euclid(unit) * unit
+            }
+            TimeInterval::Month => {
+                let (year, month, _) = civil_from_days(timestamp.div_euclid(duration::DAY));
+                let m0 = i64::from(month - 1);
+                let floored_m0 = (m0 / step) * step;
+                if floored_m0 <= 11 {
+                    timestamp_from_civil(year, (floored_m0 + 1) as u32, 1, 0)
+                } else {
+                    let total_months = i128::from(year) * 12 + i128::from(m0);
+                    let f = total_months.div_euclid(i128::from(step)) * i128::from(step);
+                    timestamp_from_civil(f.div_euclid(12) as i64, (f.rem_euclid(12) + 1) as u32, 1, 0)
+                }
+            }
+            TimeInterval::Year => {
+                let (year, _, _) = civil_from_days(timestamp.div_euclid(duration::DAY));
+                let floored_year = year.div_euclid(step) * step;
+                timestamp_from_civil(floored_year, 1, 1, 0)
+            }
+        }
+    }
+
+    /// Ceil `timestamp` to a stepped UTC calendar boundary (`interval.every(step).ceil`).
+    pub fn ceil_step(&self, timestamp: i64, step: i64) -> i64 {
+        let step = step.max(1);
+        let floored = self.floor_step(timestamp, step);
+        if floored == timestamp {
+            timestamp
+        } else {
+            self.offset(floored, step)
         }
     }
 }

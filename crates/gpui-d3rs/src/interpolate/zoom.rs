@@ -124,8 +124,15 @@ pub fn interpolate_zoom_with_params(
     let b0 = (w1 * w1 - w0 * w0 + rho4 * d2) / (2.0 * w0 * rho2 * d1);
     let b1 = (w1 * w1 - w0 * w0 - rho4 * d2) / (2.0 * w1 * rho2 * d1);
 
-    let r0 = (b0 * b0 + 1.0).sqrt().ln() - b0.asinh();
-    let r1 = (b1 * b1 + 1.0).sqrt().ln() - b1.asinh();
+    let r_of = |b: f64| -> f64 {
+        if b >= 0.0 {
+            -b.asinh()
+        } else {
+            ((b * b + 1.0).sqrt() - b).ln()
+        }
+    };
+    let r0 = r_of(b0);
+    let r1 = r_of(b1);
     let s = (r1 - r0) / rho;
 
     // Helper functions
@@ -207,8 +214,15 @@ pub fn zoom_duration_with_rho(view0: ZoomView, view1: ZoomView, rho: f64) -> f64
     let b0 = (w1 * w1 - w0 * w0 + rho4 * d2) / (2.0 * w0 * rho2 * d1);
     let b1 = (w1 * w1 - w0 * w0 - rho4 * d2) / (2.0 * w1 * rho2 * d1);
 
-    let r0 = (b0 * b0 + 1.0).sqrt().ln() - b0.asinh();
-    let r1 = (b1 * b1 + 1.0).sqrt().ln() - b1.asinh();
+    let r_of = |b: f64| -> f64 {
+        if b >= 0.0 {
+            -b.asinh()
+        } else {
+            ((b * b + 1.0).sqrt() - b).ln()
+        }
+    };
+    let r0 = r_of(b0);
+    let r1 = r_of(b1);
 
     ((r1 - r0) / rho).abs()
 }
@@ -256,11 +270,10 @@ mod tests {
         assert!(mid.size > start.size);
 
         let end = interp(1.0);
-        // At t=1, we should reach the target position
-        assert!((end.cx - 100.0).abs() < 0.001);
-        // Note: final size differs from initial due to algorithm design
-        // This is mathematically correct per van Wijk & Nuij
-        assert!(end.size > 0.0); // Just verify it's positive
+        // At t=1, we must arrive at exact target position and target size w1
+        assert!((end.cx - 100.0).abs() < 1e-6);
+        assert!((end.cy - 0.0).abs() < 1e-6);
+        assert!((end.size - 100.0).abs() < 1e-6);
     }
 
     #[test]

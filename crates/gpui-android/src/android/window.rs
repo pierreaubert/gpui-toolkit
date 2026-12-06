@@ -255,6 +255,7 @@ struct AndroidActiveTouch {
 enum AndroidTouchGesture {
     Idle,
     Pending { start_x: f32, start_y: f32 },
+    Dragging,
     Scrolling { prev_x: f32, prev_y: f32 },
     Pinching { last_distance: f32 },
 }
@@ -2042,9 +2043,6 @@ impl PlatformWindow for AndroidPlatformWindow {
                             return;
                         }
 
-                        let mut ms = momentum.lock();
-                        ms.velocity_tracker.record(logical_x, logical_y);
-
                         match state.gesture {
                             AndroidTouchGesture::Pending { start_x, start_y } => {
                                 let dx = logical_x - start_x;
@@ -2052,10 +2050,61 @@ impl PlatformWindow for AndroidPlatformWindow {
                                 let distance = (dx * dx + dy * dy).sqrt();
 
                                 if distance > ANDROID_SCROLL_SLOP {
+                                    // Probe GPUI with MouseDown + MouseMove before committing
+                                    // to container scrolling so draggable controls (sliders,
+                                    // knobs, canvas handles) that call `cx.stop_propagation()`
+                                    // claim the gesture as a drag instead of scrolling.
+                                    let start_pos = gpui::point(gpui::px(start_x), gpui::px(start_y));
+                                    let captured_drag = {
+                                        let mut guard = cb.lock();
+                                        let down_res = guard(gpui::PlatformInput::MouseDown(
+                                            gpui::MouseDownEvent {
+                                                button: gpui::MouseButton::Left,
+                                                position: start_pos,
+                                                modifiers,
+                                                click_count: 1,
+                                                first_mouse: false,
+                                            },
+                                        ));
+                                        let move_res = guard(gpui::PlatformInput::MouseMove(
+                                            gpui::MouseMoveEvent {
+                                                position,
+                                                modifiers,
+                                                pressed_button: Some(gpui::MouseButton::Left),
+                                            },
+                                        ));
+                                        if !down_res.propagate || !move_res.propagate {
+                                            true
+                                        } else {
+                                            let _ = guard(gpui::PlatformInput::MouseUp(
+                                                gpui::MouseUpEvent {
+                                                    button: gpui::MouseButton::Left,
+                                                    position: start_pos,
+                                                    modifiers,
+                                                    click_count: 0,
+                                                },
+                                            ));
+                                            false
+                                        }
+                                    };
+
+                                    if captured_drag {
+                                        state.gesture = AndroidTouchGesture::Dragging;
+                                        let mut ms = momentum.lock();
+                                        ms.scroller.cancel();
+                                        ms.velocity_tracker.reset();
+                                        ms.pending_scroll_dx = 0.0;
+                                        ms.pending_scroll_dy = 0.0;
+                                        ms.has_pending_scroll = false;
+                                        return;
+                                    }
+
                                     state.gesture = AndroidTouchGesture::Scrolling {
                                         prev_x: logical_x,
                                         prev_y: logical_y,
                                     };
+                                    let mut ms = momentum.lock();
+                                    ms.velocity_tracker.record(logical_x, logical_y);
                                     ms.pending_scroll_dx += dx;
                                     ms.pending_scroll_dy += dy;
                                     ms.pending_scroll_pos_x = logical_x;
@@ -2064,7 +2113,27 @@ impl PlatformWindow for AndroidPlatformWindow {
                                         ms.pending_scroll_phase = gpui::TouchPhase::Started;
                                     }
                                     ms.has_pending_scroll = true;
+                                    return;
                                 }
+
+                                let mut ms = momentum.lock();
+                                ms.velocity_tracker.record(logical_x, logical_y);
+                                drop(ms);
+
+                                let mut guard = cb.lock();
+                                let _ = guard(gpui::PlatformInput::MouseMove(gpui::MouseMoveEvent {
+                                    position,
+                                    modifiers,
+                                    pressed_button: Some(gpui::MouseButton::Left),
+                                }));
+                            }
+                            AndroidTouchGesture::Dragging => {
+                                let mut guard = cb.lock();
+                                let _ = guard(gpui::PlatformInput::MouseMove(gpui::MouseMoveEvent {
+                                    position,
+                                    modifiers,
+                                    pressed_button: Some(gpui::MouseButton::Left),
+                                }));
                             }
                             AndroidTouchGesture::Scrolling { prev_x, prev_y } => {
                                 let dx = logical_x - prev_x;
@@ -2073,6 +2142,8 @@ impl PlatformWindow for AndroidPlatformWindow {
                                     prev_x: logical_x,
                                     prev_y: logical_y,
                                 };
+                                let mut ms = momentum.lock();
+                                ms.velocity_tracker.record(logical_x, logical_y);
                                 ms.pending_scroll_dx += dx;
                                 ms.pending_scroll_dy += dy;
                                 ms.pending_scroll_pos_x = logical_x;
@@ -2084,18 +2155,6 @@ impl PlatformWindow for AndroidPlatformWindow {
                             }
                             AndroidTouchGesture::Idle | AndroidTouchGesture::Pinching { .. } => {}
                         }
-                        drop(ms);
-
-                        if matches!(state.gesture, AndroidTouchGesture::Scrolling { .. }) {
-                            return;
-                        }
-
-                        let mut guard = cb.lock();
-                        let _ = guard(gpui::PlatformInput::MouseMove(gpui::MouseMoveEvent {
-                            position,
-                            modifiers,
-                            pressed_button: Some(gpui::MouseButton::Left),
-                        }));
                     }
 
                     // ACTION_UP / ACTION_CANCEL / ACTION_POINTER_UP
@@ -2152,6 +2211,21 @@ impl PlatformWindow for AndroidPlatformWindow {
                                         }));
                                 }
                             }
+                            AndroidTouchGesture::Dragging => {
+                                {
+                                    let mut ms = momentum.lock();
+                                    ms.velocity_tracker.reset();
+                                    ms.scroller.cancel();
+                                    ms.has_pending_scroll = false;
+                                }
+                                let mut guard = cb.lock();
+                                let _ = guard(gpui::PlatformInput::MouseUp(gpui::MouseUpEvent {
+                                    button: gpui::MouseButton::Left,
+                                    position,
+                                    modifiers,
+                                    click_count: if cancelled { 0 } else { 1 },
+                                }));
+                            }
                             AndroidTouchGesture::Scrolling { prev_x, prev_y } => {
                                 let dx = logical_x - prev_x;
                                 let dy = logical_y - prev_y;
@@ -2189,7 +2263,7 @@ impl PlatformWindow for AndroidPlatformWindow {
                                     button: gpui::MouseButton::Left,
                                     position,
                                     modifiers,
-                                    click_count: 1,
+                                    click_count: 0,
                                 }));
                             }
                             AndroidTouchGesture::Idle | AndroidTouchGesture::Pinching { .. } => {}

@@ -147,20 +147,22 @@ impl RenderOnce for WorkflowNode {
             .unwrap_or_else(|| WorkflowTheme::from_theme(&cx.theme()));
         let node_id = self.node_id;
 
-        // Calculate header height based on title length
-        // Allow 2 lines for long titles
-        let title_len = self.data.title.len();
-        let chars_per_line = (self.data.width / 8.0) as usize; // Approximate chars that fit per line
-        let needs_two_lines = title_len > chars_per_line;
+        // Calculate header height based on unscaled title character count so
+        // 1-line vs 2-line header wrapping stays zoom-invariant.
+        let zoom_factor = (theme.node_header_height / 28.0).max(1e-3);
+        let unscaled_width = self.data.width / zoom_factor;
+        let title_chars = self.data.title.chars().count();
+        let chars_per_line = ((unscaled_width / 8.0) as usize).max(1);
+        let needs_two_lines = title_chars > chars_per_line;
         let header_height = if needs_two_lines {
             theme.node_header_height * 1.6 // Taller header for 2 lines
         } else {
             theme.node_header_height
         };
 
-        // Adjust node height if title needs more space
+        // Adjust node height if title needs more space (scaled consistently with zoom)
         let adjusted_height = if needs_two_lines {
-            self.data.height.max(header_height + 40.0) // Ensure minimum space for ports
+            self.data.height.max(header_height + 40.0 * zoom_factor)
         } else {
             self.data.height
         };

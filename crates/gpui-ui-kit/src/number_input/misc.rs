@@ -1,6 +1,8 @@
 use super::NUMBER_INPUT_EDIT_STATES;
+use super::NUMBER_INPUT_ENTITIES;
 use super::NUMBER_INPUT_FOCUS_HANDLES;
 use super::NUMBER_INPUT_FOCUS_SUBS;
+use super::NUMBER_INPUT_TEXT_ORIGINS;
 use gpui::{ElementId, Keystroke};
 
 const MAX_NUMBER_INPUT_STATES: usize = 500;
@@ -12,32 +14,75 @@ pub fn is_number_input_editing() -> bool {
         .with(|states| states.borrow().values().any(|state| state.borrow().editing))
 }
 
-/// Evict oldest entries from `NumberInput` thread-local storage if over the limit.
-fn trim_number_input_storage() {
+fn remove_key_across_number_input_maps(id: &ElementId) {
     NUMBER_INPUT_FOCUS_HANDLES.with(|handles| {
-        let mut handles = handles.borrow_mut();
-        while handles.len() > MAX_NUMBER_INPUT_STATES {
-            if let Some(key) = handles.keys().next().cloned() {
-                handles.remove(&key);
-            }
-        }
+        handles.borrow_mut().remove(id);
     });
     NUMBER_INPUT_EDIT_STATES.with(|states| {
-        let mut states = states.borrow_mut();
-        while states.len() > MAX_NUMBER_INPUT_STATES {
-            if let Some(key) = states.keys().next().cloned() {
-                states.remove(&key);
-            }
-        }
+        states.borrow_mut().remove(id);
     });
     NUMBER_INPUT_FOCUS_SUBS.with(|subs| {
-        let mut subs = subs.borrow_mut();
-        while subs.len() > MAX_NUMBER_INPUT_STATES {
-            if let Some(key) = subs.keys().next().cloned() {
-                subs.remove(&key);
-            }
-        }
+        subs.borrow_mut().remove(id);
     });
+    NUMBER_INPUT_TEXT_ORIGINS.with(|origins| {
+        origins.borrow_mut().remove(id);
+    });
+    NUMBER_INPUT_ENTITIES.with(|entities| {
+        entities.borrow_mut().remove(id);
+    });
+}
+
+/// Evict oldest entries from `NumberInput` thread-local storage if over the limit,
+/// always evicting the same `ElementId` across all maps simultaneously.
+fn trim_number_input_storage() {
+    NUMBER_INPUT_ENTITIES.with(|entities| {
+        entities
+            .borrow_mut()
+            .retain(|_, weak| weak.upgrade().is_some());
+    });
+
+    loop {
+        let candidate = NUMBER_INPUT_EDIT_STATES
+            .with(|states| {
+                let s = states.borrow();
+                (s.len() > MAX_NUMBER_INPUT_STATES).then(|| {
+                    s.iter()
+                        .find(|(_, v)| !v.borrow().editing)
+                        .or_else(|| s.iter().next())
+                        .map(|(k, _)| k.clone())
+                })
+            })
+            .flatten()
+            .or_else(|| {
+                NUMBER_INPUT_FOCUS_HANDLES.with(|handles| {
+                    let h = handles.borrow();
+                    (h.len() > MAX_NUMBER_INPUT_STATES).then(|| h.keys().next().cloned())
+                })?
+            })
+            .or_else(|| {
+                NUMBER_INPUT_FOCUS_SUBS.with(|subs| {
+                    let s = subs.borrow();
+                    (s.len() > MAX_NUMBER_INPUT_STATES).then(|| s.keys().next().cloned())
+                })?
+            })
+            .or_else(|| {
+                NUMBER_INPUT_TEXT_ORIGINS.with(|origins| {
+                    let o = origins.borrow();
+                    (o.len() > MAX_NUMBER_INPUT_STATES).then(|| o.keys().next().cloned())
+                })?
+            })
+            .or_else(|| {
+                NUMBER_INPUT_ENTITIES.with(|entities| {
+                    let e = entities.borrow();
+                    (e.len() > MAX_NUMBER_INPUT_STATES).then(|| e.keys().next().cloned())
+                })?
+            });
+
+        match candidate {
+            Some(key) => remove_key_across_number_input_maps(&key),
+            None => break,
+        }
+    }
 }
 
 /// Clean up thread-local state for a `NumberInput` element.
@@ -51,15 +96,7 @@ fn trim_number_input_storage() {
 /// cleanup_number_input_state(&ElementId::Name(format!("input-{}", item_id).into()));
 /// ```
 pub fn cleanup_number_input_state(id: &ElementId) {
-    NUMBER_INPUT_FOCUS_HANDLES.with(|handles| {
-        handles.borrow_mut().remove(id);
-    });
-    NUMBER_INPUT_EDIT_STATES.with(|states| {
-        states.borrow_mut().remove(id);
-    });
-    NUMBER_INPUT_FOCUS_SUBS.with(|subs| {
-        subs.borrow_mut().remove(id);
-    });
+    remove_key_across_number_input_maps(id);
     trim_number_input_storage();
 }
 

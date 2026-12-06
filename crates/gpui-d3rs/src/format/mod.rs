@@ -26,16 +26,19 @@
 //! assert_eq!(format(".2f")(3.14159), "3.14");
 //! assert_eq!(format(",.0f")(1234567.0), "1,234,567");
 //!
-//! // SI prefix formatting
-//! assert_eq!(format(".4s")(1234.0), "1.2340k");
+//! // SI prefix formatting (significant digits, matching d3-format)
+//! assert_eq!(format(".4s")(1234.0), "1.234k");
 //! ```
+//!
 
 mod locale;
 mod prefix;
 mod specifier;
 
 pub use locale::{DEFAULT_LOCALE, Locale};
-pub use prefix::{format_prefix, prefix_exponent};
+pub use prefix::{
+    format_prefix, precision_fixed, precision_prefix, precision_round, prefix_exponent,
+};
 pub use specifier::{Align, FormatSpecifier, FormatType, Sign, parse_specifier};
 
 /// Create a formatter function for the given specifier string
@@ -124,10 +127,11 @@ mod tests {
 
     #[test]
     fn test_format_si_prefix() {
-        // Rust's formatting gives more precision
-        assert_eq!(format(".2s")(1234.0), "1.23k");
-        assert_eq!(format(".2s")(1234567.0), "1.23M");
-        assert_eq!(format(".2s")(0.00123), "1.23m");
+        assert_eq!(format(".2s")(1234.0), "1.2k");
+        assert_eq!(format(".3s")(1234.0), "1.23k");
+        assert_eq!(format(".4s")(1234.0), "1.234k");
+        assert_eq!(format(".3s")(1234567.0), "1.23M");
+        assert_eq!(format(".3s")(0.00123), "1.23m");
     }
 
     #[test]

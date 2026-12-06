@@ -1,29 +1,36 @@
+use crate::color_range::ColorRange;
+use crate::color_scale::ColorScale;
+use crate::colorbar::Colorbar;
 use crate::error::ChartError;
 use crate::{
     ChartAccessibilitySummary, ChartSize, DEFAULT_COLOR, DEFAULT_HEIGHT, DEFAULT_TITLE_FONT_SIZE,
-    DEFAULT_WIDTH, ScaleType, TITLE_AREA_HEIGHT, apply_chart_size, default_design, extent_padded,
-    finite_range, format_range, format_scale, resolved_chart_dimensions, validate_data_array,
-    validate_dimensions, validate_grid_dimensions, validate_monotonic, validate_positive,
-    validate_range, validate_range_log,
+    DEFAULT_WIDTH, ScaleType, TITLE_AREA_HEIGHT, apply_chart_size, axis_ticks_for_scale,
+    default_design, extent_padded, finite_range, format_range, format_scale, render_px_axis,
+    resolved_chart_dimensions, validate_data_array, validate_dimensions, validate_grid_dimensions,
+    validate_monotonic, validate_scale_range, validate_scale_values,
 };
-use d3rs::axis::{AxisConfig, DefaultAxisTheme, render_axis};
+use d3rs::axis::{AxisConfig, DefaultAxisTheme};
 use d3rs::color::D3Color;
-use d3rs::contour::ContourGenerator;
+use d3rs::contour::{Contour, ContourGenerator};
 use d3rs::grid::{GridConfig, render_grid};
 use d3rs::render2d::{Renderer2D, VelloBackend};
-use d3rs::scale::{LinearScale, LogScale};
 use d3rs::shape::ContourConfig;
 use d3rs::text::{GlyphTextConfig, render_glyph_text};
 use gpui::prelude::*;
 use gpui::{AnyElement, IntoElement, div, hsla, px, rgb};
 use gpui_design::DesignSystem;
+use std::collections::hash_map::DefaultHasher;
 use std::fmt::Write;
-use std::sync::Arc;
+use std::hash::{Hash, Hasher};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+
+type IsolineContoursCache = Arc<Mutex<Option<(u64, Arc<[Contour]>)>>>;
 
 /// Isoline chart builder (unfilled contour lines).
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct IsolineChart {
-    pub(super) z: Vec<f64>,
+    pub(super) z: Arc<[f64]>,
     pub(super) grid_width: usize,
     pub(super) grid_height: usize,
     pub(super) x_values: Option<Vec<f64>>,
@@ -32,6 +39,10 @@ pub struct IsolineChart {
     pub(super) y_scale_type: ScaleType,
     pub(super) levels: Option<Vec<f64>>,
     pub(super) color: u32,
+    pub(super) color_scale: ColorScale,
+    pub(super) show_colorbar: bool,
+    pub(super) x_label: Option<String>,
+    pub(super) y_label: Option<String>,
     pub(super) stroke_width: f32,
     pub(super) opacity: f32,
     pub(super) contour_upsample_factor: usize,
@@ -48,6 +59,26 @@ pub struct IsolineChart {
     pub(super) design: Option<Arc<DesignSystem>>,
     pub(super) renderer_2d: d3rs::render2d::Renderer2D,
     pub(super) vello_backend: d3rs::render2d::VelloBackend,
+    pub(super) contours_cache: IsolineContoursCache,
+    pub(super) compute_count: Arc<AtomicUsize>,
+}
+
+impl std::fmt::Debug for IsolineChart {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("IsolineChart")
+            .field("grid_width", &self.grid_width)
+            .field("grid_height", &self.grid_height)
+            .field("x_scale_type", &self.x_scale_type)
+            .field("y_scale_type", &self.y_scale_type)
+            .field("levels", &self.levels)
+            .field("color", &self.color)
+            .field("stroke_width", &self.stroke_width)
+            .field("opacity", &self.opacity)
+            .field("title", &self.title)
+            .field("width", &self.width)
+            .field("height", &self.height)
+            .finish_non_exhaustive()
+    }
 }
 
 fn available_plot_dimensions(
@@ -74,20 +105,68 @@ impl IsolineChart {
         self
     }
 
-    /// Export this isoline chart as deterministic SVG.
-    pub fn to_svg(&self) -> Result<String, ChartError> {
-        self.to_svg_with_options(crate::StaticSvgOptions::new(self.width, self.height))
+    /// Borrow the shared grid values buffer (`Arc<[f64]>`).
+    pub fn z_arc(&self) -> &Arc<[f64]> {
+        &self.z
     }
 
-    /// Export this isoline chart as deterministic SVG with explicit export options.
-    pub fn to_svg_with_options(
-        &self,
-        options: crate::StaticSvgOptions,
-    ) -> Result<String, ChartError> {
+    /// Replace grid values with an existing shared `Arc<[f64]>` without copying.
+    pub fn with_shared_z(mut self, z: Arc<[f64]>) -> Self {
+        self.z = z;
+        self
+    }
+
+    /// Number of times Marching Squares has executed for this chart (and its clones).
+    pub fn marching_squares_runs(&self) -> usize {
+        self.compute_count.load(Ordering::Relaxed)
+    }
+
+    fn contours_cache_key(&self) -> u64 {
+        let mut hasher = DefaultHasher::new();
+        (Arc::as_ptr(&self.z).cast::<f64>() as usize).hash(&mut hasher);
+        self.z.len().hash(&mut hasher);
+        self.grid_width.hash(&mut hasher);
+        self.grid_height.hash(&mut hasher);
+        self.contour_upsample_factor.hash(&mut hasher);
+        self.x_scale_type.hash(&mut hasher);
+        self.y_scale_type.hash(&mut hasher);
+        if let Some(ref xv) = self.x_values {
+            xv.len().hash(&mut hasher);
+            for &v in xv {
+                v.to_bits().hash(&mut hasher);
+            }
+        } else {
+            0usize.hash(&mut hasher);
+        }
+        if let Some(ref yv) = self.y_values {
+            yv.len().hash(&mut hasher);
+            for &v in yv {
+                v.to_bits().hash(&mut hasher);
+            }
+        } else {
+            0usize.hash(&mut hasher);
+        }
+        if let Some(ref lv) = self.levels {
+            lv.len().hash(&mut hasher);
+            for &v in lv {
+                v.to_bits().hash(&mut hasher);
+            }
+        } else {
+            0usize.hash(&mut hasher);
+        }
+        hasher.finish()
+    }
+
+    /// Compute or retrieve memoized Marching Squares `Contour`s for this chart.
+    pub fn contours(&self) -> Result<Arc<[Contour]>, ChartError> {
+        let (_, _, contours) = self.resolved_axes_and_contours()?;
+        Ok(contours)
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn resolved_axes_and_contours(&self) -> Result<(Vec<f64>, Vec<f64>, Arc<[Contour]>), ChartError> {
         validate_data_array(&self.z, "z")?;
         validate_grid_dimensions(&self.z, self.grid_width, self.grid_height)?;
-        validate_dimensions(options.width, options.height)?;
-        crate::static_export::validate_plot_area(options)?;
 
         let x_values = self.resolve_static_axis_values(
             self.x_values.as_deref(),
@@ -106,37 +185,13 @@ impl IsolineChart {
             "log scale requires explicit positive y values",
         )?;
 
-        if let Some([min, max]) = self.x_range {
-            if self.x_scale_type == ScaleType::Log {
-                validate_range_log(min, max, "x_range")?;
-            } else {
-                validate_range(min, max, "x_range")?;
-            }
+        let key = self.contours_cache_key();
+        if let Ok(guard) = self.contours_cache.lock()
+            && let Some((cached_key, ref contours)) = *guard
+            && cached_key == key
+        {
+            return Ok((x_values, y_values, Arc::clone(contours)));
         }
-        if let Some([min, max]) = self.y_range {
-            if self.y_scale_type == ScaleType::Log {
-                validate_range_log(min, max, "y_range")?;
-            } else {
-                validate_range(min, max, "y_range")?;
-            }
-        }
-
-        let x_domain = self
-            .x_range
-            .map_or_else(|| extent_padded(&x_values, 0.0), |[min, max]| (min, max));
-        let y_domain = self
-            .y_range
-            .map_or_else(|| extent_padded(&y_values, 0.0), |[min, max]| (min, max));
-        let x_domain = if self.x_scale_type == ScaleType::Log {
-            (x_domain.0.max(1e-10), x_domain.1)
-        } else {
-            x_domain
-        };
-        let y_domain = if self.y_scale_type == ScaleType::Log {
-            (y_domain.0.max(1e-10), y_domain.1)
-        } else {
-            y_domain
-        };
 
         let (z_min, z_max) = extent_padded(&self.z, 0.0);
         let levels = self.levels.clone().unwrap_or_else(|| {
@@ -147,23 +202,70 @@ impl IsolineChart {
         });
 
         let generator = ContourGenerator::new(self.grid_width, self.grid_height)
-            .x_values(x_values)
-            .y_values(y_values)
+            .x_values(x_values.clone())
+            .y_values(y_values.clone())
             .upsample_factor(self.contour_upsample_factor)
-            .x_log_interpolation(self.x_scale_type == ScaleType::Log)
-            .y_log_interpolation(self.y_scale_type == ScaleType::Log);
-        let contours = generator.contours(&self.z, &levels);
+            .x_log_interpolation(self.x_scale_type.requires_positive())
+            .y_log_interpolation(self.y_scale_type.requires_positive());
+        let contours: Arc<[Contour]> = Arc::from(generator.contours(&self.z, &levels));
+        self.compute_count.fetch_add(1, Ordering::Relaxed);
 
-        let plot_left = options.margin_left;
-        let plot_top = options.margin_top;
-        let plot_right = options.width - options.margin_right;
-        let plot_bottom = options.height - options.margin_bottom;
-        if plot_right <= plot_left || plot_bottom <= plot_top {
-            return Err(ChartError::InvalidDimension {
-                field: "width",
-                value: options.width,
-            });
+        if let Ok(mut guard) = self.contours_cache.lock() {
+            *guard = Some((key, Arc::clone(&contours)));
         }
+        Ok((x_values, y_values, contours))
+    }
+
+    /// Export this isoline chart as deterministic SVG.
+    pub fn to_svg(&self) -> Result<String, ChartError> {
+        self.to_svg_with_options(crate::StaticSvgOptions::new(self.width, self.height))
+    }
+
+    /// Export this isoline chart as deterministic SVG with explicit export options.
+    pub fn to_svg_with_options(
+        &self,
+        mut options: crate::StaticSvgOptions,
+    ) -> Result<String, ChartError> {
+        validate_data_array(&self.z, "z")?;
+        validate_grid_dimensions(&self.z, self.grid_width, self.grid_height)?;
+        validate_dimensions(options.width, options.height)?;
+        if self.show_colorbar {
+            options.margin_right += 52.0;
+        }
+        crate::static_export::validate_plot_area(options)?;
+
+        let (x_values, y_values, contours) = self.resolved_axes_and_contours()?;
+
+        if let Some([min, max]) = self.x_range {
+            validate_scale_range(min, max, self.x_scale_type, "x_range")?;
+        }
+        if let Some([min, max]) = self.y_range {
+            validate_scale_range(min, max, self.y_scale_type, "y_range")?;
+        }
+
+        let x_domain = self
+            .x_range
+            .map_or_else(|| extent_padded(&x_values, 0.0), |[min, max]| (min, max));
+        let y_domain = self
+            .y_range
+            .map_or_else(|| extent_padded(&y_values, 0.0), |[min, max]| (min, max));
+        let x_domain = if self.x_scale_type.requires_positive() {
+            (x_domain.0.max(1e-10), x_domain.1)
+        } else {
+            x_domain
+        };
+        let y_domain = if self.y_scale_type.requires_positive() {
+            (y_domain.0.max(1e-10), y_domain.1)
+        } else {
+            y_domain
+        };
+        let z_domain = extent_padded(&self.z, 0.0);
+
+        let layout = crate::static_export::StaticLayout::new(options)?;
+        let plot_left = layout.left;
+        let plot_top = layout.top;
+        let plot_right = layout.right;
+        let plot_bottom = layout.bottom;
 
         let mut svg = crate::static_export::svg_header(options);
         crate::static_export::draw_title(&mut svg, self.title.as_deref(), options.width);
@@ -175,12 +277,19 @@ impl IsolineChart {
             self.x_scale_type,
             self.y_scale_type,
         );
+        crate::static_export::draw_axis_labels(
+            &mut svg,
+            options,
+            &layout,
+            self.x_label.as_deref(),
+            self.y_label.as_deref(),
+        );
         svg.push_str("<g class=\"gpui-px-isoline\">\n");
 
         let stroke = format!("#{:06x}", self.color & 0x00ff_ffff);
         let opacity = self.opacity.clamp(0.0, 1.0);
         let stroke_width = self.stroke_width.max(0.0);
-        for contour in &contours {
+        for contour in contours.iter() {
             for ring in &contour.coordinates {
                 if ring.points.len() < 2 {
                     continue;
@@ -217,7 +326,16 @@ impl IsolineChart {
             }
         }
 
-        svg.push_str("</g>\n</svg>\n");
+        svg.push_str("</g>\n");
+        if self.show_colorbar {
+            crate::static_export::draw_svg_colorbar(
+                &mut svg,
+                &layout,
+                &self.color_scale,
+                z_domain,
+            );
+        }
+        svg.push_str("</svg>\n");
         Ok(svg)
     }
 
@@ -241,12 +359,10 @@ impl IsolineChart {
             }
             validate_data_array(values, field)?;
             validate_monotonic(values, field)?;
-            if scale_type == ScaleType::Log {
-                validate_positive(values, field)?;
-            }
+            validate_scale_values(values, scale_type, field)?;
             Ok(values.to_vec())
         } else {
-            if scale_type == ScaleType::Log {
+            if scale_type.requires_positive() {
                 return Err(ChartError::InvalidData {
                     field,
                     reason: log_auto_axis_reason,
@@ -260,7 +376,7 @@ impl IsolineChart {
     pub fn accessibility_summary(&self) -> ChartAccessibilitySummary {
         let x_range = self.x_values.as_ref().and_then(finite_range);
         let y_range = self.y_values.as_ref().and_then(finite_range);
-        let value_range = finite_range(&self.z);
+        let value_range = finite_range(&*self.z);
         let title = self.title.clone();
         let name = title.as_deref().unwrap_or("Isoline chart");
         let level_text = self.levels.as_ref().map_or_else(
@@ -336,6 +452,30 @@ impl IsolineChart {
     /// Set line color as 24-bit RGB hex value (format: 0xRRGGBB).
     pub fn color(mut self, hex: u32) -> Self {
         self.color = hex;
+        self
+    }
+
+    /// Set color scale (used when `.show_colorbar(true)` is enabled).
+    pub fn color_scale(mut self, scale: ColorScale) -> Self {
+        self.color_scale = scale;
+        self
+    }
+
+    /// Show or hide a colorbar alongside the isoline chart.
+    pub fn show_colorbar(mut self, show: bool) -> Self {
+        self.show_colorbar = show;
+        self
+    }
+
+    /// Set X-axis title label.
+    pub fn x_label(mut self, label: impl Into<String>) -> Self {
+        self.x_label = Some(label.into());
+        self
+    }
+
+    /// Set Y-axis title label.
+    pub fn y_label(mut self, label: impl Into<String>) -> Self {
+        self.y_label = Some(label.into());
         self
     }
 
@@ -432,63 +572,8 @@ impl IsolineChart {
         let design = self.design.clone().unwrap_or_else(default_design);
         let (layout_width, layout_height) = resolved_chart_dimensions(self.chart_size);
 
-        // Validate inputs
-        validate_data_array(&self.z, "z")?;
-        validate_grid_dimensions(&self.z, self.grid_width, self.grid_height)?;
         validate_dimensions(layout_width, layout_height)?;
-
-        // Generate or validate x values. Take ownership of explicit values
-        // instead of cloning; only allocate when falling back to defaults.
-        let x_values = if let Some(v) = self.x_values {
-            if v.len() != self.grid_width {
-                return Err(ChartError::DataLengthMismatch {
-                    x_field: "x",
-                    y_field: "grid_width",
-                    x_len: v.len(),
-                    y_len: self.grid_width,
-                });
-            }
-            validate_data_array(&v, "x")?;
-            validate_monotonic(&v, "x")?;
-            if self.x_scale_type == ScaleType::Log {
-                validate_positive(&v, "x")?;
-            }
-            v
-        } else {
-            if self.x_scale_type == ScaleType::Log {
-                return Err(ChartError::InvalidData {
-                    field: "x",
-                    reason: "log scale requires explicit positive x values",
-                });
-            }
-            (0..self.grid_width).map(|i| i as f64).collect()
-        };
-
-        // Generate or validate y values
-        let y_values = if let Some(v) = self.y_values {
-            if v.len() != self.grid_height {
-                return Err(ChartError::DataLengthMismatch {
-                    x_field: "y",
-                    y_field: "grid_height",
-                    x_len: v.len(),
-                    y_len: self.grid_height,
-                });
-            }
-            validate_data_array(&v, "y")?;
-            validate_monotonic(&v, "y")?;
-            if self.y_scale_type == ScaleType::Log {
-                validate_positive(&v, "y")?;
-            }
-            v
-        } else {
-            if self.y_scale_type == ScaleType::Log {
-                return Err(ChartError::InvalidData {
-                    field: "y",
-                    reason: "log scale requires explicit positive y values",
-                });
-            }
-            (0..self.grid_height).map(|i| i as f64).collect()
-        };
+        let (x_values, y_values, contours) = self.resolved_axes_and_contours()?;
 
         // Calculate plot area (reserve space for title and axes)
         let title_height = if self.title.is_some() {
@@ -497,29 +582,32 @@ impl IsolineChart {
             0.0
         };
 
-        // Reserve space for axes
-        let (plot_width, plot_height) =
+        // Reserve space for axes (and optional colorbar / axis titles)
+        let extra_w = if self.show_colorbar { 56.0 } else { 0.0 }
+            + if self.y_label.is_some() { 14.0 } else { 0.0 };
+        let extra_h = if self.x_label.is_some() { 14.0 } else { 0.0 };
+        let (base_w, base_h) =
             available_plot_dimensions(layout_width, layout_height, title_height);
+        let plot_width = (base_w - extra_w).max(0.0);
+        let plot_height = (base_h - extra_h).max(0.0);
 
         let theme = DefaultAxisTheme;
-        let x_axis_config = AxisConfig::bottom().with_design(&design);
-        let y_axis_config = AxisConfig::left().with_design(&design);
+        let mut x_axis_config = AxisConfig::bottom().with_design(&design);
+        if let Some(ref xl) = self.x_label {
+            x_axis_config = x_axis_config.with_title(xl.clone());
+        }
+        let mut y_axis_config = AxisConfig::left().with_design(&design);
+        if let Some(ref yl) = self.y_label {
+            y_axis_config = y_axis_config.with_title(yl.clone());
+        }
         let grid_config = GridConfig::default().with_design(&design);
 
         // Validate explicit ranges
         if let Some([min, max]) = self.x_range {
-            if self.x_scale_type == ScaleType::Log {
-                validate_range_log(min, max, "x_range")?;
-            } else {
-                validate_range(min, max, "x_range")?;
-            }
+            validate_scale_range(min, max, self.x_scale_type, "x_range")?;
         }
         if let Some([min, max]) = self.y_range {
-            if self.y_scale_type == ScaleType::Log {
-                validate_range_log(min, max, "y_range")?;
-            } else {
-                validate_range(min, max, "y_range")?;
-            }
+            validate_scale_range(min, max, self.y_scale_type, "y_range")?;
         }
 
         // Calculate domains with padding, or use explicit ranges if set
@@ -533,29 +621,7 @@ impl IsolineChart {
         } else {
             extent_padded(&y_values, 0.0)
         };
-
-        // Calculate z extent for auto-levels
         let (z_min, z_max) = extent_padded(&self.z, 0.0);
-
-        // Generate levels if not provided
-        let levels = if let Some(l) = self.levels {
-            l
-        } else {
-            // Auto-generate 10 evenly spaced levels
-            let n = 10;
-            (0..=n)
-                .map(|i| z_min + (z_max - z_min) * f64::from(i) / f64::from(n))
-                .collect()
-        };
-
-        // Generate contours
-        let generator = ContourGenerator::new(self.grid_width, self.grid_height)
-            .x_values(x_values)
-            .y_values(y_values)
-            .upsample_factor(self.contour_upsample_factor)
-            .x_log_interpolation(self.x_scale_type == ScaleType::Log)
-            .y_log_interpolation(self.y_scale_type == ScaleType::Log);
-        let contours = generator.contours(&self.z, &levels);
 
         // Build config with fixed color (no fill for isolines)
         let config = ContourConfig::from_design(&design)
@@ -569,229 +635,79 @@ impl IsolineChart {
             .renderer_2d(self.renderer_2d)
             .vello_backend(self.vello_backend);
 
-        // Build the element based on scale types
-        let isoline_element: AnyElement = match (self.x_scale_type, self.y_scale_type) {
-            (ScaleType::Linear, ScaleType::Linear) => {
-                let x_scale = LinearScale::new()
-                    .domain(x_min, x_max)
-                    .range(0.0, plot_width);
-                let y_scale = LinearScale::new()
-                    .domain(y_min, y_max)
-                    .range(plot_height, 0.0);
-
+        let x_scale = crate::PxScale::new(self.x_scale_type, x_min, x_max, 0.0, plot_width);
+        let y_scale = crate::PxScale::new(self.y_scale_type, y_min, y_max, plot_height, 0.0);
+        let x_ticks =
+            axis_ticks_for_scale(&x_scale, self.x_scale_type, x_axis_config.tick_count, None);
+        let y_ticks =
+            axis_ticks_for_scale(&y_scale, self.y_scale_type, y_axis_config.tick_count, None);
+        let mut chart_row = div()
+            .flex()
+            .child(render_px_axis(
+                &y_scale,
+                &y_axis_config,
+                plot_height as f32,
+                &theme,
+                y_ticks.as_deref(),
+            ))
+            .child(
                 div()
                     .flex()
-                    .child(render_axis(
-                        &y_scale,
-                        &y_axis_config,
-                        plot_height as f32,
-                        &theme,
-                    ))
+                    .flex_col()
                     .child(
                         div()
-                            .flex()
-                            .flex_col()
-                            .child(
-                                div()
-                                    .w(px(plot_width as f32))
-                                    .h(px(plot_height as f32))
-                                    .relative()
-                                    .overflow_hidden()
-                                    .bg(rgb(0xf8f8f8))
-                                    .child(render_grid(
-                                        &x_scale,
-                                        &y_scale,
-                                        &grid_config,
-                                        plot_width as f32,
-                                        plot_height as f32,
-                                        &theme,
-                                    ))
-                                    .child(div().absolute().inset_0().child(
-                                        render_contour_selected(
-                                            contours,
-                                            &x_scale,
-                                            &y_scale,
-                                            &config,
-                                            self.renderer_2d,
-                                            self.vello_backend,
-                                        ),
-                                    )),
-                            )
-                            .child(render_axis(
+                            .w(px(plot_width as f32))
+                            .h(px(plot_height as f32))
+                            .relative()
+                            .overflow_hidden()
+                            .bg(rgb(0xf8f8f8))
+                            .child(render_grid(
                                 &x_scale,
-                                &x_axis_config,
+                                &y_scale,
+                                &grid_config,
                                 plot_width as f32,
+                                plot_height as f32,
                                 &theme,
+                            ))
+                            .child(div().absolute().inset_0().child(
+                                render_contour_selected(
+                                    contours,
+                                    &x_scale,
+                                    &y_scale,
+                                    &config,
+                                    self.renderer_2d,
+                                    self.vello_backend,
+                                ),
                             )),
                     )
-                    .into_any_element()
-            }
-            (ScaleType::Log, ScaleType::Linear) => {
-                let x_scale = LogScale::new()
-                    .domain(x_min.max(1e-10), x_max)
-                    .range(0.0, plot_width);
-                let y_scale = LinearScale::new()
-                    .domain(y_min, y_max)
-                    .range(plot_height, 0.0);
+                    .child(render_px_axis(
+                        &x_scale,
+                        &x_axis_config,
+                        plot_width as f32,
+                        &theme,
+                        x_ticks.as_deref(),
+                    )),
+            );
 
+        if self.show_colorbar {
+            let cb_range = if (z_max - z_min).abs() <= f64::EPSILON {
+                ColorRange::Auto
+            } else {
+                ColorRange::Fixed {
+                    min: z_min,
+                    max: z_max,
+                }
+            };
+            let cb = Colorbar::new("")
+                .color_scale(self.color_scale.clone())
+                .range(cb_range);
+            chart_row = chart_row.child(
                 div()
-                    .flex()
-                    .child(render_axis(
-                        &y_scale,
-                        &y_axis_config,
-                        plot_height as f32,
-                        &theme,
-                    ))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .child(
-                                div()
-                                    .w(px(plot_width as f32))
-                                    .h(px(plot_height as f32))
-                                    .relative()
-                                    .overflow_hidden()
-                                    .bg(rgb(0xf8f8f8))
-                                    .child(render_grid(
-                                        &x_scale,
-                                        &y_scale,
-                                        &grid_config,
-                                        plot_width as f32,
-                                        plot_height as f32,
-                                        &theme,
-                                    ))
-                                    .child(div().absolute().inset_0().child(
-                                        render_contour_selected(
-                                            contours,
-                                            &x_scale,
-                                            &y_scale,
-                                            &config,
-                                            self.renderer_2d,
-                                            self.vello_backend,
-                                        ),
-                                    )),
-                            )
-                            .child(render_axis(
-                                &x_scale,
-                                &x_axis_config,
-                                plot_width as f32,
-                                &theme,
-                            )),
-                    )
-                    .into_any_element()
-            }
-            (ScaleType::Linear, ScaleType::Log) => {
-                let x_scale = LinearScale::new()
-                    .domain(x_min, x_max)
-                    .range(0.0, plot_width);
-                let y_scale = LogScale::new()
-                    .domain(y_min.max(1e-10), y_max)
-                    .range(plot_height, 0.0);
-
-                div()
-                    .flex()
-                    .child(render_axis(
-                        &y_scale,
-                        &y_axis_config,
-                        plot_height as f32,
-                        &theme,
-                    ))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .child(
-                                div()
-                                    .w(px(plot_width as f32))
-                                    .h(px(plot_height as f32))
-                                    .relative()
-                                    .overflow_hidden()
-                                    .bg(rgb(0xf8f8f8))
-                                    .child(render_grid(
-                                        &x_scale,
-                                        &y_scale,
-                                        &grid_config,
-                                        plot_width as f32,
-                                        plot_height as f32,
-                                        &theme,
-                                    ))
-                                    .child(div().absolute().inset_0().child(
-                                        render_contour_selected(
-                                            contours,
-                                            &x_scale,
-                                            &y_scale,
-                                            &config,
-                                            self.renderer_2d,
-                                            self.vello_backend,
-                                        ),
-                                    )),
-                            )
-                            .child(render_axis(
-                                &x_scale,
-                                &x_axis_config,
-                                plot_width as f32,
-                                &theme,
-                            )),
-                    )
-                    .into_any_element()
-            }
-            (ScaleType::Log, ScaleType::Log) => {
-                let x_scale = LogScale::new()
-                    .domain(x_min.max(1e-10), x_max)
-                    .range(0.0, plot_width);
-                let y_scale = LogScale::new()
-                    .domain(y_min.max(1e-10), y_max)
-                    .range(plot_height, 0.0);
-
-                div()
-                    .flex()
-                    .child(render_axis(
-                        &y_scale,
-                        &y_axis_config,
-                        plot_height as f32,
-                        &theme,
-                    ))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .child(
-                                div()
-                                    .w(px(plot_width as f32))
-                                    .h(px(plot_height as f32))
-                                    .relative()
-                                    .overflow_hidden()
-                                    .bg(rgb(0xf8f8f8))
-                                    .child(render_grid(
-                                        &x_scale,
-                                        &y_scale,
-                                        &grid_config,
-                                        plot_width as f32,
-                                        plot_height as f32,
-                                        &theme,
-                                    ))
-                                    .child(div().absolute().inset_0().child(
-                                        render_contour_selected(
-                                            contours,
-                                            &x_scale,
-                                            &y_scale,
-                                            &config,
-                                            self.renderer_2d,
-                                            self.vello_backend,
-                                        ),
-                                    )),
-                            )
-                            .child(render_axis(
-                                &x_scale,
-                                &x_axis_config,
-                                plot_width as f32,
-                                &theme,
-                            )),
-                    )
-                    .into_any_element()
-            }
-        };
+                    .ml(px(8.0))
+                    .child(cb.render(&design, (plot_height as f32).max(24.0))),
+            );
+        }
+        let isoline_element: AnyElement = chart_row.into_any_element();
 
         // Build container with optional title
         let mut container = apply_chart_size(div(), self.chart_size)
@@ -849,7 +765,7 @@ impl IsolineChart {
 /// ```
 pub fn isoline(z: &[f64], grid_width: usize, grid_height: usize) -> IsolineChart {
     IsolineChart {
-        z: z.to_vec(),
+        z: Arc::from(z),
         grid_width,
         grid_height,
         x_values: None,
@@ -858,6 +774,10 @@ pub fn isoline(z: &[f64], grid_width: usize, grid_height: usize) -> IsolineChart
         y_scale_type: ScaleType::Linear,
         levels: None,
         color: DEFAULT_COLOR,
+        color_scale: ColorScale::default(),
+        show_colorbar: false,
+        x_label: None,
+        y_label: None,
         stroke_width: 1.5,
         opacity: 1.0,
         contour_upsample_factor: 1,
@@ -873,6 +793,8 @@ pub fn isoline(z: &[f64], grid_width: usize, grid_height: usize) -> IsolineChart
         design: None,
         renderer_2d: d3rs::render2d::Renderer2D::default(),
         vello_backend: d3rs::render2d::VelloBackend::default(),
+        contours_cache: Arc::new(Mutex::new(None)),
+        compute_count: Arc::new(AtomicUsize::new(0)),
     }
 }
 
@@ -945,14 +867,9 @@ fn draw_static_isoline_axes(
 }
 
 fn static_axis_tick_value(domain: (f64, f64), scale_type: ScaleType, t: f64) -> f64 {
-    match scale_type {
-        ScaleType::Linear => domain.0 + (domain.1 - domain.0) * t,
-        ScaleType::Log => {
-            let min = domain.0.log10();
-            let max = domain.1.log10();
-            10_f64.powf(min + (max - min) * t)
-        }
-    }
+    let t0 = scale_type.transform(domain.0);
+    let t1 = scale_type.transform(domain.1);
+    scale_type.invert(t0 + (t1 - t0) * t)
 }
 
 fn map_static_axis_value(
@@ -962,14 +879,8 @@ fn map_static_axis_value(
     range_start: f32,
     range_end: f32,
 ) -> f32 {
-    let value = match scale_type {
-        ScaleType::Linear => value,
-        ScaleType::Log => value.log10(),
-    };
-    let domain = match scale_type {
-        ScaleType::Linear => domain,
-        ScaleType::Log => (domain.0.log10(), domain.1.log10()),
-    };
+    let value = scale_type.transform(value);
+    let domain = (scale_type.transform(domain.0), scale_type.transform(domain.1));
     map_static_linear(value, domain.0, domain.1, range_start, range_end)
 }
 

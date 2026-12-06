@@ -30,7 +30,7 @@
 mod host;
 
 use std::cell::RefCell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::ffi::{CString, c_char, c_void};
 use std::time::{Duration, Instant};
 
@@ -54,7 +54,7 @@ use gpui::{
 ///
 /// The pointer must be a live `NSView` for as long as the handle is used,
 /// and — like all `AppKit` objects — it may only be used on the main thread.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ViewHandle {
     view: *mut c_void,
 }
@@ -140,6 +140,37 @@ thread_local! {
         const { RefCell::new(BTreeMap::new()) };
     static REGISTRY: RefCell<BTreeMap<String, ViewHandle>> =
         const { RefCell::new(BTreeMap::new()) };
+    static LAST_APPLIED: RefCell<HashMap<ViewHandle, (MacRect, bool)>> =
+        RefCell::new(HashMap::new());
+}
+
+pub(crate) fn invalidate_applied_state(view: ViewHandle) {
+    LAST_APPLIED.with(|applied| {
+        applied.borrow_mut().remove(&view);
+    });
+}
+
+/// Record `(appkit_frame, hidden)` for `view` and report which properties
+/// actually changed (`(frame_changed, hidden_changed)`).
+pub(crate) fn claim_applied_state(
+    view: ViewHandle,
+    appkit_frame: MacRect,
+    hidden: bool,
+) -> (bool, bool) {
+    LAST_APPLIED.with(|applied| {
+        let mut applied = applied.borrow_mut();
+        if let Some((prev_frame, prev_hidden)) = applied.get(&view).copied() {
+            let frame_changed = prev_frame != appkit_frame;
+            let hidden_changed = prev_hidden != hidden;
+            if frame_changed || hidden_changed {
+                applied.insert(view, (appkit_frame, hidden));
+            }
+            (frame_changed, hidden_changed)
+        } else {
+            applied.insert(view, (appkit_frame, hidden));
+            (true, true)
+        }
+    })
 }
 
 fn record_frame(frame: MacPlatformViewFrame) {
@@ -159,9 +190,11 @@ fn record_frame_at(frame: MacPlatformViewFrame, painted_at: Instant) {
 /// the window's view hierarchy is separate: see [`insert_below_gpui`]
 /// and [`insert_above_gpui`].
 pub fn register_view(id: impl Into<String>, view: ViewHandle) {
-    REGISTRY.with(|registry| {
-        registry.borrow_mut().insert(id.into(), view);
-    });
+    invalidate_applied_state(view);
+    let prev = REGISTRY.with(|registry| registry.borrow_mut().insert(id.into(), view));
+    if let Some(prev) = prev {
+        invalidate_applied_state(prev);
+    }
 }
 
 /// Unregister `id` and forget its recorded frame, e.g. when the
@@ -170,7 +203,11 @@ pub fn register_view(id: impl Into<String>, view: ViewHandle) {
 /// Returns the previously registered view, if any.
 pub fn unregister_view(id: &str) -> Option<ViewHandle> {
     forget_frame(id);
-    REGISTRY.with(|registry| registry.borrow_mut().remove(id))
+    let removed = REGISTRY.with(|registry| registry.borrow_mut().remove(id));
+    if let Some(view) = removed {
+        invalidate_applied_state(view);
+    }
+    removed
 }
 
 /// The native view registered for `id`, if any.
@@ -225,6 +262,7 @@ pub fn frame_for(id: &str) -> Option<MacPlatformViewFrame> {
 pub fn clear_frames() {
     FRAMES.with(|frames| frames.borrow_mut().clear());
     REGISTRY.with(|registry| registry.borrow_mut().clear());
+    LAST_APPLIED.with(|applied| applied.borrow_mut().clear());
 }
 
 /// A GPUI placeholder for a host-owned `NSView`.
@@ -350,6 +388,19 @@ impl RenderOnce for VerticalStack {
     }
 }
 
+#[derive(gpui::private::serde::Serialize)]
+#[serde(crate = "gpui::private::serde")]
+struct SnapshotJsonEntry<'a> {
+    id: &'a str,
+    x: f32,
+    y: f32,
+    width: f32,
+    height: f32,
+    z_index: i32,
+    visible: bool,
+    scale_factor: f32,
+}
+
 /// JSON snapshot of [`snapshot_frames`] for Swift/ObjC hosts.
 ///
 /// The caller owns the returned string and must release it with
@@ -357,22 +408,31 @@ impl RenderOnce for VerticalStack {
 /// allocation/serialization failure.
 #[unsafe(no_mangle)]
 pub extern "C" fn gpui_macos_platform_views_snapshot_json() -> *mut c_char {
-    let frames: Vec<serde_json::Value> = snapshot_frames()
-        .iter()
-        .map(|frame| {
-            serde_json::json!({
-                "id": frame.id,
-                "x": frame.frame.x,
-                "y": frame.frame.y,
-                "width": frame.frame.width,
-                "height": frame.frame.height,
-                "z_index": frame.z_index,
-                "visible": frame.visible,
-                "scale_factor": frame.scale_factor,
+    let json = FRAMES.with(|frames| {
+        let frames = frames.borrow();
+        let mut sorted: Vec<&MacPlatformViewFrame> =
+            frames.values().map(|record| &record.frame).collect();
+        sorted.sort_by(|left, right| {
+            left.z_index
+                .cmp(&right.z_index)
+                .then_with(|| left.id.cmp(&right.id))
+        });
+        let entries: Vec<SnapshotJsonEntry<'_>> = sorted
+            .into_iter()
+            .map(|frame| SnapshotJsonEntry {
+                id: &frame.id,
+                x: frame.frame.x,
+                y: frame.frame.y,
+                width: frame.frame.width,
+                height: frame.frame.height,
+                z_index: frame.z_index,
+                visible: frame.visible,
+                scale_factor: frame.scale_factor,
             })
-        })
-        .collect();
-    let Ok(json) = serde_json::to_string(&frames) else {
+            .collect();
+        serde_json::to_string(&entries)
+    });
+    let Ok(json) = json else {
         return std::ptr::null_mut();
     };
     CString::new(json).map_or(std::ptr::null_mut(), CString::into_raw)
@@ -557,6 +617,39 @@ mod tests {
 
         let parsed: serde_json::Value = serde_json::from_str(&json).expect("valid JSON");
         assert_eq!(parsed[0]["scale_factor"], 1.0);
+        clear_frames();
+    }
+
+    #[test]
+    fn claim_applied_state_skips_unchanged_and_resets_on_unregister() {
+        clear_frames();
+        // SAFETY: only pointer identity is used in tests; never dereferenced.
+        let view = unsafe { ViewHandle::from_ptr(std::ptr::dangling_mut::<c_void>()) }.unwrap();
+        register_view("web", view);
+        let rect_a = MacRect {
+            x: 10.0,
+            y: 20.0,
+            width: 300.0,
+            height: 200.0,
+        };
+        let rect_b = MacRect {
+            x: 12.0,
+            y: 20.0,
+            width: 300.0,
+            height: 200.0,
+        };
+
+        // Initial apply updates both frame and hidden state.
+        assert_eq!(claim_applied_state(view, rect_a, false), (true, true));
+        // Steady-state 120Hz tick with identical frame and visibility skips both.
+        assert_eq!(claim_applied_state(view, rect_a, false), (false, false));
+        // Moving only the frame updates frame without redundant setHidden:.
+        assert_eq!(claim_applied_state(view, rect_b, false), (true, false));
+        // Toggling only visibility updates hidden without redundant setFrame:.
+        assert_eq!(claim_applied_state(view, rect_b, true), (false, true));
+        // Unregistering clears cached state so re-registering applies cleanly.
+        assert_eq!(unregister_view("web"), Some(view));
+        assert_eq!(claim_applied_state(view, rect_b, true), (true, true));
         clear_frames();
     }
 }

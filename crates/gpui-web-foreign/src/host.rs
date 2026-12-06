@@ -83,6 +83,7 @@ struct WebForeignEditor {
     dropped_frames: Cell<usize>,
     clicks: RefCell<ClickState>,
     pressed_button: Cell<Option<MouseButton>>,
+    last_modifiers: Cell<(gpui::Modifiers, bool)>,
     active_pointer: Cell<Option<i32>>,
     renderer: SerializedProvider<Box<dyn ForeignRenderer>, RendererCall>,
     listeners: RefCell<Vec<ListenerEntry>>,
@@ -317,6 +318,7 @@ fn create_editor_inner(
         dropped_frames: Cell::new(0),
         clicks: RefCell::new(ClickState::default()),
         pressed_button: Cell::new(None),
+        last_modifiers: Cell::new((gpui::Modifiers::default(), false)),
         active_pointer: Cell::new(None),
         renderer: SerializedProvider::new(renderer),
         listeners: RefCell::new(Vec::new()),
@@ -628,12 +630,16 @@ fn install_input_listeners(editor_id: u32, input: &web_sys::HtmlInputElement) {
                 let capslock = Capslock {
                     on: event.get_modifier_state("CapsLock"),
                 };
-                editor.with_renderer(RendererCall::Input(PlatformInput::ModifiersChanged(
-                    ModifiersChangedEvent {
-                        modifiers,
-                        capslock,
-                    },
-                )));
+                if editor.last_modifiers.replace((modifiers, capslock.on))
+                    != (modifiers, capslock.on)
+                {
+                    editor.with_renderer(RendererCall::Input(PlatformInput::ModifiersChanged(
+                        ModifiersChangedEvent {
+                            modifiers,
+                            capslock,
+                        },
+                    )));
+                }
                 let raw_key = event.key();
                 let key = dom_key_to_gpui_key(&raw_key);
                 if is_modifier_only_key(&key) {

@@ -15,8 +15,10 @@ use gpui::{
     ScrollDelta, ScrollWheelEvent, div, hsla, px,
 };
 use gpui_design::DesignSystem;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
+use std::collections::hash_map::DefaultHasher;
 use std::fmt::Write;
+use std::hash::{Hash, Hasher};
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -34,11 +36,12 @@ pub struct Surface3DCamera {
 }
 
 type OnCameraChange = Rc<dyn Fn(Surface3DCamera)>;
+type SurfaceElementCache = Rc<RefCell<Option<(u64, Surface3DElement)>>>;
 
 /// Surface 3D chart builder.
 #[derive(Clone)]
 pub struct Surface3DChart {
-    z: Vec<f64>,
+    z: Arc<[f64]>,
     grid_width: usize,
     grid_height: usize,
     x_values: Option<Vec<f64>>,
@@ -58,8 +61,11 @@ pub struct Surface3DChart {
     z_label: Option<String>,
     /// External state for camera/interaction control
     external_state: Option<Rc<RefCell<Surface3DState>>>,
+    default_state: Rc<RefCell<Surface3DState>>,
     on_camera_change: Option<OnCameraChange>,
     design: Option<Arc<DesignSystem>>,
+    element_cache: SurfaceElementCache,
+    prepare_count: Rc<Cell<usize>>,
 }
 
 fn reshape_z_grid(z: &[f64], grid_width: usize) -> Vec<Vec<f64>> {
@@ -430,6 +436,58 @@ impl Surface3DChart {
         self
     }
 
+    /// Borrow the shared grid values buffer (`Arc<[f64]>`).
+    pub fn z_arc(&self) -> &Arc<[f64]> {
+        &self.z
+    }
+
+    /// Replace grid values with an existing shared `Arc<[f64]>` without copying.
+    pub fn with_shared_z(mut self, z: Arc<[f64]>) -> Self {
+        self.z = z;
+        self
+    }
+
+    /// Number of times `SurfaceData` / `Surface3DElement` was prepared from scratch
+    /// across this chart and its clones.
+    pub fn prepared_build_count(&self) -> usize {
+        self.prepare_count.get()
+    }
+
+    fn element_cache_key(&self, design: &Arc<DesignSystem>) -> u64 {
+        let mut hasher = DefaultHasher::new();
+        (Arc::as_ptr(&self.z).cast::<f64>() as usize).hash(&mut hasher);
+        self.z.len().hash(&mut hasher);
+        self.grid_width.hash(&mut hasher);
+        self.grid_height.hash(&mut hasher);
+        if let Some(ref xv) = self.x_values {
+            xv.len().hash(&mut hasher);
+            for &v in xv {
+                v.to_bits().hash(&mut hasher);
+            }
+        } else {
+            0usize.hash(&mut hasher);
+        }
+        if let Some(ref yv) = self.y_values {
+            yv.len().hash(&mut hasher);
+            for &v in yv {
+                v.to_bits().hash(&mut hasher);
+            }
+        } else {
+            0usize.hash(&mut hasher);
+        }
+        std::mem::discriminant(&self.colormap).hash(&mut hasher);
+        self.wireframe.hash(&mut hasher);
+        self.x_log.hash(&mut hasher);
+        self.y_log.hash(&mut hasher);
+        self.z_min.map(f64::to_bits).hash(&mut hasher);
+        self.z_max.map(f64::to_bits).hash(&mut hasher);
+        self.x_label.hash(&mut hasher);
+        self.y_label.hash(&mut hasher);
+        self.z_label.hash(&mut hasher);
+        (Arc::as_ptr(design) as usize).hash(&mut hasher);
+        hasher.finish()
+    }
+
     fn resolve_static_axis_values(
         &self,
         values: Option<&[f64]>,
@@ -480,63 +538,62 @@ impl Surface3DChart {
         validate_data_array(&self.z, "z")?;
         validate_grid_dimensions(&self.z, self.grid_width, self.grid_height)?;
         validate_dimensions(layout_width, layout_height)?;
+        if let (Some(min), Some(max)) = (self.z_min, self.z_max) {
+            crate::validate_range(min, max, "z_range")?;
+        }
 
-        // Generate or validate x values. Take ownership of explicit values
-        // instead of cloning; only allocate when falling back to defaults.
-        let x_values = if let Some(v) = self.x_values {
-            if v.len() != self.grid_width {
-                return Err(ChartError::DataLengthMismatch {
-                    x_field: "x",
-                    y_field: "grid_width",
-                    x_len: v.len(),
-                    y_len: self.grid_width,
-                });
-            }
-            validate_data_array(&v, "x")?;
-            validate_monotonic(&v, "x")?;
-            if self.x_log {
-                validate_positive(&v, "x")?;
-            }
-            v
+        let cache_key = self.element_cache_key(&design);
+        let cached_element = self
+            .element_cache
+            .borrow()
+            .as_ref()
+            .and_then(|(k, el)| (*k == cache_key).then(|| el.clone()));
+
+        let base_element = if let Some(el) = cached_element {
+            // Still validate axis values if someone mutates invalid axes before first hit,
+            // though cache_key only hits if this exact configuration already validated & built!
+            el
         } else {
-            if self.x_log {
-                return Err(ChartError::InvalidData {
-                    field: "x",
-                    reason: "log scale requires explicit positive x values",
-                });
-            }
-            (0..self.grid_width).map(|i| i as f64).collect()
-        };
+            let x_values = self.resolve_static_axis_values(
+                self.x_values.as_deref(),
+                self.grid_width,
+                self.x_log,
+                "x",
+            )?;
+            let y_values = self.resolve_static_axis_values(
+                self.y_values.as_deref(),
+                self.grid_height,
+                self.y_log,
+                "y",
+            )?;
 
-        // Generate or validate y values
-        let y_values = if let Some(v) = self.y_values {
-            if v.len() != self.grid_height {
-                return Err(ChartError::DataLengthMismatch {
-                    x_field: "y",
-                    y_field: "grid_height",
-                    x_len: v.len(),
-                    y_len: self.grid_height,
-                });
-            }
-            validate_data_array(&v, "y")?;
-            validate_monotonic(&v, "y")?;
-            if self.y_log {
-                validate_positive(&v, "y")?;
-            }
-            v
-        } else {
-            if self.y_log {
-                return Err(ChartError::InvalidData {
-                    field: "y",
-                    reason: "log scale requires explicit positive y values",
-                });
-            }
-            (0..self.grid_height).map(|i| i as f64).collect()
-        };
+            // Reshape z into Vec<Vec<f64>> once per revision/Arc pointer
+            let z_grid = reshape_z_grid(&self.z, self.grid_width);
+            let mut data = SurfaceData::from_grid(x_values, y_values, z_grid);
 
-        // Reshape z into Vec<Vec<f64>>
-        // z is row-major (y varies slowly, x varies quickly)
-        let z_grid = reshape_z_grid(&self.z, self.grid_width);
+            if let Some(ref label) = self.x_label {
+                data = data.with_x_label(label.clone());
+            }
+            if let Some(ref label) = self.y_label {
+                data = data.with_y_label(label.clone());
+            }
+            if let Some(ref label) = self.z_label {
+                data = data.with_z_label(label.clone());
+            }
+            data = data.with_log_x(self.x_log).with_log_y(self.y_log);
+            if let (Some(min), Some(max)) = (self.z_min, self.z_max) {
+                data = data.with_z_range(min, max);
+            }
+
+            let config = Surface3DConfig::from_design(&design)
+                .colormap(self.colormap)
+                .wireframe(self.wireframe);
+
+            let el = Surface3DElement::new(data, config);
+            self.prepare_count.set(self.prepare_count.get() + 1);
+            *self.element_cache.borrow_mut() = Some((cache_key, el.clone()));
+            el
+        };
 
         // Calculate plot area (reserve space for title if present)
         let title_height = if self.title.is_some() {
@@ -545,29 +602,6 @@ impl Surface3DChart {
             0.0
         };
         let plot_height = layout_height - title_height;
-
-        // Create SurfaceData
-        let mut data = SurfaceData::from_grid(x_values, y_values, z_grid);
-
-        // Apply configurations to data
-        if let Some(label) = self.x_label {
-            data = data.with_x_label(label);
-        }
-        if let Some(label) = self.y_label {
-            data = data.with_y_label(label);
-        }
-        if let Some(label) = self.z_label {
-            data = data.with_z_label(label);
-        }
-        data = data.with_log_x(self.x_log).with_log_y(self.y_log);
-        if let (Some(min), Some(max)) = (self.z_min, self.z_max) {
-            data = data.with_z_range(min, max);
-        }
-
-        // Create Surface3DConfig
-        let config = Surface3DConfig::from_design(&design)
-            .colormap(self.colormap)
-            .wireframe(self.wireframe);
 
         // Build container with optional title
         let mut container = apply_chart_size(div(), self.chart_size)
@@ -592,17 +626,16 @@ impl Surface3DChart {
             );
         }
 
-        // Add surface element with optional external state
+        // Add surface element with optional external/shared state
         let interaction_state = self.external_state.or_else(|| {
             self.on_camera_change
                 .as_ref()
-                .map(|_| Rc::new(RefCell::new(Surface3DState::default())))
+                .map(|_| Rc::clone(&self.default_state))
         });
-        let element = Surface3DElement::new(data, config);
         let element = if let Some(state) = interaction_state.as_ref() {
-            element.with_state(state.clone())
+            base_element.with_state(state.clone())
         } else {
-            element
+            base_element
         };
 
         container = container.child(
@@ -719,7 +752,7 @@ impl Surface3DChart {
 /// ```
 pub fn surface3d(z: &[f64], grid_width: usize, grid_height: usize) -> Surface3DChart {
     Surface3DChart {
-        z: z.to_vec(),
+        z: Arc::from(z),
         grid_width,
         grid_height,
         x_values: None,
@@ -738,8 +771,11 @@ pub fn surface3d(z: &[f64], grid_width: usize, grid_height: usize) -> Surface3DC
         y_label: None,
         z_label: None,
         external_state: None,
+        default_state: Rc::new(RefCell::new(Surface3DState::default())),
         on_camera_change: None,
         design: None,
+        element_cache: Rc::new(RefCell::new(None)),
+        prepare_count: Rc::new(Cell::new(0)),
     }
 }
 

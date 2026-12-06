@@ -17,8 +17,10 @@
 //! placeholders); hosts extend it with [`AuParameterTree::add_parameter`].
 
 use parking_lot::Mutex;
+use smallvec::SmallVec;
 use std::fmt;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 /// Magic bytes `"AUP1"` identifying an [`AuFullState`] payload.
 pub const AU_STATE_MAGIC: u32 = 0x31505541;
@@ -197,20 +199,109 @@ impl AuParameter {
 }
 
 /// Observer callback invoked (on the setter thread) after a value changes.
-type AuParamObserver = Box<dyn Fn(u32, f32) + Send + Sync + 'static>;
+type AuParamObserver = Arc<dyn Fn(u32, f32) + Send + Sync + 'static>;
 
-/// Owned set of [`AuParameter`]s with observer fan-out.
+/// Immutable lock-free parameter index swapped on `add_parameter`.
 ///
-/// Lookup/storage is behind a short mutex; the per-parameter value itself is
-/// lock-free. Hosts call `get_value` / `set_value`, whose mutex hold is
-/// bounded and never blocks on the GPU.
+/// Dense ids `< DENSE_CAP` resolve in O(1); arbitrary sparse ids resolve in
+/// O(log N) via `sorted_by_id`. Retired tables stay alive inside
+/// `ParamTreeWriter::retired` until `AuParameterTree::drop(&mut self)`, so
+/// real-time audio threads can read `&*self.lookup.load(Acquire)` with zero
+/// locks and zero atomic reference-count traffic.
+struct ParamLookup {
+    dense: Vec<Option<Arc<AuParameter>>>,
+    sorted_by_id: Vec<Arc<AuParameter>>,
+}
+
+impl ParamLookup {
+    const DENSE_CAP: u32 = 256;
+
+    fn empty() -> Self {
+        Self {
+            dense: Vec::new(),
+            sorted_by_id: Vec::new(),
+        }
+    }
+
+    fn from_params(params: &[Arc<AuParameter>]) -> Self {
+        let max_dense = params
+            .iter()
+            .filter_map(|p| (p.id() < Self::DENSE_CAP).then_some(p.id() as usize + 1))
+            .max()
+            .unwrap_or(0);
+        let mut dense = vec![None; max_dense];
+        for param in params {
+            if (param.id() as usize) < dense.len() {
+                dense[param.id() as usize] = Some(Arc::clone(param));
+            }
+        }
+        let mut sorted_by_id: Vec<Arc<AuParameter>> = params.to_vec();
+        sorted_by_id.sort_unstable_by_key(|p| p.id());
+        Self {
+            dense,
+            sorted_by_id,
+        }
+    }
+
+    #[inline]
+    fn find(&self, id: u32) -> Option<&AuParameter> {
+        if let Some(slot) = self.dense.get(id as usize) {
+            return slot.as_deref();
+        }
+        if id < Self::DENSE_CAP {
+            return None;
+        }
+        self.sorted_by_id
+            .binary_search_by_key(&id, |p| p.id())
+            .ok()
+            .map(|ix| self.sorted_by_id[ix].as_ref())
+    }
+}
+
+struct ParamTreeWriter {
+    in_order: Vec<Arc<AuParameter>>,
+    retired: Vec<*mut ParamLookup>,
+}
+
+// SAFETY: `retired` holds exclusively owned heap `ParamLookup` allocations
+// containing `Arc<AuParameter>` (`Send + Sync`); they are only freed in `Drop`.
+unsafe impl Send for ParamTreeWriter {}
+
+/// Owned set of [`AuParameter`]s with lock-free lookup and observer fan-out.
 ///
-/// Observer callbacks run synchronously on the thread that called `set_value`
-/// and must not re-enter the tree (it is not reentrant).
+/// Audio/automation threads call [`get_value`](Self::get_value) and
+/// [`set_value`](Self::set_value) without locking `params`: parameter lookup
+/// reads an append-only atomic table (`O(1)` for dense ids `< 256`, `O(log N)`
+/// for sparse ids) and mutates `AtomicU32` value bits directly.
+///
+/// Observer callbacks are snapshotted into a local `SmallVec` before releasing
+/// `self.observers`, so observers may safely call `observe`, `remove_observer`,
+/// `get_value`, or `set_value` reentrantly without deadlocking.
 pub struct AuParameterTree {
-    params: Mutex<Vec<AuParameter>>,
+    lookup: AtomicPtr<ParamLookup>,
+    writer: Mutex<ParamTreeWriter>,
     observers: Mutex<Vec<(u64, AuParamObserver)>>,
+    observer_count: AtomicUsize,
     next_observer: AtomicU64,
+}
+
+impl Drop for AuParameterTree {
+    fn drop(&mut self) {
+        let current = *self.lookup.get_mut();
+        if !current.is_null() {
+            // SAFETY: `current` was allocated with `Box::into_raw` and `&mut self`
+            // guarantees no concurrent readers remain.
+            unsafe {
+                drop(Box::from_raw(current));
+            }
+        }
+        for retired in self.writer.get_mut().retired.drain(..) {
+            // SAFETY: each retired lookup table was allocated once via `Box::into_raw`.
+            unsafe {
+                drop(Box::from_raw(retired));
+            }
+        }
+    }
 }
 
 impl Default for AuParameterTree {
@@ -222,9 +313,15 @@ impl Default for AuParameterTree {
 impl AuParameterTree {
     /// Empty tree.
     pub fn new() -> Self {
+        let initial = Box::into_raw(Box::new(ParamLookup::empty()));
         Self {
-            params: Mutex::new(Vec::new()),
+            lookup: AtomicPtr::new(initial),
+            writer: Mutex::new(ParamTreeWriter {
+                in_order: Vec::new(),
+                retired: Vec::new(),
+            }),
             observers: Mutex::new(Vec::new()),
+            observer_count: AtomicUsize::new(0),
             next_observer: AtomicU64::new(1),
         }
     }
@@ -243,6 +340,13 @@ impl AuParameterTree {
         tree
     }
 
+    #[inline]
+    fn current_lookup(&self) -> &ParamLookup {
+        // SAFETY: `self.lookup` always points to a valid `ParamLookup` that
+        // outlives `&self` (retired tables are freed only in `Drop`).
+        unsafe { &*self.lookup.load(Ordering::Acquire) }
+    }
+
     /// Register a parameter. Fails on duplicate ids and invalid ranges.
     pub fn add_parameter(
         &self,
@@ -252,41 +356,53 @@ impl AuParameterTree {
         max_value: f32,
         default_value: f32,
     ) -> Result<(), AuParamError> {
-        if self.params.lock().iter().any(|param| param.id() == id) {
+        let param = Arc::new(AuParameter::new(
+            id,
+            name,
+            min_value,
+            max_value,
+            default_value,
+        )?);
+        let mut writer = self.writer.lock();
+        if writer.in_order.iter().any(|existing| existing.id() == id) {
             return Err(AuParamError::DuplicateParameter(id));
         }
-        let param = AuParameter::new(id, name, min_value, max_value, default_value)?;
-        self.params.lock().push(param);
+        writer.in_order.push(param);
+        let next_lookup = Box::into_raw(Box::new(ParamLookup::from_params(&writer.in_order)));
+        let prev_lookup = self.lookup.swap(next_lookup, Ordering::AcqRel);
+        writer.retired.push(prev_lookup);
         Ok(())
     }
 
     /// Number of registered parameters.
     pub fn parameter_count(&self) -> usize {
-        self.params.lock().len()
+        self.current_lookup().sorted_by_id.len()
     }
 
-    /// Current value of a parameter, or `None` for an unknown id.
+    /// Current value of a parameter, or `None` for an unknown id (lock-free).
     pub fn get_value(&self, id: u32) -> Option<f32> {
-        self.params
-            .lock()
-            .iter()
-            .find(|param| param.id() == id)
-            .map(AuParameter::get)
+        self.current_lookup().find(id).map(AuParameter::get)
     }
 
-    /// Store a clamped value and notify observers.
+    /// Store a clamped value (lock-free when no observers are registered) and
+    /// notify observers outside the observer lock.
     /// Returns the stored value, or [`AuParamError::UnknownParameter`].
     pub fn set_value(&self, id: u32, value: f32) -> Result<f32, AuParamError> {
-        let stored = {
-            let params = self.params.lock();
-            let param = params
+        let param = self
+            .current_lookup()
+            .find(id)
+            .ok_or(AuParamError::UnknownParameter(id))?;
+        let stored = param.set(value);
+        if self.observer_count.load(Ordering::Acquire) > 0 {
+            let callbacks: SmallVec<[AuParamObserver; 4]> = self
+                .observers
+                .lock()
                 .iter()
-                .find(|param| param.id() == id)
-                .ok_or(AuParamError::UnknownParameter(id))?;
-            param.set(value)
-        };
-        for (_, observer) in self.observers.lock().iter() {
-            observer(id, stored);
+                .map(|(_, observer)| Arc::clone(observer))
+                .collect();
+            for observer in callbacks {
+                observer(id, stored);
+            }
         }
         Ok(stored)
     }
@@ -294,7 +410,9 @@ impl AuParameterTree {
     /// Register an observer; returns a token for [`AuParameterTree::remove_observer`].
     pub fn observe(&self, observer: impl Fn(u32, f32) + Send + Sync + 'static) -> u64 {
         let token = self.next_observer.fetch_add(1, Ordering::Relaxed);
-        self.observers.lock().push((token, Box::new(observer)));
+        let mut observers = self.observers.lock();
+        observers.push((token, Arc::new(observer)));
+        self.observer_count.store(observers.len(), Ordering::Release);
         token
     }
 
@@ -303,13 +421,16 @@ impl AuParameterTree {
         let mut observers = self.observers.lock();
         let before = observers.len();
         observers.retain(|(candidate, _)| *candidate != token);
-        observers.len() != before
+        let after = observers.len();
+        self.observer_count.store(after, Ordering::Release);
+        after != before
     }
 
     /// Current `(id, value)` pairs in registration order.
     pub fn snapshot(&self) -> Vec<(u32, f32)> {
-        self.params
+        self.writer
             .lock()
+            .in_order
             .iter()
             .map(|param| (param.id(), param.get()))
             .collect()
@@ -530,5 +651,34 @@ mod tests {
         let snapshot = tree.capture_state();
         assert_eq!(tree.restore_state(&snapshot), Ok(2));
         assert_eq!(tree.get_value(0), Some(0.1));
+    }
+
+    #[test]
+    fn reentrant_observer_can_remove_itself_and_register_without_deadlock() {
+        let tree = Arc::new(AuParameterTree::with_default_plugin_params());
+        tree.add_parameter(1000, "sparse", 0.0, 10.0, 5.0)
+            .expect("sparse id > 256 registers");
+        assert_eq!(tree.get_value(1000), Some(5.0));
+
+        let token_cell = Arc::new(Mutex::new(0u64));
+        let followup_calls = Arc::new(AtomicUsize::new(0));
+        let tree_for_cb = Arc::clone(&tree);
+        let token_for_cb = Arc::clone(&token_cell);
+        let followup_for_cb = Arc::clone(&followup_calls);
+
+        let token = tree.observe(move |_id, _val| {
+            let tok = *token_for_cb.lock();
+            assert!(tree_for_cb.remove_observer(tok));
+            let c = Arc::clone(&followup_for_cb);
+            tree_for_cb.observe(move |_, _| {
+                c.fetch_add(1, Ordering::Relaxed);
+            });
+        });
+        *token_cell.lock() = token;
+
+        assert_eq!(tree.set_value(1000, 7.5), Ok(7.5));
+        assert_eq!(followup_calls.load(Ordering::Relaxed), 0);
+        assert_eq!(tree.set_value(1000, 2.5), Ok(2.5));
+        assert_eq!(followup_calls.load(Ordering::Relaxed), 1);
     }
 }

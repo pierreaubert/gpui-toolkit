@@ -1,5 +1,71 @@
 # Unreleased
 
+# 0.11.3
+
+## Added
+
+- Shared zero-C-dependency incremental syntax highlighter (`syntax` module:
+  `LineStateLexer`, `SyntaxLanguage`, `LineState`, `HighlightToken`,
+  `SyntaxSpan`, `SyntaxTheme`) covering 15 languages with 2-byte per-line
+  state convergence.
+- Multi-line virtualized `TextEditor` and `CodeEditor` components
+  (`text_editor` module): pure-Rust `Arc`-shared B-tree `TextRope` with
+  $O(\log N)$ byte/point/UTF-16/char conversions, multi-cursor & column-box
+  `SelectionSet` with RTL bidi and subword navigation, 400 ms coalesced
+  delta `History`, Fenwick `WrapMap`, brace/indent `FoldMap`, regex
+  `FindReplaceState`, wavy `EditorDiagnostic` squiggles, `CompletionProvider`,
+  `TextEditorState` (`EntityInputHandler` + `EventEmitter`), and 3-phase
+  virtualized `TextEditorSurface` rendering 100k-line buffers in `< 1 ms`.
+- Upgraded `MarkdownView` (`markdown` module, keeping `Markdown` and
+  `parse_markdown` backwards-compatible): single-pass cached `pulldown-cmark`
+  `Arc<MarkdownDocument>`, GFM alerts (`[!NOTE]`..`[!CAUTION]`), aligned
+  natural-width GFM tables, interactive task checkboxes (`toggle_markdown_task`),
+  syntax-highlighted fenced code blocks with Copy button, pure-Rust inline &
+  stacked-box LaTeX math, native `Scene2D` Mermaid diagram renderer
+  (`flowchart`, `sequenceDiagram`, `stateDiagram-v2`, `xychart-beta`),
+  `ImageView` + `Lightbox`, and $O(\text{tail})$ streaming
+  `MarkdownStreamBuffer` with `gpui::list` virtualization.
+- Added `AriaRole::{MultilineTextbox, Document, Code, Math}` and
+  `Spring::with_damping_ratio`.
+
+## Fixed
+
+- `Combobox`: rendered missing `option.label`, wired `on_query_change` to
+  `Input::on_text_change`, fixed trigger/chevron toggling, and skipped
+  disabled options on keyboard navigation.
+- `Input` / `NumberInput`: fixed element-local `text_origin_x`,
+  `LineLayout`-accurate caret/bounds placement, UTF-16
+  `character_index_for_point`, composition-relative
+  `replace_and_mark_text_in_range`, focus-out `Subscription` retention, and
+  complete TLS map cleanup.
+- `Spring`: replaced Semi-Implicit Euler with the exact closed-form
+  analytical damped harmonic oscillator (unconditionally stable for any
+  finite `dt`).
+- `Table`, `TreeView`, `WorkflowCanvas`, `ColorPicker`, `ScrollArea`,
+  `Dialog`, `FocusGroup`, `CommandPalette`, `Select`, `List`, `Slider`,
+  `DragList`, `Theme`, and `Scene2D`: persisted fallback `FocusHandle`s via
+  `window.use_keyed_state`, wired interactive `Table` column resize drag and
+  `TreeView` indent guides, routed detoured edges into `HitTester` and added
+  Liang–Barsky + right-to-left routing + Escape drag revert in `workflow`,
+  preserved float HSL in `ColorPickerView`, fixed `text.inverted` for light
+  themes, guarded singular transforms in `scene2d`, and fixed `DragList`
+  drop-indicator rendering.
+
+## Performance
+
+- `Table`: added automatic `gpui::uniform_list` virtualization (>64 rows)
+  and eliminated 3× $O(N)$ full-dataset `row_key` scans (`table_sort_10k`:
+  `213.6 ms` -> `1.42 ms`, 150.1× faster; `table_redraw_100`: `1.05 ms` ->
+  `0.849 ms`).
+- `TreeView`, `VStack`/`HStack`, `AccessibilityTree`, `Translations`,
+  `EditState`, `workflow`, and `collection_diff`: single-pass windowed
+  `scan_visible_tree`, zero-alloc `VStack`/`HStack` construction, bounded
+  entity-partitioned `AccessibilityTree` + `SmallVec<[AriaState; 4]>`,
+  compile-time `const` 2D `Translations` table, ASCII + local
+  `GraphemeCursor` fast paths + `VecDeque` undo in `EditState`, world-space
+  `CONNECTION_PATH_CACHE` + $O(V + E)$ DFS cycle check in `workflow`, and
+  $O(N \log N)$ LIS minimal `Move` emission in `diff_by_key`.
+
 # 0.11.1
 
 ## Added

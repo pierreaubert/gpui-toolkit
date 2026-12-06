@@ -8,8 +8,9 @@
 
 use crate::collection_diff::{CollectionPatch, diff_by_key};
 use gpui::prelude::StatefulInteractiveElement;
-use gpui::{App, Div, ElementId, Global, Role, SharedString, Stateful, Window};
-use std::collections::HashMap;
+use gpui::{App, Div, ElementId, EntityId, Global, Role, SharedString, Stateful, Window};
+use smallvec::SmallVec;
+use std::collections::{HashMap, VecDeque};
 
 /// Schema version for platform-neutral accessibility bridge snapshots.
 pub const ACCESSIBILITY_BRIDGE_SCHEMA_VERSION: u32 = 1;
@@ -205,6 +206,7 @@ pub enum AriaRole {
     Radio,
     Radiogroup,
     Textbox,
+    MultilineTextbox,
     Spinbutton,
     Slider,
     Combobox,
@@ -238,6 +240,9 @@ pub enum AriaRole {
     Separator,
     Tooltip,
     Region,
+    Document,
+    Code,
+    Math,
 }
 
 impl AriaRole {
@@ -253,6 +258,7 @@ impl AriaRole {
             Self::Radio => Some(Role::RadioButton),
             Self::Radiogroup => Some(Role::RadioGroup),
             Self::Textbox => Some(Role::TextInput),
+            Self::MultilineTextbox => Some(Role::MultilineTextInput),
             Self::Spinbutton => Some(Role::SpinButton),
             Self::Slider => Some(Role::Slider),
             Self::Combobox => Some(Role::ComboBox),
@@ -285,6 +291,9 @@ impl AriaRole {
             Self::Group => Some(Role::Group),
             Self::Tooltip => Some(Role::Tooltip),
             Self::Region => Some(Role::Region),
+            Self::Document => Some(Role::Document),
+            Self::Code => Some(Role::Code),
+            Self::Math => Some(Role::Math),
         }
     }
 }
@@ -373,7 +382,7 @@ pub enum AriaLive {
 pub struct AriaProps {
     pub role: AriaRole,
     pub description: Option<SharedString>,
-    pub states: Vec<AriaState>,
+    pub states: SmallVec<[AriaState; 4]>,
     pub live: Option<AriaLive>,
     pub level: Option<u8>,
     pub value_now: Option<f64>,
@@ -438,6 +447,7 @@ impl AriaRole {
             Self::Radio => "radio",
             Self::Radiogroup => "radiogroup",
             Self::Textbox => "textbox",
+            Self::MultilineTextbox => "multilinetextbox",
             Self::Spinbutton => "spinbutton",
             Self::Slider => "slider",
             Self::Combobox => "combobox",
@@ -471,6 +481,9 @@ impl AriaRole {
             Self::Separator => "separator",
             Self::Tooltip => "tooltip",
             Self::Region => "region",
+            Self::Document => "document",
+            Self::Code => "code",
+            Self::Math => "math",
         }
     }
 }
@@ -730,6 +743,7 @@ impl AccessibilityBridgeNode {
                 | AriaRole::Checkbox
                 | AriaRole::Radio
                 | AriaRole::Textbox
+                | AriaRole::MultilineTextbox
                 | AriaRole::Spinbutton
                 | AriaRole::Slider
                 | AriaRole::Combobox
@@ -769,7 +783,11 @@ impl AccessibilityBridgeNode {
 
         if matches!(
             self.role,
-            AriaRole::Textbox | AriaRole::Spinbutton | AriaRole::Slider | AriaRole::Combobox
+            AriaRole::Textbox
+                | AriaRole::MultilineTextbox
+                | AriaRole::Spinbutton
+                | AriaRole::Slider
+                | AriaRole::Combobox
         ) {
             actions.push(NativeAccessibilityAction::SetValue);
         }
@@ -913,11 +931,15 @@ fn escape_markdown_cell(value: &str) -> String {
     value.replace('|', "\\|")
 }
 
-/// Runtime accessibility tree, rebuilt each render frame.
+const MAX_ACCESSIBILITY_TREE_NODES: usize = 4096;
+
+/// Runtime accessibility tree with bounded unscoped capacity and per-entity
+/// partitioning for `gpui-fast` retained views.
 pub struct AccessibilityTree {
     nodes: HashMap<ElementId, AccessibilityNode>,
-    order: Vec<ElementId>,
+    order: VecDeque<ElementId>,
     last_seen: HashMap<ElementId, u64>,
+    entity_partitions: HashMap<EntityId, Vec<ElementId>>,
     generation: u64,
     frame_active: bool,
 }
@@ -928,8 +950,9 @@ impl AccessibilityTree {
     pub fn new() -> Self {
         Self {
             nodes: HashMap::new(),
-            order: Vec::new(),
+            order: VecDeque::new(),
             last_seen: HashMap::new(),
+            entity_partitions: HashMap::new(),
             generation: 0,
             frame_active: false,
         }
@@ -939,7 +962,31 @@ impl AccessibilityTree {
         self.nodes.clear();
         self.order.clear();
         self.last_seen.clear();
+        self.entity_partitions.clear();
         self.frame_active = false;
+    }
+
+    /// Clear only the accessibility nodes owned by a specific `EntityId` (e.g.
+    /// when a retained view re-renders or releases), leaving sibling retained
+    /// views' nodes intact.
+    pub fn clear_entity(&mut self, entity_id: EntityId) {
+        if let Some(owned) = self.entity_partitions.remove(&entity_id) {
+            for id in &owned {
+                self.nodes.remove(id);
+                self.last_seen.remove(id);
+            }
+            self.order.retain(|id| self.nodes.contains_key(id));
+        }
+    }
+
+    /// Register a node partitioned under its owning `EntityId`.
+    pub fn register_for_entity(&mut self, entity_id: EntityId, node: AccessibilityNode) {
+        let id = node.element_id.clone();
+        let list = self.entity_partitions.entry(entity_id).or_default();
+        if !list.contains(&id) {
+            list.push(id);
+        }
+        self.register(node);
     }
 
     /// Begin collecting the accessibility nodes rendered in a UI frame.
@@ -1002,7 +1049,16 @@ impl AccessibilityTree {
             return;
         }
         if !self.nodes.contains_key(&id) {
-            self.order.push(id.clone());
+            while !self.frame_active && self.nodes.len() >= MAX_ACCESSIBILITY_TREE_NODES {
+                let Some(evicted) = self.order.pop_front() else {
+                    break;
+                };
+                if self.nodes.remove(&evicted).is_some() {
+                    self.last_seen.remove(&evicted);
+                    break;
+                }
+            }
+            self.order.push_back(id.clone());
         }
         self.nodes.insert(id, node);
     }
@@ -1085,7 +1141,30 @@ pub fn diff_accessibility_nodes(
     old: &[AccessibilityNode],
     new: &[AccessibilityNode],
 ) -> Vec<CollectionPatch<String>> {
-    diff_by_key(old, new, accessibility_node_key)
+    // Diff directly by `ElementId` (refcount clone, no `format!("{:?}")` String
+    // allocation on every node per frame); format only emitted patch keys.
+    diff_by_key(old, new, |node| node.element_id.clone())
+        .into_iter()
+        .map(|patch| match patch {
+            CollectionPatch::Insert { key, index } => CollectionPatch::Insert {
+                key: format!("{key:?}"),
+                index,
+            },
+            CollectionPatch::Delete { key, index } => CollectionPatch::Delete {
+                key: format!("{key:?}"),
+                index,
+            },
+            CollectionPatch::Move { key, from, to } => CollectionPatch::Move {
+                key: format!("{key:?}"),
+                from,
+                to,
+            },
+            CollectionPatch::Update { key, index } => CollectionPatch::Update {
+                key: format!("{key:?}"),
+                index,
+            },
+        })
+        .collect()
 }
 
 impl AccessibilityTree {
@@ -1106,10 +1185,10 @@ impl AccessibilityTree {
 
         let mut replacement: HashMap<ElementId, AccessibilityNode> =
             HashMap::with_capacity(next.len());
-        let mut order = Vec::with_capacity(next.len());
+        let mut order = VecDeque::with_capacity(next.len());
         for node in next {
             let id = node.element_id.clone();
-            order.push(id.clone());
+            order.push_back(id.clone());
             match self.nodes.remove(&id) {
                 Some(existing) if existing == node => {
                     replacement.insert(id, existing);

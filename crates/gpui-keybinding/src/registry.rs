@@ -3,13 +3,14 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 
+use crate::discovery::FifoMap;
 use crate::{
     CommandPaletteEntry, DocumentedKeybinding, KeyConflict, KeybindingHint, KeybindingProvider,
     KeymapPreset, command_palette_entries, detect_conflicts,
 };
 
-type SearchCache = HashMap<KeymapPreset, HashMap<String, Rc<[CommandPaletteEntry]>>>;
-type HintsCache = HashMap<KeymapPreset, HashMap<String, Rc<[KeybindingHint]>>>;
+type SearchCache = HashMap<KeymapPreset, FifoMap<String, Rc<[CommandPaletteEntry]>>>;
+type HintsCache = HashMap<KeymapPreset, FifoMap<String, Rc<[KeybindingHint]>>>;
 
 /// Collects keybindings from multiple providers and aggregates them.
 ///

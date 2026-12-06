@@ -12,6 +12,7 @@
 
 use crate::vello2d::{ChartScene, to_vello_scene};
 use std::cell::RefCell;
+use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::mem::ManuallyDrop;
 use std::sync::mpsc;
@@ -19,6 +20,9 @@ use std::time::Duration;
 use vello::kurbo::Affine;
 use vello::peniko::Color;
 use vello::{AaConfig, AaSupport, RenderParams, Renderer, RendererOptions};
+
+const MAX_POOLED_TARGETS: usize = 8;
+const MAX_POOLED_BYTES: usize = 64 * 1024 * 1024;
 
 /// Why a GPU snapshot could not be produced.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -46,10 +50,26 @@ impl fmt::Display for SnapshotError {
 
 impl std::error::Error for SnapshotError {}
 
-struct SnapshotDevice {
+struct PooledTarget {
+    texture: wgpu::Texture,
+    view: wgpu::TextureView,
+    staging: wgpu::Buffer,
+    scratch: Vec<u8>,
+    padded_row_bytes: u32,
+    byte_cost: usize,
+}
+
+/// Pooled headless GPU Vello rasterizer keyed by physical `(width, height)`.
+///
+/// Reuses `(wgpu::Texture, wgpu::TextureView, wgpu::Buffer, Vec<u8>)` across
+/// uncached frames instead of creating and destroying GPU allocations per frame.
+pub struct GpuSceneSnapshotter {
     device: wgpu::Device,
     queue: wgpu::Queue,
     renderer: Renderer,
+    pool: HashMap<(u32, u32), PooledTarget>,
+    pool_order: VecDeque<(u32, u32)>,
+    pool_bytes: usize,
 }
 
 enum SnapshotState {
@@ -58,104 +78,79 @@ enum SnapshotState {
     /// at thread teardown touches wgpu-core thread-locals that may already
     /// be gone, aborting the process (observed as SIGTRAP on test-thread
     /// exit). One leaked device per snapshotting thread is the documented
-    /// trade-off; per-call textures and staging buffers still drop inline.
-    Ready(ManuallyDrop<Box<SnapshotDevice>>),
+    /// trade-off; pooled targets stay bounded by `MAX_POOLED_BYTES`.
+    Ready(ManuallyDrop<Box<GpuSceneSnapshotter>>),
     Failed,
 }
 
 thread_local! {
-    /// Headless device + vello renderer, created once per thread. Shader
-    /// compilation makes first use slow; steady-state snapshots reuse it.
+    /// Headless device + vello renderer + target pool, created once per thread.
     static SNAPSHOT_STATE: RefCell<SnapshotState> = const { RefCell::new(SnapshotState::Uninit) };
 }
 
-fn create_device() -> Result<SnapshotDevice, SnapshotError> {
-    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
-        backends: wgpu::Backends::all(),
-        ..wgpu::InstanceDescriptor::new_without_display_handle()
-    });
-    let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-        // No local power policy: the system/host chooses the adapter.
-        power_preference: wgpu::PowerPreference::None,
-        compatible_surface: None,
-        force_fallback_adapter: false,
-    }))
-    .map_err(|_| SnapshotError::NoAdapter)?;
-    let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-        label: Some("vello2d_snapshot device"),
-        required_features: wgpu::Features::empty(),
-        required_limits: wgpu::Limits::default(),
-        memory_hints: wgpu::MemoryHints::MemoryUsage,
-        trace: wgpu::Trace::Off,
-        experimental_features: wgpu::ExperimentalFeatures::default(),
-    }))
-    .map_err(|err| SnapshotError::Init(err.to_string()))?;
-    let renderer = Renderer::new(
-        &device,
-        RendererOptions {
-            antialiasing_support: AaSupport::area_only(),
-            ..Default::default()
-        },
-    )
-    .map_err(|err| SnapshotError::Init(err.to_string()))?;
-    Ok(SnapshotDevice {
-        device,
-        queue,
-        renderer,
-    })
-}
-
-/// Render `scene` (logical coordinates) on the GPU into a `width`x`height`
-/// physical pixmap, applying the same uniform `scale` as
-/// [`CpuRasterizer::rasterize`](crate::vello2d::CpuRasterizer::rasterize).
-/// Returns premultiplied RGBA8 (vello stores straight alpha; converted on
-/// readback). Blocks the
-/// calling thread on device creation (once), rendering, and readback.
-///
-/// Setting `GPUI_TOOLKIT_NO_GPU_SNAPSHOT=1` reports [`SnapshotError::NoAdapter`]
-/// without touching wgpu: headless CI drivers (notably the Windows basic
-/// render driver) can abort the process inside native graphics init instead
-/// of failing gracefully, and no in-process API can convert that into `Err`.
-pub fn snapshot_scene_gpu(
-    scene: &ChartScene,
-    width: u32,
-    height: u32,
-    scale: f32,
-) -> Result<Vec<u8>, SnapshotError> {
-    if matches!(
-        std::env::var("GPUI_TOOLKIT_NO_GPU_SNAPSHOT").as_deref(),
-        Ok("1")
-    ) {
-        return Err(SnapshotError::NoAdapter);
-    }
-    let width = width.max(1);
-    let height = height.max(1);
-    SNAPSHOT_STATE.with(|state| {
-        let mut state = state.borrow_mut();
-        if matches!(*state, SnapshotState::Uninit) {
-            *state = match create_device() {
-                Ok(device) => SnapshotState::Ready(ManuallyDrop::new(Box::new(device))),
-                Err(SnapshotError::NoAdapter) => return Err(SnapshotError::NoAdapter),
-                Err(err) => {
-                    log::error!("vello2d: {err}");
-                    SnapshotState::Failed
-                }
-            };
-        }
-        let SnapshotState::Ready(device) = &mut *state else {
-            return Err(SnapshotError::Init(
-                "cached GPU snapshot device failure".to_string(),
-            ));
-        };
-        // Split borrows so the renderer (&mut) and device/queue (&) coexist.
-        let SnapshotDevice {
-            device: wgpu_device,
+impl GpuSceneSnapshotter {
+    /// Initialize a headless GPU snapshotter with an empty target pool.
+    pub fn new() -> Result<Self, SnapshotError> {
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+            backends: wgpu::Backends::all(),
+            ..wgpu::InstanceDescriptor::new_without_display_handle()
+        });
+        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            // No local power policy: the system/host chooses the adapter.
+            power_preference: wgpu::PowerPreference::None,
+            compatible_surface: None,
+            force_fallback_adapter: false,
+        }))
+        .map_err(|_| SnapshotError::NoAdapter)?;
+        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            label: Some("vello2d_snapshot device"),
+            required_features: wgpu::Features::empty(),
+            required_limits: wgpu::Limits::default(),
+            memory_hints: wgpu::MemoryHints::MemoryUsage,
+            trace: wgpu::Trace::Off,
+            experimental_features: wgpu::ExperimentalFeatures::default(),
+        }))
+        .map_err(|err| SnapshotError::Init(err.to_string()))?;
+        let renderer = Renderer::new(
+            &device,
+            RendererOptions {
+                antialiasing_support: AaSupport::area_only(),
+                ..Default::default()
+            },
+        )
+        .map_err(|err| SnapshotError::Init(err.to_string()))?;
+        Ok(Self {
+            device,
             queue,
             renderer,
-        } = &mut ***device;
+            pool: HashMap::new(),
+            pool_order: VecDeque::new(),
+            pool_bytes: 0,
+        })
+    }
 
-        let vello_scene = to_vello_scene(scene, Affine::scale(f64::from(scale.max(0.01))));
-        let texture = wgpu_device.create_texture(&wgpu::TextureDescriptor {
+    /// Number of pooled `(width, height)` render targets currently retained.
+    #[must_use]
+    pub fn pooled_target_count(&self) -> usize {
+        self.pool.len()
+    }
+
+    fn create_target(device: &wgpu::Device, width: u32, height: u32) -> Result<PooledTarget, SnapshotError> {
+        let row_bytes = width
+            .checked_mul(4)
+            .ok_or_else(|| SnapshotError::Readback("row size overflow".to_string()))?;
+        let padded_row_bytes = row_bytes
+            .div_ceil(256)
+            .checked_mul(256)
+            .ok_or_else(|| SnapshotError::Readback("row alignment overflow".to_string()))?;
+        let staging_bytes = u64::from(padded_row_bytes)
+            .checked_mul(u64::from(height))
+            .ok_or_else(|| SnapshotError::Readback("staging size overflow".to_string()))?;
+        let scratch_len = (width as usize)
+            .checked_mul(height as usize)
+            .and_then(|px| px.checked_mul(4))
+            .ok_or_else(|| SnapshotError::Readback("output size overflow".to_string()))?;
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("vello2d_snapshot"),
             size: wgpu::Extent3d {
                 width,
@@ -169,12 +164,94 @@ pub fn snapshot_scene_gpu(
             usage: wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
         });
+        let view = texture.create_view(&Default::default());
+        let staging = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("vello2d_snapshot_readback"),
+            size: staging_bytes,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let byte_cost = scratch_len
+            .saturating_mul(2)
+            .saturating_add(staging_bytes as usize);
+        Ok(PooledTarget {
+            texture,
+            view,
+            staging,
+            scratch: vec![0u8; scratch_len],
+            padded_row_bytes,
+            byte_cost,
+        })
+    }
+
+    fn ensure_pooled_target(&mut self, width: u32, height: u32) -> Result<(), SnapshotError> {
+        let key = (width, height);
+        if self.pool.contains_key(&key) {
+            self.pool_order.retain(|&k| k != key);
+            self.pool_order.push_back(key);
+            return Ok(());
+        }
+        let target = Self::create_target(&self.device, width, height)?;
+        while !self.pool.is_empty()
+            && (self.pool.len() >= MAX_POOLED_TARGETS
+                || self.pool_bytes.saturating_add(target.byte_cost) > MAX_POOLED_BYTES)
+        {
+            let Some(victim_key) = self.pool_order.pop_front() else {
+                break;
+            };
+            if let Some(victim) = self.pool.remove(&victim_key) {
+                self.pool_bytes = self.pool_bytes.saturating_sub(victim.byte_cost);
+            }
+        }
+        self.pool_bytes = self.pool_bytes.saturating_add(target.byte_cost);
+        self.pool.insert(key, target);
+        self.pool_order.push_back(key);
+        Ok(())
+    }
+
+    fn render_and_convert(
+        &mut self,
+        scene: &ChartScene,
+        width: u32,
+        height: u32,
+        scale: f32,
+        swizzle_bgra: bool,
+    ) -> Result<(Vec<u8>, bool), SnapshotError> {
+        let width = width.max(1);
+        let height = height.max(1);
+        let vello_scene = to_vello_scene(scene, Affine::scale(f64::from(scale.max(0.01))));
+
+        //Oversized single frame bypasses pool retention while still executing cleanly.
+        let est_cost = (width as usize)
+            .saturating_mul(height as usize)
+            .saturating_mul(12);
+        let mut transient_target = if est_cost > MAX_POOLED_BYTES {
+            Some(Self::create_target(&self.device, width, height)?)
+        } else {
+            self.ensure_pooled_target(width, height)?;
+            None
+        };
+
+        let Self {
+            device,
+            queue,
+            renderer,
+            pool,
+            ..
+        } = self;
+        let target = match transient_target.as_mut() {
+            Some(t) => t,
+            None => pool
+                .get_mut(&(width, height))
+                .ok_or_else(|| SnapshotError::Readback("missing pooled target".to_string()))?,
+        };
+
         renderer
             .render_to_texture(
-                wgpu_device,
+                device,
                 queue,
                 &vello_scene,
-                &texture.create_view(&Default::default()),
+                &target.view,
                 &RenderParams {
                     base_color: Color::TRANSPARENT,
                     width,
@@ -184,15 +261,233 @@ pub fn snapshot_scene_gpu(
             )
             .map_err(|err| SnapshotError::Render(err.to_string()))?;
 
-        let mut rgba = read_texture(wgpu_device, queue, &texture, width, height)?;
-        premultiply_rgba_in_place(&mut rgba);
-        Ok(rgba)
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("vello2d_snapshot_copy"),
+        });
+        encoder.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture: &target.texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &target.staging,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(target.padded_row_bytes),
+                    rows_per_image: Some(height),
+                },
+            },
+            wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+        );
+        queue.submit(std::iter::once(encoder.finish()));
+
+        let slice = target.staging.slice(..);
+        let (sender, receiver) = mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |result| {
+            let _ = sender.send(result);
+        });
+        let _ = device.poll(wgpu::PollType::Wait {
+            submission_index: Default::default(),
+            timeout: Some(Duration::from_secs(10)),
+        });
+        receiver
+            .recv_timeout(Duration::from_secs(10))
+            .map_err(|err| SnapshotError::Readback(format!("readback callback timed out: {err}")))?
+            .map_err(|err| SnapshotError::Readback(format!("readback mapping failed: {err}")))?;
+
+        let row_bytes = width as usize * 4;
+        let padded_row_bytes = target.padded_row_bytes as usize;
+        let data = slice.get_mapped_range();
+        let mut has_coverage = false;
+        for (y, dst_row) in target.scratch.chunks_exact_mut(row_bytes).enumerate() {
+            let start = y * padded_row_bytes;
+            let src_row = &data[start..start + row_bytes];
+            if swizzle_bgra {
+                has_coverage |= premultiply_rgba_to_bgra_row(src_row, dst_row);
+            } else {
+                has_coverage |= premultiply_rgba_row(src_row, dst_row);
+            }
+        }
+        drop(data);
+        target.staging.unmap();
+
+        if swizzle_bgra && !has_coverage {
+            return Ok((Vec::new(), false));
+        }
+        Ok((target.scratch.clone(), has_coverage))
+    }
+
+    /// Render `scene` on GPU and return premultiplied RGBA8 pixels.
+    pub fn render_rgba(
+        &mut self,
+        scene: &ChartScene,
+        width: u32,
+        height: u32,
+        scale: f32,
+    ) -> Result<Vec<u8>, SnapshotError> {
+        self.render_and_convert(scene, width, height, scale, false)
+            .map(|(rgba, _)| rgba)
+    }
+
+    /// Render `scene` on GPU and return premultiplied BGRA8 pixels when any
+    /// non-transparent pixel was drawn (`Ok(None)` when completely transparent).
+    pub fn render_bgra_premultiplied(
+        &mut self,
+        scene: &ChartScene,
+        width: u32,
+        height: u32,
+        scale: f32,
+    ) -> Result<Option<Vec<u8>>, SnapshotError> {
+        let (bgra, has_coverage) = self.render_and_convert(scene, width, height, scale, true)?;
+        Ok(has_coverage.then_some(bgra))
+    }
+}
+
+fn with_thread_snapshotter<R>(
+    f: impl FnOnce(&mut GpuSceneSnapshotter) -> Result<R, SnapshotError>,
+) -> Result<R, SnapshotError> {
+    if matches!(
+        std::env::var("GPUI_TOOLKIT_NO_GPU_SNAPSHOT").as_deref(),
+        Ok("1")
+    ) {
+        return Err(SnapshotError::NoAdapter);
+    }
+    SNAPSHOT_STATE.with(|state| {
+        let mut state = state.borrow_mut();
+        if matches!(*state, SnapshotState::Uninit) {
+            *state = match GpuSceneSnapshotter::new() {
+                Ok(snapshotter) => SnapshotState::Ready(ManuallyDrop::new(Box::new(snapshotter))),
+                Err(SnapshotError::NoAdapter) => return Err(SnapshotError::NoAdapter),
+                Err(err) => {
+                    log::error!("vello2d: {err}");
+                    SnapshotState::Failed
+                }
+            };
+        }
+        let SnapshotState::Ready(snapshotter) = &mut *state else {
+            return Err(SnapshotError::Init(
+                "cached GPU snapshot device failure".to_string(),
+            ));
+        };
+        f(snapshotter)
     })
+}
+
+/// Render `scene` (logical coordinates) on the GPU into a `width`x`height`
+/// physical pixmap, applying the same uniform `scale` as
+/// [`CpuRasterizer::rasterize`](crate::vello2d::CpuRasterizer::rasterize).
+/// Returns premultiplied RGBA8 (vello stores straight alpha; converted on
+/// readback). Reuses pooled GPU textures and staging buffers per `(width, height)`.
+///
+/// Setting `GPUI_TOOLKIT_NO_GPU_SNAPSHOT=1` reports [`SnapshotError::NoAdapter`]
+/// without touching wgpu: headless CI drivers (notably the Windows basic
+/// render driver) can abort the process inside native graphics init instead
+/// of failing gracefully, and no in-process API can convert that into `Err`.
+pub fn snapshot_scene_gpu(
+    scene: &ChartScene,
+    width: u32,
+    height: u32,
+    scale: f32,
+) -> Result<Vec<u8>, SnapshotError> {
+    with_thread_snapshotter(|snapshotter| snapshotter.render_rgba(scene, width, height, scale))
+}
+
+/// Render `scene` on the GPU into premultiplied BGRA8 ready for GPUI's sprite
+/// atlas in a single fused readback pass (`Ok(None)` when fully transparent).
+pub fn snapshot_scene_gpu_bgra(
+    scene: &ChartScene,
+    width: u32,
+    height: u32,
+    scale: f32,
+) -> Result<Option<Vec<u8>>, SnapshotError> {
+    with_thread_snapshotter(|snapshotter| {
+        snapshotter.render_bgra_premultiplied(scene, width, height, scale)
+    })
+}
+
+#[inline]
+fn premultiply_rgba_row(src: &[u8], dst: &mut [u8]) -> bool {
+    let mut has_coverage = false;
+    for (s, d) in src
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(dst.as_chunks_mut::<4>().0.iter_mut())
+    {
+        let alpha = u32::from(s[3]);
+        if alpha == 0 {
+            *d = [0, 0, 0, 0];
+        } else if alpha == 255 {
+            has_coverage = true;
+            *d = *s;
+        } else {
+            has_coverage = true;
+            d[0] = ((u32::from(s[0]) * alpha + 127) / 255) as u8;
+            d[1] = ((u32::from(s[1]) * alpha + 127) / 255) as u8;
+            d[2] = ((u32::from(s[2]) * alpha + 127) / 255) as u8;
+            d[3] = s[3];
+        }
+    }
+    has_coverage
+}
+
+#[inline]
+fn premultiply_rgba_to_bgra_row(src: &[u8], dst: &mut [u8]) -> bool {
+    let mut has_coverage = false;
+    for (s, d) in src
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(dst.as_chunks_mut::<4>().0.iter_mut())
+    {
+        let alpha = u32::from(s[3]);
+        if alpha == 0 {
+            *d = [0, 0, 0, 0];
+        } else if alpha == 255 {
+            has_coverage = true;
+            *d = [s[2], s[1], s[0], 255];
+        } else {
+            has_coverage = true;
+            let r = ((u32::from(s[0]) * alpha + 127) / 255) as u8;
+            let g = ((u32::from(s[1]) * alpha + 127) / 255) as u8;
+            let b = ((u32::from(s[2]) * alpha + 127) / 255) as u8;
+            *d = [b, g, r, s[3]];
+        }
+    }
+    has_coverage
+}
+
+/// Fused in-place straight-RGBA8 -> premultiplied-BGRA8 conversion + coverage check.
+pub fn premultiply_and_swizzle_rgba_to_bgra_in_place(pixels: &mut [u8]) -> bool {
+    let mut has_coverage = false;
+    for pixel in pixels.as_chunks_mut::<4>().0 {
+        let alpha = u32::from(pixel[3]);
+        if alpha == 0 {
+            *pixel = [0, 0, 0, 0];
+        } else if alpha == 255 {
+            has_coverage = true;
+            pixel.swap(0, 2);
+        } else {
+            has_coverage = true;
+            let r = ((u32::from(pixel[0]) * alpha + 127) / 255) as u8;
+            let g = ((u32::from(pixel[1]) * alpha + 127) / 255) as u8;
+            let b = ((u32::from(pixel[2]) * alpha + 127) / 255) as u8;
+            *pixel = [b, g, r, pixel[3]];
+        }
+    }
+    has_coverage
 }
 
 /// Convert straight-alpha RGBA8 to premultiplied in place. vello's fine
 /// rasterizer unpremultiplies before storing (`fg.rgb / max(fg.a, eps)` in
 /// `fine.wgsl`); the CPU oracle and GPUI atlases both work premultiplied.
+#[cfg_attr(not(test), allow(dead_code))]
 fn premultiply_rgba_in_place(rgba: &mut [u8]) {
     for pixel in rgba.as_chunks_mut::<4>().0 {
         let alpha = u32::from(pixel[3]);
@@ -206,78 +501,6 @@ fn premultiply_rgba_in_place(rgba: &mut [u8]) {
             }
         }
     }
-}
-
-fn read_texture(
-    device: &wgpu::Device,
-    queue: &wgpu::Queue,
-    texture: &wgpu::Texture,
-    width: u32,
-    height: u32,
-) -> Result<Vec<u8>, SnapshotError> {
-    let row_bytes = width
-        .checked_mul(4)
-        .ok_or_else(|| SnapshotError::Readback("row size overflow".to_string()))?;
-    let padded_row_bytes = row_bytes
-        .div_ceil(256)
-        .checked_mul(256)
-        .ok_or_else(|| SnapshotError::Readback("row alignment overflow".to_string()))?;
-    let staging = device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("vello2d_snapshot_readback"),
-        size: u64::from(padded_row_bytes) * u64::from(height),
-        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-        mapped_at_creation: false,
-    });
-    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-        label: Some("vello2d_snapshot_copy"),
-    });
-    encoder.copy_texture_to_buffer(
-        wgpu::TexelCopyTextureInfo {
-            texture,
-            mip_level: 0,
-            origin: wgpu::Origin3d::ZERO,
-            aspect: wgpu::TextureAspect::All,
-        },
-        wgpu::TexelCopyBufferInfo {
-            buffer: &staging,
-            layout: wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(padded_row_bytes),
-                rows_per_image: Some(height),
-            },
-        },
-        wgpu::Extent3d {
-            width,
-            height,
-            depth_or_array_layers: 1,
-        },
-    );
-    queue.submit(std::iter::once(encoder.finish()));
-
-    let slice = staging.slice(..);
-    let (sender, receiver) = mpsc::channel();
-    slice.map_async(wgpu::MapMode::Read, move |result| {
-        let _ = sender.send(result);
-    });
-    let _ = device.poll(wgpu::PollType::Wait {
-        submission_index: Default::default(),
-        timeout: Some(Duration::from_secs(10)),
-    });
-    receiver
-        .recv_timeout(Duration::from_secs(10))
-        .map_err(|err| SnapshotError::Readback(format!("readback callback timed out: {err}")))?
-        .map_err(|err| SnapshotError::Readback(format!("readback mapping failed: {err}")))?;
-
-    let data = slice.get_mapped_range();
-    let mut rgba = vec![0u8; width as usize * height as usize * 4];
-    let row_bytes = row_bytes as usize;
-    for (y, row) in rgba.chunks_exact_mut(row_bytes).enumerate() {
-        let start = y * padded_row_bytes as usize;
-        row.copy_from_slice(&data[start..start + row_bytes]);
-    }
-    drop(data);
-    staging.unmap();
-    Ok(rgba)
 }
 
 /// Summary of per-channel absolute differences between two premultiplied
@@ -476,11 +699,20 @@ mod compare_tests {
 
     #[test]
     fn premultiply_round_trips_straight_alpha() {
-        use super::premultiply_rgba_in_place;
+        use super::{
+            premultiply_and_swizzle_rgba_to_bgra_in_place, premultiply_rgba_in_place,
+        };
         // Straight (240,180,40,150) premultiplies to the CPU oracle values.
         let mut band = vec![240u8, 180, 40, 150];
         premultiply_rgba_in_place(&mut band);
         assert_eq!(band, vec![141u8, 106, 24, 150]);
+        // Fused premultiply + BGRA swizzle matches two-pass output in one pass.
+        let mut fused = vec![240u8, 180, 40, 150, 10, 20, 30, 255, 99, 99, 99, 0];
+        assert!(premultiply_and_swizzle_rgba_to_bgra_in_place(&mut fused));
+        assert_eq!(fused, vec![24, 106, 141, 150, 30, 20, 10, 255, 0, 0, 0, 0]);
+        let mut empty = vec![255u8, 128, 64, 0];
+        assert!(!premultiply_and_swizzle_rgba_to_bgra_in_place(&mut empty));
+        assert_eq!(empty, vec![0, 0, 0, 0]);
         // Opaque is identity; transparent zeroes rgb.
         let mut opaque = vec![10u8, 20, 30, 255];
         premultiply_rgba_in_place(&mut opaque);

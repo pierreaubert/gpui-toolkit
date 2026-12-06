@@ -762,269 +762,280 @@ impl DesignSystem {
         self.style_dictionary_tokens()
     }
 
+    fn visit_style_dictionary_tokens(
+        &self,
+        mut emit: impl FnMut(&'static str, &dyn std::fmt::Display, &'static str),
+    ) {
+        emit("design.language", &self.language.as_str(), "string");
+        emit("radius.sm", &self.corners.sm, "dimension");
+        emit("radius.md", &self.corners.md, "dimension");
+        emit("radius.lg", &self.corners.lg, "dimension");
+        emit("radius.xl", &self.corners.xl, "dimension");
+        let corner_style = match self.corners.style {
+            CornerRadiusStyle::Continuous => "continuous",
+            CornerRadiusStyle::Circular => "circular",
+        };
+        emit("radius.style", &corner_style, "string");
+        emit("radius.flip_in_rtl", &self.corners.flip_in_rtl, "boolean");
+        emit("spacing.grid_unit", &self.spacing.grid_unit, "dimension");
+        emit(
+            "spacing.control_padding_x",
+            &self.spacing.control_padding_x,
+            "dimension",
+        );
+        emit(
+            "spacing.control_padding_y",
+            &self.spacing.control_padding_y,
+            "dimension",
+        );
+        emit(
+            "spacing.control_gap",
+            &self.spacing.control_gap,
+            "dimension",
+        );
+        emit(
+            "spacing.section_gap",
+            &self.spacing.section_gap,
+            "dimension",
+        );
+        emit(
+            "spacing.card_padding",
+            &self.spacing.card_padding,
+            "dimension",
+        );
+        emit("spacing.density", &self.spacing.density.as_str(), "string");
+        emit("spacing.flip_in_rtl", &self.spacing.flip_in_rtl, "boolean");
+        emit(
+            "interaction.min_touch_target",
+            &self.interaction.min_touch_target,
+            "dimension",
+        );
+        emit(
+            "interaction.border_width",
+            &self.interaction.border_width,
+            "dimension",
+        );
+        emit(
+            "interaction.focus_ring_width",
+            &self.interaction.focus_ring_width,
+            "dimension",
+        );
+        emit(
+            "interaction.focus_ring_offset",
+            &self.interaction.focus_ring_offset,
+            "dimension",
+        );
+        emit(
+            "interaction.state_hover_opacity",
+            &self.interaction.state_hover_opacity,
+            "number",
+        );
+        emit(
+            "interaction.state_focus_opacity",
+            &self.interaction.state_focus_opacity,
+            "number",
+        );
+        emit(
+            "interaction.state_pressed_opacity",
+            &self.interaction.state_pressed_opacity,
+            "number",
+        );
+        emit(
+            "interaction.state_dragged_opacity",
+            &self.interaction.state_dragged_opacity,
+            "number",
+        );
+        emit(
+            "elevation.level_0_blur",
+            &self.elevation.level_0_blur,
+            "dimension",
+        );
+        emit(
+            "elevation.level_1_blur",
+            &self.elevation.level_1_blur,
+            "dimension",
+        );
+        emit(
+            "elevation.level_2_blur",
+            &self.elevation.level_2_blur,
+            "dimension",
+        );
+        emit(
+            "elevation.shadow_opacity",
+            &self.elevation.shadow_opacity,
+            "number",
+        );
+        emit(
+            "elevation.shadow_y_offset",
+            &self.elevation.shadow_y_offset,
+            "dimension",
+        );
+        emit(
+            "typography.font_family",
+            &self.typography.font_family.as_str(),
+            "font",
+        );
+        emit(
+            "typography.base_size",
+            &self.typography.base_size,
+            "dimension",
+        );
+        emit(
+            "typography.small_size",
+            &self.typography.small_size,
+            "dimension",
+        );
+        emit(
+            "typography.large_size",
+            &self.typography.large_size,
+            "dimension",
+        );
+        emit(
+            "typography.dynamic_sizing",
+            &self.typography.dynamic_sizing,
+            "boolean",
+        );
+        emit(
+            "typography.fluid_min_size",
+            &self.typography.fluid_min_size,
+            "dimension",
+        );
+        emit(
+            "typography.fluid_max_size",
+            &self.typography.fluid_max_size,
+            "dimension",
+        );
+        emit("motion.duration_ms", &self.animation.duration_ms, "duration");
+        emit("motion.fast_ms", &self.animation.fast_ms, "duration");
+        emit("motion.slow_ms", &self.animation.slow_ms, "duration");
+        emit(
+            "motion.prefer_spring",
+            &self.animation.prefer_spring,
+            "boolean",
+        );
+        emit(
+            "motion.spring_stiffness",
+            &self.animation.spring_stiffness,
+            "number",
+        );
+        emit(
+            "motion.spring_damping",
+            &self.animation.spring_damping,
+            "number",
+        );
+        emit(
+            "audio.knob_arc_start_deg",
+            &self.audio_controls.knob_arc_start_deg,
+            "number",
+        );
+        emit(
+            "audio.knob_arc_sweep_deg",
+            &self.audio_controls.knob_arc_sweep_deg,
+            "number",
+        );
+        emit(
+            "audio.knob_arc_width",
+            &self.audio_controls.knob_arc_width,
+            "dimension",
+        );
+        emit(
+            "audio.knob_arc_segments",
+            &self.audio_controls.knob_arc_segments,
+            "number",
+        );
+        emit(
+            "audio.knob_border_width",
+            &self.audio_controls.knob_border_width,
+            "dimension",
+        );
+        emit(
+            "audio.slider_track_sm",
+            &self.audio_controls.slider_track_widths[0],
+            "dimension",
+        );
+        emit(
+            "audio.slider_track_md",
+            &self.audio_controls.slider_track_widths[1],
+            "dimension",
+        );
+        emit(
+            "audio.slider_track_lg",
+            &self.audio_controls.slider_track_widths[2],
+            "dimension",
+        );
+        emit(
+            "layout.vertical_threshold",
+            &self.layout.vertical_threshold,
+            "dimension",
+        );
+        emit(
+            "layout.group_stack_threshold",
+            &self.layout.group_stack_threshold,
+            "dimension",
+        );
+        emit(
+            "layout.compact_slider_threshold",
+            &self.layout.compact_slider_threshold,
+            "dimension",
+        );
+        emit(
+            "layout.hide_viz_threshold",
+            &self.layout.hide_viz_threshold,
+            "dimension",
+        );
+        emit(
+            "layout.compact_knob_threshold",
+            &self.layout.compact_knob_threshold,
+            "dimension",
+        );
+        emit(
+            "layout.large_knob_threshold",
+            &self.layout.large_knob_threshold,
+            "dimension",
+        );
+        emit(
+            "layout.slider_height_normal",
+            &self.layout.slider_height_normal,
+            "dimension",
+        );
+        emit(
+            "layout.slider_height_compact",
+            &self.layout.slider_height_compact,
+            "dimension",
+        );
+        let toggle_variant = match self.toggle_variant {
+            ToggleVariant::Capsule => "capsule",
+            ToggleVariant::ThumbOnTrack => "thumb_on_track",
+            ToggleVariant::Segmented => "segmented",
+            ToggleVariant::Pill => "pill",
+        };
+        emit("toggle.variant", &toggle_variant, "string");
+        let label_position = match self.label_position {
+            LabelPosition::Below => "below",
+            LabelPosition::Right => "right",
+        };
+        emit("label.position", &label_position, "string");
+        let group_separator = match self.group_separator {
+            GroupSeparatorStyle::Divider => "divider",
+            GroupSeparatorStyle::Card => "card",
+            GroupSeparatorStyle::Border => "border",
+            GroupSeparatorStyle::None => "none",
+        };
+        emit("group.separator", &group_separator, "string");
+    }
+
+    fn style_dictionary_token_count(&self) -> usize {
+        let mut count = 0usize;
+        self.visit_style_dictionary_tokens(|_, _, _| count += 1);
+        count
+    }
+
     fn build_style_dictionary_tokens(&self) -> Vec<DesignToken> {
-        vec![
-            token("design.language", self.language.as_str(), "string"),
-            token("radius.sm", self.corners.sm, "dimension"),
-            token("radius.md", self.corners.md, "dimension"),
-            token("radius.lg", self.corners.lg, "dimension"),
-            token("radius.xl", self.corners.xl, "dimension"),
-            token(
-                "radius.style",
-                match self.corners.style {
-                    CornerRadiusStyle::Continuous => "continuous",
-                    CornerRadiusStyle::Circular => "circular",
-                },
-                "string",
-            ),
-            token("radius.flip_in_rtl", self.corners.flip_in_rtl, "boolean"),
-            token("spacing.grid_unit", self.spacing.grid_unit, "dimension"),
-            token(
-                "spacing.control_padding_x",
-                self.spacing.control_padding_x,
-                "dimension",
-            ),
-            token(
-                "spacing.control_padding_y",
-                self.spacing.control_padding_y,
-                "dimension",
-            ),
-            token("spacing.control_gap", self.spacing.control_gap, "dimension"),
-            token("spacing.section_gap", self.spacing.section_gap, "dimension"),
-            token(
-                "spacing.card_padding",
-                self.spacing.card_padding,
-                "dimension",
-            ),
-            token("spacing.density", self.spacing.density.as_str(), "string"),
-            token("spacing.flip_in_rtl", self.spacing.flip_in_rtl, "boolean"),
-            token(
-                "interaction.min_touch_target",
-                self.interaction.min_touch_target,
-                "dimension",
-            ),
-            token(
-                "interaction.border_width",
-                self.interaction.border_width,
-                "dimension",
-            ),
-            token(
-                "interaction.focus_ring_width",
-                self.interaction.focus_ring_width,
-                "dimension",
-            ),
-            token(
-                "interaction.focus_ring_offset",
-                self.interaction.focus_ring_offset,
-                "dimension",
-            ),
-            token(
-                "interaction.state_hover_opacity",
-                self.interaction.state_hover_opacity,
-                "number",
-            ),
-            token(
-                "interaction.state_focus_opacity",
-                self.interaction.state_focus_opacity,
-                "number",
-            ),
-            token(
-                "interaction.state_pressed_opacity",
-                self.interaction.state_pressed_opacity,
-                "number",
-            ),
-            token(
-                "interaction.state_dragged_opacity",
-                self.interaction.state_dragged_opacity,
-                "number",
-            ),
-            token(
-                "elevation.level_0_blur",
-                self.elevation.level_0_blur,
-                "dimension",
-            ),
-            token(
-                "elevation.level_1_blur",
-                self.elevation.level_1_blur,
-                "dimension",
-            ),
-            token(
-                "elevation.level_2_blur",
-                self.elevation.level_2_blur,
-                "dimension",
-            ),
-            token(
-                "elevation.shadow_opacity",
-                self.elevation.shadow_opacity,
-                "number",
-            ),
-            token(
-                "elevation.shadow_y_offset",
-                self.elevation.shadow_y_offset,
-                "dimension",
-            ),
-            token(
-                "typography.font_family",
-                self.typography.font_family.as_str(),
-                "font",
-            ),
-            token(
-                "typography.base_size",
-                self.typography.base_size,
-                "dimension",
-            ),
-            token(
-                "typography.small_size",
-                self.typography.small_size,
-                "dimension",
-            ),
-            token(
-                "typography.large_size",
-                self.typography.large_size,
-                "dimension",
-            ),
-            token(
-                "typography.dynamic_sizing",
-                self.typography.dynamic_sizing,
-                "boolean",
-            ),
-            token(
-                "typography.fluid_min_size",
-                self.typography.fluid_min_size,
-                "dimension",
-            ),
-            token(
-                "typography.fluid_max_size",
-                self.typography.fluid_max_size,
-                "dimension",
-            ),
-            token("motion.duration_ms", self.animation.duration_ms, "duration"),
-            token("motion.fast_ms", self.animation.fast_ms, "duration"),
-            token("motion.slow_ms", self.animation.slow_ms, "duration"),
-            token(
-                "motion.prefer_spring",
-                self.animation.prefer_spring,
-                "boolean",
-            ),
-            token(
-                "motion.spring_stiffness",
-                self.animation.spring_stiffness,
-                "number",
-            ),
-            token(
-                "motion.spring_damping",
-                self.animation.spring_damping,
-                "number",
-            ),
-            token(
-                "audio.knob_arc_start_deg",
-                self.audio_controls.knob_arc_start_deg,
-                "number",
-            ),
-            token(
-                "audio.knob_arc_sweep_deg",
-                self.audio_controls.knob_arc_sweep_deg,
-                "number",
-            ),
-            token(
-                "audio.knob_arc_width",
-                self.audio_controls.knob_arc_width,
-                "dimension",
-            ),
-            token(
-                "audio.knob_arc_segments",
-                self.audio_controls.knob_arc_segments,
-                "number",
-            ),
-            token(
-                "audio.knob_border_width",
-                self.audio_controls.knob_border_width,
-                "dimension",
-            ),
-            token(
-                "audio.slider_track_sm",
-                self.audio_controls.slider_track_widths[0],
-                "dimension",
-            ),
-            token(
-                "audio.slider_track_md",
-                self.audio_controls.slider_track_widths[1],
-                "dimension",
-            ),
-            token(
-                "audio.slider_track_lg",
-                self.audio_controls.slider_track_widths[2],
-                "dimension",
-            ),
-            token(
-                "layout.vertical_threshold",
-                self.layout.vertical_threshold,
-                "dimension",
-            ),
-            token(
-                "layout.group_stack_threshold",
-                self.layout.group_stack_threshold,
-                "dimension",
-            ),
-            token(
-                "layout.compact_slider_threshold",
-                self.layout.compact_slider_threshold,
-                "dimension",
-            ),
-            token(
-                "layout.hide_viz_threshold",
-                self.layout.hide_viz_threshold,
-                "dimension",
-            ),
-            token(
-                "layout.compact_knob_threshold",
-                self.layout.compact_knob_threshold,
-                "dimension",
-            ),
-            token(
-                "layout.large_knob_threshold",
-                self.layout.large_knob_threshold,
-                "dimension",
-            ),
-            token(
-                "layout.slider_height_normal",
-                self.layout.slider_height_normal,
-                "dimension",
-            ),
-            token(
-                "layout.slider_height_compact",
-                self.layout.slider_height_compact,
-                "dimension",
-            ),
-            token(
-                "toggle.variant",
-                match self.toggle_variant {
-                    ToggleVariant::Capsule => "capsule",
-                    ToggleVariant::ThumbOnTrack => "thumb_on_track",
-                    ToggleVariant::Segmented => "segmented",
-                    ToggleVariant::Pill => "pill",
-                },
-                "string",
-            ),
-            token(
-                "label.position",
-                match self.label_position {
-                    LabelPosition::Below => "below",
-                    LabelPosition::Right => "right",
-                },
-                "string",
-            ),
-            token(
-                "group.separator",
-                match self.group_separator {
-                    GroupSeparatorStyle::Divider => "divider",
-                    GroupSeparatorStyle::Card => "card",
-                    GroupSeparatorStyle::Border => "border",
-                    GroupSeparatorStyle::None => "none",
-                },
-                "string",
-            ),
-        ]
+        let mut out = Vec::with_capacity(STYLE_DICTIONARY_TOKEN_COUNT);
+        self.visit_style_dictionary_tokens(|name, value, token_type| {
+            out.push(token(name, value, token_type));
+        });
+        out
     }
 
     /// Emit `:root` CSS custom properties for web/Style-Dictionary consumers.
@@ -1283,7 +1294,7 @@ impl DesignSystem {
             }
         }
 
-        let token_count = self.style_dictionary_tokens().len();
+        let token_count = self.style_dictionary_token_count();
         if token_count != STYLE_DICTIONARY_TOKEN_COUNT {
             findings.push(ConformanceFinding {
                 id: "tokens.coverage",

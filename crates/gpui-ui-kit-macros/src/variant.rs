@@ -35,13 +35,20 @@ use quote::quote;
 use syn::spanned::Spanned;
 use syn::{Data, DeriveInput, Lit, Meta};
 
-/// Convert `CamelCase` to `snake_case` without extra dependencies.
+/// Convert `CamelCase` / acronym identifiers (e.g. `XXL` -> `"xxl"`,
+/// `HTTPServer` -> `"http_server"`) to `snake_case` without extra dependencies.
 fn to_snake_case(name: &str) -> String {
+    let chars: Vec<char> = name.chars().collect();
     let mut out = String::with_capacity(name.len() + 4);
-    for (index, ch) in name.char_indices() {
+    for (index, &ch) in chars.iter().enumerate() {
         if ch.is_ascii_uppercase() {
-            if index != 0 {
-                out.push('_');
+            if index > 0 {
+                let prev = chars[index - 1];
+                let next_is_lower = chars.get(index + 1).is_some_and(char::is_ascii_lowercase);
+                let prev_is_lower_or_digit = prev.is_ascii_lowercase() || prev.is_ascii_digit();
+                if prev_is_lower_or_digit || (prev.is_ascii_uppercase() && next_is_lower) {
+                    out.push('_');
+                }
             }
             out.push(ch.to_ascii_lowercase());
         } else {
@@ -250,6 +257,16 @@ mod tests {
         assert!(out.contains("\"danger\""));
         assert!(out.contains("\"primary\""));
         assert!(out.contains("\"secondary\""));
+    }
+
+    #[test]
+    fn to_snake_case_handles_acronyms_and_camel_case() {
+        assert_eq!(to_snake_case("Primary"), "primary");
+        assert_eq!(to_snake_case("ExtraLarge"), "extra_large");
+        assert_eq!(to_snake_case("Xs"), "xs");
+        assert_eq!(to_snake_case("XXL"), "xxl");
+        assert_eq!(to_snake_case("HTTPServer"), "http_server");
+        assert_eq!(to_snake_case("AutoEQ"), "auto_eq");
     }
 
     #[test]

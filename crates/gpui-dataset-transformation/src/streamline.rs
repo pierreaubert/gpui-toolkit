@@ -48,8 +48,12 @@ impl<'a> Tracer<'a> {
     pub(crate) fn has_volume(&self) -> bool {
         self.locator.has_volume()
     }
-    pub(crate) fn velocity(&self, p: [f64; 3]) -> Option<[f64; 3]> {
-        let (nodes, weights) = self.locator.weights(p)?;
+    pub(crate) fn velocity_with_hint(
+        &self,
+        p: [f64; 3],
+        last_cell: &mut Option<usize>,
+    ) -> Option<[f64; 3]> {
+        let (nodes, weights) = self.locator.weights_with_hint(p, last_cell)?;
         crate::stencil::sample_values(self.vectors, nodes, weights)
     }
 }
@@ -98,12 +102,17 @@ pub fn streamlines(
     let mut positions: Vec<[f64; 3]> = Vec::new();
     let mut cells = Vec::new();
     for seed in seeds {
+        let mut seed_cell = None;
+        let Some(v_seed) = tracer.velocity_with_hint(*seed, &mut seed_cell) else {
+            continue;
+        };
         for direction in [1.0, -1.0] {
             let mut line: Vec<[f64; 3]> = vec![*seed];
             let mut p = *seed;
+            let mut v_curr = v_seed;
+            let mut last_cell = seed_cell;
             for _ in 0..max_steps {
-                let Some(v) = tracer.velocity(p) else { break };
-                let Some(dir) = unit_direction(v) else {
+                let Some(dir) = unit_direction(v_curr) else {
                     break;
                 };
                 let mid = [
@@ -111,7 +120,7 @@ pub fn streamlines(
                     p[1] + 0.5 * step * direction * dir[1],
                     p[2] + 0.5 * step * direction * dir[2],
                 ];
-                let Some(vm) = tracer.velocity(mid) else {
+                let Some(vm) = tracer.velocity_with_hint(mid, &mut last_cell) else {
                     break;
                 };
                 let Some(dir) = unit_direction(vm) else {
@@ -123,10 +132,14 @@ pub fn streamlines(
                     p[2] + step * direction * dir[2],
                 ];
                 // Stop at the boundary instead of emitting an outside point.
-                if next == p || tracer.velocity(next).is_none() {
+                if next == p {
                     break;
                 }
+                let Some(v_next) = tracer.velocity_with_hint(next, &mut last_cell) else {
+                    break;
+                };
                 p = next;
+                v_curr = v_next;
                 line.push(p);
             }
             if direction < 0.0 {
@@ -204,16 +217,20 @@ pub fn streamlines_adaptive(
             "dataset holds no volume cells".into(),
         ));
     }
-    // One normalised RK2 step of arc length h in `direction`.
-    let step_once = |p: [f64; 3], direction: f64, h: f64| -> Option<[f64; 3]> {
-        let v = tracer.velocity(p)?;
-        let dir = unit_direction(v)?;
+    // One normalised RK2 step of arc length h in `direction` given pre-sampled `v_p`.
+    let step_from_v = |p: [f64; 3],
+                       v_p: [f64; 3],
+                       direction: f64,
+                       h: f64,
+                       last_cell: &mut Option<usize>|
+     -> Option<[f64; 3]> {
+        let dir = unit_direction(v_p)?;
         let mid = [
             p[0] + 0.5 * h * direction * dir[0],
             p[1] + 0.5 * h * direction * dir[1],
             p[2] + 0.5 * h * direction * dir[2],
         ];
-        let vm = tracer.velocity(mid)?;
+        let vm = tracer.velocity_with_hint(mid, last_cell)?;
         let dir = unit_direction(vm)?;
         Some([
             p[0] + h * direction * dir[0],
@@ -224,21 +241,31 @@ pub fn streamlines_adaptive(
     let mut positions: Vec<[f64; 3]> = Vec::new();
     let mut cells = Vec::new();
     for seed in seeds {
+        let mut seed_cell = None;
+        let Some(v_seed) = tracer.velocity_with_hint(*seed, &mut seed_cell) else {
+            continue;
+        };
         for direction in [1.0, -1.0] {
             let mut line: Vec<[f64; 3]> = vec![*seed];
             let mut p = *seed;
+            let mut v_curr = v_seed;
+            let mut last_cell = seed_cell;
             let mut h = initial_step.clamp(min_step, max_step);
             for _ in 0..max_steps {
                 // Step doubling: full step vs two half steps.
                 let (_full, half) = loop {
-                    let Some(full) = step_once(p, direction, h) else {
+                    let Some(full) = step_from_v(p, v_curr, direction, h, &mut last_cell) else {
                         break (None, None);
                     };
-                    let _ = &full;
-                    let Some(mid) = step_once(p, direction, h * 0.5) else {
+                    let Some(mid) = step_from_v(p, v_curr, direction, h * 0.5, &mut last_cell)
+                    else {
                         break (None, None);
                     };
-                    let Some(half) = step_once(mid, direction, h * 0.5) else {
+                    let Some(v_mid) = tracer.velocity_with_hint(mid, &mut last_cell) else {
+                        break (None, None);
+                    };
+                    let Some(half) = step_from_v(mid, v_mid, direction, h * 0.5, &mut last_cell)
+                    else {
                         break (None, None);
                     };
                     let error = ((full[0] - half[0]).powi(2)
@@ -251,10 +278,14 @@ pub fn streamlines_adaptive(
                     h = (h * 0.5).max(min_step);
                 };
                 let Some(next) = half else { break };
-                if next == p || tracer.velocity(next).is_none() {
+                if next == p {
                     break;
                 }
+                let Some(v_next) = tracer.velocity_with_hint(next, &mut last_cell) else {
+                    break;
+                };
                 p = next;
+                v_curr = v_next;
                 line.push(p);
                 // Grow cautiously after an accepted step.
                 h = (h * 1.3).min(max_step);

@@ -1,7 +1,10 @@
-pub(crate) struct WindowListWrapper(
-    pub(crate) std::cell::UnsafeCell<Vec<*const super::super::window::IosWindow>>,
-);
+use parking_lot::Mutex;
+use smallvec::SmallVec;
 
-unsafe impl Send for WindowListWrapper {}
+pub(crate) struct WindowListWrapper(pub(crate) Mutex<SmallVec<[usize; 4]>>);
 
-unsafe impl Sync for WindowListWrapper {}
+impl WindowListWrapper {
+    pub(crate) fn new() -> Self {
+        Self(Mutex::new(SmallVec::new()))
+    }
+}

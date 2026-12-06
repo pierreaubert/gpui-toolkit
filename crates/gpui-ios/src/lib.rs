@@ -247,17 +247,9 @@ pub fn show_keyboard() {
 /// the app list, so app-only lookup silently no-ops for them).
 #[cfg(any(target_os = "ios", target_os = "tvos"))]
 fn with_keyboard_window(action: impl FnOnce(&ios::IosWindow)) {
-    if let Some(wrapper) = ios::ffi::IOS_WINDOW_LIST.get() {
-        // SAFETY: registered windows are boxed for their GPUI lifetime and
-        // unregistered before being dropped (see ffi::consts).
-        let window = unsafe {
-            let windows = &*wrapper.0.get();
-            windows.last().map(|&window| &*window)
-        };
-        if let Some(window) = window {
-            action(window);
-            return;
-        }
+    if let Some(window) = ios::ffi::registered_window(ios::ffi::current_window()) {
+        action(window);
+        return;
     }
     if let Some(window) = ios::ffi::current_foreign_window() {
         action(window);
@@ -304,13 +296,8 @@ pub fn set_keyboard_height(height: f32) {
 pub fn safe_area_insets() -> (f32, f32, f32, f32) {
     #[cfg(any(target_os = "ios", target_os = "tvos"))]
     {
-        if let Some(wrapper) = ios::ffi::IOS_WINDOW_LIST.get() {
-            unsafe {
-                let windows = &*wrapper.0.get();
-                if let Some(&window) = windows.last() {
-                    return (*window).safe_area_insets();
-                }
-            }
+        if let Some(window) = ios::ffi::registered_window(ios::ffi::current_window()) {
+            return window.safe_area_insets();
         }
     }
     (0.0, 0.0, 0.0, 0.0)
@@ -321,13 +308,8 @@ pub fn safe_area_insets() -> (f32, f32, f32, f32) {
 pub fn scene_metrics() -> Option<native::IosSceneMetrics> {
     #[cfg(any(target_os = "ios", target_os = "tvos"))]
     {
-        if let Some(wrapper) = ios::ffi::IOS_WINDOW_LIST.get() {
-            unsafe {
-                let windows = &*wrapper.0.get();
-                if let Some(&window) = windows.last() {
-                    return (*window).scene_metrics();
-                }
-            }
+        if let Some(window) = ios::ffi::registered_window(ios::ffi::current_window()) {
+            return window.scene_metrics();
         }
     }
     None

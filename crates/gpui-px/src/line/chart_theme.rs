@@ -90,6 +90,10 @@ pub fn line(x: &[f64], y: &[f64]) -> LineChart {
         hidden_series: HashSet::new(),
         on_legend_click: None,
         dash_array: None,
+        error_y: None,
+        x_tick_format: None,
+        y_tick_format: None,
+        tick_count: None,
         annotations: Vec::new(),
         primary_data_cache: None,
     }

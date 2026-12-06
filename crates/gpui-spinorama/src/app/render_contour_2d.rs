@@ -54,8 +54,15 @@ impl SpinoramaApp {
         let is_isoline = render_mode == ContourRenderMode::Isoline;
         let is_surface = render_mode == ContourRenderMode::Surface;
         let is_heatmap = render_mode == ContourRenderMode::Heatmap;
+        let desired_heatmap_dims = is_heatmap.then(|| {
+            let nx = ((self.content_width / 2.0) as usize).clamp(freq_count, 900);
+            let ny = ((self.content_height / 2.0) as usize).clamp(angle_count, 450);
+            (nx, ny)
+        });
         let cache_hit = self.contour_geometry_cache.borrow().as_ref().is_some_and(|cache| {
-            cache.data_revision == self.contour_data_revision && cache.mode == render_mode
+            cache.data_revision == self.contour_data_revision
+                && cache.mode == render_mode
+                && cache.heatmap_dims == desired_heatmap_dims
         });
 
         // Fixed axis ranges based on data or reasonable defaults
@@ -85,12 +92,12 @@ impl SpinoramaApp {
                 .as_ref()
                 .and_then(|cache| cache.contours.clone())
         } else if is_isoline {
-            Some(
+            Some(Arc::<[d3rs::contour::Contour]>::from(
                 generator
                     .as_ref()
                     .expect("generator built on cache miss")
                     .contours(&contour_data.spl, &thresholds),
-            )
+            ))
         } else {
             None
         };
@@ -101,30 +108,22 @@ impl SpinoramaApp {
                 .as_ref()
                 .and_then(|cache| cache.bands.clone())
         } else if is_surface {
-            Some(
+            Some(Arc::<[d3rs::contour::ContourBand]>::from(
                 generator
                     .as_ref()
                     .expect("generator built on cache miss")
                     .contour_bands(&contour_data.spl, &thresholds),
-            )
+            ))
         } else {
             None
         };
-        // For heatmap mode, use HeatmapData (renders using quads without anti-aliasing gaps)
+        // For heatmap mode, use Arc<HeatmapData> so cache hits do not deep-clone 3.24 MB.
         let heatmap_data = if cache_hit {
             self.contour_geometry_cache
                 .borrow()
                 .as_ref()
                 .and_then(|cache| cache.heatmap.clone())
-        } else if is_heatmap {
-            // Top-down raster of the SPL surface: bilinearly resample
-            // the coarse (angle x log-frequency) field onto a fine
-            // regular grid (~2 px cells), like the 3D surface seen
-            // from above, then bucket values on the Python 3 dB scale
-            // (3, 0, -3, ..., -30) so each band takes one flat colour
-            // from the colorscale while band edges stay smooth.
-            let nx = ((self.content_width / 2.0) as usize).clamp(freq_count, 900);
-            let ny = ((self.content_height / 2.0) as usize).clamp(angle_count, 450);
+        } else if let Some((nx, ny)) = desired_heatmap_dims {
             let (xs, ys, values) = resample_spl_field(
                 &log_freq_values,
                 &contour_data.angles,
@@ -132,7 +131,7 @@ impl SpinoramaApp {
                 nx,
                 ny,
             );
-            Some(HeatmapData::new(xs, ys, values))
+            Some(Arc::new(HeatmapData::new(xs, ys, values)))
         } else {
             None
         };
@@ -141,6 +140,7 @@ impl SpinoramaApp {
             *self.contour_geometry_cache.borrow_mut() = Some(ContourGeometryCache {
                 data_revision: self.contour_data_revision,
                 mode: render_mode,
+                heatmap_dims: desired_heatmap_dims,
                 contours: contours.clone(),
                 bands: contour_bands.clone(),
                 heatmap: heatmap_data.clone(),
@@ -247,7 +247,7 @@ impl SpinoramaApp {
                                         .relative()
                                         .bg(theme.surface)
                                         // Render contour bands (for Surface mode) - filled polygons
-                                        .when_some(contour_bands.clone(), |el, bands| {
+                                        .when_some(contour_bands, |el, bands| {
                                             el.child(render_contour_bands(
                                                 bands,
                                                 &freq_scale,
@@ -255,9 +255,9 @@ impl SpinoramaApp {
                                                 &contour_config,
                                             ))
                                         })
-                                        // Render heatmap (for Heatmap mode) - uses quads, no anti-aliasing gaps
-                                        .when_some(heatmap_data.clone(), |el, data| {
-                                            el.child(render_heatmap(
+                                        // Render heatmap (for Heatmap mode) - zero-copy Arc<HeatmapData>
+                                        .when_some(heatmap_data, |el, data| {
+                                            el.child(render_arc_heatmap(
                                                 data,
                                                 &freq_scale,
                                                 &angle_scale,
@@ -279,7 +279,7 @@ impl SpinoramaApp {
                                             ))
                                         })
                                         // Render contour lines (for Isoline mode)
-                                        .when_some(contours.clone(), |el, c| {
+                                        .when_some(contours, |el, c| {
                                             el.child(render_contour(
                                                 c,
                                                 &freq_scale,
@@ -365,6 +365,33 @@ impl SpinoramaApp {
                 }),
         )
     }
+}
+
+/// Renders an `Arc<HeatmapData>` without deep-cloning its multi-megabyte grid
+/// on the default Vello path.
+fn render_arc_heatmap<XS, YS>(
+    data: Arc<HeatmapData>,
+    x_scale: &XS,
+    y_scale: &YS,
+    config: &ContourConfig,
+) -> AnyElement
+where
+    XS: d3rs::scale::Scale<f64, f64> + Clone + 'static,
+    YS: d3rs::scale::Scale<f64, f64> + Clone + 'static,
+{
+    if config.renderer_2d.is_vello() {
+        let x_scale = x_scale.clone();
+        let y_scale = y_scale.clone();
+        let cfg = config.clone();
+        let backend = cfg.vello_backend;
+        return d3rs::vello2d::VelloChartElement::with_builder(move |width, height| {
+            d3rs::shape::heatmap_chart_scene(&data, &x_scale, &y_scale, &cfg, width, height)
+        })
+        .backend(backend)
+        .absolute()
+        .into_any_element();
+    }
+    render_heatmap((*data).clone(), x_scale, y_scale, config)
 }
 
 /// Bracket `v` in a monotonic axis, returning the lower index and the

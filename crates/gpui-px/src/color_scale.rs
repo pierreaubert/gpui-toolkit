@@ -1,9 +1,10 @@
 //! Color scales for heatmaps, contours, and isolines.
 
 use d3rs::color::D3Color;
-use std::sync::Arc;
+use d3rs::color::chromatic::{DivergingScheme, SequentialScheme};
+use std::sync::{Arc, OnceLock};
 
-/// Color scale for 2D visualizations (heatmaps, contours).
+/// Color scale for 2D visualizations (heatmaps, contours) and continuous scatter channels.
 #[derive(Clone, Default)]
 pub enum ColorScale {
     /// Viridis - perceptually uniform, colorblind-friendly (purple → yellow).
@@ -21,6 +22,24 @@ pub enum ColorScale {
     Coolwarm,
     /// Greys - sequential grayscale (white → black).
     Greys,
+    /// Cividis - CVD-optimized perceptually uniform sequential ramp (D3 v7).
+    Cividis,
+    /// Turbo - high-contrast rainbow sequential ramp (D3 v7).
+    Turbo,
+    /// Warm - perceptually uniform warm sequential ramp (D3 v7).
+    Warm,
+    /// Cool - perceptually uniform cool sequential ramp (D3 v7).
+    Cool,
+    /// `YlGnBu` - yellow → green → blue sequential ramp (D3 v7).
+    YlGnBu,
+    /// `YlOrRd` - yellow → orange → red sequential ramp (D3 v7).
+    YlOrRd,
+    /// `RdBu` - red → white → blue diverging ramp (D3 v7).
+    RdBu,
+    /// Spectral - spectral diverging ramp (D3 v7).
+    Spectral,
+    /// Sinebow - cyclical sine-wave rainbow ramp (D3 v7).
+    Sinebow,
     /// Custom color scale function.
     Custom(Arc<dyn Fn(f64) -> D3Color + Send + Sync>),
 }
@@ -35,6 +54,15 @@ impl std::fmt::Debug for ColorScale {
             ColorScale::Heat => write!(f, "ColorScale::Heat"),
             ColorScale::Coolwarm => write!(f, "ColorScale::Coolwarm"),
             ColorScale::Greys => write!(f, "ColorScale::Greys"),
+            ColorScale::Cividis => write!(f, "ColorScale::Cividis"),
+            ColorScale::Turbo => write!(f, "ColorScale::Turbo"),
+            ColorScale::Warm => write!(f, "ColorScale::Warm"),
+            ColorScale::Cool => write!(f, "ColorScale::Cool"),
+            ColorScale::YlGnBu => write!(f, "ColorScale::YlGnBu"),
+            ColorScale::YlOrRd => write!(f, "ColorScale::YlOrRd"),
+            ColorScale::RdBu => write!(f, "ColorScale::RdBu"),
+            ColorScale::Spectral => write!(f, "ColorScale::Spectral"),
+            ColorScale::Sinebow => write!(f, "ColorScale::Sinebow"),
             ColorScale::Custom(_) => write!(f, "ColorScale::Custom(...)"),
         }
     }
@@ -51,6 +79,15 @@ impl ColorScale {
             Self::Heat => 4,
             Self::Coolwarm => 5,
             Self::Greys => 6,
+            Self::Cividis => 7,
+            Self::Turbo => 8,
+            Self::Warm => 9,
+            Self::Cool => 10,
+            Self::YlGnBu => 11,
+            Self::YlOrRd => 12,
+            Self::RdBu => 13,
+            Self::Spectral => 14,
+            Self::Sinebow => 15,
             Self::Custom(_) => 0,
         }
     }
@@ -82,6 +119,15 @@ impl ColorScale {
             ColorScale::Heat => heat(t),
             ColorScale::Coolwarm => coolwarm(t),
             ColorScale::Greys => greys(t),
+            ColorScale::Cividis => cividis(t),
+            ColorScale::Turbo => turbo(t),
+            ColorScale::Warm => warm(t),
+            ColorScale::Cool => cool(t),
+            ColorScale::YlGnBu => yl_gn_bu(t),
+            ColorScale::YlOrRd => yl_or_rd(t),
+            ColorScale::RdBu => rd_bu(t),
+            ColorScale::Spectral => spectral(t),
+            ColorScale::Sinebow => sinebow(t),
             ColorScale::Custom(f) => f(t),
         }
     }
@@ -198,6 +244,53 @@ fn coolwarm(t: f64) -> D3Color {
 /// Greys colormap (white → black)
 fn greys(t: f64) -> D3Color {
     D3Color::from_hex(0xffffff).interpolate(&D3Color::from_hex(0x000000), t as f32)
+}
+
+fn cividis(t: f64) -> D3Color {
+    static SCALE: OnceLock<d3rs::color::chromatic::SequentialScale> = OnceLock::new();
+    SCALE.get_or_init(SequentialScheme::cividis).get(t)
+}
+
+fn turbo(t: f64) -> D3Color {
+    static SCALE: OnceLock<d3rs::color::chromatic::SequentialScale> = OnceLock::new();
+    SCALE.get_or_init(SequentialScheme::turbo).get(t)
+}
+
+fn warm(t: f64) -> D3Color {
+    static SCALE: OnceLock<d3rs::color::chromatic::SequentialScale> = OnceLock::new();
+    SCALE.get_or_init(SequentialScheme::warm).get(t)
+}
+
+fn cool(t: f64) -> D3Color {
+    static SCALE: OnceLock<d3rs::color::chromatic::SequentialScale> = OnceLock::new();
+    SCALE.get_or_init(SequentialScheme::cool).get(t)
+}
+
+fn yl_gn_bu(t: f64) -> D3Color {
+    static SCALE: OnceLock<d3rs::color::chromatic::SequentialScale> = OnceLock::new();
+    SCALE.get_or_init(SequentialScheme::yl_gn_bu).get(t)
+}
+
+fn yl_or_rd(t: f64) -> D3Color {
+    static SCALE: OnceLock<d3rs::color::chromatic::SequentialScale> = OnceLock::new();
+    SCALE.get_or_init(SequentialScheme::yl_or_rd).get(t)
+}
+
+fn rd_bu(t: f64) -> D3Color {
+    static LUT: OnceLock<Vec<D3Color>> = OnceLock::new();
+    let colors = LUT.get_or_init(|| DivergingScheme::rd_bu().sample(33));
+    interpolate_palette(t, colors)
+}
+
+fn spectral(t: f64) -> D3Color {
+    static LUT: OnceLock<Vec<D3Color>> = OnceLock::new();
+    let colors = LUT.get_or_init(|| DivergingScheme::spectral().sample(33));
+    interpolate_palette(t, colors)
+}
+
+fn sinebow(t: f64) -> D3Color {
+    static SCALE: OnceLock<d3rs::color::chromatic::SequentialScale> = OnceLock::new();
+    SCALE.get_or_init(SequentialScheme::sinebow).get(t)
 }
 
 #[cfg(test)]

@@ -1,28 +1,50 @@
-//! Single-window lease slot for the AU binding.
+//! Multi-instance main-thread lease registry for the AU binding.
 //!
-//! GPUI owns the `AuWindow` box (`Box<dyn PlatformWindow>` returned from
-//! `AuPlatform::open_window`), so this slot cannot own the window the
-//! way [`OwnedEditorRegistry`](gpui_foreign_parent::OwnedEditorRegistry)
-//! owns editors on other platforms. It provides the same two safety
-//! properties for the single-instance AU case (each AU appex is its own
-//! process):
+//! GPUI owns each `AuWindow` box (`Box<dyn PlatformWindow>` returned from
+//! `AuPlatform::open_window`). Because a DAW can instantiate multiple `AUv3`
+//! editors on the same main thread inside one extension process, each
+//! `AuContext` carries a non-reused [`EditorHandle`] mapped to its own
+//! leased slot here:
 //!
-//! - Checked resolution with leases: [`with_au_window`] leases the
-//!   window for one callback. [`unregister_au_window`] closes the slot
-//!   immediately (later calls resolve to "no window"), but destruction
-//!   deferred through [`defer_until_idle`] — notably dropping the
-//!   `AuContext`, whose `AppCell` keeps the window box alive — waits
-//!   until the last active lease returns. A host that destroys the view
-//!   reentrantly from inside an FFI-triggered callback therefore cannot
-//!   drop the window under a live borrow.
-//! - Main-thread confinement in every build profile: foreign threads
-//!   resolve to "no window" instead of dereferencing `!Send` state.
-//!   The slot itself is thread-local, so each thread only ever sees its
-//!   own (empty, off-main) slot.
+//! - Per-instance isolation: [`with_au_window_handle`] resolves only the
+//!   window registered for that [`EditorHandle`]; closing instance A never
+//!   affects instance B.
+//! - Checked resolution with leases: [`unregister_au_window_handle`] closes
+//!   the slot immediately (later calls resolve to `None`), while destruction
+//!   deferred through [`defer_until_instance_idle`] waits until the last
+//!   active lease on that instance returns.
+//! - Main-thread confinement in every build profile: foreign threads resolve
+//!   to `None` instead of dereferencing `!Send` `AuWindow` state.
 
 use super::au_window::AuWindow;
+use crate::params::AuParameterTree;
+use gpui_foreign_parent::EditorHandle;
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::ptr::NonNull;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+static NEXT_AU_HANDLE: AtomicUsize = AtomicUsize::new(1);
+
+fn next_editor_handle() -> EditorHandle {
+    let mut current = NEXT_AU_HANDLE.load(Ordering::Relaxed);
+    loop {
+        let next = current
+            .checked_add(1)
+            .filter(|_| current != 0)
+            .expect("AU editor handle space exhausted");
+        match NEXT_AU_HANDLE.compare_exchange_weak(
+            current,
+            next,
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        ) {
+            Ok(_) => return EditorHandle::from_usize(current).expect("non-zero handle"),
+            Err(actual) => current = actual,
+        }
+    }
+}
 
 #[cfg(not(test))]
 fn is_main_thread() -> bool {
@@ -57,46 +79,78 @@ struct AuWindowSlot {
     deferred: Vec<DeferredDrop>,
 }
 
-thread_local! {
-    static AU_WINDOW: RefCell<AuWindowSlot> = RefCell::new(AuWindowSlot::default());
+#[derive(Default)]
+struct AuWindowRegistry {
+    slots: HashMap<EditorHandle, AuWindowSlot>,
+    latest: Option<EditorHandle>,
 }
 
-fn drain_deferred(slot: &mut AuWindowSlot) {
-    if slot.leases == 0 && slot.closing {
-        let deferred = std::mem::take(&mut slot.deferred);
+thread_local! {
+    static AU_WINDOWS: RefCell<AuWindowRegistry> = RefCell::new(AuWindowRegistry::default());
+    static LAST_OPENED_INSTANCE: RefCell<Option<(EditorHandle, Arc<AuParameterTree>)>> =
+        const { RefCell::new(None) };
+}
+
+fn finish_slot_if_idle(registry: &mut AuWindowRegistry, handle: EditorHandle) -> Vec<DeferredDrop> {
+    let should_remove = registry
+        .slots
+        .get(&handle)
+        .is_some_and(|slot| slot.leases == 0 && slot.closing);
+    if !should_remove {
+        return Vec::new();
+    }
+    let removed = registry.slots.remove(&handle);
+    if registry.latest == Some(handle) {
+        registry.latest = None;
+    }
+    if registry.slots.is_empty() {
+        registry.slots = HashMap::new();
+    }
+    removed.map_or_default(|slot| slot.deferred)
+}
+
+struct InstanceLeaseGuard(EditorHandle);
+
+impl Drop for InstanceLeaseGuard {
+    fn drop(&mut self) {
+        let deferred = AU_WINDOWS.with(|registry| {
+            let mut registry = registry.borrow_mut();
+            if let Some(slot) = registry.slots.get_mut(&self.0) {
+                slot.leases = slot.leases.saturating_sub(1);
+            }
+            finish_slot_if_idle(&mut registry, self.0)
+        });
         for drop_deferred in deferred {
             drop_deferred();
         }
     }
 }
 
-struct LeaseGuard;
-
-impl Drop for LeaseGuard {
-    fn drop(&mut self) {
-        AU_WINDOW.with(|slot| {
-            let mut slot = slot.borrow_mut();
-            slot.leases = slot.leases.saturating_sub(1);
-            drain_deferred(&mut slot);
-        });
-    }
+/// Take the `(EditorHandle, Arc<AuParameterTree>)` stashed by the most recent
+/// `AuPlatform::open_window` call on this thread.
+pub(crate) fn take_last_opened_instance() -> Option<(EditorHandle, Arc<AuParameterTree>)> {
+    LAST_OPENED_INSTANCE.with(|cell| cell.borrow_mut().take())
 }
 
-/// Execute a callback with a reference to the current AU window, if any.
-///
-/// The window is leased for the callback: a reentrant
-/// [`unregister_au_window`] closes the slot but deferred destruction
-/// (see [`defer_until_idle`]) waits for this call to return. Off the
-/// main thread this resolves to `None` in every build profile.
-pub(crate) fn with_au_window<F, R>(f: F) -> Option<R>
+/// Clear any unclaimed `LAST_OPENED_INSTANCE` handoff on failed attach.
+pub(crate) fn clear_last_opened_instance() {
+    LAST_OPENED_INSTANCE.with(|cell| {
+        cell.borrow_mut().take();
+    });
+}
+
+/// Execute a callback with a leased reference to the AU window identified by
+/// `handle`. Off the main thread or after close this resolves to `None`.
+pub(crate) fn with_au_window_handle<F, R>(handle: EditorHandle, f: F) -> Option<R>
 where
     F: FnOnce(&AuWindow) -> R,
 {
     if !is_main_thread() {
         return None;
     }
-    let window = AU_WINDOW.with(|slot| {
-        let mut slot = slot.borrow_mut();
+    let window = AU_WINDOWS.with(|registry| {
+        let mut registry = registry.borrow_mut();
+        let slot = registry.slots.get_mut(&handle)?;
         if slot.closing {
             return None;
         }
@@ -104,64 +158,149 @@ where
         slot.leases = slot.leases.saturating_add(1);
         Some(window)
     })?;
-    let _lease = LeaseGuard;
+    let _lease = InstanceLeaseGuard(handle);
     // SAFETY: `window` names the live `AuWindow` boxed by GPUI in
-    // `AuPlatform::open_window`; the lease above defers the `AuContext`
-    // (and with it the `AppCell` keeping that box alive) past this call,
-    // and slot use is confined to the main thread.
+    // `AuPlatform::open_window`; `_lease` defers `AuContext` drop past this
+    // call, and access is confined to the main thread.
     Some(f(unsafe { window.as_ref() }))
 }
 
-/// Register the window in the global slot.
-/// Called from `AuPlatform::open_window` after Boxing.
-pub(crate) fn register_au_window(boxed: &AuWindow) {
+/// Execute a callback on the most recently registered AU window (legacy/test helper).
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn with_au_window<F, R>(f: F) -> Option<R>
+where
+    F: FnOnce(&AuWindow) -> R,
+{
+    if !is_main_thread() {
+        return None;
+    }
+    let handle = AU_WINDOWS.with(|registry| registry.borrow().latest)?;
+    with_au_window_handle(handle, f)
+}
+
+/// Register a newly boxed `AuWindow` under a fresh [`EditorHandle`].
+pub(crate) fn register_au_window_instance(boxed: &AuWindow) -> EditorHandle {
     assert!(
         is_main_thread(),
         "AuWindow must only be used on the main thread"
     );
     let ptr = NonNull::from(boxed);
-    AU_WINDOW.with(|slot| {
-        let mut slot = slot.borrow_mut();
-        slot.window = Some(ptr);
-        slot.closing = false;
+    let handle = next_editor_handle();
+    AU_WINDOWS.with(|registry| {
+        let mut registry = registry.borrow_mut();
+        registry.slots.insert(
+            handle,
+            AuWindowSlot {
+                window: Some(ptr),
+                leases: 0,
+                closing: false,
+                deferred: Vec::new(),
+            },
+        );
+        registry.latest = Some(handle);
     });
-    let msg = format!("SOTF AuWindow: registered at {ptr:p}");
+    LAST_OPENED_INSTANCE.with(|cell| {
+        *cell.borrow_mut() = Some((handle, boxed.parameters_arc()));
+    });
+    let msg = format!(
+        "SOTF AuWindow: registered handle={} at {ptr:p}",
+        handle.as_usize()
+    );
     crate::helpers::nslog_verbose(msg.as_bytes());
+    handle
 }
 
-/// Close the slot (called during destroy). Later [`with_au_window`]
-/// calls resolve to `None`; deferred destruction runs once active
-/// leases drain.
+/// Register a window and ignore the returned handle (unit-test helper).
+#[cfg(test)]
+pub(crate) fn register_au_window(boxed: &AuWindow) {
+    let _ = register_au_window_instance(boxed);
+    clear_last_opened_instance();
+}
+
+/// Close one instance's slot immediately; deferred drops run once active
+/// leases for `handle` drain.
+pub(crate) fn unregister_au_window_handle(handle: EditorHandle) {
+    if !is_main_thread() {
+        return;
+    }
+    let deferred = AU_WINDOWS.with(|registry| {
+        let mut registry = registry.borrow_mut();
+        if let Some(slot) = registry.slots.get_mut(&handle) {
+            slot.closing = true;
+            slot.window = None;
+        }
+        finish_slot_if_idle(&mut registry, handle)
+    });
+    for drop_deferred in deferred {
+        drop_deferred();
+    }
+}
+
+/// Close the most recently registered slot (unit-test helper).
+#[cfg(test)]
 pub(crate) fn unregister_au_window() {
     if !is_main_thread() {
         return;
     }
-    AU_WINDOW.with(|slot| {
-        let mut slot = slot.borrow_mut();
-        slot.closing = true;
-        slot.window = None;
-        drain_deferred(&mut slot);
-    });
+    let latest = AU_WINDOWS.with(|registry| registry.borrow().latest);
+    if let Some(handle) = latest {
+        unregister_au_window_handle(handle);
+    }
 }
 
-/// Run `drop_deferred` now when no lease is active, or once the last
-/// active lease returns after close. Used to drop the `AuContext`
-/// without freeing the window under a live callback.
-pub(crate) fn defer_until_idle(drop_deferred: impl FnOnce() + 'static) {
+/// Run `drop_deferred` immediately when `handle` has no active lease, or once
+/// its last active lease returns.
+pub(crate) fn defer_until_instance_idle(
+    handle: Option<EditorHandle>,
+    drop_deferred: impl FnOnce() + 'static,
+) {
     if !is_main_thread() {
-        // No lease can be active on this thread's (empty) slot; a
-        // cross-thread destroy drops immediately, matching the previous
-        // behavior for the context box itself.
         drop_deferred();
         return;
     }
-    AU_WINDOW.with(|slot| {
-        let mut slot = slot.borrow_mut();
-        if slot.leases == 0 {
-            drop(slot);
-            drop_deferred();
-        } else {
+    let Some(handle) = handle else {
+        drop_deferred();
+        return;
+    };
+    let queued = AU_WINDOWS.with(|registry| {
+        let mut registry = registry.borrow_mut();
+        if let Some(slot) = registry.slots.get_mut(&handle)
+            && slot.leases > 0
+        {
             slot.deferred.push(Box::new(drop_deferred));
+            None
+        } else {
+            // Ensure a closed idle slot is cleaned up.
+            let extra = finish_slot_if_idle(&mut registry, handle);
+            Some((drop_deferred, extra))
         }
     });
+    if let Some((immediate, extra)) = queued {
+        for deferred in extra {
+            deferred();
+        }
+        immediate();
+    }
+}
+
+/// Legacy single-slot `defer_until_idle` helper for existing unit tests.
+#[cfg(test)]
+pub(crate) fn defer_until_idle(drop_deferred: impl FnOnce() + 'static) {
+    if !is_main_thread() {
+        drop_deferred();
+        return;
+    }
+    // Check if any slot currently has an active lease (after `unregister_au_window`
+    // cleared `latest`, the closing slot is still in `slots` while `leases > 0`).
+    let active_handle = AU_WINDOWS.with(|registry| {
+        let registry = registry.borrow();
+        registry.latest.or_else(|| {
+            registry
+                .slots
+                .iter()
+                .find(|(_, slot)| slot.leases > 0)
+                .map(|(&h, _)| h)
+        })
+    });
+    defer_until_instance_idle(active_handle, drop_deferred);
 }

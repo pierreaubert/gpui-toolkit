@@ -1,5 +1,16 @@
 # Unreleased
 
+# 0.11.2
+
+## Fixed
+
+- Fixed stranded final-resize bug in `FrameScheduler`: `poll_resize` now
+  marks the scheduler dirty when flushing a debounced size, and `is_dirty()`
+  reports pending resizes so host `rAF` pumps keep ticking until flushed.
+- Guarded `SyncResizeDebounce` with a monotonic generation counter and
+  `ApplyGuard` so a failed `apply(old)` never clobbers a newer pending size
+  and `last_apply` is recorded only on success.
+
 # 0.11.1
 
 ## Added

@@ -292,7 +292,7 @@ impl ContourGenerator {
 
                         if let Some(ring) =
                             self.trace_contour(values, threshold, i, j, edge, visited)
-                            && ring.points.len() >= 3
+                            && ring.points.len() >= 2
                         {
                             out.add_ring(ring);
                         }
@@ -352,7 +352,10 @@ impl ContourGenerator {
                 for j in 0..this.height - 1 {
                     for i in 0..this.width - 1 {
                         let case = this.cell_case(vals, i, j, threshold);
-                        for &(edge_a, edge_b) in Self::cell_segment_edge_pairs(case) {
+                        let center = this.cell_center_value(vals, i, j);
+                        for &(edge_a, edge_b) in
+                            Self::cell_segment_edge_pairs_disambiguated(case, center >= threshold)
+                        {
                             let Some(start) = this.edge_point(vals, i, j, edge_a, threshold) else {
                                 continue;
                             };
@@ -368,17 +371,32 @@ impl ContourGenerator {
         })
     }
 
-    pub(super) fn cell_segment_edge_pairs(case: u8) -> &'static [(usize, usize)] {
+    pub(super) fn cell_segment_edge_pairs_disambiguated(
+        case: u8,
+        center_above: bool,
+    ) -> &'static [(usize, usize)] {
         match case {
             0 | 15 => &[],
             1 | 14 => &[(0, 3)],
             2 | 13 => &[(0, 1)],
             3 | 12 => &[(1, 3)],
             4 | 11 => &[(1, 2)],
-            5 => &[(0, 1), (2, 3)],
+            5 => {
+                if center_above {
+                    &[(0, 1), (2, 3)]
+                } else {
+                    &[(0, 3), (1, 2)]
+                }
+            }
             6 | 9 => &[(0, 2)],
             7 | 8 => &[(2, 3)],
-            10 => &[(0, 3), (1, 2)],
+            10 => {
+                if center_above {
+                    &[(0, 3), (1, 2)]
+                } else {
+                    &[(0, 1), (2, 3)]
+                }
+            }
             _ => &[],
         }
     }
@@ -412,7 +430,22 @@ impl ContourGenerator {
         case
     }
 
+    #[inline]
+    pub(super) fn cell_center_value(&self, values: &[f64], i: usize, j: usize) -> f64 {
+        let v00 = values[j * self.width + i];
+        let v10 = values[j * self.width + i + 1];
+        let v01 = values[(j + 1) * self.width + i];
+        let v11 = values[(j + 1) * self.width + i + 1];
+        0.25 * (v00 + v10 + v01 + v11)
+    }
+
     /// Trace a contour starting from a cell and edge.
+    ///
+    /// Walks forward until either returning to `(start_i, start_j, start_edge)`
+    /// (closed interior loop) or reaching the outer grid boundary. When an open
+    /// contour was started from an interior cell, also walks backward to the
+    /// opposite boundary so the full boundary-to-boundary isoline is emitted
+    /// as one open `ContourRing` without an artificial chord across the domain.
     pub(super) fn trace_contour(
         &self,
         values: &[f64],
@@ -422,68 +455,116 @@ impl ContourGenerator {
         start_edge: usize,
         visited: &mut [bool],
     ) -> Option<ContourRing> {
-        let mut points = Vec::new();
+        let mut forward_points = Vec::new();
+        let mut closed_loop = false;
+
         let mut i = start_i;
         let mut j = start_j;
         let mut entry_edge = start_edge;
 
         loop {
-            // Mark this entry edge as visited
             let idx = (j * self.width + i) * 4 + entry_edge;
             if visited[idx] {
                 break;
             }
             visited[idx] = true;
 
-            // Get the interpolated point on the entry edge
             if let Some(point) = self.edge_point(values, i, j, entry_edge, threshold) {
-                points.push(point);
+                forward_points.push(point);
             }
 
-            // Find the exit edge within this cell
             let case = self.cell_case(values, i, j, threshold);
-            let Some(exit_edge) = Self::exit_edge(entry_edge, case) else {
+            let center_above = self.cell_center_value(values, i, j) >= threshold;
+            let Some(exit_edge) = Self::exit_edge_disambiguated(entry_edge, case, center_above)
+            else {
                 break;
             };
 
-            // Also mark the exit edge as visited (it's the same contour segment)
             let exit_idx = (j * self.width + i) * 4 + exit_edge;
             visited[exit_idx] = true;
 
-            // Move to the adjacent cell
-            match self.move_to_adjacent_cell(i, j, exit_edge) {
-                Some((next_i, next_j, next_entry)) => {
-                    // Check if we've returned to the start
-                    if next_i == start_i && next_j == start_j && next_entry == start_edge {
-                        break;
-                    }
-                    i = next_i;
-                    j = next_j;
-                    entry_edge = next_entry;
-                }
-                None => {
-                    // Hit boundary, contour is open
+            if let Some((next_i, next_j, next_entry)) =
+                self.move_to_adjacent_cell(i, j, exit_edge)
+            {
+                if next_i == start_i && next_j == start_j && next_entry == start_edge {
+                    closed_loop = true;
                     break;
                 }
+                i = next_i;
+                j = next_j;
+                entry_edge = next_entry;
+            } else {
+                // Emit the boundary crossing on `exit_edge` before terminating.
+                if let Some(boundary_pt) = self.edge_point(values, i, j, exit_edge, threshold) {
+                    forward_points.push(boundary_pt);
+                }
+                break;
             }
         }
 
+        let mut points = if closed_loop {
+            forward_points
+        } else if let Some((mut bi, mut bj, mut b_entry)) =
+            self.move_to_adjacent_cell(start_i, start_j, start_edge)
+        {
+            let mut backward_points = Vec::new();
+            loop {
+                let b_idx = (bj * self.width + bi) * 4 + b_entry;
+                if visited[b_idx] {
+                    break;
+                }
+                visited[b_idx] = true;
+
+                let case = self.cell_case(values, bi, bj, threshold);
+                let center_above = self.cell_center_value(values, bi, bj) >= threshold;
+                let Some(b_exit) = Self::exit_edge_disambiguated(b_entry, case, center_above)
+                else {
+                    break;
+                };
+
+                let b_exit_idx = (bj * self.width + bi) * 4 + b_exit;
+                visited[b_exit_idx] = true;
+
+                if let Some(pt) = self.edge_point(values, bi, bj, b_exit, threshold) {
+                    backward_points.push(pt);
+                }
+
+                if let Some((next_i, next_j, next_entry)) =
+                    self.move_to_adjacent_cell(bi, bj, b_exit)
+                {
+                    bi = next_i;
+                    bj = next_j;
+                    b_entry = next_entry;
+                } else {
+                    break;
+                }
+            }
+            backward_points.reverse();
+            backward_points.extend(forward_points);
+            backward_points
+        } else {
+            forward_points
+        };
+
         // Remove consecutive duplicate points (can occur when values are exactly on threshold)
         let mut deduped = Vec::with_capacity(points.len());
-        for pt in points {
+        for pt in points.drain(..) {
             if deduped.is_empty() || !points_equal(&deduped[deduped.len() - 1], &pt) {
                 deduped.push(pt);
             }
         }
 
-        // Close the ring if we have enough points
-        (deduped.len() >= 3).then(|| {
-            // Only add closing point if it's different from the last point
-            if !points_equal(&deduped[deduped.len() - 1], &deduped[0]) {
-                deduped.push(deduped[0]);
-            }
-            ContourRing::new(deduped)
-        })
+        if closed_loop {
+            (deduped.len() >= 3).then(|| {
+                if !points_equal(&deduped[deduped.len() - 1], &deduped[0]) {
+                    deduped.push(deduped[0]);
+                }
+                ContourRing::new(deduped)
+            })
+        } else {
+            // Open boundary-crossing isoline: keep open without pushing `deduped[0]`.
+            (deduped.len() >= 2).then(|| ContourRing::new(deduped))
+        }
     }
 
     /// Get the interpolated point on an edge.
@@ -537,12 +618,13 @@ impl ContourGenerator {
             _ => return None,
         };
 
-        if (v1 - v0).abs() < 1e-10 {
+        let diff = v1 - v0;
+        if diff == 0.0 {
             return None;
         }
 
-        let t = (threshold - v0) / (v1 - v0);
-        if !(0.0..=1.0).contains(&t) {
+        let t = (threshold - v0) / diff;
+        if !t.is_finite() || !(0.0..=1.0).contains(&t) {
             return None;
         }
 
@@ -552,27 +634,11 @@ impl ContourGenerator {
         Some(Point::new(self.transform_x(px), self.transform_y(py)))
     }
 
-    /// Find the exit edge for a given entry edge and case.
-    /// Returns the exit edge within this cell (0=bottom, 1=right, 2=top, 3=left).
-    /// Returns None for cases 0 and 15 (no contour).
-    pub(super) fn exit_edge(entry_edge: usize, case: u8) -> Option<usize> {
-        // Standard marching squares lookup table
-        // Entry edge -> exit edge for each case
-        // Cases 0 and 15: no contour crossing
-        // Cases 5 and 10: saddle points (ambiguous, we pick one interpretation)
-        //
-        // Case bit layout:
-        //   bit 0 (1): bottom-left corner (i, j)
-        //   bit 1 (2): bottom-right corner (i+1, j)
-        //   bit 2 (4): top-right corner (i+1, j+1)
-        //   bit 3 (8): top-left corner (i, j+1)
-        //
-        // Edge layout:
-        //   0: bottom (between corners 0 and 1)
-        //   1: right (between corners 1 and 2)
-        //   2: top (between corners 2 and 3)
-        //   3: left (between corners 3 and 0)
-
+    pub(super) fn exit_edge_disambiguated(
+        entry_edge: usize,
+        case: u8,
+        center_above: bool,
+    ) -> Option<usize> {
         match case {
             0 | 15 => None, // No contour
 
@@ -642,23 +708,47 @@ impl ContourGenerator {
                 _ => None,
             }, // left two above
 
-            // Saddle cases (diagonal corners) - ambiguous, pick one interpretation
-            5 => match entry_edge {
-                // 0101: corners 0 and 2
-                0 => Some(1),
-                1 => Some(0),
-                2 => Some(3),
-                3 => Some(2),
-                _ => None,
-            },
-            10 => match entry_edge {
-                // 1010: corners 1 and 3
-                0 => Some(3),
-                3 => Some(0),
-                1 => Some(2),
-                2 => Some(1),
-                _ => None,
-            },
+            // Saddle cases (diagonal corners) disambiguated by cell-center average
+            5 => {
+                // 0101: corners 0 and 2 above
+                if center_above {
+                    match entry_edge {
+                        0 => Some(1),
+                        1 => Some(0),
+                        2 => Some(3),
+                        3 => Some(2),
+                        _ => None,
+                    }
+                } else {
+                    match entry_edge {
+                        0 => Some(3),
+                        3 => Some(0),
+                        1 => Some(2),
+                        2 => Some(1),
+                        _ => None,
+                    }
+                }
+            }
+            10 => {
+                // 1010: corners 1 and 3 above
+                if center_above {
+                    match entry_edge {
+                        0 => Some(3),
+                        3 => Some(0),
+                        1 => Some(2),
+                        2 => Some(1),
+                        _ => None,
+                    }
+                } else {
+                    match entry_edge {
+                        0 => Some(1),
+                        1 => Some(0),
+                        2 => Some(3),
+                        3 => Some(2),
+                        _ => None,
+                    }
+                }
+            }
 
             _ => None,
         }
@@ -831,11 +921,11 @@ impl ContourGenerator {
             let val_diff = next_val - curr_val;
 
             // Avoid division by zero for flat edges
-            if val_diff.abs() > 1e-10 {
+            if val_diff != 0.0 {
                 // Lower threshold crossing
                 if (curr_class == 0 && next_class >= 1) || (curr_class >= 1 && next_class == 0) {
                     let t = (lower - curr_val) / val_diff;
-                    if (0.0..=1.0).contains(&t) {
+                    if t.is_finite() && (0.0..=1.0).contains(&t) {
                         let x = corners[curr_corner].x
                             + t * (corners[next_corner].x - corners[curr_corner].x);
                         let y = corners[curr_corner].y
@@ -847,7 +937,7 @@ impl ContourGenerator {
                 // Upper threshold crossing
                 if (curr_class <= 1 && next_class == 2) || (curr_class == 2 && next_class <= 1) {
                     let t = (upper - curr_val) / val_diff;
-                    if (0.0..=1.0).contains(&t) {
+                    if t.is_finite() && (0.0..=1.0).contains(&t) {
                         let x = corners[curr_corner].x
                             + t * (corners[next_corner].x - corners[curr_corner].x);
                         let y = corners[curr_corner].y
@@ -857,8 +947,7 @@ impl ContourGenerator {
                 }
 
                 // Sort crossings by t value to ensure correct order along edge
-                crossings
-                    .sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+                crossings.sort_by(|a, b| a.0.total_cmp(&b.0));
 
                 // Add sorted crossings to points
                 for (_, pt) in crossings.iter().copied() {

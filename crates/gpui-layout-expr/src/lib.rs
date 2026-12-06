@@ -33,7 +33,7 @@ mod validate;
 #[doc(inline)]
 pub use canonical::{canonical_layout, layout_node_count};
 #[doc(inline)]
-pub use parser::{ParseError, column_for_offset, parse_layout};
+pub use parser::{MAX_EXPANDED_NODES, ParseError, column_for_offset, parse_layout};
 #[doc(inline)]
 pub use registry::{
     CustomComponent, CustomComponents, CustomRegistryError, resolve_layout, validate_layout_with,

@@ -11,6 +11,8 @@ use crate::quadtree::QuadTree;
 thread_local! {
     /// Reusable positions buffer for the Barnes-Hut many-body force.
     static MANY_BODY_POSITIONS: RefCell<Vec<(usize, f64, f64)>> = const { RefCell::new(Vec::new()) };
+    /// Reusable `(node_index, px, py, radius)` buffer for QuadTree-accelerated `ForceCollide`.
+    static COLLIDE_ENTRIES: RefCell<Vec<(usize, f64, f64, f64)>> = const { RefCell::new(Vec::new()) };
 }
 
 /// Recoverable errors for checked force simulation operations.
@@ -249,6 +251,12 @@ impl SimulationNode {
         }))
     }
 
+    /// Create a node with unset (`NaN`) coordinates so [`Simulation::new`] places it
+    /// along D3's phyllotaxis spiral.
+    pub fn unpositioned(index: usize) -> Rc<RefCell<Self>> {
+        Self::new(index, f64::NAN, f64::NAN)
+    }
+
     pub fn try_new(index: usize, x: f64, y: f64) -> Result<Rc<RefCell<Self>>, ForceError> {
         validate_finite_node_coordinate(index, "x", x)?;
         validate_finite_node_coordinate(index, "y", y)?;
@@ -288,11 +296,76 @@ impl Default for Simulation {
 }
 
 impl Simulation {
+    const INITIAL_RADIUS: f64 = 10.0;
+
     pub fn new(nodes: Vec<Rc<RefCell<SimulationNode>>>) -> Self {
-        Self {
+        let mut sim = Self {
             nodes,
             ..Default::default()
+        };
+        let all_at_origin = sim.nodes.len() > 1
+            && sim.nodes.iter().all(|n| {
+                let b = n.borrow();
+                b.x == 0.0 && b.y == 0.0 && b.vx == 0.0 && b.vy == 0.0 && b.fx.is_none() && b.fy.is_none()
+            });
+        let any_unset = sim.nodes.iter().any(|n| {
+            let b = n.borrow();
+            b.x.is_nan() || b.y.is_nan()
+        });
+        if all_at_origin || any_unset {
+            sim.initialize_phyllotaxis_unset(all_at_origin);
         }
+        sim
+    }
+
+    /// Create a simulation with `count` nodes arranged in D3's phyllotaxis spiral.
+    pub fn from_count(count: usize) -> Self {
+        let nodes = (0..count).map(SimulationNode::unpositioned).collect();
+        Self::new(nodes)
+    }
+
+    /// Place all nodes on D3's phyllotaxis spiral (`r = 10 * sqrt(0.5 + i)`, `angle = i * golden_angle`).
+    pub fn initialize_phyllotaxis(&mut self) {
+        self.initialize_phyllotaxis_unset(true);
+    }
+
+    fn initialize_phyllotaxis_unset(&mut self, overwrite_all: bool) {
+        let initial_angle = std::f64::consts::PI * (3.0 - 5.0_f64.sqrt());
+        for (i, node_rc) in self.nodes.iter().enumerate() {
+            let mut node = node_rc.borrow_mut();
+            node.index = i;
+            if overwrite_all || node.x.is_nan() || node.y.is_nan() {
+                let radius = Self::INITIAL_RADIUS * (0.5 + i as f64).sqrt();
+                let angle = (i as f64) * initial_angle;
+                if overwrite_all || node.x.is_nan() {
+                    node.x = radius * angle.cos();
+                }
+                if overwrite_all || node.y.is_nan() {
+                    node.y = radius * angle.sin();
+                }
+            }
+        }
+    }
+
+    /// Find the index (in `self.nodes`) of the closest node to `(x, y)` within optional `radius` (`simulation.find`).
+    pub fn find(&self, x: f64, y: f64, radius: Option<f64>) -> Option<usize> {
+        let mut max_d2 = match radius {
+            Some(r) if r >= 0.0 => r * r,
+            Some(_) => return None,
+            None => f64::INFINITY,
+        };
+        let mut closest: Option<usize> = None;
+        for (idx, node_rc) in self.nodes.iter().enumerate() {
+            let node = node_rc.borrow();
+            let dx = x - node.x;
+            let dy = y - node.y;
+            let d2 = dx * dx + dy * dy;
+            if d2 < max_d2 || (radius.is_some() && closest.is_none() && d2 <= max_d2) {
+                max_d2 = d2;
+                closest = Some(idx);
+            }
+        }
+        closest
     }
 
     pub fn try_new(nodes: Vec<Rc<RefCell<SimulationNode>>>) -> Result<Self, ForceError> {
@@ -738,54 +811,93 @@ impl Force for ForceCollide {
     fn initialize(&mut self, _nodes: &[Rc<RefCell<SimulationNode>>]) {}
 
     fn force(&mut self, alpha: f64, nodes: &[Rc<RefCell<SimulationNode>>]) {
-        if self.radius <= 0.0 || self.strength == 0.0 {
+        let n = nodes.len();
+        let has_positive_radius = self.radius > 0.0
+            || self
+                .radii
+                .as_ref()
+                .is_some_and(|rs| rs.iter().any(|&r| r > 0.0));
+        if !has_positive_radius || self.strength == 0.0 || n < 2 {
             return;
         }
 
-        for _ in 0..self.iterations {
-            for i in 0..nodes.len() {
-                for j in (i + 1)..nodes.len() {
+        COLLIDE_ENTRIES.with(|entries_cell| {
+            let mut entries = entries_cell.borrow_mut();
+            for _ in 0..self.iterations {
+                entries.clear();
+                entries.reserve(n);
+                for (idx, node_rc) in nodes.iter().enumerate() {
+                    let b = node_rc.borrow();
+                    entries.push((idx, b.x + b.vx, b.y + b.vy, self.radius_for(idx)));
+                }
+
+                let mut tree = QuadTree::from_data(&entries, |e| e.1, |e| e.2);
+                tree.compute_max_by(|e| e.3);
+
+                for i in 0..n {
                     let radius_i = self.radius_for(i);
-                    let radius_j = self.radius_for(j);
-                    let min_distance = radius_i + radius_j;
-                    if min_distance <= 0.0 {
-                        continue;
-                    }
-
-                    let mut source = nodes[i].borrow_mut();
-                    let mut target = nodes[j].borrow_mut();
-
-                    let mut dx = (target.x + target.vx) - (source.x + source.vx);
-                    let mut dy = (target.y + target.vy) - (source.y + source.vy);
-                    let mut distance = (dx * dx + dy * dy).sqrt();
-
-                    if distance >= min_distance {
-                        continue;
-                    }
-                    if distance < 1e-12 {
-                        dx = 1e-6;
-                        dy = 0.0;
-                        distance = 1e-6;
-                    }
-
-                    let impulse = (min_distance - distance) * self.strength * alpha / distance;
-                    let radius_i2 = radius_i * radius_i;
-                    let radius_j2 = radius_j * radius_j;
-                    let bias = if radius_i2 + radius_j2 > 0.0 {
-                        radius_j2 / (radius_i2 + radius_j2)
-                    } else {
-                        0.5
+                    let (xi, yi) = {
+                        let s = nodes[i].borrow();
+                        (s.x + s.vx, s.y + s.vy)
                     };
-                    let fx = dx * impulse;
-                    let fy = dy * impulse;
 
-                    source.vx -= fx * bias;
-                    source.vy -= fy * bias;
-                    target.vx += fx * (1.0 - bias);
-                    target.vy += fy * (1.0 - bias);
+                    tree.visit(|x0, y0, x1, y1, qnode| match qnode {
+                        crate::quadtree::QuadNode::Internal(_, agg) => {
+                            let max_r = agg.map_or(0.0, |a| a.mass);
+                            let reach = radius_i + max_r;
+                            !(x0 > xi + reach || x1 < xi - reach || y0 > yi + reach || y1 < yi - reach)
+                        }
+                        crate::quadtree::QuadNode::Leaf(point) => {
+                            let mut cur = Some(point);
+                            while let Some(p) = cur {
+                                let j = p.data.0;
+                                if j > i {
+                                    let radius_j = p.data.3;
+                                    let min_distance = radius_i + radius_j;
+                                    if min_distance > 0.0 {
+                                        let mut source = nodes[i].borrow_mut();
+                                        let mut target = nodes[j].borrow_mut();
+
+                                        let mut dx = (target.x + target.vx) - (source.x + source.vx);
+                                        let mut dy = (target.y + target.vy) - (source.y + source.vy);
+                                        let mut distance = (dx * dx + dy * dy).sqrt();
+
+                                        if distance < min_distance {
+                                            if distance < 1e-12 {
+                                                dx = 1e-6;
+                                                dy = 0.0;
+                                                distance = 1e-6;
+                                            }
+
+                                            let impulse = (min_distance - distance)
+                                                * self.strength
+                                                * alpha
+                                                / distance;
+                                            let radius_i2 = radius_i * radius_i;
+                                            let radius_j2 = radius_j * radius_j;
+                                            let bias = if radius_i2 + radius_j2 > 0.0 {
+                                                radius_j2 / (radius_i2 + radius_j2)
+                                            } else {
+                                                0.5
+                                            };
+                                            let fx = dx * impulse;
+                                            let fy = dy * impulse;
+
+                                            source.vx -= fx * bias;
+                                            source.vy -= fy * bias;
+                                            target.vx += fx * (1.0 - bias);
+                                            target.vy += fy * (1.0 - bias);
+                                        }
+                                    }
+                                }
+                                cur = p.next.as_deref();
+                            }
+                            false
+                        }
+                    });
                 }
             }
-        }
+        });
     }
 }
 
@@ -816,6 +928,16 @@ impl Default for ForceManyBody {
 impl ForceManyBody {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Create a Barnes-Hut accelerated many-body force matching D3's defaults (`theta = 0.9`, `distance_min = 1.0`).
+    pub fn barnes_hut() -> Self {
+        Self {
+            strength: -30.0,
+            theta: 0.9,
+            distance_min: 1.0,
+            distance_max: f64::INFINITY,
+        }
     }
 
     pub fn try_new() -> Result<Self, ForceError> {
@@ -2080,5 +2202,26 @@ mod tests {
             assert!(n.vx.is_finite(), "vx should be finite");
             assert!(n.vy.is_finite(), "vy should be finite");
         }
+    }
+
+    #[test]
+    fn test_force_collide_zero_default_radius_with_radii_and_phyllotaxis_find() {
+        let n0 = SimulationNode::new(0, 0.0, 0.0);
+        let n1 = SimulationNode::new(1, 3.0, 0.0);
+        let nodes = vec![n0.clone(), n1.clone()];
+        ForceCollide::with_radius(0.0)
+            .radii(vec![3.0, 3.0])
+            .force(1.0, &nodes);
+        assert!(n0.borrow().vx < 0.0);
+        assert!(n1.borrow().vx > 0.0);
+
+        let sim = Simulation::from_count(10);
+        assert_eq!(sim.nodes.len(), 10);
+        for (idx, n) in sim.nodes.iter().enumerate() {
+            let b = n.borrow();
+            assert!(b.x.is_finite() && b.y.is_finite());
+            assert_eq!(sim.find(b.x, b.y, Some(0.1)), Some(idx));
+        }
+        assert_eq!(sim.find(1e6, 1e6, Some(5.0)), None);
     }
 }

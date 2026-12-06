@@ -7,15 +7,25 @@ use super::{
     virtual_spacer_height,
 };
 use crate::data_navigation::DataVirtualWindow;
-use gpui::prelude::{InteractiveElement, ParentElement, StatefulInteractiveElement, Styled};
+use gpui::prelude::{
+    InteractiveElement, IntoElement, ParentElement, StatefulInteractiveElement, Styled,
+};
 use gpui::{
-    App, CursorStyle, Div, ElementId, FontWeight, MouseButton, Pixels, SharedString, Stateful,
-    Window, div,
+    AnyElement, App, CursorStyle, Div, ElementId, Entity, FontWeight, MouseButton, Pixels,
+    SharedString, Stateful, UniformListScrollHandle, Window, div, px, uniform_list,
 };
 use std::collections::HashSet;
 use std::rc::Rc;
+use std::sync::Arc;
+
+/// Active column-resize drag state persisted via `window.use_keyed_state`.
+#[derive(Default, Clone)]
+pub(super) struct TableColumnResizeState {
+    pub active: Option<(SharedString, Pixels, Pixels, Pixels)>,
+}
 
 /// Cell and control spacing derived from the design system.
+#[derive(Clone, Copy)]
 pub(super) struct TablePaddings {
     pub cell_padding_x: Pixels,
     pub cell_padding_y: Pixels,
@@ -26,11 +36,14 @@ pub(super) struct TablePaddings {
 }
 
 /// Header section: sortable/filterable column cells with resize handles.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn build_header_row<T: 'static>(
     columns: &[Column<T>],
     table_id: &ElementId,
     sort_state: Option<&SortState>,
     on_sort: Option<&Rc<Box<dyn Fn(&SortState, &mut Window, &mut App) + 'static>>>,
+    on_resize: Option<&Rc<Box<dyn Fn(&SharedString, Pixels, &mut Window, &mut App) + 'static>>>,
+    resize_state: Option<&Entity<TableColumnResizeState>>,
     theme: &TableTheme,
     pad: &TablePaddings,
     window: &mut Window,
@@ -52,8 +65,10 @@ pub(super) fn build_header_row<T: 'static>(
             None
         };
 
+        let cell_id = ElementId::from((table_id.clone(), column_id.clone()));
         let mut header_cell = div()
-            .id(ElementId::from((table_id.clone(), column_id.clone())))
+            .id(cell_id.clone())
+            .relative()
             .flex()
             .items_center()
             .gap_2()
@@ -127,16 +142,44 @@ pub(super) fn build_header_row<T: 'static>(
         }
 
         if column.resizable {
-            header_cell = header_cell.child(
-                div()
-                    .absolute()
-                    .right_0()
-                    .top_0()
-                    .bottom_0()
-                    .w(pad.resize_hit_width)
-                    .cursor(CursorStyle::ResizeLeftRight)
-                    .hover(|s| s.bg(theme.sort_icon_color)),
-            );
+            let handle_el = div()
+                .id(ElementId::from((cell_id, "resize")))
+                .absolute()
+                .right_0()
+                .top_0()
+                .bottom_0()
+                .w(pad.resize_hit_width)
+                .cursor(CursorStyle::ResizeLeftRight)
+                .hover(|s| s.bg(theme.sort_icon_color));
+
+            if let (Some(_), Some(resize_entity)) = (on_resize, resize_state) {
+                let col_id = column_id.clone();
+                let initial_width = column.width.unwrap_or(px(120.0));
+                let min_width = column.min_width.unwrap_or(px(40.0));
+                let resize_for_down = resize_entity.clone();
+                let resize_for_up = resize_entity.clone();
+                header_cell = header_cell.child(
+                    handle_el
+                        .on_mouse_down(MouseButton::Left, move |event, _window, cx| {
+                            cx.stop_propagation();
+                            resize_for_down.update(cx, |state, _| {
+                                state.active =
+                                    Some((col_id.clone(), event.position.x, initial_width, min_width));
+                            });
+                        })
+                        .on_mouse_up(MouseButton::Left, move |_event, _window, cx| {
+                            resize_for_up.update(cx, |state, _| state.active = None);
+                        })
+                        .on_mouse_up_out(MouseButton::Left, {
+                            let resize_for_out = resize_entity.clone();
+                            move |_event, _window, cx| {
+                                resize_for_out.update(cx, |state, _| state.active = None);
+                            }
+                        }),
+                );
+            } else {
+                header_cell = header_cell.child(handle_el);
+            }
         }
 
         header_row = header_row.child(header_cell);
@@ -149,47 +192,246 @@ pub(super) fn build_header_row<T: 'static>(
 /// Copies the (usually tiny) selection set once per render so `build` can
 /// keep moving it into the keyboard handler with zero copies.
 pub(super) struct TableBodyParams<'a, T: 'static> {
-    pub rows: &'a [T],
-    pub columns: &'a [Column<T>],
+    pub rows: &'a Arc<[T]>,
+    pub columns: &'a Rc<[Column<T>]>,
     pub table_id: &'a ElementId,
     pub selection_mode: SelectionMode,
     pub focused_index: Option<usize>,
+    pub focused_id: Option<u64>,
     pub selected_indices: &'a Rc<HashSet<usize>>,
+    pub selected_ids: &'a Rc<HashSet<u64>>,
     pub on_selection_change:
         &'a Option<Rc<Box<dyn Fn(&HashSet<usize>, &mut Window, &mut App) + 'static>>>,
     pub on_selection_ids_change:
         &'a Option<Rc<Box<dyn Fn(&HashSet<u64>, &mut Window, &mut App) + 'static>>>,
     /// Stable row identity, when keyed: element ids and id-selection
     /// mapping use it instead of the row index.
-    pub row_key: Option<&'a (dyn Fn(&T) -> u64 + 'static)>,
+    pub row_key: &'a Option<Arc<dyn Fn(&T) -> u64 + 'static>>,
     pub alternating_rows: bool,
     pub virtual_window: DataVirtualWindow,
     pub virtual_row_height: Option<f32>,
-    pub theme: &'a TableTheme,
+    pub use_uniform_list: bool,
+    pub theme: &'a Rc<TableTheme>,
     pub pad: &'a TablePaddings,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_single_row<T: 'static>(
+    row_idx: usize,
+    row_data: &T,
+    rows: &Arc<[T]>,
+    columns: &[Column<T>],
+    table_name: &SharedString,
+    selection_mode: SelectionMode,
+    focused_index: Option<usize>,
+    focused_id: Option<u64>,
+    selected_indices: &Rc<HashSet<usize>>,
+    selected_ids: &Rc<HashSet<u64>>,
+    on_selection_change: Option<&Rc<Box<dyn Fn(&HashSet<usize>, &mut Window, &mut App) + 'static>>>,
+    on_selection_ids_change: Option<
+        &Rc<Box<dyn Fn(&HashSet<u64>, &mut Window, &mut App) + 'static>>,
+    >,
+    row_key: Option<&Arc<dyn Fn(&T) -> u64 + 'static>>,
+    alternating_rows: bool,
+    theme: &TableTheme,
+    pad: &TablePaddings,
+    window: &mut Window,
+    cx: &mut App,
+) -> Stateful<Div> {
+    let row_id = row_key.map(|key| key(row_data));
+    let is_selected = (!selected_indices.is_empty() && selected_indices.contains(&row_idx))
+        || row_id.is_some_and(|id| !selected_ids.is_empty() && selected_ids.contains(&id));
+    let is_focused =
+        focused_index == Some(row_idx) || (focused_id.is_some() && row_id == focused_id);
+    let element_key = row_id.map_or(row_idx, |id| id as usize);
+
+    let mut row_el = div()
+        .id(ElementId::named_usize(table_name.clone(), element_key))
+        .flex()
+        .w_full()
+        .border_b_1()
+        .border_color(theme.cell_border);
+
+    if is_selected {
+        row_el = row_el.bg(theme.row_selected_bg);
+    } else if is_focused {
+        row_el = row_el.bg(theme.row_hover_bg);
+    } else {
+        let bg = if alternating_rows && !row_idx.is_multiple_of(2) {
+            theme.row_alt_bg
+        } else {
+            theme.row_bg
+        };
+        let hover_bg = theme.row_hover_bg;
+        row_el = row_el.bg(bg).hover(move |s| s.bg(hover_bg));
+    }
+
+    if selection_mode != SelectionMode::None {
+        row_el = row_el.cursor_pointer();
+        if on_selection_change.is_some() || on_selection_ids_change.is_some() {
+            let handler = on_selection_change.cloned();
+            let ids_handler = on_selection_ids_change.cloned();
+            let current_selected = selected_indices.clone();
+            let current_selected_ids = selected_ids.clone();
+            let rows_for_ids = ids_handler.as_ref().map(|_| rows.clone());
+            let row_key_for_ids = ids_handler.as_ref().and_then(|_| row_key.cloned());
+            row_el = row_el.on_mouse_down(MouseButton::Left, move |_event, window, cx| {
+                if let Some(handler) = &handler {
+                    let mut next_selected = (*current_selected).clone();
+                    match selection_mode {
+                        SelectionMode::Single => {
+                            next_selected.clear();
+                            next_selected.insert(row_idx);
+                        }
+                        SelectionMode::Multiple => {
+                            if !next_selected.remove(&row_idx) {
+                                next_selected.insert(row_idx);
+                            }
+                        }
+                        SelectionMode::None => {}
+                    }
+                    handler(&next_selected, window, cx);
+                }
+                if let Some(handler) = &ids_handler
+                    && let Some(key) = &row_key_for_ids
+                    && let Some(rows_ref) = &rows_for_ids
+                {
+                    let clicked_id = row_id.or_else(|| rows_ref.get(row_idx).map(|r| key(r)));
+                    if let Some(clicked_id) = clicked_id {
+                        let mut next_ids = (*current_selected_ids).clone();
+                        for &sel_idx in current_selected.iter() {
+                            if let Some(r) = rows_ref.get(sel_idx) {
+                                next_ids.insert(key(r));
+                            }
+                        }
+                        match selection_mode {
+                            SelectionMode::Single => {
+                                next_ids.clear();
+                                next_ids.insert(clicked_id);
+                            }
+                            SelectionMode::Multiple => {
+                                if !next_ids.remove(&clicked_id) {
+                                    next_ids.insert(clicked_id);
+                                }
+                            }
+                            SelectionMode::None => {}
+                        }
+                        handler(&next_ids, window, cx);
+                    }
+                }
+            });
+        }
+    }
+
+    for column in columns {
+        let mut cell = div()
+            .px(pad.cell_padding_x)
+            .py(pad.cell_padding_y)
+            .text_sm()
+            .text_color(theme.cell_text)
+            .flex()
+            .items_center();
+
+        if let Some(width) = column.width {
+            cell = cell.w(width).flex_shrink_0();
+        } else {
+            cell = cell.flex_1();
+        }
+
+        if let Some(min_width) = column.min_width {
+            cell = cell.min_w(min_width);
+        }
+
+        cell = cell.child((column.cell_render)(row_data, row_idx, window, cx));
+        row_el = row_el.child(cell);
+    }
+    row_el
 }
 
 pub(super) fn build_body<T: 'static>(
     params: TableBodyParams<'_, T>,
     window: &mut Window,
     cx: &mut App,
-) -> Stateful<Div> {
+) -> AnyElement {
     let TableBodyParams {
         rows,
         columns,
         table_id,
         selection_mode,
         focused_index,
+        focused_id,
         selected_indices,
+        selected_ids,
         on_selection_change,
         on_selection_ids_change,
         row_key,
         alternating_rows,
         virtual_window,
         virtual_row_height,
+        use_uniform_list,
         theme,
         pad,
     } = params;
+
+    let table_name: SharedString = match table_id {
+        ElementId::Name(name) => name.clone(),
+        other => other.to_string().into(),
+    };
+
+    if use_uniform_list {
+        let scroll_handle = window
+            .use_keyed_state((table_id.clone(), "scroll"), cx, |_, _| {
+                UniformListScrollHandle::new()
+            })
+            .read(cx)
+            .clone();
+        let rows = rows.clone();
+        let columns = columns.clone();
+        let selected_indices = selected_indices.clone();
+        let selected_ids = selected_ids.clone();
+        let on_selection_change = on_selection_change.clone();
+        let on_selection_ids_change = on_selection_ids_change.clone();
+        let row_key = row_key.clone();
+        let theme = theme.clone();
+        let pad = *pad;
+
+        return uniform_list(
+            ElementId::from((table_id.clone(), "uniform-body")),
+            rows.len(),
+            move |visible_range, window, cx| {
+                visible_range
+                    .filter_map(|row_idx| {
+                        let row_data = rows.get(row_idx)?;
+                        Some(build_single_row(
+                            row_idx,
+                            row_data,
+                            &rows,
+                            &columns,
+                            &table_name,
+                            selection_mode,
+                            focused_index,
+                            focused_id,
+                            &selected_indices,
+                            &selected_ids,
+                            on_selection_change.as_ref(),
+                            on_selection_ids_change.as_ref(),
+                            row_key.as_ref(),
+                            alternating_rows,
+                            &theme,
+                            &pad,
+                            window,
+                            cx,
+                        ))
+                    })
+                    .collect::<Vec<_>>()
+            },
+        )
+        .flex_1()
+        .w_full()
+        .track_scroll(&scroll_handle)
+        .into_any_element();
+    }
+
     let mut body = div()
         .id((table_id.clone(), "body"))
         .flex_1()
@@ -199,117 +441,38 @@ pub(super) fn build_body<T: 'static>(
     if let Some(height) = virtual_spacer_height(virtual_row_height, virtual_window.before_count()) {
         body = body.child(div().h(height).flex_shrink_0());
     }
-    // Hoisted: one format per frame instead of one per row. The per-row clone
-    // below is an Rc bump, not an allocation.
-    let table_name: SharedString = table_id.to_string().into();
-    // Owned row keys for 'static mouse handlers (computed once per build,
-    // only when an id-selection handler is installed).
-    let row_keys: Option<std::rc::Rc<Vec<u64>>> = match (on_selection_ids_change, row_key) {
-        (Some(_), Some(key)) => Some(std::rc::Rc::new(rows.iter().map(key).collect())),
-        _ => None,
-    };
     for (row_idx, row_data) in rows
         .iter()
         .enumerate()
         .skip(virtual_window.start)
         .take(virtual_window.len())
     {
-        let is_selected = !selected_indices.is_empty() && selected_indices.contains(&row_idx);
-        // Keyed tables identify rows by stable id so GPUI element state
-        // follows the row across sorts and window moves; unkeyed tables
-        // keep positional ids. (u64 keys truncate on 32-bit targets;
-        // keys are expected to be small durable ids.)
-        let element_key = row_key.map_or(row_idx, |key| key(row_data) as usize);
-        let mut row_el = div()
-            .id(ElementId::named_usize(table_name.clone(), element_key))
-            .flex()
-            .w_full()
-            .border_b_1()
-            .border_color(theme.cell_border);
-
-        // Row styling
-        if is_selected {
-            row_el = row_el.bg(theme.row_selected_bg);
-        } else if focused_index == Some(row_idx) {
-            row_el = row_el.bg(theme.row_hover_bg);
-        } else {
-            let bg = if alternating_rows && row_idx % 2 != 0 {
-                theme.row_alt_bg
-            } else {
-                theme.row_bg
-            };
-            let hover_bg = theme.row_hover_bg;
-            row_el = row_el.bg(bg).hover(move |s| s.bg(hover_bg));
-        }
-
-        // Selection handler
-        if selection_mode != SelectionMode::None {
-            row_el = row_el.cursor_pointer();
-            if on_selection_change.is_some() || on_selection_ids_change.is_some() {
-                let handler = on_selection_change.clone();
-                let ids_handler = on_selection_ids_change.clone();
-                let row_keys = row_keys.clone();
-                let current_selected = selected_indices.clone();
-                row_el = row_el.on_mouse_down(MouseButton::Left, move |_event, window, cx| {
-                    let mut next_selected = (*current_selected).clone();
-                    match selection_mode {
-                        SelectionMode::Single => {
-                            next_selected.clear();
-                            next_selected.insert(row_idx);
-                        }
-                        SelectionMode::Multiple => {
-                            if next_selected.contains(&row_idx) {
-                                next_selected.remove(&row_idx);
-                            } else {
-                                next_selected.insert(row_idx);
-                            }
-                        }
-                        SelectionMode::None => {}
-                    }
-                    if let Some(handler) = &handler {
-                        handler(&next_selected, window, cx);
-                    }
-                    if let Some(handler) = &ids_handler
-                        && let Some(keys) = &row_keys
-                    {
-                        let ids: HashSet<u64> = next_selected
-                            .iter()
-                            .filter_map(|&i| keys.get(i).copied())
-                            .collect();
-                        handler(&ids, window, cx);
-                    }
-                });
-            }
-        }
-
-        for column in columns {
-            let mut cell = div()
-                .px(pad.cell_padding_x)
-                .py(pad.cell_padding_y)
-                .text_sm()
-                .text_color(theme.cell_text)
-                .flex()
-                .items_center();
-
-            if let Some(width) = column.width {
-                cell = cell.w(width).flex_shrink_0();
-            } else {
-                cell = cell.flex_1();
-            }
-
-            if let Some(min_width) = column.min_width {
-                cell = cell.min_w(min_width);
-            }
-
-            cell = cell.child((column.cell_render)(row_data, row_idx, window, cx));
-            row_el = row_el.child(cell);
-        }
+        let row_el = build_single_row(
+            row_idx,
+            row_data,
+            rows,
+            columns,
+            &table_name,
+            selection_mode,
+            focused_index,
+            focused_id,
+            selected_indices,
+            selected_ids,
+            on_selection_change.as_ref(),
+            on_selection_ids_change.as_ref(),
+            row_key.as_ref(),
+            alternating_rows,
+            theme,
+            pad,
+            window,
+            cx,
+        );
         body = body.child(row_el);
     }
     if let Some(height) = virtual_spacer_height(virtual_row_height, virtual_window.after_count()) {
         body = body.child(div().h(height).flex_shrink_0());
     }
-    body
+    body.into_any_element()
 }
 
 /// Footer section (aggregate row); `None` when footers are hidden.

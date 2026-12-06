@@ -1043,18 +1043,11 @@ impl Theme {
                 primary: self.text_primary_token(),
                 secondary: ColorToken::from_base(self.text_secondary),
                 muted: ColorToken::from_base(self.text_muted),
-                inverted: ColorToken::from_base(
-                    if matches!(
-                        self.variant,
-                        ThemeVariant::Light
-                            | ThemeVariant::CarbonWhite
-                            | ThemeVariant::CarbonGray10
-                    ) {
-                        rgb(0xffffff)
-                    } else {
-                        rgb(0x1a1a1a)
-                    },
-                ),
+                inverted: ColorToken::from_base(if self.variant.is_dark() {
+                    rgb(0x1a1a1a)
+                } else {
+                    rgb(0xffffff)
+                }),
             },
             borders: BorderColors {
                 default: self.border_token(),

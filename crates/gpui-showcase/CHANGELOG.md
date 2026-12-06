@@ -1,5 +1,15 @@
 # Unreleased
 
+# 0.11.2
+
+## Added
+
+- Enriched the Markdown showcase section (`render_markdown.rs`) with live
+  `MarkdownView` (GFM alerts, aligned tables, task lists, LaTeX math,
+  native `Scene2D` Mermaid diagram, syntax-highlighted code with Copy
+  button) and an interactive `CodeEditor` demo (Rust syntax highlighting,
+  code folding, minimap, and status bar).
+
 # 0.11.1
 
 ## Added

@@ -251,6 +251,112 @@ impl SequentialScheme {
         )
     }
 
+    pub fn cividis() -> SequentialScale {
+        SequentialScale::new(
+            vec![
+                Hcl::new(260.0, 35.0, 12.0),
+                Hcl::new(250.0, 28.0, 24.0),
+                Hcl::new(240.0, 20.0, 36.0),
+                Hcl::new(220.0, 12.0, 48.0),
+                Hcl::new(110.0, 18.0, 60.0),
+                Hcl::new(95.0, 35.0, 72.0),
+                Hcl::new(90.0, 55.0, 84.0),
+                Hcl::new(85.0, 75.0, 94.0),
+            ],
+            "Cividis",
+        )
+    }
+
+    pub fn yl_gn_bu() -> SequentialScale {
+        SequentialScale::new(
+            vec![
+                Hcl::new(102.0, 18.0, 98.0),
+                Hcl::new(112.0, 35.0, 90.0),
+                Hcl::new(140.0, 46.0, 80.0),
+                Hcl::new(175.0, 50.0, 68.0),
+                Hcl::new(205.0, 54.0, 55.0),
+                Hcl::new(235.0, 58.0, 40.0),
+                Hcl::new(265.0, 55.0, 22.0),
+            ],
+            "YlGnBu",
+        )
+    }
+
+    pub fn yl_or_rd() -> SequentialScale {
+        SequentialScale::new(
+            vec![
+                Hcl::new(98.0, 25.0, 98.0),
+                Hcl::new(88.0, 52.0, 90.0),
+                Hcl::new(72.0, 68.0, 80.0),
+                Hcl::new(55.0, 76.0, 68.0),
+                Hcl::new(38.0, 82.0, 55.0),
+                Hcl::new(24.0, 84.0, 42.0),
+                Hcl::new(12.0, 72.0, 26.0),
+            ],
+            "YlOrRd",
+        )
+    }
+
+    pub fn warm() -> SequentialScale {
+        SequentialScale::new(
+            vec![
+                Hcl::new(300.0, 65.0, 30.0),
+                Hcl::new(330.0, 72.0, 42.0),
+                Hcl::new(0.0, 78.0, 54.0),
+                Hcl::new(35.0, 80.0, 66.0),
+                Hcl::new(70.0, 78.0, 78.0),
+                Hcl::new(105.0, 72.0, 88.0),
+            ],
+            "Warm",
+        )
+    }
+
+    pub fn cool() -> SequentialScale {
+        SequentialScale::new(
+            vec![
+                Hcl::new(300.0, 65.0, 30.0),
+                Hcl::new(265.0, 68.0, 44.0),
+                Hcl::new(230.0, 66.0, 56.0),
+                Hcl::new(195.0, 64.0, 68.0),
+                Hcl::new(160.0, 66.0, 80.0),
+                Hcl::new(125.0, 70.0, 88.0),
+            ],
+            "Cool",
+        )
+    }
+
+    pub fn sinebow() -> SequentialScale {
+        SequentialScale::new(
+            (0..=12)
+                .map(|i| {
+                    let t = f64::from(i) / 12.0;
+                    let rad = (0.5 - t) * std::f64::consts::PI;
+                    let r = rad.sin().powi(2);
+                    let g = (rad + std::f64::consts::PI / 3.0).sin().powi(2);
+                    let b = (rad + 2.0 * std::f64::consts::PI / 3.0).sin().powi(2);
+                    Hcl::from_rgb(&crate::color::D3Color::from_rgb_f32(
+                        r as f32, g as f32, b as f32,
+                    ))
+                })
+                .collect(),
+            "Sinebow",
+        )
+    }
+
+    pub fn greys() -> SequentialScale {
+        SequentialScale::new(
+            vec![
+                Hcl::new(0.0, 0.0, 98.0),
+                Hcl::new(0.0, 0.0, 80.0),
+                Hcl::new(0.0, 0.0, 60.0),
+                Hcl::new(0.0, 0.0, 40.0),
+                Hcl::new(0.0, 0.0, 20.0),
+                Hcl::new(0.0, 0.0, 4.0),
+            ],
+            "Greys",
+        )
+    }
+
     pub fn get(name: &str) -> Option<SequentialScale> {
         match name {
             "Blues" => Some(Self::blues()),
@@ -266,6 +372,13 @@ impl SequentialScheme {
             "BuPu" => Some(Self::bu_pu()),
             "Cubehelix" => Some(Self::cubehelix()),
             "Rainbow" => Some(Self::rainbow()),
+            "Cividis" => Some(Self::cividis()),
+            "YlGnBu" => Some(Self::yl_gn_bu()),
+            "YlOrRd" => Some(Self::yl_or_rd()),
+            "Warm" => Some(Self::warm()),
+            "Cool" => Some(Self::cool()),
+            "Sinebow" => Some(Self::sinebow()),
+            "Greys" | "Grays" => Some(Self::greys()),
             _ => None,
         }
     }

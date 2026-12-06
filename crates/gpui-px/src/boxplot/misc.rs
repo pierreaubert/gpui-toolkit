@@ -1,4 +1,5 @@
 /// Calculate percentile using linear interpolation on a sorted slice.
+#[cfg(test)]
 pub(super) fn percentile(sorted: &[f64], p: f64) -> f64 {
     if sorted.is_empty() {
         return 0.0;
@@ -18,6 +19,40 @@ pub(super) fn percentile(sorted: &[f64], p: f64) -> f64 {
     } else {
         sorted[lower] * (1.0 - frac) + sorted[upper] * frac
     }
+}
+
+/// Compute `(q1, q2, q3)` in expected `O(n)` time in-place via `select_nth_unstable_by`
+/// without sorting the full slice or allocating scratch buffers.
+pub(super) fn quartiles_in_place(values: &mut [f64]) -> (f64, f64, f64) {
+    let n = values.len();
+    if n == 0 {
+        return (0.0, 0.0, 0.0);
+    }
+    if n == 1 {
+        let v = values[0];
+        return (v, v, v);
+    }
+
+    let select_from = |slice: &mut [f64], offset: usize, p: f64| -> (usize, f64) {
+        let idx = p * (n - 1) as f64;
+        let lower = idx.floor() as usize;
+        let upper = idx.ceil() as usize;
+        let rel = lower - offset;
+        let (_, kth_lower, right) = slice.select_nth_unstable_by(rel, f64::total_cmp);
+        let val = if lower == upper || upper >= n {
+            *kth_lower
+        } else {
+            let kth_upper = right.iter().copied().fold(f64::INFINITY, f64::min);
+            let frac = idx - lower as f64;
+            *kth_lower * (1.0 - frac) + kth_upper * frac
+        };
+        (lower, val)
+    };
+
+    let (l1, q1) = select_from(values, 0, 0.25);
+    let (l2, q2) = select_from(&mut values[l1..], l1, 0.50);
+    let (_, q3) = select_from(&mut values[l2..], l2, 0.75);
+    (q1, q2, q3)
 }
 
 /// Calculate percentile using linear interpolation without requiring the input

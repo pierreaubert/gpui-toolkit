@@ -181,3 +181,23 @@ fn test_byte_offset_to_char_index_mid_char() {
     // Byte offset 2 is in the middle of "你" (bytes 1-3).
     assert_eq!(byte_offset_to_char_index(2, &char_starts), 1);
 }
+
+#[test]
+fn oversized_bidi_outlier_shrinks_tls_scratch_and_skips_oversized_cache() {
+    let huge = "مرحبا ".repeat(25_000);
+    let starts = vec![0, 11];
+    let levels = compute_segment_levels(&huge, &starts).unwrap();
+    assert_eq!(levels.len(), 2);
+    assert!(
+        bidi_types_scratch_capacity() <= MAX_BIDI_SCRATCH_BYTES * 2,
+        "types cap {}",
+        bidi_types_scratch_capacity()
+    );
+    assert!(
+        bidi_char_starts_scratch_capacity() * std::mem::size_of::<usize>()
+            <= MAX_BIDI_SCRATCH_BYTES * 2,
+        "char_starts cap {}",
+        bidi_char_starts_scratch_capacity()
+    );
+    BIDI_LEVELS_CACHE.with(|c| assert!(c.borrow().is_none()));
+}

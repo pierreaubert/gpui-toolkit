@@ -2272,6 +2272,7 @@ mod tests {
             )
         );
         let mut chunk = crate::GpuChunk {
+            bounds: None,
             origin: [0.0; 3],
             positions: vec![0.0; 9],
             normals: vec![0.0; 9],

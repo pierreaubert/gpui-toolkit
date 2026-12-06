@@ -12,7 +12,7 @@ fn empty_state() -> AuTextSystemState {
         font_ids_by_font_key: HashMap::default(),
         postscript_names_by_font_id: HashMap::default(),
         is_emoji: Vec::new(),
-        layout_cache: HashMap::default(),
+        layout_cache: Default::default(),
     }
 }
 
@@ -92,6 +92,24 @@ fn test_string_index_converter_rewind() {
     converter.rewind_to_utf16_ix(1);
     assert_eq!(converter.utf8_ix, 1);
     assert_eq!(converter.utf16_ix, 1);
+
+    // Surrogate-pair + RTL backward walk without resetting to index 0.
+    let mut rtl = StringIndexConverter::new("שלום😀world");
+    rtl.advance_to_utf16_ix(11);
+    assert_eq!(rtl.utf8_ix, "שלום😀world".len());
+    rtl.rewind_to_utf16_ix(6); // right after '😀' (4 Hebrew chars = 4 utf16 + emoji = 2 utf16)
+    assert_eq!(rtl.utf8_ix, "שלום😀".len());
+    assert_eq!(rtl.utf16_ix, 6);
+    rtl.rewind_to_utf16_ix(4); // right before '😀'
+    assert_eq!(rtl.utf8_ix, "שלום".len());
+    assert_eq!(rtl.utf16_ix, 4);
+
+    // ASCII O(1) fast path forward + backward.
+    let mut ascii = StringIndexConverter::new("0123456789");
+    ascii.advance_to_utf16_ix(8);
+    assert_eq!((ascii.utf8_ix, ascii.utf16_ix), (8, 8));
+    ascii.rewind_to_utf16_ix(3);
+    assert_eq!((ascii.utf8_ix, ascii.utf16_ix), (3, 3));
 }
 
 #[test]
@@ -142,9 +160,22 @@ fn layout_cache_is_bounded() {
         state.layout_line(&text, px(12.0), &runs);
     }
 
-    // The cache is cleared before inserting the entry that would exceed its
-    // cap, which bounds long-lived meter/readout sessions without an LRU cost.
-    assert_eq!(state.layout_cache.len(), 1);
+    // 2-generation rotation bounds total entries to `<= 1_024` (`2 * 512`)
+    // without wiping the entire working set on rollover: recent entries from
+    // the previous generation remain cached across the swap!
+    assert!(state.layout_cache.len() <= 1_024);
+    assert_eq!(state.layout_cache.len(), 513);
+    let recent_text = "layout cache entry 1023";
+    let recent_runs = [FontRun {
+        font_id,
+        len: recent_text.len(),
+    }];
+    assert!(
+        state
+            .cached_layout_line(recent_text, px(12.0), &recent_runs)
+            .is_some(),
+        "recent entries must survive generation swap without a full cache cliff"
+    );
 }
 
 #[test]

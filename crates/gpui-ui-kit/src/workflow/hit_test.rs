@@ -3,10 +3,12 @@
 use super::bezier::{ObstacleRect, connection_path_into, horizontal_bezier};
 use super::canvas::{
     CONNECTION_FLATTEN_TOLERANCE, CONNECTION_ROUTING_MARGIN, cached_connection_path_with_bounds,
+    node_effective_dimensions, port_world_position,
 };
 use super::state::{
     Connection, ConnectionId, NodeId, Position, ViewportState, WorkflowGraph, WorkflowNodeData,
 };
+use smallvec::SmallVec;
 use std::cell::RefCell;
 
 /// Result of a hit test
@@ -130,6 +132,99 @@ impl HitTester {
         HitTestResult::Canvas
     }
 
+    /// Hit test using world-space node obstacle rects `(NodeId, ObstacleRect)`,
+    /// sharing the world-space `CONNECTION_PATH_CACHE` with `draw_connection`.
+    pub(crate) fn hit_test_with_world_node_rects(
+        &self,
+        screen_point: Position,
+        graph: &WorkflowGraph,
+        viewport: &ViewportState,
+        world_node_rects: &[(NodeId, ObstacleRect)],
+        world_port_radius: f32,
+    ) -> HitTestResult {
+        for node in graph.nodes.values() {
+            for i in 0..node.output_count {
+                let port_pos = self.port_screen_position(node, i, false, viewport);
+                if screen_point.distance(&port_pos) <= self.port_radius {
+                    return HitTestResult::OutputPort(node.id, i);
+                }
+            }
+            for i in 0..node.input_count {
+                let port_pos = self.port_screen_position(node, i, true, viewport);
+                if screen_point.distance(&port_pos) <= self.port_radius {
+                    return HitTestResult::InputPort(node.id, i);
+                }
+            }
+        }
+
+        for node in graph.nodes.values() {
+            if self.point_in_node_screen(screen_point, node, viewport) {
+                return HitTestResult::Node(node.id);
+            }
+        }
+
+        let world_point = viewport.screen_to_canvas(screen_point.x, screen_point.y);
+        let zoom = viewport.zoom.max(1e-3);
+        let world_hit_tol = self.connection_tolerance / zoom;
+        let world_flatten_tol = CONNECTION_FLATTEN_TOLERANCE / viewport.zoom.max(0.25);
+
+        for conn in &graph.connections {
+            let Some(from_node) = graph.nodes.get(&conn.from_node) else {
+                continue;
+            };
+            let Some(to_node) = graph.nodes.get(&conn.to_node) else {
+                continue;
+            };
+            let from_world = port_world_position(from_node, conn.from_port, false, zoom);
+            let to_world = port_world_position(to_node, conn.to_port, true, zoom);
+            let dx = to_world.x - from_world.x;
+            let dy = to_world.y - from_world.y;
+            let length = (dx * dx + dy * dy).sqrt();
+            let (start_w, end_w) = if length >= world_port_radius * 2.5 && world_port_radius > 0.0 {
+                let nx = dx / length;
+                let ny = dy / length;
+                (
+                    Position::new(
+                        from_world.x + nx * world_port_radius,
+                        from_world.y + ny * world_port_radius,
+                    ),
+                    Position::new(
+                        to_world.x - nx * world_port_radius,
+                        to_world.y - ny * world_port_radius,
+                    ),
+                )
+            } else {
+                (from_world, to_world)
+            };
+
+            let obstacles: SmallVec<[ObstacleRect; 8]> = world_node_rects
+                .iter()
+                .filter(|(id, _)| *id != conn.from_node && *id != conn.to_node)
+                .map(|(_, r)| *r)
+                .collect();
+
+            let entry = cached_connection_path_with_bounds(
+                start_w,
+                end_w,
+                &obstacles,
+                CONNECTION_ROUTING_MARGIN,
+                world_flatten_tol,
+            );
+            if !entry.contains_with_pad(world_point.x, world_point.y, world_hit_tol) {
+                continue;
+            }
+            let path_points = entry.path();
+            if path_points
+                .windows(2)
+                .any(|seg| point_to_segment_distance(&world_point, &seg[0], &seg[1]) <= world_hit_tol)
+            {
+                return HitTestResult::Connection(conn.id);
+            }
+        }
+
+        HitTestResult::Canvas
+    }
+
     /// Legacy hit test without zoom (for tests) - assumes zoom = 1.0, no offset
     pub fn hit_test(&self, point: Position, graph: &WorkflowGraph) -> HitTestResult {
         let default_viewport = ViewportState::default();
@@ -150,59 +245,18 @@ impl HitTester {
         is_input: bool,
         viewport: &ViewportState,
     ) -> Position {
-        let count = if is_input {
-            node.input_count
-        } else {
-            node.output_count
-        };
-
-        let zoom = viewport.zoom;
-
-        // Screen position of node top-left (includes viewport offset)
-        let node_screen_x = node.position.x * zoom + viewport.offset.x;
-        let node_screen_y = node.position.y * zoom + viewport.offset.y;
-
-        // Fixed pixel sizes (not scaled) - must match WorkflowTheme defaults and node.rs
-        // node_header_height: 28.0 (py_1 + text_sm + py_1)
-        // node_content_padding: 8.0 (py_2)
-        // border: 2.0 (border_2)
-        let header_height = 28.0_f32 * zoom;
-        let padding = 8.0_f32 * zoom;
-        let border = 2.0_f32; // Border stays fixed width
-
-        // Scaled node dimensions
-        let node_screen_width = node.width * zoom;
-        let node_screen_height = node.height * zoom;
-
-        // Content area height (scaled node height minus fixed header)
-        let content_height = (node_screen_height - header_height - 2.0 * border).max(0.0);
-        let available = (content_height - 2.0 * padding).max(0.0);
-
-        let y = if count == 0 {
-            node_screen_y + node_screen_height / 2.0
-        } else {
-            let spacing = available / count as f32;
-            node_screen_y + border + header_height + padding + spacing * (index as f32 + 0.5)
-        };
-        // Ports are positioned at the content edge (inside the border)
-        // Input ports: at left content edge (node_left + border)
-        // Output ports: at right content edge (node_right - border)
-        let x = if is_input {
-            node_screen_x + border
-        } else {
-            node_screen_x + node_screen_width - border
-        };
-
-        Position::new(x, y)
+        let world = port_world_position(node, index, is_input, viewport.zoom);
+        viewport.canvas_to_screen(&world)
     }
 
     /// Check if a point is inside a node's bounds (canvas coordinates)
     #[allow(dead_code)]
     fn point_in_node(&self, point: Position, node: &WorkflowNodeData) -> bool {
+        let (_, effective_h) = node_effective_dimensions(node);
         point.x >= node.position.x
             && point.x <= node.position.x + node.width
             && point.y >= node.position.y
-            && point.y <= node.position.y + node.height
+            && point.y <= node.position.y + effective_h
     }
 
     /// Check if a point is inside a node's bounds (screen coordinates)
@@ -213,10 +267,11 @@ impl HitTester {
         viewport: &ViewportState,
     ) -> bool {
         let zoom = viewport.zoom;
+        let (_, effective_h) = node_effective_dimensions(node);
         let screen_x = node.position.x * zoom + viewport.offset.x;
         let screen_y = node.position.y * zoom + viewport.offset.y;
         let screen_w = node.width * zoom;
-        let screen_h = node.height * zoom;
+        let screen_h = effective_h * zoom;
 
         point.x >= screen_x
             && point.x <= screen_x + screen_w

@@ -1,5 +1,34 @@
 # Unreleased
 
+# 0.11.3
+
+## Fixed
+
+- Oriented tetrahedra right-handed in `isosurface::march_tet` and replaced
+  ad-hoc vertex filters with a canonical 16-case `MT_TRIANGLES` table with
+  consistent outward winding and canonical `min -> max` edge interpolation.
+- Fixed `clip_tetra` cap winding for `keep_positive == true` and
+  deduplicated vertices by `VertexKey::Node` and canonical `VertexKey::Edge`.
+- Wrote quiet `NaN` for unsupported points in `POINT_DIAGNOSTICS_WGSL` so
+  `PreparedFlow::readback_diagnostics` skips reading back `vorticity_buffer`
+  when vorticity output is disabled.
+
+## Performance
+
+- Switched `interp::Weights` to `SmallVec<[(u32, f64); 4]>` and added a
+  stack `SmallVec<[f64; 8]>` signed-distance fast path in `clip_halfspace`
+  and `slice`.
+- Added a flat-arena 3D median-split `SurfaceKdTree` in `probe.rs` for
+  large surface probe queries.
+- Precomputed quantized centroids + bottom-up AABBs in `StencilLocator`,
+  added `weights_with_hint` + `last_cell` / `v_curr` reuse across
+  `streamline`, `lic`, `tensor_trace`, and `ftle`, parallelized `ftle`,
+  and rewrote `streak_frames` in $O(\text{frames} \cdot S)$.
+- Upgraded `SCAN_TOTALS_WGSL` in `gpu_threshold.rs` from `@workgroup_size(1)`
+  serial scan to `@workgroup_size(256)` Hillis–Steele shared-memory prefix
+  scan and avoided full `vec![false; cell_count]` scattering via
+  `subset_indices`.
+
 # 0.11.1
 
 ## Added

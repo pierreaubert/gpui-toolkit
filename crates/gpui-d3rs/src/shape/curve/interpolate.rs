@@ -157,7 +157,8 @@ pub(super) fn interpolate_catmull_rom(points: &[Point], alpha: f64) -> Vec<Point
     result
 }
 
-/// Interpolate using monotone X spline.
+/// Interpolate using monotone X spline (Steffen 1990 + Fritsch–Carlson $\alpha^2 + \beta^2 \le 9$
+/// monotonicity safeguard, matching `d3.curveMonotoneX` on unequal intervals).
 pub(super) fn interpolate_monotone_x(points: &[Point]) -> Vec<Point> {
     if points.len() < 2 {
         return points.to_vec();
@@ -166,25 +167,79 @@ pub(super) fn interpolate_monotone_x(points: &[Point]) -> Vec<Point> {
     let n = points.len();
     let subdivisions = 16;
 
-    // Calculate slopes
-    let mut slopes: Vec<f64> = Vec::with_capacity(n);
-
-    for i in 0..n {
-        if i == 0 {
-            slopes.push((points[1].y - points[0].y) / (points[1].x - points[0].x).max(1e-8));
-        } else if i == n - 1 {
-            slopes.push(
-                (points[n - 1].y - points[n - 2].y) / (points[n - 1].x - points[n - 2].x).max(1e-8),
-            );
+    let mut h = Vec::with_capacity(n - 1);
+    let mut s = Vec::with_capacity(n - 1);
+    for i in 0..(n - 1) {
+        let dx = points[i + 1].x - points[i].x;
+        let dy = points[i + 1].y - points[i].y;
+        h.push(dx);
+        s.push(if dx != 0.0 && dx.is_finite() {
+            dy / dx
         } else {
-            let s0 = (points[i].y - points[i - 1].y) / (points[i].x - points[i - 1].x).max(1e-8);
-            let s1 = (points[i + 1].y - points[i].y) / (points[i + 1].x - points[i].x).max(1e-8);
+            0.0
+        });
+    }
 
-            // Preserve monotonicity
-            if s0 * s1 <= 0.0 {
-                slopes.push(0.0);
+    let mut slopes = vec![0.0_f64; n];
+    if n == 2 {
+        slopes[0] = s[0];
+        slopes[1] = s[0];
+    } else {
+        // Steffen (1990) interior tangents (`d3.slope3`).
+        for i in 1..(n - 1) {
+            let h0 = h[i - 1];
+            let h1 = h[i];
+            let s0 = s[i - 1];
+            let s1 = s[i];
+            if h0 == 0.0 || h1 == 0.0 || (h0 + h1) == 0.0 || s0 * s1 <= 0.0 {
+                slopes[i] = 0.0;
             } else {
-                slopes.push(3.0 * (s0 + s1) / ((s0 / s1 + 2.0) + (s1 / s0 + 2.0)));
+                let p = (s0 * h1 + s1 * h0) / (h0 + h1);
+                slopes[i] = (s0.signum() + s1.signum())
+                    * s0.abs().min(s1.abs()).min(0.5 * p.abs());
+            }
+        }
+
+        // One-sided 3-point endpoint tangents (`d3.slope2`).
+        let slope_end = |s_edge: f64, m_adj: f64| -> f64 {
+            if s_edge == 0.0 {
+                return 0.0;
+            }
+            let t = (3.0 * s_edge - m_adj) * 0.5;
+            if t * s_edge <= 0.0 {
+                0.0
+            } else if t.abs() > 3.0 * s_edge.abs() {
+                3.0 * s_edge
+            } else {
+                t
+            }
+        };
+        slopes[0] = slope_end(s[0], slopes[1]);
+        slopes[n - 1] = slope_end(s[n - 2], slopes[n - 2]);
+
+        // Fritsch–Carlson circle condition ($\alpha^2 + \beta^2 \le 9$) on every interval.
+        for i in 0..(n - 1) {
+            let si = s[i];
+            if si == 0.0 {
+                slopes[i] = 0.0;
+                slopes[i + 1] = 0.0;
+            } else {
+                let alpha = slopes[i] / si;
+                let beta = slopes[i + 1] / si;
+                if alpha < 0.0 {
+                    slopes[i] = 0.0;
+                }
+                if beta < 0.0 {
+                    slopes[i + 1] = 0.0;
+                }
+                let a = slopes[i] / si;
+                let b = slopes[i + 1] / si;
+                let hypot2 = a * a + b * b;
+                if hypot2 > 9.0 {
+                    let tau = 3.0 / hypot2.sqrt();
+                    slopes[i] = tau * a * si;
+                    slopes[i + 1] = tau * b * si;
+                }
             }
         }
     }

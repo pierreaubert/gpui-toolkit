@@ -1,5 +1,27 @@
 # Unreleased
 
+# 0.11.1
+
+## Fixed
+
+- Implemented logarithmic bin-to-column projection (`project_spectrum_bars`)
+  in `SpectrumElement` using `min_freq..max_freq` with low-frequency octave
+  stretching and high-frequency max-pooling (plus linear fallback).
+- Fixed negative-dBFS peak decay in `MeterData` to decay downward toward
+  the noise floor and added `MeterData::new_db` and `update_with_dt`
+  ballistics.
+- Fixed `ScaleType::Logarithmic` tick placement in `ticks.rs` to true
+  `ln(v / min) / ln(max / min)` and corrected horizontal vs. vertical
+  Vello gradient orientation in `GradientMeterFillElement`.
+
+## Performance
+
+- Removed duplicate background quad fill in `SpectrumElement::paint_vello`,
+  deferred `format_value`/`format_label` to `RenderOnce::render`, switched
+  `VerticalSlider` track IDs to zero-alloc tuple `ElementId`s, and keyed
+  `PotentiometerTickLinesElement` Vello cache in $O(1)$ by `Arc` pointer
+  and length.
+
 # 0.11.0
 
 # 0.10.8

@@ -2,24 +2,26 @@ use super::bar_theme::BarTheme;
 use super::types::BarSeries;
 use crate::error::ChartError;
 use crate::line::LegendPosition;
+use crate::annotations::render_annotations_gpui;
 use crate::{
-    ChartAccessibilitySummary, ChartAnnotation, ChartAnnotationSummary, ChartLegendItem,
-    ChartLegendMarker, ChartLegendSummary, ChartSize, DEFAULT_COLOR, DEFAULT_HEIGHT,
-    DEFAULT_PADDING_FRACTION, DEFAULT_TITLE_FONT_SIZE, DEFAULT_WIDTH, ScaleType, TITLE_AREA_HEIGHT,
-    apply_chart_size, default_design, extent_padded_iter, finite_range_owned, format_range,
-    format_scale, indexed_label, resolved_chart_dimensions, validate_data_array,
-    validate_data_length, validate_dimensions, validate_positive, validate_range,
-    validate_range_log,
+    BarMode, BarOrientation, ChartAccessibilitySummary, ChartAnnotation, ChartAnnotationSummary,
+    ChartLegendItem, ChartLegendMarker, ChartLegendSummary, ChartSize, DEFAULT_COLOR,
+    DEFAULT_HEIGHT, DEFAULT_PADDING_FRACTION, DEFAULT_TITLE_FONT_SIZE, DEFAULT_WIDTH,
+    ErrorBarQuad, ScaleType, TITLE_AREA_HEIGHT, apply_chart_size, axis_ticks_for_scale,
+    default_design, extent_log_padded_iter, extent_padded_iter, finite_range_owned, format_range,
+    format_scale, indexed_label, render_error_bars_gpui, render_px_axis,
+    resolved_chart_dimensions, validate_data_array, validate_data_length, validate_dimensions,
+    validate_scale_range, validate_scale_values,
 };
-use d3rs::axis::{AxisConfig, AxisTheme, render_axis};
+use d3rs::axis::{AxisConfig, AxisTheme};
 use d3rs::color::D3Color;
 use d3rs::grid::{GridConfig, render_grid};
 use d3rs::render2d::{Renderer2D, VelloBackend};
-use d3rs::scale::{LinearScale, LogScale, Scale};
-use d3rs::shape::{BarConfig, BarDatum};
+use d3rs::scale::{BandScale, LinearScale, Scale};
+use d3rs::shape::stack::{Stack, StackOffset, StackOrder};
 use d3rs::text::{GlyphTextConfig, render_glyph_text};
 use gpui::prelude::*;
-use gpui::{AnyElement, IntoElement, PathBuilder, Rgba, canvas, div, point, px, rgb};
+use gpui::{AnyElement, ElementId, IntoElement, PathBuilder, Rgba, canvas, div, point, px, rgb};
 use gpui_design::DesignSystem;
 use std::sync::Arc;
 
@@ -54,6 +56,11 @@ pub struct BarChart {
     pub(super) series: Vec<BarSeries>,
     // Common settings
     pub(super) title: Option<String>,
+    pub(super) x_label: Option<String>,
+    pub(super) y_label: Option<String>,
+    pub(super) mode: BarMode,
+    pub(super) orientation: BarOrientation,
+    pub(super) error_y: Option<Arc<[f64]>>,
     pub(super) bar_gap: f32,
     pub(super) border_radius: f32,
     pub(super) width: f32,
@@ -113,14 +120,47 @@ impl BarChart {
             });
         }
 
-        crate::static_export::render_bar_svg(
+        crate::static_export::render_bar_svg_with_meta(
             self.title.as_deref(),
             &self.categories,
             self.y_scale_type,
             self.y_range,
             &series,
+            crate::static_export::StaticBarMeta {
+                mode: self.mode,
+                orientation: self.orientation,
+                x_label: self.x_label.as_deref(),
+                y_label: self.y_label.as_deref(),
+                error_y: self.error_y.as_deref(),
+                annotations: &self.annotations,
+            },
             options,
         )
+    }
+
+    /// Compute `BandScale`-centered `(pixel_pos, category_label)` ticks along `axis_length`.
+    pub fn category_tick_labels(&self, axis_length: f64) -> Vec<(f64, String)> {
+        let n = self.categories.len();
+        if n == 0 || axis_length <= 0.0 || !axis_length.is_finite() {
+            return Vec::new();
+        }
+        let step_est = axis_length / n as f64;
+        let pad_inner = if step_est > 0.0 {
+            (f64::from(self.bar_gap.max(0.0) * 2.0) / step_est).clamp(0.05, 0.45)
+        } else {
+            0.15
+        };
+        let band = BandScale::new()
+            .domain((0..n).collect())
+            .range(0.0, axis_length)
+            .padding_inner(pad_inner)
+            .padding_outer(pad_inner * 0.5);
+        let bw = band.bandwidth();
+        self.categories
+            .iter()
+            .enumerate()
+            .map(|(i, cat)| (band.scale(&i).unwrap_or(0.0) + bw * 0.5, cat.clone()))
+            .collect()
     }
 
     /// Return structured native-legend metadata for this chart.
@@ -253,6 +293,36 @@ impl BarChart {
     /// Set gap between bars in pixels.
     pub fn bar_gap(mut self, gap: f32) -> Self {
         self.bar_gap = gap;
+        self
+    }
+
+    /// Set bar layout mode (`Grouped`, `Stacked`, or `Percent`).
+    pub fn mode(mut self, mode: BarMode) -> Self {
+        self.mode = mode;
+        self
+    }
+
+    /// Set bar orientation (`Vertical` or `Horizontal`).
+    pub fn orientation(mut self, orientation: BarOrientation) -> Self {
+        self.orientation = orientation;
+        self
+    }
+
+    /// Set X-axis title label.
+    pub fn x_label(mut self, label: impl Into<String>) -> Self {
+        self.x_label = Some(label.into());
+        self
+    }
+
+    /// Set Y-axis title label.
+    pub fn y_label(mut self, label: impl Into<String>) -> Self {
+        self.y_label = Some(label.into());
+        self
+    }
+
+    /// Set symmetric value error-bar half-spans per category.
+    pub fn error_y(mut self, errors: &[f64]) -> Self {
+        self.error_y = Some(Arc::from(errors));
         self
     }
 
@@ -419,10 +489,7 @@ impl BarChart {
         )?;
         validate_dimensions(layout_width, layout_height)?;
 
-        // Validate positive values for log scale
-        if self.y_scale_type == ScaleType::Log {
-            validate_positive(&self.values, "values")?;
-        }
+        validate_scale_values(&self.values, self.y_scale_type, "values")?;
 
         // Validate all additional series
         for series in &self.series {
@@ -433,14 +500,66 @@ impl BarChart {
                 "categories",
                 "series.values",
             )?;
-            if self.y_scale_type == ScaleType::Log {
-                validate_positive(&series.values, "series.values")?;
+            validate_scale_values(&series.values, self.y_scale_type, "series.values")?;
+        }
+
+        if let Some(err_y) = &self.error_y {
+            validate_data_array(err_y, "error_y")?;
+            validate_data_length(self.categories.len(), err_y.len(), "categories", "error_y")?;
+            if err_y.iter().any(|&v| v < 0.0) {
+                return Err(ChartError::InvalidData {
+                    field: "error_y",
+                    reason: "error_y values must be non-negative",
+                });
             }
         }
 
-        // Define margins
-        let margin_left = 50.0;
-        let margin_bottom = 30.0;
+        // Compute stacked series if Stacked or Percent mode
+        let n_cats = self.categories.len();
+        let n_series = 1 + self.series.len();
+        let stacked_series = if self.mode == BarMode::Grouped {
+            None
+        } else {
+            let mut rows = vec![vec![0.0; n_series]; n_cats];
+            let mut has_neg = false;
+            for (c_idx, &v) in self.values.iter().enumerate() {
+                if v < 0.0 {
+                    has_neg = true;
+                }
+                rows[c_idx][0] = v;
+            }
+            for (s_idx, s) in self.series.iter().enumerate() {
+                for (c_idx, &v) in s.values.iter().enumerate() {
+                    if v < 0.0 {
+                        has_neg = true;
+                    }
+                    rows[c_idx][s_idx + 1] = v;
+                }
+            }
+            if self.mode == BarMode::Percent && has_neg {
+                return Err(ChartError::InvalidData {
+                    field: "values",
+                    reason: "percent bar mode requires non-negative values",
+                });
+            }
+            let keys: Vec<String> = (0..n_series).map(|i| i.to_string()).collect();
+            let offset = match self.mode {
+                BarMode::Percent => StackOffset::Expand,
+                BarMode::Stacked if has_neg => StackOffset::Diverging,
+                _ => StackOffset::None,
+            };
+            Some(
+                Stack::new()
+                    .keys(keys)
+                    .order(StackOrder::None)
+                    .offset(offset)
+                    .generate(&rows),
+            )
+        };
+
+        // Define margins (expanding when axis titles are present)
+        let margin_left = 50.0 + if self.y_label.is_some() { 20.0 } else { 0.0 };
+        let margin_bottom = 30.0 + if self.x_label.is_some() { 20.0 } else { 0.0 };
         let margin_top = 10.0;
         let margin_right = 20.0;
 
@@ -564,173 +683,241 @@ impl BarChart {
 
         // Validate explicit y_range
         if let Some([min, max]) = self.y_range {
-            if self.y_scale_type == ScaleType::Log {
-                validate_range_log(min, max, "y_range")?;
-            } else {
-                validate_range(min, max, "y_range")?;
-            }
+            validate_scale_range(min, max, self.y_scale_type, "y_range")?;
         }
 
-        // Calculate y domain with padding - include all series without cloning.
-        // Use explicit y_range if set, otherwise calculate from data.
+        // Calculate value domain with padding
         let (mut y_min, mut y_max) = if let Some([min, max]) = self.y_range {
             (min, max)
         } else {
-            extent_padded_iter(
-                self.values
-                    .iter()
-                    .chain(self.series.iter().flat_map(|s| s.values.iter()))
-                    .copied(),
-                DEFAULT_PADDING_FRACTION,
-            )
+            match self.mode {
+                BarMode::Percent => {
+                    if self.y_scale_type.requires_positive() {
+                        return Err(ChartError::InvalidData {
+                            field: "y_scale",
+                            reason: "percent bar mode includes 0.0 baseline and cannot use log scale",
+                        });
+                    }
+                    (0.0, 1.0)
+                }
+                BarMode::Stacked => {
+                    let stack_ref = stacked_series.as_ref().unwrap();
+                    let iter = stack_ref
+                        .iter()
+                        .flat_map(|s| s.values.iter().flat_map(|pair| [pair[0], pair[1]]))
+                        .chain(self.error_y.iter().flat_map(|errs| {
+                            errs.iter().enumerate().filter_map(|(c_idx, &e)| {
+                                stack_ref.last().map(|top| top.values[c_idx][1] + e)
+                            })
+                        }));
+                    if self.y_scale_type.requires_positive() {
+                        extent_log_padded_iter(iter.filter(|&v| v > 0.0), DEFAULT_PADDING_FRACTION)
+                    } else {
+                        extent_padded_iter(iter, DEFAULT_PADDING_FRACTION)
+                    }
+                }
+                BarMode::Grouped => {
+                    let err_ext = self.error_y.iter().flat_map(|errs| {
+                        self.values
+                            .iter()
+                            .zip(errs.iter())
+                            .flat_map(|(&v, &e)| [v - e, v + e])
+                    });
+                    let iter = self
+                        .values
+                        .iter()
+                        .chain(self.series.iter().flat_map(|s| s.values.iter()))
+                        .copied()
+                        .chain(err_ext);
+                    if self.y_scale_type.requires_positive() {
+                        extent_log_padded_iter(iter.filter(|&v| v > 0.0), DEFAULT_PADDING_FRACTION)
+                    } else {
+                        extent_padded_iter(iter, DEFAULT_PADDING_FRACTION)
+                    }
+                }
+            }
         };
 
-        // For linear scale, always include zero baseline for bar charts
-        // For log scale, we can't include zero
-        if self.y_scale_type == ScaleType::Linear {
+        // Include zero baseline for linear/non-positive-requiring scales in Grouped/Stacked mode when auto-ranged
+        if self.y_range.is_none()
+            && self.mode != BarMode::Percent
+            && !self.y_scale_type.requires_positive()
+        {
             y_min = y_min.min(0.0);
             y_max = y_max.max(0.0);
         }
-
-        // Create X scale (always linear for categories)
-        let x_scale = LinearScale::new()
-            .domain(0.0, self.categories.len() as f64)
-            .range(0.0, plot_width);
 
         let axis_theme = BarAxisTheme {
             axis_line_color: self.theme.axis_line_color,
             axis_label_color: self.theme.axis_label_color,
         };
         let grid_config = GridConfig::default().with_design(&design);
-        let x_axis_config = AxisConfig::bottom().with_design(&design);
-        let y_axis_config = AxisConfig::left().with_design(&design);
+        let mut x_axis_config = AxisConfig::bottom().with_design(&design);
+        if let Some(ref xl) = self.x_label {
+            x_axis_config = x_axis_config.with_title(xl.clone());
+        }
+        let mut y_axis_config = AxisConfig::left().with_design(&design);
+        if let Some(ref yl) = self.y_label {
+            y_axis_config = y_axis_config.with_title(yl.clone());
+        }
 
-        // Determine if we're using grouped bars (multiple series) or simple bars
-        let use_grouped_bars = !self.series.is_empty();
-
-        // Prepare data for single-series bars
-        let primary_data: Vec<BarDatum>;
-        let primary_config: BarConfig;
-
-        if use_grouped_bars {
-            // Grouped bars are rendered directly from the original category and
-            // series slices; no per-datum string clones are performed.
-            primary_data = Vec::new();
-            primary_config = BarConfig::from_design(&design);
+        let is_horizontal = self.orientation == BarOrientation::Horizontal;
+        let cat_axis_len = if is_horizontal {
+            plot_height
         } else {
-            // Single series - use simple bars
-            primary_data = self
-                .categories
-                .iter()
-                .zip(self.values.iter())
-                .map(|(cat, &val)| BarDatum::new(cat.clone(), val))
-                .collect();
-
-            primary_config = BarConfig::from_design(&design)
-                .fill_color(D3Color::from_hex(self.color))
-                .opacity(self.opacity)
-                .bar_gap(self.bar_gap)
-                .border_radius(self.border_radius);
-        }
-
-        // Helper macro to build plot area with appropriate bar rendering
-        macro_rules! build_plot_area {
-            ($y_scale:expr) => {{
-                let plot_area = div()
-                    .w(px(plot_width as f32))
-                    .h(px(plot_height as f32))
-                    .relative()
-                    .bg(self.theme.plot_background)
-                    .child(render_grid(
-                        &x_scale,
-                        &$y_scale,
-                        &grid_config,
-                        plot_width as f32,
-                        plot_height as f32,
-                        &axis_theme,
-                    ));
-
-                if use_grouped_bars {
-                    // Render grouped bars directly from original slices.
-                    plot_area.child(render_grouped_bars_view(
-                        &$y_scale,
-                        &self.categories,
-                        &self.values,
-                        &self.series,
-                        self.color,
-                        self.opacity,
-                        self.bar_gap,
-                        self.border_radius,
-                        plot_width as f32,
-                        plot_height as f32,
-                        self.renderer_2d,
-                        self.vello_backend,
-                    ))
-                } else {
-                    // Use simple bar rendering
-                    plot_area.child(render_bars_selected(
-                        &x_scale,
-                        &$y_scale,
-                        &primary_data,
-                        plot_width as f32,
-                        plot_height as f32,
-                        &primary_config,
-                        self.renderer_2d,
-                        self.vello_backend,
-                    ))
-                }
-            }};
-        }
-
-        // Build the element based on Y scale type
-        let chart_content: AnyElement = match self.y_scale_type {
-            ScaleType::Linear => {
-                let y_scale = LinearScale::new()
-                    .domain(y_min, y_max)
-                    .range(plot_height, 0.0);
-
-                let plot_area = build_plot_area!(y_scale);
-
-                div()
-                    .flex()
-                    .child(render_axis(
-                        &y_scale,
-                        &y_axis_config,
-                        plot_height as f32,
-                        &axis_theme,
-                    ))
-                    .child(div().flex().flex_col().child(plot_area).child(render_axis(
-                        &x_scale,
-                        &x_axis_config,
-                        plot_width as f32,
-                        &axis_theme,
-                    )))
-                    .into_any_element()
-            }
-            ScaleType::Log => {
-                let y_scale = LogScale::new()
-                    .domain(y_min.max(1e-10), y_max)
-                    .range(plot_height, 0.0);
-
-                let plot_area = build_plot_area!(y_scale);
-
-                div()
-                    .flex()
-                    .child(render_axis(
-                        &y_scale,
-                        &y_axis_config,
-                        plot_height as f32,
-                        &axis_theme,
-                    ))
-                    .child(div().flex().flex_col().child(plot_area).child(render_axis(
-                        &x_scale,
-                        &x_axis_config,
-                        plot_width as f32,
-                        &axis_theme,
-                    )))
-                    .into_any_element()
-            }
+            plot_width
         };
+        let cat_ticks = self.category_tick_labels(cat_axis_len);
+        let cat_pixel_scale = LinearScale::new()
+            .domain(0.0, cat_axis_len.max(1.0))
+            .range(0.0, cat_axis_len.max(1.0));
+        let cat_index_scale = LinearScale::new()
+            .domain(0.0, n_cats as f64)
+            .range(0.0, cat_axis_len);
+
+        let val_scale = if is_horizontal {
+            crate::PxScale::new(self.y_scale_type, y_min, y_max, 0.0, plot_width)
+        } else {
+            crate::PxScale::new(self.y_scale_type, y_min, y_max, plot_height, 0.0)
+        };
+
+        let val_ticks = axis_ticks_for_scale(
+            &val_scale,
+            self.y_scale_type,
+            if is_horizontal {
+                x_axis_config.tick_count
+            } else {
+                y_axis_config.tick_count
+            },
+            None,
+        );
+
+        let (bars_element, error_bars) = render_bars_unified(
+            &val_scale,
+            self.y_scale_type,
+            &self.categories,
+            &self.values,
+            &self.series,
+            stacked_series.as_deref(),
+            self.error_y.as_deref(),
+            self.color,
+            self.opacity,
+            self.bar_gap,
+            self.border_radius,
+            is_horizontal,
+            plot_width as f32,
+            plot_height as f32,
+            self.renderer_2d,
+            self.vello_backend,
+        );
+
+        let grid_el: AnyElement = if is_horizontal {
+            render_grid(
+                &val_scale,
+                &cat_pixel_scale,
+                &grid_config,
+                plot_width as f32,
+                plot_height as f32,
+                &axis_theme,
+            )
+            .into_any_element()
+        } else {
+            render_grid(
+                &cat_pixel_scale,
+                &val_scale,
+                &grid_config,
+                plot_width as f32,
+                plot_height as f32,
+                &axis_theme,
+            )
+            .into_any_element()
+        };
+
+        let mut plot_area = div()
+            .w(px(plot_width as f32))
+            .h(px(plot_height as f32))
+            .relative()
+            .bg(self.theme.plot_background)
+            .child(grid_el)
+            .child(bars_element);
+
+        if let Some(err_el) = render_error_bars_gpui(
+            error_bars,
+            Rgba {
+                r: 0.2,
+                g: 0.2,
+                b: 0.2,
+                a: 0.85,
+            },
+            1.25,
+        ) {
+            plot_area = plot_area.child(err_el);
+        }
+
+        let ann_el = if is_horizontal {
+            render_annotations_gpui(
+                &self.annotations,
+                &val_scale,
+                &cat_index_scale,
+                Some(&self.categories),
+                plot_width as f32,
+                plot_height as f32,
+            )
+        } else {
+            render_annotations_gpui(
+                &self.annotations,
+                &cat_index_scale,
+                &val_scale,
+                Some(&self.categories),
+                plot_width as f32,
+                plot_height as f32,
+            )
+        };
+        if let Some(ann_el) = ann_el {
+            plot_area = plot_area.child(ann_el);
+        }
+
+        let left_axis_el = if is_horizontal {
+            render_px_axis(
+                &cat_pixel_scale,
+                &y_axis_config,
+                plot_height as f32,
+                &axis_theme,
+                Some(&cat_ticks),
+            )
+        } else {
+            render_px_axis(
+                &val_scale,
+                &y_axis_config,
+                plot_height as f32,
+                &axis_theme,
+                val_ticks.as_deref(),
+            )
+        };
+
+        let bottom_axis_el = if is_horizontal {
+            render_px_axis(
+                &val_scale,
+                &x_axis_config,
+                plot_width as f32,
+                &axis_theme,
+                val_ticks.as_deref(),
+            )
+        } else {
+            render_px_axis(
+                &cat_pixel_scale,
+                &x_axis_config,
+                plot_width as f32,
+                &axis_theme,
+                Some(&cat_ticks),
+            )
+        };
+
+        let chart_content: AnyElement = div()
+            .flex()
+            .child(left_axis_el)
+            .child(div().flex().flex_col().child(plot_area).child(bottom_axis_el))
+            .into_any_element();
 
         // Collect legend items if enabled
         let mut legend_items = Vec::new();
@@ -895,6 +1082,11 @@ pub fn bar<S: AsRef<str>>(categories: &[S], values: &[f64]) -> BarChart {
         vello_backend: d3rs::render2d::VelloBackend::default(),
         series: Vec::new(),
         title: None,
+        x_label: None,
+        y_label: None,
+        mode: BarMode::Grouped,
+        orientation: BarOrientation::Vertical,
+        error_y: None,
         bar_gap: 2.0,
         border_radius: 2.0,
         width: DEFAULT_WIDTH,
@@ -912,24 +1104,6 @@ pub fn bar<S: AsRef<str>>(categories: &[S], values: &[f64]) -> BarChart {
     }
 }
 
-fn render_bars_selected<XS, YS>(
-    x_scale: &XS,
-    y_scale: &YS,
-    data: &[BarDatum],
-    width: f32,
-    height: f32,
-    config: &BarConfig,
-    renderer: Renderer2D,
-    backend: VelloBackend,
-) -> AnyElement
-where
-    XS: Scale<f64, f64> + 'static,
-    YS: Scale<f64, f64> + 'static,
-{
-    let config = config.clone().renderer_2d(renderer).vello_backend(backend);
-    d3rs::shape::render_bars_selected(x_scale, y_scale, data, width, height, &config)
-}
-
 #[derive(Clone, Debug)]
 struct GroupedBarQuad {
     x: f32,
@@ -939,89 +1113,201 @@ struct GroupedBarQuad {
     color: D3Color,
 }
 
-/// Render grouped bars without cloning category/series strings.
-///
-/// Bar positions are computed directly from the original `categories`, `values`
-/// and `series` slices, using numeric category/series indices instead of owned
-/// label strings.
-fn render_grouped_bars_view<YS>(
-    y_scale: &YS,
+/// Render single/grouped/stacked/percent bars (vertical or horizontal) with per-series opacity
+/// and `BandScale` band placement.
+#[allow(clippy::too_many_arguments)]
+fn render_bars_unified<VS>(
+    val_scale: &VS,
+    val_scale_type: ScaleType,
     categories: &[String],
     values: &[f64],
     series: &[BarSeries],
+    stacked_series: Option<&[d3rs::shape::stack::StackSeries]>,
+    error_y: Option<&[f64]>,
     primary_color: u32,
-    opacity: f32,
+    primary_opacity: f32,
     bar_gap: f32,
     border_radius: f32,
+    is_horizontal: bool,
     plot_width: f32,
     plot_height: f32,
     renderer: Renderer2D,
     backend: VelloBackend,
-) -> AnyElement
+) -> (AnyElement, Vec<ErrorBarQuad>)
 where
-    YS: Scale<f64, f64>,
+    VS: Scale<f64, f64>,
 {
-    let num_categories = categories.len() as f32;
-    let num_series = (series.len() + 1) as f32;
-
-    let group_gap = bar_gap * 3.0;
-    let inner_bar_gap = bar_gap * 0.5;
-    let total_group_gaps = group_gap * (num_categories - 1.0).max(0.0);
-    let available_width = plot_width - total_group_gaps;
-    let group_width = available_width / num_categories;
-    let total_bar_gaps = inner_bar_gap * (num_series - 1.0).max(0.0);
-    let available_bar_width = group_width - total_bar_gaps;
-    let bar_width = available_bar_width / num_series;
-
-    let (y_min, y_max) = y_scale.range();
-    let y_range_span = y_max - y_min;
-    let (y_domain_min, y_domain_max) = y_scale.domain();
-    let baseline = if y_domain_min <= 0.0 && y_domain_max >= 0.0 {
-        y_scale.scale(0.0)
+    let n_cats = categories.len();
+    let n_series = series.len() + 1;
+    let cat_axis_len = f64::from(if is_horizontal { plot_height } else { plot_width }).max(1.0);
+    let step_est = cat_axis_len / n_cats.max(1) as f64;
+    let pad_inner = if step_est > 0.0 {
+        (f64::from(bar_gap.max(0.0) * 2.0) / step_est).clamp(0.05, 0.45)
     } else {
-        y_scale.scale(y_domain_min)
+        0.15
     };
-    let baseline_pos = if y_range_span == 0.0 {
-        0.5
+    let band_scale = BandScale::new()
+        .domain((0..n_cats).collect())
+        .range(0.0, cat_axis_len)
+        .padding_inner(pad_inner)
+        .padding_outer(pad_inner * 0.5);
+    let band_width = band_scale.bandwidth().max(1.0) as f32;
+
+    let (d_min, d_max) = val_scale.domain();
+    let baseline_px = if !val_scale_type.requires_positive() && d_min <= 0.0 && d_max >= 0.0 {
+        val_scale.scale(0.0) as f32
     } else {
-        1.0 - ((baseline - y_min) / y_range_span) as f32
+        val_scale.scale(d_min) as f32
     };
 
-    let mut series_colors = vec![D3Color::from_hex(primary_color)];
+    let mut series_colors = Vec::with_capacity(n_series);
+    let mut c0 = D3Color::from_hex(primary_color);
+    c0.a = primary_opacity.clamp(0.0, 1.0);
+    series_colors.push(c0);
     for s in series {
-        series_colors.push(D3Color::from_hex(s.color));
+        let mut cs = D3Color::from_hex(s.color);
+        cs.a = s.opacity.clamp(0.0, 1.0);
+        series_colors.push(cs);
     }
 
-    let mut quads: Vec<GroupedBarQuad> = Vec::with_capacity(categories.len() * series_colors.len());
-    for (cat_idx, value_ref) in values.iter().enumerate().take(categories.len()) {
-        let group_start = cat_idx as f32 * (group_width + group_gap);
-        for ser_idx in 0..series_colors.len() {
-            let value = if ser_idx == 0 {
-                *value_ref
-            } else {
-                series[ser_idx - 1].values[cat_idx]
-            };
-            let bar_offset = ser_idx as f32 * (bar_width + inner_bar_gap);
-            let x_pos = group_start + bar_offset;
+    let mut quads: Vec<GroupedBarQuad> = Vec::with_capacity(n_cats * n_series);
+    let mut error_bars: Vec<ErrorBarQuad> = Vec::new();
 
-            let y_range = y_scale.scale(value);
-            let y_pos = if y_range_span == 0.0 {
-                0.5
-            } else {
-                1.0 - ((y_range - y_min) / y_range_span) as f32
-            };
-            let bar_height_rel = (baseline_pos - y_pos).abs();
-            let bar_height_px = bar_height_rel * plot_height;
-            let bar_top = if value >= 0.0 { y_pos } else { baseline_pos };
-            let bar_top_px = bar_top * plot_height;
+    if let Some(stack_ref) = stacked_series {
+        for cat_idx in 0..n_cats {
+            let band_pos = band_scale.scale(&cat_idx).unwrap_or(0.0) as f32;
+            for ser_idx in 0..n_series {
+                let [v0, v1] = stack_ref[ser_idx].values[cat_idx];
+                let p0 = if val_scale_type.requires_positive() && v0 <= 0.0 {
+                    val_scale.scale(d_min) as f32
+                } else {
+                    val_scale.scale(v0) as f32
+                };
+                let p1 = val_scale.scale(v1) as f32;
+                let (qx, qy, qw, qh) = if is_horizontal {
+                    let left = p0.min(p1);
+                    let w = (p1 - p0).abs().max(0.5);
+                    (left, band_pos, w, band_width)
+                } else {
+                    let top = p0.min(p1);
+                    let h = (p1 - p0).abs().max(0.5);
+                    (band_pos, top, band_width, h)
+                };
+                quads.push(GroupedBarQuad {
+                    x: qx,
+                    y: qy,
+                    width: qw,
+                    height: qh,
+                    color: series_colors[ser_idx],
+                });
+            }
+            if let Some(errs) = error_y {
+                let e = errs[cat_idx];
+                if e > 0.0 {
+                    let top_val = stack_ref
+                        .last()
+                        .map_or(values[cat_idx], |s| s.values[cat_idx][1]);
+                    let lo_v = if val_scale_type.requires_positive() {
+                        (top_val - e).max(d_min.max(1e-10))
+                    } else {
+                        top_val - e
+                    };
+                    let p_lo = val_scale.scale(lo_v) as f32;
+                    let p_hi = val_scale.scale(top_val + e) as f32;
+                    let center = band_pos + band_width * 0.5;
+                    if is_horizontal {
+                        error_bars.push(ErrorBarQuad {
+                            x0: p_lo,
+                            y0: center,
+                            x1: p_hi,
+                            y1: center,
+                            cap_dx: 0.0,
+                            cap_dy: 3.5,
+                        });
+                    } else {
+                        error_bars.push(ErrorBarQuad {
+                            x0: center,
+                            y0: p_lo,
+                            x1: center,
+                            y1: p_hi,
+                            cap_dx: 3.5,
+                            cap_dy: 0.0,
+                        });
+                    }
+                }
+            }
+        }
+    } else {
+        let inner_gap = if n_series > 1 {
+            (bar_gap * 0.5).min(band_width * 0.15)
+        } else {
+            0.0
+        };
+        let total_inner_gaps = inner_gap * (n_series.saturating_sub(1) as f32);
+        let sub_bar_width = ((band_width - total_inner_gaps) / n_series as f32).max(1.0);
 
-            quads.push(GroupedBarQuad {
-                x: x_pos,
-                y: bar_top_px,
-                width: bar_width,
-                height: bar_height_px,
-                color: series_colors[ser_idx],
-            });
+        for (cat_idx, &prim_val) in values.iter().enumerate().take(n_cats) {
+            let band_pos = band_scale.scale(&cat_idx).unwrap_or(0.0) as f32;
+            for ser_idx in 0..n_series {
+                let value = if ser_idx == 0 {
+                    prim_val
+                } else {
+                    series[ser_idx - 1].values[cat_idx]
+                };
+                let slot_pos = band_pos + ser_idx as f32 * (sub_bar_width + inner_gap);
+                let val_px = val_scale.scale(value) as f32;
+                let (qx, qy, qw, qh) = if is_horizontal {
+                    let left = val_px.min(baseline_px);
+                    let w = (val_px - baseline_px).abs().max(0.5);
+                    (left, slot_pos, w, sub_bar_width)
+                } else {
+                    let top = val_px.min(baseline_px);
+                    let h = (val_px - baseline_px).abs().max(0.5);
+                    (slot_pos, top, sub_bar_width, h)
+                };
+                quads.push(GroupedBarQuad {
+                    x: qx,
+                    y: qy,
+                    width: qw,
+                    height: qh,
+                    color: series_colors[ser_idx],
+                });
+
+                if ser_idx == 0
+                    && let Some(errs) = error_y
+                {
+                    let e = errs[cat_idx];
+                    if e > 0.0 {
+                        let lo_v = if val_scale_type.requires_positive() {
+                            (value - e).max(d_min.max(1e-10))
+                        } else {
+                            value - e
+                        };
+                        let p_lo = val_scale.scale(lo_v) as f32;
+                        let p_hi = val_scale.scale(value + e) as f32;
+                        let center = slot_pos + sub_bar_width * 0.5;
+                        if is_horizontal {
+                            error_bars.push(ErrorBarQuad {
+                                x0: p_lo,
+                                y0: center,
+                                x1: p_hi,
+                                y1: center,
+                                cap_dx: 0.0,
+                                cap_dy: 3.5,
+                            });
+                        } else {
+                            error_bars.push(ErrorBarQuad {
+                                x0: center,
+                                y0: p_lo,
+                                x1: center,
+                                y1: p_hi,
+                                cap_dx: 3.5,
+                                cap_dy: 0.0,
+                            });
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -1043,16 +1329,15 @@ where
 
     #[cfg(feature = "vello")]
     if renderer == Renderer2D::Vello {
-        let cache_key =
-            grouped_bar_scene_cache_key(&quads, plot_width, plot_height, opacity, border_radius);
+        let cache_key = grouped_bar_scene_cache_key(&quads, plot_width, plot_height, 1.0, border_radius);
         let vello_quads = quads.clone();
-        return d3rs::vello2d::VelloChartElement::with_builder(move |width, height| {
+        let el = d3rs::vello2d::VelloChartElement::with_builder(move |width, height| {
             let quads: Vec<_> = vello_quads
                 .iter()
                 .map(|quad| (quad.x, quad.y, quad.width, quad.height, quad.color))
                 .collect();
             if border_radius <= 0.0 {
-                bar_chart_scene(&quads, plot_width, plot_height, width, height, opacity)
+                bar_chart_scene(&quads, plot_width, plot_height, width, height, 1.0)
             } else {
                 bar_chart_scene_with_radius(
                     &quads,
@@ -1060,19 +1345,21 @@ where
                     plot_height,
                     width,
                     height,
-                    opacity,
+                    1.0,
                     border_radius,
                 )
             }
         })
+        .id(ElementId::NamedInteger("px-bars".into(), 0))
         .cache_key(cache_key)
         .backend(backend)
         .absolute()
         .into_any_element();
+        return (el, error_bars);
     }
     let _ = (renderer, backend);
 
-    canvas(
+    let el = canvas(
         move |_bounds, _window, _cx| quads,
         move |bounds, quads, window, _cx| {
             let origin_x: f32 = bounds.origin.x.into();
@@ -1098,9 +1385,7 @@ where
                     );
                 }
                 if let Ok(path) = fill_builder.build() {
-                    let mut fill_color = color.to_rgba();
-                    fill_color.a *= opacity;
-                    window.paint_path(path, fill_color);
+                    window.paint_path(path, color.to_rgba());
                 }
 
                 i = group_end;
@@ -1110,7 +1395,8 @@ where
     .size_full()
     .absolute()
     .inset_0()
-    .into_any_element()
+    .into_any_element();
+    (el, error_bars)
 }
 
 /// Build a backend-neutral Vello scene for prepared grouped-bar quads.

@@ -15,6 +15,9 @@ pub mod platform_view;
 mod accessibility;
 #[cfg(target_os = "android")]
 pub mod android;
+#[cfg(all(not(target_os = "android"), test))]
+#[path = "android/dispatcher.rs"]
+mod dispatcher_host_tests;
 #[cfg(any(target_os = "android", test))]
 mod lifecycle;
 
@@ -143,6 +146,7 @@ static IME_EVENTS: LazyLock<Mutex<VecDeque<ImeEvent>>> =
 pub(crate) fn enqueue_ime_event(event: ImeEvent) {
     IME_EVENTS.lock().push_back(event);
     TEXT_INPUT_DIRTY.store(true, Ordering::Release);
+    crate::android::jni::wake_main_thread();
 }
 
 #[cfg(target_os = "android")]

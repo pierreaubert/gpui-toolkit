@@ -310,13 +310,25 @@ impl SankeyLayout {
             node_values[i] = out_sum.max(in_sum);
         }
 
-        // Compute depth (longest path from any source)
-        // Bellman-Ford with iteration cap to avoid infinite loops on cyclic input
+        // Break cycles gracefully via DFS back-edge detection (descending link weight priority)
+        // so cyclic graphs get clean multi-column DAG layering while preserving all links.
+        let is_back_edge = detect_cycle_back_edges(n, &resolved_links, &source_links);
+
+        let mut dag_source_links: Vec<Vec<usize>> = vec![Vec::new(); n];
+        let mut dag_target_links: Vec<Vec<usize>> = vec![Vec::new(); n];
+        for (li, &(si, ti, _)) in resolved_links.iter().enumerate() {
+            if !is_back_edge[li] && si != ti {
+                dag_source_links[si].push(li);
+                dag_target_links[ti].push(li);
+            }
+        }
+
+        // Compute depth (longest DAG path from any source)
         let mut depth = vec![0usize; n];
         for _ in 0..n {
             let mut changed = false;
-            for &(si, ti, _) in &resolved_links {
-                if depth[ti] <= depth[si] {
+            for (li, &(si, ti, _)) in resolved_links.iter().enumerate() {
+                if !is_back_edge[li] && si != ti && depth[ti] <= depth[si] {
                     depth[ti] = depth[si] + 1;
                     changed = true;
                 }
@@ -326,13 +338,13 @@ impl SankeyLayout {
             }
         }
 
-        // Compute height (longest path to any sink)
+        // Compute height (longest DAG path to any sink)
         let max_depth = depth.iter().copied().max().unwrap_or(0);
         let mut height_val = vec![0usize; n];
         for _ in 0..n {
             let mut changed = false;
-            for &(si, ti, _) in &resolved_links {
-                if height_val[si] <= height_val[ti] {
+            for (li, &(si, ti, _)) in resolved_links.iter().enumerate() {
+                if !is_back_edge[li] && si != ti && height_val[si] <= height_val[ti] {
                     height_val[si] = height_val[ti] + 1;
                     changed = true;
                 }
@@ -352,8 +364,8 @@ impl SankeyLayout {
                     max_depth,
                     &depth,
                     &height_val,
-                    &source_links,
-                    &target_links,
+                    &dag_source_links,
+                    &dag_target_links,
                 )
                 .min(max_depth);
         }
@@ -399,8 +411,33 @@ impl SankeyLayout {
             });
         }
 
-        // Vertical positioning: distribute nodes within each layer
-        let available_height = y1 - y0;
+        // Vertical positioning: use global minimum layer scale factor `ky` (`d3-sankey`)
+        // so flow thickness is conserved from source node to target node!
+        let available_height = (y1 - y0).max(0.0);
+        let max_layer_len = layers.iter().map(std::vec::Vec::len).max().unwrap_or(0);
+        let py = if max_layer_len > 1 {
+            self.node_padding
+                .min(available_height / (max_layer_len - 1) as f64 * 0.5)
+        } else {
+            self.node_padding
+        };
+
+        let ky_min = layers
+            .iter()
+            .filter(|l| !l.is_empty())
+            .filter_map(|layer_nodes| {
+                let total_value: f64 = layer_nodes.iter().map(|&i| node_values[i]).sum();
+                (total_value > 0.0).then(|| {
+                    let pad = py * (layer_nodes.len().saturating_sub(1)) as f64;
+                    ((available_height - pad).max(1e-6)) / total_value
+                })
+            })
+            .fold(f64::INFINITY, f64::min);
+        let ky = if ky_min.is_finite() && ky_min > 0.0 {
+            ky_min
+        } else {
+            0.0
+        };
 
         let mut node_y0 = vec![0.0f64; n];
         let mut node_y1 = vec![0.0f64; n];
@@ -409,32 +446,25 @@ impl SankeyLayout {
             if layer_nodes.is_empty() {
                 continue;
             }
-            let total_value: f64 = layer_nodes.iter().map(|&i| node_values[i]).sum();
-            let total_padding = self.node_padding * (layer_nodes.len() as f64 - 1.0).max(0.0);
-            let k = if total_value > 0.0 {
-                (available_height - total_padding) / total_value
-            } else {
-                1.0
-            };
-
             let mut y = y0;
             for &ni in layer_nodes {
                 node_y0[ni] = y;
-                let h = node_values[ni] * k;
+                let h = node_values[ni] * ky;
                 node_y1[ni] = y + h;
-                y += h + self.node_padding;
+                y += h + py;
             }
         }
 
-        // Iterative relaxation to reduce link crossings
+        // Iterative relaxation to reduce link crossings, with bidirectional `[y0, y1]` collision clamping.
         for _ in 0..self.iterations {
-            // Relax nodes based on linked node positions
             for layer_nodes in &layers {
+                if layer_nodes.is_empty() {
+                    continue;
+                }
                 for &ni in layer_nodes {
                     let mut weighted_y = 0.0;
                     let mut total_weight = 0.0;
 
-                    // Pull toward source positions
                     for &li in &target_links[ni] {
                         let si = resolved_links[li].0;
                         let center = f64::midpoint(node_y0[si], node_y1[si]);
@@ -442,7 +472,6 @@ impl SankeyLayout {
                         weighted_y += center * w;
                         total_weight += w;
                     }
-                    // Pull toward target positions
                     for &li in &source_links[ni] {
                         let ti = resolved_links[li].1;
                         let center = f64::midpoint(node_y0[ti], node_y1[ti]);
@@ -455,13 +484,13 @@ impl SankeyLayout {
                         let target_center = weighted_y / total_weight;
                         let current_center = f64::midpoint(node_y0[ni], node_y1[ni]);
                         let h = node_y1[ni] - node_y0[ni];
-                        let dy = (target_center - current_center) * 0.5; // damped
-                        node_y0[ni] = (node_y0[ni] + dy).max(y0).min(y1 - h);
+                        let dy = (target_center - current_center) * 0.5;
+                        node_y0[ni] = (node_y0[ni] + dy).max(y0).min((y1 - h).max(y0));
                         node_y1[ni] = node_y0[ni] + h;
                     }
                 }
 
-                // Resolve overlaps within layer
+                // Resolve overlaps top-down, then clamp bottom-up inside `[y0, y1]` (`d3-sankey`).
                 let mut sorted_nodes: Vec<usize> = layer_nodes.clone();
                 sorted_nodes.sort_by(|&a, &b| {
                     node_y0[a]
@@ -476,7 +505,20 @@ impl SankeyLayout {
                         node_y0[ni] += overlap;
                         node_y1[ni] = node_y0[ni] + h;
                     }
-                    prev_bottom = node_y1[ni] + self.node_padding;
+                    prev_bottom = node_y1[ni] + py;
+                }
+
+                // Bottom-up pass: push overflowing bottom nodes back inside `y1`.
+                let mut next_top = y1;
+                for &ni in sorted_nodes.iter().rev() {
+                    let overflow = node_y1[ni] - next_top;
+                    if overflow > 0.0 {
+                        let h = node_y1[ni] - node_y0[ni];
+                        node_y1[ni] -= overflow;
+                        node_y0[ni] = (node_y1[ni] - h).max(y0);
+                        node_y1[ni] = node_y0[ni] + h;
+                    }
+                    next_top = node_y0[ni] - py;
                 }
             }
         }
@@ -530,27 +572,14 @@ impl SankeyLayout {
             let source_node = &nodes[si];
             let target_node = &nodes[ti];
 
-            // Link width proportional to value, scaled to node height
-            let source_height = source_node.y1 - source_node.y0;
-            let source_k = if source_node.value > 0.0 {
-                source_height / source_node.value
-            } else {
-                0.0
-            };
-            let width = val * source_k;
+            // Link width proportional to value using global conserved scale `ky`.
+            let width = val * ky;
 
             let link_y0 = source_node.y0 + source_y_used[si] + width / 2.0;
             source_y_used[si] += width;
 
-            let target_height = target_node.y1 - target_node.y0;
-            let target_k = if target_node.value > 0.0 {
-                target_height / target_node.value
-            } else {
-                0.0
-            };
-            let target_width = val * target_k;
-            let link_y1 = target_node.y0 + target_y_used[ti] + target_width / 2.0;
-            target_y_used[ti] += target_width;
+            let link_y1 = target_node.y0 + target_y_used[ti] + width / 2.0;
+            target_y_used[ti] += width;
 
             // D3 sankey link path: horizontal cubic Bézier
             let sx = source_node.x1;
@@ -715,6 +744,59 @@ impl SankeyLayout {
 
         Ok(resolved_links)
     }
+}
+
+fn detect_cycle_back_edges(
+    n: usize,
+    resolved_links: &[(usize, usize, f64)],
+    source_links: &[Vec<usize>],
+) -> Vec<bool> {
+    let mut is_back = vec![false; resolved_links.len()];
+    let mut state = vec![0u8; n]; // 0 = unvisited, 1 = visiting, 2 = visited
+
+    // Visit zero-indegree sources first, then remaining nodes in index order.
+    let mut has_incoming = vec![false; n];
+    for &(si, ti, _) in resolved_links {
+        if si != ti {
+            has_incoming[ti] = true;
+        }
+    }
+    let mut roots: Vec<usize> = (0..n).filter(|&i| !has_incoming[i]).collect();
+    roots.extend((0..n).filter(|&i| has_incoming[i]));
+
+    fn dfs(
+        u: usize,
+        resolved_links: &[(usize, usize, f64)],
+        source_links: &[Vec<usize>],
+        state: &mut [u8],
+        is_back: &mut [bool],
+    ) {
+        state[u] = 1;
+        let mut out_edges = source_links[u].clone();
+        // Prioritize heavier forward flows before lighter feedback edges.
+        out_edges.sort_by(|&a, &b| {
+            resolved_links[b]
+                .2
+                .partial_cmp(&resolved_links[a].2)
+                .unwrap_or(Ordering::Equal)
+        });
+        for li in out_edges {
+            let v = resolved_links[li].1;
+            if u == v || state[v] == 1 {
+                is_back[li] = true;
+            } else if state[v] == 0 {
+                dfs(v, resolved_links, source_links, state, is_back);
+            }
+        }
+        state[u] = 2;
+    }
+
+    for start in roots {
+        if state[start] == 0 {
+            dfs(start, resolved_links, source_links, &mut state, &mut is_back);
+        }
+    }
+    is_back
 }
 
 fn link_sort_context(

@@ -1,5 +1,21 @@
 # Unreleased
 
+# 0.11.1
+
+## Fixed
+
+- Updated sRGB linearization threshold to `0.04045`, composited translucent
+  foregrounds over background before computing `contrast_ratio`, updated
+  `EditorTheme::appearance()` luminance threshold to `0.1791`, and solved
+  `text_primary` jointly against both `background` and `surface` in
+  `auto_fix_contrast`.
+
+## Performance
+
+- Replaced the 1%-step loop in `nearest_passing_color` with a 24-step
+  `f32::midpoint` binary search and cached `cached_accessibility_badge`
+  on `ThemeEditor` across redraws.
+
 # 0.11.0
 
 # 0.10.8 - 2026-10-09

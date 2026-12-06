@@ -14,8 +14,7 @@
 // Rust guideline compliant 2026-02-21
 
 use crate::ComponentTheme;
-use crate::accessibility::{AccessibilityExt, AccessibilityNode, AriaProps, AriaRole};
-use crate::theme::ThemeExt;
+use crate::accessibility::AriaRole;
 use gpui::prelude::{
     InteractiveElement, IntoElement, ParentElement, RenderOnce, StatefulInteractiveElement, Styled,
 };
@@ -23,8 +22,43 @@ use gpui::{App, Div, ElementId, FontWeight, Rgba, SharedString, Stateful, Window
 use gpui_design::DesignSystem;
 use std::sync::Arc;
 
-mod inline;
+pub mod code_block;
+pub mod inline;
+pub mod math;
+pub mod mermaid;
+pub mod parser;
+pub mod stream;
+pub mod table;
+pub mod view;
+
 use inline::InlineMarkdown;
+
+pub use code_block::{highlight_code_spans, resolve_fence_label};
+pub use inline::{
+    InlineLinkHandlers, InlineRuns, InlineRunsView, InlineStyle, is_navigable_link, is_safe_anchor,
+    openable, parse_inline_runs,
+};
+pub use math::{
+    MathNode, MatrixKind, format_inline_math, lookup_symbol, parse_math, render_display_math,
+    render_math_node,
+};
+pub use mermaid::{
+    FlowDirection, FlowEdgeStyle, FlowNodeShape, LayeredGraphLayout, MermaidDiagram, MermaidError,
+    MermaidPalette, SequenceDiagram, XyChartDiagram, build_mermaid_scene, parse_mermaid,
+    render_mermaid_scene,
+};
+pub use parser::{
+    MarkdownDocument, MdAlertKind, MdBlock, MdColumnAlign, MdFootnote, MdListItem, MdTable,
+    TocEntry, hash_markdown_source, markdown_parser_options, slugify_heading, strip_html_comments,
+};
+pub use stream::{MarkdownStreamBuffer, toggle_markdown_task};
+pub use table::{
+    MAX_TABLE_COL_WIDTH, MIN_TABLE_COL_WIDTH, MarkdownTextMeasure, compute_natural_column_widths,
+};
+pub use view::{
+    CustomFenceRenderer, LinkClickCallback, MarkdownImagePolicy, MarkdownView, TaskToggleCallback,
+    estimate_block_height,
+};
 
 /// One parsed Markdown block.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -470,23 +504,23 @@ impl Markdown {
 }
 
 impl RenderOnce for Markdown {
-    fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
-        cx.register_accessible(AccessibilityNode {
-            element_id: self.id.clone(),
-            label: self
-                .aria_label
-                .clone()
-                .unwrap_or_else(|| "Markdown content".into()),
-            props: AriaProps::with_role(self.aria_role.unwrap_or(AriaRole::Group)),
-        });
-
-        let global_theme = cx.theme();
-        let theme = self
-            .theme
-            .clone()
-            .unwrap_or_else(|| MarkdownTheme::from(global_theme));
-        let design = crate::design::resolve_design(self.design.clone(), cx);
-        self.build_with_theme_and_design(&theme, &design)
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let mut view = MarkdownView::new(self.id, self.source)
+            .size(self.size)
+            .selectable(false)
+            .image_policy(MarkdownImagePolicy::AllowAll)
+            .aria_role(self.aria_role.unwrap_or(AriaRole::Group))
+            .aria_label(
+                self.aria_label
+                    .unwrap_or_else(|| SharedString::from("Markdown content")),
+            );
+        if let Some(theme) = self.theme {
+            view = view.theme(theme);
+        }
+        if let Some(design) = self.design {
+            view = view.design(design);
+        }
+        view.render(window, cx)
     }
 }
 

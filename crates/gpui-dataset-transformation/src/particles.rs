@@ -109,19 +109,24 @@ impl<'a> TimeSampler<'a> {
         })
     }
 
-    pub(crate) fn velocity_at(&self, p: [f64; 3], time: f64) -> Option<[f64; 3]> {
+    pub(crate) fn velocity_at_with_hint(
+        &self,
+        p: [f64; 3],
+        time: f64,
+        last_cell: &mut Option<usize>,
+    ) -> Option<[f64; 3]> {
         if !time.is_finite() {
             return None;
         }
         let (lo, hi, frac) = self.axis.locate(time).ok()?;
         if frac == 1.0 {
-            return self.tracers[hi].velocity(p);
+            return self.tracers[hi].velocity_with_hint(p, last_cell);
         }
-        let v_lo = self.tracers[lo].velocity(p)?;
+        let v_lo = self.tracers[lo].velocity_with_hint(p, last_cell)?;
         if lo == hi || frac == 0.0 {
             return Some(v_lo);
         }
-        let v_hi = self.tracers[hi].velocity(p)?;
+        let v_hi = self.tracers[hi].velocity_with_hint(p, last_cell)?;
         Some([
             crate::convert::blend(v_lo[0], v_hi[0], frac),
             crate::convert::blend(v_lo[1], v_hi[1], frac),
@@ -129,25 +134,48 @@ impl<'a> TimeSampler<'a> {
         ])
     }
 
-    /// Midpoint-RK2 step of physical size `dt` at `time`; `None` outside.
-    pub(crate) fn rk2(&self, p: [f64; 3], time: f64, dt: f64) -> Option<[f64; 3]> {
+    /// Midpoint-RK2 step of physical size `dt` at `time`, carrying `v_curr -> v_next`
+    /// and spatial `last_cell` hint; `None` outside.
+    pub(crate) fn rk2_from_velocity(
+        &self,
+        p: [f64; 3],
+        v: [f64; 3],
+        time: f64,
+        dt: f64,
+        last_cell: &mut Option<usize>,
+    ) -> Option<([f64; 3], [f64; 3])> {
         if !dt.is_finite() {
             return None;
         }
-        let v = self.velocity_at(p, time)?;
         let mid = [
             (0.5 * dt).mul_add(v[0], p[0]),
             (0.5 * dt).mul_add(v[1], p[1]),
             (0.5 * dt).mul_add(v[2], p[2]),
         ];
-        let vm = self.velocity_at(mid, time + 0.5 * dt)?;
+        let vm = self.velocity_at_with_hint(mid, time + 0.5 * dt, last_cell)?;
         let next = [
             dt.mul_add(vm[0], p[0]),
             dt.mul_add(vm[1], p[1]),
             dt.mul_add(vm[2], p[2]),
         ];
-        self.velocity_at(next, time + dt)?;
-        Some(next)
+        let v_next = self.velocity_at_with_hint(next, time + dt, last_cell)?;
+        Some((next, v_next))
+    }
+
+    /// Midpoint-RK2 step of physical size `dt` at `time` with cell hint; `None` outside.
+    pub(crate) fn rk2_with_hint(
+        &self,
+        p: [f64; 3],
+        time: f64,
+        dt: f64,
+        last_cell: &mut Option<usize>,
+    ) -> Option<[f64; 3]> {
+        if !dt.is_finite() {
+            return None;
+        }
+        let v = self.velocity_at_with_hint(p, time, last_cell)?;
+        self.rk2_from_velocity(p, v, time, dt, last_cell)
+            .map(|(next, _)| next)
     }
 }
 
@@ -189,9 +217,11 @@ pub fn particle_frames(
             "particle frame time is not representable".into(),
         ));
     }
+    let mut last_cells: Vec<Option<usize>> = vec![None; seeds.len()];
     let mut alive: Vec<bool> = seeds
         .iter()
-        .map(|&seed| sampler.velocity_at(seed, t0).is_some())
+        .zip(&mut last_cells)
+        .map(|(&seed, cell)| sampler.velocity_at_with_hint(seed, t0, cell).is_some())
         .collect();
     let mut histories: Vec<Vec<[f64; 3]>> = seeds
         .iter()
@@ -202,12 +232,16 @@ pub fn particle_frames(
     for frame in 0..options.frames {
         let start_time = options.dt.mul_add(frame.saturating_sub(1) as f64, t0);
         if frame > 0 {
-            for (history, is_alive) in histories.iter_mut().zip(alive.iter_mut()) {
+            for ((history, is_alive), last_cell) in histories
+                .iter_mut()
+                .zip(alive.iter_mut())
+                .zip(last_cells.iter_mut())
+            {
                 if !*is_alive {
                     continue;
                 }
                 let p = *history.last().unwrap_or(&[0.0; 3]);
-                let Some(next) = sampler.rk2(p, start_time, options.dt) else {
+                let Some(next) = sampler.rk2_with_hint(p, start_time, options.dt, last_cell) else {
                     *is_alive = false;
                     continue;
                 };
@@ -413,46 +447,60 @@ pub fn streak_frames(
             "streak frame time is not representable".into(),
         ));
     }
-    // (seed index, release frame, position, alive)
-    let mut particles: Vec<(usize, usize, [f64; 3], bool)> = Vec::new();
+    struct StreakParticle {
+        release: usize,
+        pos: [f64; 3],
+        last_cell: Option<usize>,
+    }
+
+    // Per-seed particle chains in chronological release order (O(frames * S) total).
+    let mut chains: Vec<Vec<StreakParticle>> = (0..seeds.len()).map(|_| Vec::new()).collect();
     let mut frames = Vec::with_capacity(options.frames);
     for frame in 0..options.frames {
         let time = options.dt.mul_add(frame as f64, t0);
         let start_time = options.dt.mul_add(frame.saturating_sub(1) as f64, t0);
-        if frame % options.release_every == 0 {
-            for (seed, &position) in seeds.iter().enumerate() {
-                if sampler.velocity_at(position, time).is_some() {
-                    particles.push((seed, frame, position, true));
-                }
-            }
-        }
         if frame > 0 {
-            for particle in &mut particles {
-                if !particle.3 || particle.1 == frame {
-                    continue;
-                }
-                match sampler.rk2(particle.2, start_time, options.dt) {
-                    Some(next) => {
-                        particle.2 = next;
+            for chain in &mut chains {
+                chain.retain_mut(|particle| {
+                    match sampler.rk2_with_hint(
+                        particle.pos,
+                        start_time,
+                        options.dt,
+                        &mut particle.last_cell,
+                    ) {
+                        Some(next) => {
+                            particle.pos = next;
+                            true
+                        }
+                        None => false,
                     }
-                    _ => particle.3 = false,
+                });
+            }
+        }
+        if frame % options.release_every == 0 {
+            for (chain, &position) in chains.iter_mut().zip(seeds.iter()) {
+                let mut last_cell = None;
+                if sampler
+                    .velocity_at_with_hint(position, time, &mut last_cell)
+                    .is_some()
+                {
+                    chain.push(StreakParticle {
+                        release: frame,
+                        pos: position,
+                        last_cell,
+                    });
                 }
             }
         }
-        particles.retain(|particle| particle.3);
         // Build one polyline per seed, oldest release first.
         let mut positions: Vec<[f64; 3]> = Vec::new();
         let mut ages: Vec<f64> = Vec::new();
         let mut cells = ParticleCells::new();
-        for seed in 0..seeds.len() {
-            let line = particles
-                .iter()
-                .filter(|p| p.0 == seed && p.3)
-                .map(|p| (p.1, p.2));
-            for (i, (release, position)) in line.enumerate() {
+        for chain in &chains {
+            for (i, particle) in chain.iter().enumerate() {
                 let id = crate::geometry::output_base(positions.len(), 1)?;
-                positions.push(position);
-                ages.push((frame - release) as f64 * options.dt);
+                positions.push(particle.pos);
+                ages.push((frame - particle.release) as f64 * options.dt);
                 if i > 0 {
                     cells.push(CellType::Line, &[id - 1, id]);
                 }

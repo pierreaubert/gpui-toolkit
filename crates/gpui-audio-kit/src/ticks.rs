@@ -20,14 +20,17 @@ pub enum ScaleType {
     /// Quadratic scale: position = ((value - min) / (max - min))^2
     /// Emphasizes values near max (spreads out the top, compresses the bottom)
     Quadratic,
-    /// Logarithmic scale: position = log(value - min + 1) / log(max - min + 1)
-    /// Good for frequency or amplitude displays
+    /// Logarithmic scale: `ln(value / min) / ln(max / min)` for positive ranges
+    /// (falling back cleanly to shifted log only when `min <= 0.0`).
     Logarithmic,
 }
 
 impl ScaleType {
     /// Convert a value to a position (0.0 to 1.0) based on the scale type
     pub fn value_to_position(&self, value: f64, min: f64, max: f64) -> f32 {
+        if !value.is_finite() || !min.is_finite() || !max.is_finite() || max <= min {
+            return 0.0;
+        }
         let normalized = ((value - min) / (max - min)).clamp(0.0, 1.0);
 
         let position = match self {
@@ -37,14 +40,24 @@ impl ScaleType {
                 normalized * normalized
             }
             ScaleType::Logarithmic => {
-                // Use log scale (add 1 to avoid log(0))
-                let range = max - min;
-                if range <= 0.0 {
-                    0.0
+                if min > 0.0 {
+                    let clamped = value.clamp(min, max);
+                    let log_ratio = (max / min).ln();
+                    if log_ratio.abs() <= f64::EPSILON {
+                        0.0
+                    } else {
+                        ((clamped / min).ln() / log_ratio).clamp(0.0, 1.0)
+                    }
                 } else {
-                    let log_val = ((value - min).max(0.0) + 1.0).ln();
+                    // Shifted-log fallback when `min <= 0.0`.
+                    let range = max - min;
+                    let log_val = ((value - min).clamp(0.0, range) + 1.0).ln();
                     let log_max = (range + 1.0).ln();
-                    (log_val / log_max).clamp(0.0, 1.0)
+                    if log_max.abs() <= f64::EPSILON {
+                        0.0
+                    } else {
+                        (log_val / log_max).clamp(0.0, 1.0)
+                    }
                 }
             }
         };
@@ -55,26 +68,27 @@ impl ScaleType {
     /// Convert a position (0.0 to 1.0) back to a value based on the scale type
     #[allow(dead_code)]
     pub fn position_to_value(&self, position: f32, min: f64, max: f64) -> f64 {
+        if !position.is_finite() || !min.is_finite() || !max.is_finite() || max <= min {
+            return min;
+        }
         let pos = f64::from(position).clamp(0.0, 1.0);
 
-        let normalized = match self {
-            ScaleType::Linear => pos,
+        match self {
+            ScaleType::Linear => min + pos * (max - min),
             ScaleType::Quadratic => {
                 // Square root to reverse the quadratic
-                pos.sqrt()
+                min + pos.sqrt() * (max - min)
             }
             ScaleType::Logarithmic => {
-                let range = max - min;
-                if range <= 0.0 {
-                    0.0
+                if min > 0.0 {
+                    min * (max / min).powf(pos)
                 } else {
+                    let range = max - min;
                     let log_max = (range + 1.0).ln();
-                    (pos * log_max).exp() - 1.0
+                    min + ((pos * log_max).exp() - 1.0).clamp(0.0, range)
                 }
             }
-        };
-
-        min + normalized * (max - min)
+        }
     }
 }
 
@@ -411,8 +425,14 @@ mod tests {
         assert_eq!(scale.value_to_position(min, min, max), 0.0);
         assert_eq!(scale.value_to_position(max, min, max), 1.0);
         let mid = scale.value_to_position(1_000.0, min, max);
-        assert!(mid > 0.0 && mid < 1.0);
-        assert!(scale.position_to_value(mid, min, max) >= min);
+        let expected_1k = ((1_000.0_f64 / 20.0).ln() / (20_000.0_f64 / 20.0).ln()) as f32;
+        assert!((mid - expected_1k).abs() < 1e-6);
+        assert!((scale.position_to_value(mid, min, max) - 1_000.0).abs() < 1e-2);
+
+        // Non-positive min falls back cleanly without NaN.
+        let non_pos = scale.value_to_position(50.0, 0.0, 100.0);
+        assert!(non_pos > 0.0 && non_pos < 1.0);
+        assert!((scale.position_to_value(non_pos, 0.0, 100.0) - 50.0).abs() < 1e-4);
     }
 
     #[test]

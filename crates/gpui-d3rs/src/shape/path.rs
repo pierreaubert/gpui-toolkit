@@ -1,8 +1,10 @@
 //! Path building utilities
 //!
-//! Provides an SVG-like path builder for creating complex shapes.
+//! Provides an SVG-like path builder and SVG path parser for creating and inspecting shapes.
 
-use std::f64::consts::PI;
+use std::f64::consts::{PI, TAU};
+use std::fmt;
+use std::str::FromStr;
 
 mod flatten;
 mod path_builder;
@@ -20,17 +22,50 @@ use flatten::flatten_arc;
 use flatten::flatten_cubic;
 use flatten::flatten_elliptical_arc;
 use flatten::flatten_quadratic;
+use flatten::sanitize_tolerance;
+
+/// Error returned when parsing an SVG path data string via [`Path::from_svg_path`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PathParseError {
+    pub message: String,
+    pub offset: usize,
+}
+
+impl fmt::Display for PathParseError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "SVG path parse error at byte {}: {}",
+            self.offset, self.message
+        )
+    }
+}
+
+impl std::error::Error for PathParseError {}
 
 /// A path consisting of drawing commands.
 #[derive(Debug, Clone, Default)]
 pub struct Path {
-    commands: Vec<PathCommand>,
+    pub(crate) commands: Vec<PathCommand>,
+    pub(crate) precision: Option<u32>,
 }
 
 impl Path {
     /// Create a new empty path.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Configure decimal rounding precision for SVG serialization (`d3.pathRound(digits)`).
+    pub fn round(mut self, digits: u32) -> Self {
+        self.precision = Some(digits.min(20));
+        self
+    }
+
+    /// Parse an SVG path `d` attribute string supporting `M/m`, `L/l`, `H/h`, `V/v`,
+    /// `C/c`, `S/s`, `Q/q`, `T/t`, `A/a`, and `Z/z`.
+    pub fn from_svg_path(d: &str) -> Result<Self, PathParseError> {
+        parse_svg_path(d)
     }
 
     /// Get the commands in this path.
@@ -91,7 +126,6 @@ impl Path {
                 }
                 PathCommand::ClosePath => current = subpath_start,
                 PathCommand::QuadraticCurveTo { x1, y1, x, y } => {
-                    // Approximate bounds with control point and endpoint
                     min_x = min_x.min(x1).min(x);
                     min_y = min_y.min(y1).min(y);
                     max_x = max_x.max(x1).max(x);
@@ -106,7 +140,6 @@ impl Path {
                     x,
                     y,
                 } => {
-                    // Approximate bounds with control points and endpoint
                     min_x = min_x.min(x1).min(x2).min(x);
                     min_y = min_y.min(y1).min(y2).min(y);
                     max_x = max_x.max(x1).max(x2).max(x);
@@ -121,16 +154,14 @@ impl Path {
                     end_angle,
                     ..
                 } => {
-                    // Approximate with bounding circle
                     min_x = min_x.min(x - radius);
                     min_y = min_y.min(y - radius);
                     max_x = max_x.max(x + radius);
                     max_y = max_y.max(y + radius);
-                    // Update with start point too
                     let start_x = x + radius * start_angle.cos();
                     let start_y = y + radius * start_angle.sin();
                     min_x = min_x.min(start_x);
-                    min_y = min_y.min(start_y);
+                    min_y = min_y.min(start_x.min(start_y));
                     max_x = max_x.max(start_x);
                     max_y = max_y.max(start_y);
                     current =
@@ -191,14 +222,8 @@ impl Path {
     }
 
     /// Flatten the path into line segments.
-    ///
-    /// Converts curves and arcs into sequences of line segments
-    /// for rendering or hit testing.
-    ///
-    /// # Arguments
-    ///
-    /// * `tolerance` - Maximum distance between curve and approximation
     pub fn flatten(&self, tolerance: f64) -> Vec<Point> {
+        let tolerance = sanitize_tolerance(tolerance);
         let mut points = Vec::new();
         let mut current = Point::default();
         let mut start = Point::default();
@@ -313,7 +338,32 @@ impl Path {
 
     /// Write the SVG path string representation into `buf`.
     pub fn write_svg_string(&self, buf: &mut String) {
+        self.write_svg_with_precision(self.precision, buf);
+    }
+
+    /// Write the SVG path string representation rounded to `digits` decimal places into `buf`.
+    pub fn write_svg_string_rounded(&self, digits: u32, buf: &mut String) {
+        self.write_svg_with_precision(Some(digits.min(20)), buf);
+    }
+
+    fn write_svg_with_precision(&self, precision: Option<u32>, buf: &mut String) {
         use std::fmt::Write;
+
+        let fmt_num = |v: f64, out: &mut String| {
+            let clean = if v == 0.0 { 0.0 } else { v };
+            if let Some(d) = precision {
+                let factor = 10_f64.powi(d as i32);
+                let rounded = (clean * factor).round() / factor;
+                let rounded = if rounded == 0.0 { 0.0 } else { rounded };
+                write!(out, "{rounded}").unwrap();
+            } else {
+                write!(out, "{clean}").unwrap();
+            }
+        };
+
+        let mut has_subpath = false;
+        let mut current = Point::default();
+        let mut subpath_start = Point::default();
 
         for cmd in &self.commands {
             if !buf.is_empty() {
@@ -322,22 +372,49 @@ impl Path {
 
             match *cmd {
                 PathCommand::MoveTo { x, y } => {
-                    write!(buf, "M{x},{y}").unwrap();
+                    buf.push('M');
+                    fmt_num(x, buf);
+                    buf.push(',');
+                    fmt_num(y, buf);
+                    current = Point::new(x, y);
+                    subpath_start = current;
+                    has_subpath = true;
                 }
                 PathCommand::LineTo { x, y } => {
-                    write!(buf, "L{x},{y}").unwrap();
+                    buf.push('L');
+                    fmt_num(x, buf);
+                    buf.push(',');
+                    fmt_num(y, buf);
+                    current = Point::new(x, y);
+                    has_subpath = true;
                 }
                 PathCommand::HorizontalLineTo { x } => {
-                    write!(buf, "H{x}").unwrap();
+                    buf.push('H');
+                    fmt_num(x, buf);
+                    current.x = x;
+                    has_subpath = true;
                 }
                 PathCommand::VerticalLineTo { y } => {
-                    write!(buf, "V{y}").unwrap();
+                    buf.push('V');
+                    fmt_num(y, buf);
+                    current.y = y;
+                    has_subpath = true;
                 }
                 PathCommand::ClosePath => {
                     buf.push('Z');
+                    current = subpath_start;
                 }
                 PathCommand::QuadraticCurveTo { x1, y1, x, y } => {
-                    write!(buf, "Q{x1},{y1},{x},{y}").unwrap();
+                    buf.push('Q');
+                    fmt_num(x1, buf);
+                    buf.push(',');
+                    fmt_num(y1, buf);
+                    buf.push(',');
+                    fmt_num(x, buf);
+                    buf.push(',');
+                    fmt_num(y, buf);
+                    current = Point::new(x, y);
+                    has_subpath = true;
                 }
                 PathCommand::CubicCurveTo {
                     x1,
@@ -347,7 +424,20 @@ impl Path {
                     x,
                     y,
                 } => {
-                    write!(buf, "C{x1},{y1},{x2},{y2},{x},{y}").unwrap();
+                    buf.push('C');
+                    fmt_num(x1, buf);
+                    buf.push(',');
+                    fmt_num(y1, buf);
+                    buf.push(',');
+                    fmt_num(x2, buf);
+                    buf.push(',');
+                    fmt_num(y2, buf);
+                    buf.push(',');
+                    fmt_num(x, buf);
+                    buf.push(',');
+                    fmt_num(y, buf);
+                    current = Point::new(x, y);
+                    has_subpath = true;
                 }
                 PathCommand::Arc {
                     x,
@@ -355,28 +445,89 @@ impl Path {
                     radius,
                     start_angle,
                     end_angle,
-                    ..
+                    anticlockwise,
                 } => {
-                    // Convert to SVG arc format
-                    let x1 = x + radius * start_angle.cos();
-                    let y1 = y + radius * start_angle.sin();
-                    let x2 = x + radius * end_angle.cos();
-                    let y2 = y + radius * end_angle.sin();
-                    let large_arc = (end_angle - start_angle).abs() > PI;
-                    let sweep = end_angle > start_angle;
-                    write!(
-                        buf,
-                        "M{},{} A{},{},0,{},{},{},{}",
-                        x1,
-                        y1,
-                        radius,
-                        radius,
-                        i32::from(large_arc),
-                        i32::from(sweep),
-                        x2,
-                        y2
-                    )
-                    .unwrap();
+                    let r = radius.max(0.0);
+                    let cw = !anticlockwise;
+                    let mut da = if cw {
+                        end_angle - start_angle
+                    } else {
+                        start_angle - end_angle
+                    };
+                    if da < 0.0 {
+                        da = da.rem_euclid(TAU);
+                        if da == 0.0 && (end_angle - start_angle).abs() > 1e-6 {
+                            da = TAU;
+                        }
+                    }
+
+                    let x0 = x + r * start_angle.cos();
+                    let y0 = y + r * start_angle.sin();
+                    let x1 = x + r * end_angle.cos();
+                    let y1 = y + r * end_angle.sin();
+
+                    let mut need_space = false;
+                    if !has_subpath {
+                        buf.push('M');
+                        fmt_num(x0, buf);
+                        buf.push(',');
+                        fmt_num(y0, buf);
+                        subpath_start = Point::new(x0, y0);
+                        has_subpath = true;
+                        need_space = true;
+                    } else if (current.x - x0).hypot(current.y - y0) > 1e-6 {
+                        buf.push('L');
+                        fmt_num(x0, buf);
+                        buf.push(',');
+                        fmt_num(y0, buf);
+                        need_space = true;
+                    }
+
+                    if r > 1e-12 {
+                        let sweep_flag = i32::from(cw);
+                        if da >= TAU - 1e-6 {
+                            let xm = x - r * start_angle.cos();
+                            let ym = y - r * start_angle.sin();
+                            if need_space {
+                                buf.push(' ');
+                            }
+                            buf.push('A');
+                            fmt_num(r, buf);
+                            buf.push(',');
+                            fmt_num(r, buf);
+                            write!(buf, ",0,1,{sweep_flag},").unwrap();
+                            fmt_num(xm, buf);
+                            buf.push(',');
+                            fmt_num(ym, buf);
+                            buf.push_str(" A");
+                            fmt_num(r, buf);
+                            buf.push(',');
+                            fmt_num(r, buf);
+                            write!(buf, ",0,1,{sweep_flag},").unwrap();
+                            fmt_num(x0, buf);
+                            buf.push(',');
+                            fmt_num(y0, buf);
+                            current = Point::new(x0, y0);
+                        } else if da > 1e-9 {
+                            let large_flag = i32::from(da > PI);
+                            if need_space {
+                                buf.push(' ');
+                            }
+                            buf.push('A');
+                            fmt_num(r, buf);
+                            buf.push(',');
+                            fmt_num(r, buf);
+                            write!(buf, ",0,{large_flag},{sweep_flag},").unwrap();
+                            fmt_num(x1, buf);
+                            buf.push(',');
+                            fmt_num(y1, buf);
+                            current = Point::new(x1, y1);
+                        } else {
+                            current = Point::new(x0, y0);
+                        }
+                    } else {
+                        current = Point::new(x, y);
+                    }
                 }
                 PathCommand::EllipticalArc {
                     rx,
@@ -387,18 +538,18 @@ impl Path {
                     x,
                     y,
                 } => {
-                    write!(
-                        buf,
-                        "A{},{},{},{},{},{},{}",
-                        rx,
-                        ry,
-                        x_axis_rotation,
-                        i32::from(large_arc),
-                        i32::from(sweep),
-                        x,
-                        y
-                    )
-                    .unwrap();
+                    buf.push('A');
+                    fmt_num(rx, buf);
+                    buf.push(',');
+                    fmt_num(ry, buf);
+                    buf.push(',');
+                    fmt_num(x_axis_rotation, buf);
+                    write!(buf, ",{},{},", i32::from(large_arc), i32::from(sweep)).unwrap();
+                    fmt_num(x, buf);
+                    buf.push(',');
+                    fmt_num(y, buf);
+                    current = Point::new(x, y);
+                    has_subpath = true;
                 }
                 PathCommand::Rect {
                     x,
@@ -406,19 +557,26 @@ impl Path {
                     width,
                     height,
                 } => {
-                    write!(
-                        buf,
-                        "M{},{} L{},{} L{},{} L{},{} Z",
-                        x,
-                        y,
-                        x + width,
-                        y,
-                        x + width,
-                        y + height,
-                        x,
-                        y + height
-                    )
-                    .unwrap();
+                    buf.push('M');
+                    fmt_num(x, buf);
+                    buf.push(',');
+                    fmt_num(y, buf);
+                    buf.push_str(" L");
+                    fmt_num(x + width, buf);
+                    buf.push(',');
+                    fmt_num(y, buf);
+                    buf.push_str(" L");
+                    fmt_num(x + width, buf);
+                    buf.push(',');
+                    fmt_num(y + height, buf);
+                    buf.push_str(" L");
+                    fmt_num(x, buf);
+                    buf.push(',');
+                    fmt_num(y + height, buf);
+                    buf.push_str(" Z");
+                    current = Point::new(x, y);
+                    subpath_start = current;
+                    has_subpath = true;
                 }
             }
         }
@@ -430,4 +588,333 @@ impl Path {
         self.write_svg_string(&mut s);
         s
     }
+
+    /// Convert to SVG path string with coordinates rounded to `digits` decimal places.
+    pub fn to_svg_string_rounded(&self, digits: u32) -> String {
+        let mut s = String::with_capacity(self.commands.len() * 24);
+        self.write_svg_string_rounded(digits, &mut s);
+        s
+    }
+}
+
+impl FromStr for Path {
+    type Err = PathParseError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::from_svg_path(s)
+    }
+}
+
+struct SvgScanner<'a> {
+    bytes: &'a [u8],
+    src: &'a str,
+    pos: usize,
+}
+
+impl<'a> SvgScanner<'a> {
+    fn new(src: &'a str) -> Self {
+        Self {
+            bytes: src.as_bytes(),
+            src,
+            pos: 0,
+        }
+    }
+
+    fn skip_ws_and_commas(&mut self) {
+        while self.pos < self.bytes.len() {
+            let b = self.bytes[self.pos];
+            if b.is_ascii_whitespace() || b == b',' {
+                self.pos += 1;
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn is_eof(&mut self) -> bool {
+        self.skip_ws_and_commas();
+        self.pos >= self.bytes.len()
+    }
+
+    fn peek_is_command(&mut self) -> bool {
+        self.skip_ws_and_commas();
+        self.pos < self.bytes.len() && self.bytes[self.pos].is_ascii_alphabetic()
+    }
+
+    fn next_command(&mut self) -> Result<char, PathParseError> {
+        self.skip_ws_and_commas();
+        if self.pos >= self.bytes.len() {
+            return Err(PathParseError {
+                message: "unexpected end of SVG path".to_string(),
+                offset: self.pos,
+            });
+        }
+        let b = self.bytes[self.pos];
+        if b.is_ascii_alphabetic() {
+            self.pos += 1;
+            Ok(b as char)
+        } else {
+            Err(PathParseError {
+                message: format!("expected SVG path command, found '{}'", b as char),
+                offset: self.pos,
+            })
+        }
+    }
+
+    fn next_number(&mut self) -> Result<f64, PathParseError> {
+        self.skip_ws_and_commas();
+        let start = self.pos;
+        if start >= self.bytes.len() {
+            return Err(PathParseError {
+                message: "expected number, found end of input".to_string(),
+                offset: start,
+            });
+        }
+
+        if matches!(self.bytes[self.pos], b'+' | b'-') {
+            self.pos += 1;
+        }
+        let mut saw_digit = false;
+        while self.pos < self.bytes.len() && self.bytes[self.pos].is_ascii_digit() {
+            self.pos += 1;
+            saw_digit = true;
+        }
+        if self.pos < self.bytes.len() && self.bytes[self.pos] == b'.' {
+            self.pos += 1;
+            while self.pos < self.bytes.len() && self.bytes[self.pos].is_ascii_digit() {
+                self.pos += 1;
+                saw_digit = true;
+            }
+        }
+        if !saw_digit {
+            return Err(PathParseError {
+                message: "expected numeric coordinate".to_string(),
+                offset: start,
+            });
+        }
+        if self.pos < self.bytes.len() && matches!(self.bytes[self.pos], b'e' | b'E') {
+            let exp_pos = self.pos;
+            self.pos += 1;
+            if self.pos < self.bytes.len() && matches!(self.bytes[self.pos], b'+' | b'-') {
+                self.pos += 1;
+            }
+            let mut exp_digits = false;
+            while self.pos < self.bytes.len() && self.bytes[self.pos].is_ascii_digit() {
+                self.pos += 1;
+                exp_digits = true;
+            }
+            if !exp_digits {
+                self.pos = exp_pos;
+            }
+        }
+
+        let token = &self.src[start..self.pos];
+        token.parse::<f64>().map_err(|_| PathParseError {
+            message: format!("invalid number '{token}'"),
+            offset: start,
+        })
+    }
+
+    fn next_arc_flag(&mut self) -> Result<bool, PathParseError> {
+        self.skip_ws_and_commas();
+        if self.pos >= self.bytes.len() {
+            return Err(PathParseError {
+                message: "expected arc flag ('0' or '1'), found end of input".to_string(),
+                offset: self.pos,
+            });
+        }
+        match self.bytes[self.pos] {
+            b'0' => {
+                self.pos += 1;
+                Ok(false)
+            }
+            b'1' => {
+                self.pos += 1;
+                Ok(true)
+            }
+            other => Err(PathParseError {
+                message: format!("expected arc flag '0' or '1', found '{}'", other as char),
+                offset: self.pos,
+            }),
+        }
+    }
+}
+
+fn parse_svg_path(d: &str) -> Result<Path, PathParseError> {
+    let mut scanner = SvgScanner::new(d);
+    let mut builder = PathBuilder::new();
+    let mut last_cubic_ctrl: Option<Point> = None;
+    let mut last_quad_ctrl: Option<Point> = None;
+
+    while !scanner.is_eof() {
+        let cmd_offset = scanner.pos;
+        let cmd = scanner.next_command()?;
+        let is_rel = cmd.is_ascii_lowercase();
+        let upper = cmd.to_ascii_uppercase();
+
+        match upper {
+            'Z' => {
+                builder = builder.close_path();
+                last_cubic_ctrl = None;
+                last_quad_ctrl = None;
+            }
+            'M' => {
+                let mut first = true;
+                while first || (!scanner.is_eof() && !scanner.peek_is_command()) {
+                    let mut x = scanner.next_number()?;
+                    let mut y = scanner.next_number()?;
+                    if is_rel {
+                        let cur = builder.current_point();
+                        x += cur.x;
+                        y += cur.y;
+                    }
+                    if first {
+                        builder = builder.move_to(x, y);
+                        first = false;
+                    } else {
+                        builder = builder.line_to(x, y);
+                    }
+                }
+                last_cubic_ctrl = None;
+                last_quad_ctrl = None;
+            }
+            'L' => {
+                let mut first = true;
+                while first || (!scanner.is_eof() && !scanner.peek_is_command()) {
+                    first = false;
+                    let mut x = scanner.next_number()?;
+                    let mut y = scanner.next_number()?;
+                    if is_rel {
+                        let cur = builder.current_point();
+                        x += cur.x;
+                        y += cur.y;
+                    }
+                    builder = builder.line_to(x, y);
+                }
+                last_cubic_ctrl = None;
+                last_quad_ctrl = None;
+            }
+            'H' => {
+                let mut first = true;
+                while first || (!scanner.is_eof() && !scanner.peek_is_command()) {
+                    first = false;
+                    let mut x = scanner.next_number()?;
+                    if is_rel {
+                        x += builder.current_point().x;
+                    }
+                    builder = builder.horizontal_line_to(x);
+                }
+                last_cubic_ctrl = None;
+                last_quad_ctrl = None;
+            }
+            'V' => {
+                let mut first = true;
+                while first || (!scanner.is_eof() && !scanner.peek_is_command()) {
+                    first = false;
+                    let mut y = scanner.next_number()?;
+                    if is_rel {
+                        y += builder.current_point().y;
+                    }
+                    builder = builder.vertical_line_to(y);
+                }
+                last_cubic_ctrl = None;
+                last_quad_ctrl = None;
+            }
+            'C' => {
+                let mut first = true;
+                while first || (!scanner.is_eof() && !scanner.peek_is_command()) {
+                    first = false;
+                    let cur = builder.current_point();
+                    let (ox, oy) = if is_rel { (cur.x, cur.y) } else { (0.0, 0.0) };
+                    let x1 = scanner.next_number()? + ox;
+                    let y1 = scanner.next_number()? + oy;
+                    let x2 = scanner.next_number()? + ox;
+                    let y2 = scanner.next_number()? + oy;
+                    let x = scanner.next_number()? + ox;
+                    let y = scanner.next_number()? + oy;
+                    builder = builder.cubic_curve_to(x1, y1, x2, y2, x, y);
+                    last_cubic_ctrl = Some(Point::new(x2, y2));
+                    last_quad_ctrl = None;
+                }
+            }
+            'S' => {
+                let mut first = true;
+                while first || (!scanner.is_eof() && !scanner.peek_is_command()) {
+                    first = false;
+                    let cur = builder.current_point();
+                    let (ox, oy) = if is_rel { (cur.x, cur.y) } else { (0.0, 0.0) };
+                    let (x1, y1) = match last_cubic_ctrl {
+                        Some(prev) => (2.0 * cur.x - prev.x, 2.0 * cur.y - prev.y),
+                        None => (cur.x, cur.y),
+                    };
+                    let x2 = scanner.next_number()? + ox;
+                    let y2 = scanner.next_number()? + oy;
+                    let x = scanner.next_number()? + ox;
+                    let y = scanner.next_number()? + oy;
+                    builder = builder.cubic_curve_to(x1, y1, x2, y2, x, y);
+                    last_cubic_ctrl = Some(Point::new(x2, y2));
+                    last_quad_ctrl = None;
+                }
+            }
+            'Q' => {
+                let mut first = true;
+                while first || (!scanner.is_eof() && !scanner.peek_is_command()) {
+                    first = false;
+                    let cur = builder.current_point();
+                    let (ox, oy) = if is_rel { (cur.x, cur.y) } else { (0.0, 0.0) };
+                    let x1 = scanner.next_number()? + ox;
+                    let y1 = scanner.next_number()? + oy;
+                    let x = scanner.next_number()? + ox;
+                    let y = scanner.next_number()? + oy;
+                    builder = builder.quadratic_curve_to(x1, y1, x, y);
+                    last_quad_ctrl = Some(Point::new(x1, y1));
+                    last_cubic_ctrl = None;
+                }
+            }
+            'T' => {
+                let mut first = true;
+                while first || (!scanner.is_eof() && !scanner.peek_is_command()) {
+                    first = false;
+                    let cur = builder.current_point();
+                    let (ox, oy) = if is_rel { (cur.x, cur.y) } else { (0.0, 0.0) };
+                    let (x1, y1) = match last_quad_ctrl {
+                        Some(prev) => (2.0 * cur.x - prev.x, 2.0 * cur.y - prev.y),
+                        None => (cur.x, cur.y),
+                    };
+                    let x = scanner.next_number()? + ox;
+                    let y = scanner.next_number()? + oy;
+                    builder = builder.quadratic_curve_to(x1, y1, x, y);
+                    last_quad_ctrl = Some(Point::new(x1, y1));
+                    last_cubic_ctrl = None;
+                }
+            }
+            'A' => {
+                let mut first = true;
+                while first || (!scanner.is_eof() && !scanner.peek_is_command()) {
+                    first = false;
+                    let cur = builder.current_point();
+                    let (ox, oy) = if is_rel { (cur.x, cur.y) } else { (0.0, 0.0) };
+                    let rx = scanner.next_number()?;
+                    let ry = scanner.next_number()?;
+                    let x_axis_rotation = scanner.next_number()?;
+                    let large_arc = scanner.next_arc_flag()?;
+                    let sweep = scanner.next_arc_flag()?;
+                    let x = scanner.next_number()? + ox;
+                    let y = scanner.next_number()? + oy;
+                    builder =
+                        builder.elliptical_arc(rx, ry, x_axis_rotation, large_arc, sweep, x, y);
+                    last_cubic_ctrl = None;
+                    last_quad_ctrl = None;
+                }
+            }
+            _ => {
+                return Err(PathParseError {
+                    message: format!("unsupported SVG path command '{cmd}'"),
+                    offset: cmd_offset,
+                });
+            }
+        }
+    }
+
+    Ok(builder.build())
 }

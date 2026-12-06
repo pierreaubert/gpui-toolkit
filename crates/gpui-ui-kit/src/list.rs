@@ -26,7 +26,8 @@ use gpui::prelude::{
     InteractiveElement, IntoElement, ParentElement, RenderOnce, StatefulInteractiveElement, Styled,
 };
 use gpui::{
-    App, ClickEvent, Div, ElementId, KeyDownEvent, Rgba, SharedString, Stateful, Window, div, px,
+    App, ClickEvent, Div, ElementId, FocusHandle, KeyDownEvent, Rgba, SharedString, Stateful,
+    Window, div, px,
 };
 use gpui_design::DesignSystem;
 use std::rc::Rc;
@@ -128,6 +129,7 @@ pub struct List {
     theme: Option<ListTheme>,
     design: Option<Arc<DesignSystem>>,
     on_select: Option<Rc<dyn Fn(SharedString, &mut Window, &mut App) + 'static>>,
+    focus_handle: Option<FocusHandle>,
     aria_label: Option<SharedString>,
     aria_role: Option<AriaRole>,
 }
@@ -149,6 +151,7 @@ impl List {
             theme: None,
             design: None,
             on_select: None,
+            focus_handle: None,
             aria_label: None,
             aria_role: None,
         }
@@ -196,6 +199,12 @@ impl List {
         handler: impl Fn(SharedString, &mut Window, &mut App) + 'static,
     ) -> Self {
         self.on_select = Some(Rc::new(handler));
+        self
+    }
+
+    /// Set an explicit focus handle for keyboard navigation.
+    pub fn focus_handle(mut self, handle: FocusHandle) -> Self {
+        self.focus_handle = Some(handle);
         self
     }
 
@@ -258,7 +267,10 @@ impl List {
         design: &DesignSystem,
     ) -> Stateful<Div> {
         let root_id = self.id.clone();
-        let mut root = div().id(self.id).flex().flex_col();
+        let mut root = div().id(self.id).flex().flex_col().focusable();
+        if let Some(ref handle) = self.focus_handle {
+            root = root.track_focus(handle);
+        }
         root = match self.size {
             ListSize::Sm => root.text_xs(),
             ListSize::Md => root.text_sm(),
@@ -368,7 +380,16 @@ impl List {
 
 impl RenderOnce for List {
     /// Registers accessibility, resolves theme, and builds the rows.
-    fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
+    fn render(mut self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        if self.focus_handle.is_none() {
+            let handle = window
+                .use_keyed_state((self.id.clone(), "list-focus"), cx, |_, cx| {
+                    cx.focus_handle()
+                })
+                .read(cx)
+                .clone();
+            self.focus_handle = Some(handle);
+        }
         cx.register_accessible(AccessibilityNode {
             element_id: self.id.clone(),
             label: self.aria_label.clone().unwrap_or_else(|| "List".into()),

@@ -64,10 +64,10 @@ impl<S: Copy> FrameScheduler<S> {
         self.dirty.set(true);
     }
 
-    /// Whether a render is owed.
+    /// Whether a render (or a debounced resize flush) is owed.
     #[must_use]
     pub fn is_dirty(&self) -> bool {
-        self.dirty.get()
+        self.dirty.get() || self.resize.pending().is_some()
     }
 
     /// Submit the newest host size through the resize debounce and
@@ -78,8 +78,18 @@ impl<S: Copy> FrameScheduler<S> {
     }
 
     /// Apply a stashed resize ahead of drawing, when due.
+    ///
+    /// When a pending resize is flushed, marks the scheduler dirty so the
+    /// current tick renders at the newly applied surface size.
     pub fn poll_resize(&self, apply: impl FnOnce(S) -> bool) {
-        self.resize.poll(apply);
+        let mut applied = false;
+        self.resize.poll(|size| {
+            applied = apply(size);
+            applied
+        });
+        if applied {
+            self.dirty.set(true);
+        }
     }
 
     /// Decide this pump tick. `RenderNow` consumes the invalidation;
@@ -173,5 +183,55 @@ mod tests {
         // Inside the debounce window: stashed, not applied.
         assert_eq!(applied.get(), Some((800, 600)));
         assert_eq!(scheduler.next_frame(), FrameDecision::RenderNow);
+        // Even after rendering the intermediate frame, `is_dirty()` remains
+        // true because `(1024, 768)` is still pending in the resize debounce.
+        assert!(
+            scheduler.is_dirty(),
+            "pending debounced resize keeps scheduler dirty until flushed"
+        );
+    }
+
+    #[test]
+    fn final_debounced_resize_flushes_and_renders_after_intermediate_frame() {
+        let debounce_ms = Duration::from_millis(12);
+        let scheduler = FrameScheduler::<(u32, u32)>::with_intervals(Duration::ZERO, debounce_ms);
+        assert_eq!(scheduler.next_frame(), FrameDecision::RenderNow);
+        assert!(!scheduler.is_dirty());
+
+        let applied = std::cell::Cell::new(None);
+        // First resize applies immediately and marks dirty.
+        scheduler.resize((800, 600), |size| {
+            applied.set(Some(size));
+            true
+        });
+        assert_eq!(applied.get(), Some((800, 600)));
+        assert_eq!(scheduler.next_frame(), FrameDecision::RenderNow);
+        assert!(!scheduler.is_dirty());
+
+        // Second resize arrives inside the debounce window and is stashed.
+        scheduler.resize((1280, 720), |size| {
+            applied.set(Some(size));
+            true
+        });
+        // Suppose an animation frame ticks before the debounce window expires:
+        // `poll_resize` cannot apply yet, `next_frame` consumes `dirty`,
+        // and `is_dirty()` must stay true so rAF keeps pumping.
+        scheduler.poll_resize(|size| {
+            applied.set(Some(size));
+            true
+        });
+        let _ = scheduler.next_frame();
+        if applied.get() != Some((1280, 720)) {
+            assert!(scheduler.is_dirty());
+            std::thread::sleep(debounce_ms + Duration::from_millis(4));
+            scheduler.poll_resize(|size| {
+                applied.set(Some(size));
+                true
+            });
+            assert_eq!(applied.get(), Some((1280, 720)));
+            assert!(scheduler.is_dirty());
+            assert_eq!(scheduler.next_frame(), FrameDecision::RenderNow);
+        }
+        assert!(!scheduler.is_dirty());
     }
 }

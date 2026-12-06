@@ -245,6 +245,13 @@ pub fn text_layout(
 
 /// Measure text width using deterministic chart-label heuristics.
 pub fn measure_text_width(text: &str, font_size: f32, letter_spacing: f32) -> f32 {
+    measure_raw_text_width(text, font_size, letter_spacing)
+        .0
+        .max(0.0)
+}
+
+#[inline]
+fn measure_raw_text_width(text: &str, font_size: f32, letter_spacing: f32) -> (f32, usize) {
     let mut width = 0.0;
     let mut visible_count = 0usize;
     for ch in text.chars() {
@@ -263,7 +270,7 @@ pub fn measure_text_width(text: &str, font_size: f32, letter_spacing: f32) -> f3
     if visible_count > 1 {
         width += letter_spacing * (visible_count - 1) as f32;
     }
-    width.max(0.0)
+    (width, visible_count)
 }
 
 fn validate_config(config: TextLayoutConfig) -> Result<(), TextLayoutError> {
@@ -330,20 +337,37 @@ fn wrap_source_line(
     max_width: f32,
     lines: &mut Vec<String>,
 ) {
+    // O(W) incremental width accumulation without allocating `format!("{current} {word}")`.
     let mut current = String::new();
+    let mut current_raw_w = 0.0_f32;
+    let mut current_vis = 0usize;
+    let space_glyph_w = config.font_size * 0.6;
+
     for word in source_line.split_whitespace() {
-        let candidate = if current.is_empty() {
-            word.to_string()
+        let (word_raw_w, word_vis) =
+            measure_raw_text_width(word, config.font_size, config.letter_spacing);
+        if current.is_empty() {
+            current.push_str(word);
+            current_raw_w = word_raw_w;
+            current_vis = word_vis;
+            continue;
+        }
+        let spacing_delta = if current_vis > 0 && word_vis > 0 {
+            2.0 * config.letter_spacing
         } else {
-            format!("{current} {word}")
+            config.letter_spacing
         };
-        if !current.is_empty()
-            && measure_text_width(&candidate, config.font_size, config.letter_spacing) > max_width
-        {
-            lines.push(current);
-            current = word.to_string();
+        let candidate_raw_w = current_raw_w + space_glyph_w + spacing_delta + word_raw_w;
+        if candidate_raw_w.max(0.0) > max_width {
+            lines.push(std::mem::take(&mut current));
+            current.push_str(word);
+            current_raw_w = word_raw_w;
+            current_vis = word_vis;
         } else {
-            current = candidate;
+            current.push(' ');
+            current.push_str(word);
+            current_raw_w = candidate_raw_w;
+            current_vis += 1 + word_vis;
         }
     }
     lines.push(current);

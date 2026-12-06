@@ -1,7 +1,10 @@
 //! Debug instrumentation hooks for Instruments and Metal capture.
 
 use std::collections::VecDeque;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{
+    Arc, Mutex, OnceLock,
+    atomic::{AtomicBool, Ordering},
+};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -26,8 +29,17 @@ pub struct IosSignpostEvent {
 
 const SIGNPOST_CAPACITY: usize = 4_096;
 
+static SIGNPOSTS_ENABLED: AtomicBool = AtomicBool::new(cfg!(any(debug_assertions, test)));
 static SIGNPOSTS: OnceLock<Mutex<VecDeque<IosSignpostEvent>>> = OnceLock::new();
 static METAL_CAPTURE_ACTIVE: OnceLock<Mutex<Option<String>>> = OnceLock::new();
+
+pub fn signposts_enabled() -> bool {
+    SIGNPOSTS_ENABLED.load(Ordering::Relaxed)
+}
+
+pub fn set_signposts_enabled(enabled: bool) {
+    SIGNPOSTS_ENABLED.store(enabled, Ordering::Relaxed);
+}
 
 fn signposts() -> &'static Mutex<VecDeque<IosSignpostEvent>> {
     SIGNPOSTS.get_or_init(|| Mutex::new(VecDeque::with_capacity(SIGNPOST_CAPACITY)))
@@ -38,6 +50,9 @@ fn capture_label() -> &'static Mutex<Option<String>> {
 }
 
 pub fn emit_signpost(category: IosSignpostCategory, name: impl Into<Arc<str>>) {
+    if !signposts_enabled() {
+        return;
+    }
     let name = name.into();
     if log::log_enabled!(log::Level::Info) {
         log::info!("GPUI iOS signpost {category:?}: {name}");
@@ -51,6 +66,16 @@ pub fn emit_signpost(category: IosSignpostCategory, name: impl Into<Arc<str>>) {
         name,
         unix_micros: now_unix_micros(),
     });
+}
+
+pub fn emit_signpost_with<S: Into<Arc<str>>>(
+    category: IosSignpostCategory,
+    build_name: impl FnOnce() -> S,
+) {
+    if !signposts_enabled() {
+        return;
+    }
+    emit_signpost(category, build_name());
 }
 
 pub fn signpost_snapshot() -> Vec<IosSignpostEvent> {
@@ -135,5 +160,20 @@ mod tests {
         emit_signpost(IosSignpostCategory::Draw, Arc::clone(&name));
         let snapshot = signpost_snapshot();
         assert!(snapshot.iter().any(|event| Arc::ptr_eq(&event.name, &name)));
+    }
+
+    #[test]
+    fn disabled_signposts_skip_lazy_name_formatting() {
+        let _guard = SIGNPOST_TEST_LOCK.lock().unwrap();
+        clear_signposts();
+        set_signposts_enabled(false);
+        let mut called = false;
+        emit_signpost_with(IosSignpostCategory::Accessibility, || {
+            called = true;
+            "should-not-run".to_string()
+        });
+        set_signposts_enabled(true);
+        assert!(!called);
+        assert!(signpost_snapshot().is_empty());
     }
 }

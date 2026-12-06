@@ -1,17 +1,22 @@
 //! Pie chart - Plotly Express style API.
 
 use crate::error::ChartError;
+use crate::line::LegendPosition;
 use crate::{
-    ChartAccessibilitySummary, ChartSize, DEFAULT_HEIGHT, DEFAULT_TITLE_FONT_SIZE, DEFAULT_WIDTH,
-    TITLE_AREA_HEIGHT, apply_chart_size, default_design, finite_range, format_range,
-    resolved_chart_dimensions, validate_data_array, validate_data_length, validate_dimensions,
+    ChartAccessibilitySummary, ChartLegendItem, ChartLegendMarker, ChartLegendSummary, ChartSize,
+    DEFAULT_HEIGHT, DEFAULT_TITLE_FONT_SIZE, DEFAULT_WIDTH, TITLE_AREA_HEIGHT, apply_chart_size,
+    default_design, finite_range, format_range, resolved_chart_dimensions, validate_data_array,
+    validate_data_length, validate_dimensions,
 };
 use d3rs::color::D3Color;
 use d3rs::render2d::{Renderer2D, VelloBackend};
 use d3rs::shape::{Arc, Pie};
-use d3rs::text::{GlyphTextConfig, render_glyph_text};
+use d3rs::text::{
+    GlyphTextConfig, HorizontalTextAnchor, VerticalTextAnchor, render_glyph_text,
+    render_glyph_text_anchored,
+};
 use gpui::prelude::*;
-use gpui::{IntoElement, PathBuilder, canvas, div, hsla, point, px};
+use gpui::{AnyElement, IntoElement, PathBuilder, canvas, div, hsla, point, px, rgb};
 use gpui_design::DesignSystem;
 use std::sync::Arc as StdArc;
 
@@ -37,6 +42,10 @@ pub struct PieChart {
     height: f32,
     chart_size: ChartSize,
     sort: bool,
+    show_legend: bool,
+    legend_position: LegendPosition,
+    legend_position_explicit: bool,
+    show_callouts: bool,
     design: Option<StdArc<DesignSystem>>,
 }
 
@@ -75,6 +84,46 @@ impl PieChart {
                 sort: self.sort,
             },
             options,
+        )
+    }
+
+    /// Return structured native-legend metadata for this chart.
+    pub fn legend_summary(&self) -> ChartLegendSummary {
+        let chart_kind = if self.inner_radius_fraction > 0.0 {
+            "donut"
+        } else {
+            "pie"
+        };
+        let mut items = Vec::new();
+        if self.show_legend {
+            let palette = self
+                .colors
+                .as_deref()
+                .filter(|c| !c.is_empty())
+                .unwrap_or(&DEFAULT_PALETTE);
+            for idx in 0..self.values.len() {
+                let label = self
+                    .labels
+                    .as_ref()
+                    .and_then(|l| l.get(idx))
+                    .cloned()
+                    .unwrap_or_else(|| format!("Slice {}", idx + 1));
+                items.push(ChartLegendItem {
+                    series_index: idx,
+                    label,
+                    color: palette[idx % palette.len()],
+                    marker: ChartLegendMarker::Square,
+                    hidden: false,
+                    uses_secondary_axis: false,
+                });
+            }
+        }
+        ChartLegendSummary::new(
+            chart_kind,
+            self.show_legend,
+            self.legend_position,
+            self.legend_position_explicit,
+            items,
         )
     }
 
@@ -142,7 +191,31 @@ impl PieChart {
 
     /// Set corner radius for slices.
     pub fn corner_radius(mut self, radius: f64) -> Self {
-        self.corner_radius = radius;
+        self.corner_radius = if radius.is_finite() {
+            radius.max(0.0)
+        } else {
+            0.0
+        };
+        self
+    }
+
+    /// Set legend position (`Right`, `Left`, `Top`, `Bottom`, `Hidden`).
+    pub fn legend_position(mut self, position: LegendPosition) -> Self {
+        self.legend_position = position;
+        self.legend_position_explicit = true;
+        self.show_legend = position != LegendPosition::Hidden;
+        self
+    }
+
+    /// Show or hide the legend.
+    pub fn show_legend(mut self, show: bool) -> Self {
+        self.show_legend = show;
+        self
+    }
+
+    /// Show or hide slice percentage/label callout overlays (`true` by default).
+    pub fn show_callouts(mut self, show: bool) -> Self {
+        self.show_callouts = show;
         self
     }
 
@@ -216,14 +289,55 @@ impl PieChart {
             });
         }
 
-        // Calculate plot area
+        // Calculate plot area (reserving space for legend when active)
         let title_height = if self.title.is_some() {
             TITLE_AREA_HEIGHT
         } else {
             0.0
         };
-        let plot_height = layout_height - title_height;
-        let plot_width = layout_width;
+
+        let has_legend = self.show_legend && self.legend_position != LegendPosition::Hidden;
+        let legend_gap = 16.0_f32;
+        let max_label_len = self
+            .labels
+            .as_ref()
+            .and_then(|l| l.iter().map(String::len).max())
+            .unwrap_or(8);
+        let item_w = 16.0 + 8.0 + (max_label_len as f32) * 7.0 + 24.0;
+        let legend_width = if has_legend
+            && matches!(
+                self.legend_position,
+                LegendPosition::Left | LegendPosition::Right
+            ) {
+            item_w.min(layout_width * 0.38)
+        } else {
+            0.0
+        };
+        let legend_height = if has_legend
+            && matches!(
+                self.legend_position,
+                LegendPosition::Top | LegendPosition::Bottom
+            ) {
+            32.0
+        } else {
+            0.0
+        };
+
+        let plot_width = (layout_width
+            - if legend_width > 0.0 {
+                legend_width + legend_gap
+            } else {
+                0.0
+            })
+        .max(1.0);
+        let plot_height = (layout_height
+            - title_height
+            - if legend_height > 0.0 {
+                legend_height + legend_gap
+            } else {
+                0.0
+            })
+        .max(1.0);
 
         // Calculate radius
         let radius = f64::from(plot_width.min(plot_height) / 2.0) * 0.9; // 90% fit
@@ -240,16 +354,13 @@ impl PieChart {
         // Generate slices
         let slices = pie.generate(&self.values, |v| *v);
 
-        // Determine colors. Keep any custom palette as an owned
-        // `Option<Vec<u32>>` so it can be moved into the paint closure. The
-        // default palette is a `static` slice, so no allocation is needed when
-        // no custom colors are supplied. An empty custom palette is treated as
-        // `None` to avoid division by zero.
         let custom_palette: Option<Vec<u32>> = self.colors.filter(|c| !c.is_empty());
+        let palette_ref: &[u32] = custom_palette.as_deref().unwrap_or(&DEFAULT_PALETTE);
+        let slice_colors: Vec<u32> = slices
+            .iter()
+            .map(|s| palette_ref[s.index % palette_ref.len()])
+            .collect();
 
-        // Pre-build flattened paths for every slice. The points are relative to
-        // the plot-area origin, with the pie centered at (plot_width/2,
-        // plot_height/2); bounds.origin is applied in the paint closure.
         let center_x = f64::from(plot_width) / 2.0;
         let center_y = f64::from(plot_height) / 2.0;
         let arc_gen = Arc::new().center(center_x, center_y);
@@ -266,15 +377,52 @@ impl PieChart {
             .collect::<Vec<_>>()
             .into();
 
+        // Build callout labels at slice centroids
+        let mut callout_elements = Vec::new();
+        if self.show_callouts && radius >= 24.0 {
+            let callout_font = GlyphTextConfig::horizontal(10.0, hsla(0.0, 0.0, 1.0, 0.96));
+            for slice in &slices {
+                if slice.value <= 0.0 {
+                    continue;
+                }
+                let pct = (slice.value / total) * 100.0;
+                if pct < 5.0 {
+                    continue;
+                }
+                let c = slice.arc.centroid();
+                let cx = (center_x + c.x) as f32;
+                let cy = (center_y + c.y) as f32;
+                let text = if let Some(lbl) = self.labels.as_ref().and_then(|l| l.get(slice.index))
+                {
+                    if radius >= 70.0 {
+                        format!("{lbl} {pct:.0}%")
+                    } else {
+                        format!("{pct:.0}%")
+                    }
+                } else {
+                    format!("{pct:.0}%")
+                };
+                callout_elements.push(
+                    div().absolute().left(px(cx)).top(px(cy)).child(
+                        render_glyph_text_anchored(
+                            &text,
+                            &callout_font,
+                            HorizontalTextAnchor::Middle,
+                            VerticalTextAnchor::Middle,
+                        ),
+                    ),
+                );
+            }
+        }
+
         // Render function
         let renderer_2d = self.renderer_2d;
         let vello_backend = self.vello_backend;
         let legacy_slice_paths = slice_paths.clone();
-        let legacy_palette = custom_palette.clone();
+        let legacy_colors = slice_colors.clone();
         let legacy_render_element = canvas(
-            move |bounds, _, _| (legacy_slice_paths, legacy_palette, bounds),
-            move |_, (slice_paths, custom_palette, bounds), window, _| {
-                let palette: &[u32] = custom_palette.as_deref().unwrap_or(&DEFAULT_PALETTE);
+            move |bounds, _, _| (legacy_slice_paths, legacy_colors, bounds),
+            move |_, (slice_paths, slice_colors, bounds), window, _| {
                 let origin_x: f32 = bounds.origin.x.into();
                 let origin_y: f32 = bounds.origin.y.into();
 
@@ -283,8 +431,8 @@ impl PieChart {
                         continue;
                     }
 
-                    let color = D3Color::from_hex(palette[i % palette.len()]);
-                    let fill_color = color.to_rgba();
+                    let hex = slice_colors.get(i).copied().unwrap_or(DEFAULT_PALETTE[0]);
+                    let fill_color = D3Color::from_hex(hex).to_rgba();
 
                     let mut builder = PathBuilder::fill();
 
@@ -307,8 +455,11 @@ impl PieChart {
                     }
                 }
             },
-        );
-        let render_element: gpui::AnyElement = {
+        )
+        .size_full()
+        .absolute()
+        .inset_0();
+        let render_element: AnyElement = {
             #[cfg(feature = "vello")]
             if renderer_2d == Renderer2D::Vello {
                 let mut cache_key = d3rs::vello2d::SceneCacheKey::new();
@@ -320,18 +471,20 @@ impl PieChart {
                             .add_f32(f32::from(point.y));
                     }
                 }
-                if let Some(palette) = custom_palette.as_ref() {
-                    for color in palette {
-                        cache_key.add(*color);
-                    }
+                for color in &slice_colors {
+                    cache_key.add(*color);
                 }
                 let cache_key = cache_key.finish();
                 let paths = slice_paths.clone();
-                let palette = custom_palette.clone();
+                let colors_vec = slice_colors.clone();
                 d3rs::vello2d::VelloChartElement::with_builder(move |width, height| {
                     pie_chart_scene(
                         &paths,
-                        palette.as_deref().unwrap_or(&DEFAULT_PALETTE),
+                        if colors_vec.is_empty() {
+                            &DEFAULT_PALETTE
+                        } else {
+                            &colors_vec
+                        },
                         plot_width,
                         plot_height,
                         width,
@@ -351,6 +504,15 @@ impl PieChart {
                 legacy_render_element.into_any_element()
             }
         };
+
+        let mut pie_box = div()
+            .w(px(plot_width))
+            .h(px(plot_height))
+            .relative()
+            .child(render_element);
+        for callout in callout_elements {
+            pie_box = pie_box.child(callout);
+        }
 
         // Build container
         let mut container = apply_chart_size(div(), self.chart_size)
@@ -375,14 +537,96 @@ impl PieChart {
             );
         }
 
-        // Add plot area
-        container = container.child(
-            div()
-                .w(px(layout_width))
-                .h(px(plot_height))
-                .relative()
-                .child(render_element),
-        );
+        if has_legend {
+            let mut legend_entries = Vec::with_capacity(self.values.len());
+            for (idx, &val) in self.values.iter().enumerate() {
+                if val <= 0.0 {
+                    continue;
+                }
+                let pct = (val / total) * 100.0;
+                let base_label = self
+                    .labels
+                    .as_ref()
+                    .and_then(|l| l.get(idx))
+                    .cloned()
+                    .unwrap_or_else(|| format!("Slice {}", idx + 1));
+                let display = format!("{base_label} ({pct:.1}%)");
+                legend_entries.push((palette_ref[idx % palette_ref.len()], display));
+            }
+            let make_item = |hex: u32, text: String| {
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(div().w(px(12.0)).h(px(12.0)).bg(rgb(hex)))
+                    .child(div().text_xs().text_color(hsla(0.0, 0.0, 0.25, 1.0)).child(text))
+            };
+            match self.legend_position {
+                LegendPosition::Right => {
+                    let mut col = div().flex().flex_col().gap_2().p_2();
+                    for (hex, txt) in legend_entries {
+                        col = col.child(make_item(hex, txt));
+                    }
+                    container = container.child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(legend_gap))
+                            .child(pie_box)
+                            .child(div().w(px(legend_width)).child(col)),
+                    );
+                }
+                LegendPosition::Left => {
+                    let mut col = div().flex().flex_col().gap_2().p_2();
+                    for (hex, txt) in legend_entries {
+                        col = col.child(make_item(hex, txt));
+                    }
+                    container = container.child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(legend_gap))
+                            .child(div().w(px(legend_width)).child(col))
+                            .child(pie_box),
+                    );
+                }
+                LegendPosition::Top => {
+                    let mut row = div().flex().flex_row().flex_wrap().gap_4().p_2().justify_center();
+                    for (hex, txt) in legend_entries {
+                        row = row.child(make_item(hex, txt));
+                    }
+                    container = container.child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(legend_gap))
+                            .child(div().h(px(legend_height)).child(row))
+                            .child(pie_box),
+                    );
+                }
+                LegendPosition::Bottom => {
+                    let mut row = div().flex().flex_row().flex_wrap().gap_4().p_2().justify_center();
+                    for (hex, txt) in legend_entries {
+                        row = row.child(make_item(hex, txt));
+                    }
+                    container = container.child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(legend_gap))
+                            .child(pie_box)
+                            .child(div().h(px(legend_height)).child(row)),
+                    );
+                }
+                LegendPosition::Hidden => {
+                    container = container.child(pie_box);
+                }
+            }
+        } else {
+            container = container.child(pie_box);
+        }
 
         Ok(container)
     }
@@ -477,12 +721,16 @@ pub fn pie(values: &[f64]) -> PieChart {
         height: DEFAULT_HEIGHT,
         chart_size: ChartSize::default(),
         sort: true,
+        show_legend: false,
+        legend_position: LegendPosition::default(),
+        legend_position_explicit: false,
+        show_callouts: true,
         design: None,
     }
 }
 
 impl PieChart {
-    /// Set labels for slices (used for tooltips/legend - currently unused).
+    /// Set labels for slices and enable the slice legend.
     pub fn labels(mut self, labels: &[impl ToString]) -> Self {
         self.labels = Some(
             labels
@@ -490,6 +738,7 @@ impl PieChart {
                 .map(std::string::ToString::to_string)
                 .collect(),
         );
+        self.show_legend = true;
         self
     }
 }

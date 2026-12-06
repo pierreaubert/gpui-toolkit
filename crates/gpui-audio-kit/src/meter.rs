@@ -219,7 +219,7 @@ pub fn horizontal_meter_accessibility_summary(
     }
 }
 
-/// Single-element gradient fill for horizontal meter bars.
+/// Single-element gradient fill for horizontal or vertical meter bars.
 ///
 /// Paints the gradient directly instead of creating a child `div` per strip,
 /// removing per-frame allocations for the gradient meter path.
@@ -228,12 +228,28 @@ struct GradientMeterFillElement {
     source_location: &'static panic::Location<'static>,
     bar_color: Rgba,
     strips: usize,
+    vertical: bool,
     #[cfg_attr(not(feature = "vello"), allow(dead_code))]
     renderer_2d: Renderer2D,
     #[cfg_attr(not(feature = "vello"), allow(dead_code))]
     vello_backend: VelloBackend,
     #[cfg(feature = "vello")]
     painter: d3rs::vello2d::VelloScenePainter,
+}
+
+fn meter_gradient_endpoints_and_alphas(
+    width: f32,
+    height: f32,
+    vertical: bool,
+) -> ((f64, f64), (f64, f64), f32, f32) {
+    if vertical {
+        // Vertical meter: full alpha at top (y=0), 0.35 alpha at bottom (y=height).
+        ((0.0, 0.0), (0.0, f64::from(height)), 1.0, 0.35)
+    } else {
+        // Horizontal meter: 0.35 alpha at left (x=0), full alpha at right (x=width),
+        // matching the CPU strip loop `alpha = 0.35 + 0.65 * t`.
+        ((0.0, 0.0), (f64::from(width), 0.0), 0.35, 1.0)
+    }
 }
 
 impl IntoElement for GradientMeterFillElement {
@@ -316,13 +332,13 @@ impl Element for GradientMeterFillElement {
                     self.bar_color.a * alpha,
                 ])
             };
-            // Peniko interpolates this one brush on the GPU. The old Vello
-            // path emitted one rect per strip for this same vertical fade.
+            let (start, end, start_alpha, end_alpha) =
+                meter_gradient_endpoints_and_alphas(width, height, self.vertical);
             scene.fill_rect(
                 Rect::new(0.0, 0.0, f64::from(width), f64::from(height)),
                 Brush::Gradient(
-                    Gradient::new_linear((0.0, 0.0), (0.0, f64::from(height)))
-                        .with_stops([(0.0, color(1.0)), (1.0, color(0.35))]),
+                    Gradient::new_linear(start, end)
+                        .with_stops([(0.0, color(start_alpha)), (1.0, color(end_alpha))]),
                 ),
             );
             self.painter.set_backend(self.vello_backend);
@@ -331,6 +347,32 @@ impl Element for GradientMeterFillElement {
         }
 
         let strips = self.strips.max(1);
+        if self.vertical {
+            let strip_height = height / strips as f32;
+            for index in 0..strips {
+                let t = (index as f32 + 0.5) / strips as f32;
+                let alpha = 1.0 - 0.65 * t;
+                let strip_color = Rgba {
+                    r: self.bar_color.r,
+                    g: self.bar_color.g,
+                    b: self.bar_color.b,
+                    a: self.bar_color.a * alpha,
+                };
+                let y = bounds.origin.y + px(strip_height * index as f32);
+                window.paint_quad(PaintQuad {
+                    bounds: Bounds {
+                        origin: point(bounds.origin.x, y),
+                        size: size(px(width), px(strip_height)),
+                    },
+                    corner_radii: Corners::default(),
+                    background: strip_color.into(),
+                    border_widths: Edges::default(),
+                    border_color: Hsla::transparent_black(),
+                    border_style: Default::default(),
+                });
+            }
+            return;
+        }
         let strip_width = width / strips as f32;
         for index in 0..strips {
             let t = (index as f32 + 0.5) / strips as f32;
@@ -405,6 +447,7 @@ pub fn render_horizontal_meter_bar_with_renderer(
                 source_location,
                 bar_color,
                 strips: 10,
+                vertical: false,
                 renderer_2d,
                 vello_backend,
                 #[cfg(feature = "vello")]
@@ -1180,5 +1223,22 @@ mod tests {
         assert_eq!(theme.color_for_ratio(0.5), theme.color_normal);
         assert_eq!(theme.color_for_ratio(0.8), theme.color_warning);
         assert_eq!(theme.color_for_ratio(0.95), theme.color_critical);
+    }
+
+    #[::core::prelude::v1::test]
+    fn gradient_meter_fill_endpoints_respect_orientation() {
+        let (h_start, h_end, h_a0, h_a1) =
+            super::meter_gradient_endpoints_and_alphas(200.0, 20.0, false);
+        assert_eq!(h_start, (0.0, 0.0));
+        assert_eq!(h_end, (200.0, 0.0));
+        assert!((h_a0 - 0.35).abs() < 1e-6);
+        assert!((h_a1 - 1.0).abs() < 1e-6);
+
+        let (v_start, v_end, v_a0, v_a1) =
+            super::meter_gradient_endpoints_and_alphas(20.0, 200.0, true);
+        assert_eq!(v_start, (0.0, 0.0));
+        assert_eq!(v_end, (0.0, 200.0));
+        assert!((v_a0 - 1.0).abs() < 1e-6);
+        assert!((v_a1 - 0.35).abs() < 1e-6);
     }
 }

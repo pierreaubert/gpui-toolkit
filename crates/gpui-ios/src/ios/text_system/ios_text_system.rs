@@ -11,7 +11,7 @@ use gpui::{
     Bounds, DevicePixels, Font, FontId, FontMetrics, FontRun, GlyphId, LineLayout, Pixels,
     PlatformTextSystem, RenderGlyphParams, Result, Size, TextRenderingMode,
 };
-use parking_lot::{RwLock, RwLockUpgradableReadGuard};
+use parking_lot::RwLock;
 use smallvec::SmallVec;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -29,7 +29,7 @@ impl IosTextSystem {
             font_ids_by_postscript_name: HashMap::default(),
             font_ids_by_font_key: HashMap::default(),
             postscript_names_by_font_id: HashMap::default(),
-            layout_cache: HashMap::default(),
+            layout_cache: Default::default(),
         }))
     }
 }
@@ -61,42 +61,43 @@ impl PlatformTextSystem for IosTextSystem {
     }
 
     fn font_id(&self, font: &Font) -> Result<FontId> {
-        let lock = self.0.upgradable_read();
-        if let Some(font_id) = lock.font_selections.get(font) {
-            Ok(*font_id)
-        } else {
-            let mut lock = RwLockUpgradableReadGuard::upgrade(lock);
-            let font_key = FontKey {
-                font_family: font.family.clone(),
-                font_features: font.features.clone(),
-                font_fallbacks: font.fallbacks.clone(),
-            };
-            let candidates: Arc<[FontId]> =
-                if let Some(font_ids) = lock.font_ids_by_font_key.get(&font_key) {
-                    Arc::clone(font_ids)
-                } else {
-                    let font_ids =
-                        lock.load_family(&font.family, &font.features, font.fallbacks.as_ref())?;
-                    lock.font_ids_by_font_key
-                        .insert(font_key.clone(), Arc::clone(&font_ids));
-                    font_ids
-                };
-            let candidate_properties: SmallVec<[font_kit::properties::Properties; 4]> = candidates
-                .iter()
-                .map(|font_id| lock.fonts[font_id.0].properties())
-                .collect();
-            let ix = font_kit::matching::find_best_match(
-                &candidate_properties,
-                &font_kit::properties::Properties {
-                    style: font_style_to_fontkit(font.style),
-                    weight: font_weight_to_fontkit(font.weight),
-                    stretch: Default::default(),
-                },
-            )?;
-            let font_id = candidates[ix];
-            lock.font_selections.insert(font.clone(), font_id);
-            Ok(font_id)
+        if let Some(&font_id) = self.0.read().font_selections.get(font) {
+            return Ok(font_id);
         }
+        let mut lock = self.0.write();
+        if let Some(&font_id) = lock.font_selections.get(font) {
+            return Ok(font_id);
+        }
+        let font_key = FontKey {
+            font_family: font.family.clone(),
+            font_features: font.features.clone(),
+            font_fallbacks: font.fallbacks.clone(),
+        };
+        let candidates: Arc<[FontId]> =
+            if let Some(font_ids) = lock.font_ids_by_font_key.get(&font_key) {
+                Arc::clone(font_ids)
+            } else {
+                let font_ids =
+                    lock.load_family(&font.family, &font.features, font.fallbacks.as_ref())?;
+                lock.font_ids_by_font_key
+                    .insert(font_key.clone(), Arc::clone(&font_ids));
+                font_ids
+            };
+        let candidate_properties: SmallVec<[font_kit::properties::Properties; 4]> = candidates
+            .iter()
+            .map(|font_id| lock.fonts[font_id.0].properties())
+            .collect();
+        let ix = font_kit::matching::find_best_match(
+            &candidate_properties,
+            &font_kit::properties::Properties {
+                style: font_style_to_fontkit(font.style),
+                weight: font_weight_to_fontkit(font.weight),
+                stretch: Default::default(),
+            },
+        )?;
+        let font_id = candidates[ix];
+        lock.font_selections.insert(font.clone(), font_id);
+        Ok(font_id)
     }
 
     fn font_metrics(&self, font_id: FontId) -> FontMetrics {

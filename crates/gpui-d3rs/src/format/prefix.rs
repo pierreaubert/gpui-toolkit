@@ -3,8 +3,10 @@
 use super::locale::DEFAULT_LOCALE;
 use super::specifier::parse_specifier;
 
-/// SI prefix symbols
+/// SI prefix symbols (quecto 10^-30 through quetta 10^30)
 const SI_PREFIXES: &[(&str, i32)] = &[
+    ("q", -30),
+    ("r", -27),
     ("y", -24),
     ("z", -21),
     ("a", -18),
@@ -22,7 +24,23 @@ const SI_PREFIXES: &[(&str, i32)] = &[
     ("E", 18),
     ("Z", 21),
     ("Y", 24),
+    ("R", 27),
+    ("Q", 30),
 ];
+
+#[inline]
+pub(crate) fn decimal_exponent(value: f64) -> i32 {
+    let v = value.abs();
+    if v == 0.0 || !v.is_finite() {
+        return 0;
+    }
+    let sci = format!("{v:e}");
+    if let Some((_, exp_str)) = sci.split_once('e') {
+        exp_str.parse::<i32>().unwrap_or(0)
+    } else {
+        v.log10().floor() as i32
+    }
+}
 
 /// Calculate the SI prefix exponent for a value
 ///
@@ -39,22 +57,50 @@ const SI_PREFIXES: &[(&str, i32)] = &[
 /// assert_eq!(prefix_exponent(0.001), -3);
 /// ```
 pub fn prefix_exponent(value: f64) -> i32 {
-    if value == 0.0 {
+    if value == 0.0 || !value.is_finite() {
         return 0;
     }
 
-    let exp = (value.abs().log10() / 3.0).floor() as i32;
-    exp.clamp(-8, 8) * 3
+    let exp = decimal_exponent(value).div_euclid(3);
+    exp.clamp(-10, 10) * 3
 }
 
 /// Get the SI prefix symbol for a given exponent
 fn prefix_symbol(exp: i32) -> &'static str {
-    let index = ((exp / 3) + 8) as usize;
-    if index < SI_PREFIXES.len() {
-        SI_PREFIXES[index].0
+    let index = (exp / 3) + 10;
+    if index >= 0 && (index as usize) < SI_PREFIXES.len() {
+        SI_PREFIXES[index as usize].0
     } else {
         ""
     }
+}
+
+/// Suggested decimal precision for fixed-point formatting (`"f"`) given a tick `step` (`d3.precisionFixed`).
+pub fn precision_fixed(step: f64) -> usize {
+    if !step.is_finite() || step == 0.0 {
+        return 0;
+    }
+    (-decimal_exponent(step)).max(0) as usize
+}
+
+/// Suggested decimal precision for `format_prefix` given `step` and reference `value` (`d3.precisionPrefix`).
+pub fn precision_prefix(step: f64, value: f64) -> usize {
+    if !step.is_finite() || step == 0.0 {
+        return 0;
+    }
+    (prefix_exponent(value) - decimal_exponent(step)).max(0) as usize
+}
+
+/// Suggested significant-digit precision for `"r"` / `"g"` / `"s"` given `step` and `max` (`d3.precisionRound`).
+pub fn precision_round(step: f64, max: f64) -> usize {
+    if !step.is_finite() || step == 0.0 || !max.is_finite() {
+        return 1;
+    }
+    let max_abs = max.abs();
+    if max_abs == 0.0 {
+        return 1;
+    }
+    (decimal_exponent(max_abs) - decimal_exponent(step)).max(0) as usize + 1
 }
 
 /// Create a formatter that uses a fixed SI prefix
@@ -133,5 +179,21 @@ mod tests {
     fn test_format_prefix_micro() {
         let fmt = format_prefix(".2", 1e-6);
         assert_eq!(fmt(0.000001), "1.00µ");
+    }
+
+    #[test]
+    fn test_precision_helpers_and_ronna_quetta() {
+        assert_eq!(precision_fixed(0.01), 2);
+        assert_eq!(precision_fixed(0.5), 1);
+        assert_eq!(precision_fixed(10.0), 0);
+        assert_eq!(precision_prefix(1e5, 1.3e6), 1);
+        assert_eq!(precision_round(0.01, 1.01), 3);
+        assert_eq!(prefix_exponent(1e27), 27);
+        assert_eq!(prefix_exponent(1e30), 30);
+        assert_eq!(prefix_exponent(1e-27), -27);
+        assert_eq!(prefix_exponent(1e-30), -30);
+        assert_eq!(prefix_exponent(f64::INFINITY), 0);
+        assert_eq!(format_prefix(".1", 1e27)(2.5e27), "2.5R");
+        assert_eq!(format_prefix(".1", 1e30)(2.5e30), "2.5Q");
     }
 }

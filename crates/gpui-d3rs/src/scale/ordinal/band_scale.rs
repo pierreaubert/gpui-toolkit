@@ -1,25 +1,7 @@
 use std::collections::HashMap;
 use std::hash::Hash;
 
-/// Band scale for positioning categorical data in bands.
-///
-/// Band scales divide a continuous range into uniform bands,
-/// one for each value in the domain. Useful for bar charts.
-///
-/// # Example
-///
-/// ```
-/// use d3rs::scale::BandScale;
-///
-/// let scale = BandScale::new()
-///     .domain(vec!["a", "b", "c", "d"])
-///     .range(0.0, 400.0);
-///
-/// // Each band is 100 pixels wide (400/4)
-/// assert_eq!(scale.scale(&"a"), Some(0.0));
-/// assert_eq!(scale.scale(&"b"), Some(100.0));
-/// assert_eq!(scale.bandwidth(), 100.0);
-/// ```
+/// Band scale for positioning categorical data in bands (`d3.scaleBand()`).
 #[derive(Debug, Clone)]
 pub struct BandScale<D>
 where
@@ -36,6 +18,7 @@ where
     // Computed values
     pub(super) bandwidth: f64,
     pub(super) step: f64,
+    pub(super) offset: f64,
 }
 
 impl<D> Default for BandScale<D>
@@ -54,6 +37,7 @@ where
             index_map: HashMap::new(),
             bandwidth: 0.0,
             step: 0.0,
+            offset: 0.0,
         }
     }
 }
@@ -78,7 +62,7 @@ where
         self
     }
 
-    /// Set the range (output interval).
+    /// Set the range (output interval). Supports reversed ranges (`end < start`).
     pub fn range(mut self, start: f64, end: f64) -> Self {
         self.range_start = start;
         self.range_end = end;
@@ -86,18 +70,14 @@ where
         self
     }
 
-    /// Set inner padding (between bands) as a proportion of the step.
-    ///
-    /// Value should be between 0 and 1. Default is 0 (no padding).
+    /// Set inner padding (between bands) as a proportion of the step (`0.0..=1.0`).
     pub fn padding_inner(mut self, padding: f64) -> Self {
         self.padding_inner = padding.clamp(0.0, 1.0);
         self.rescale();
         self
     }
 
-    /// Set outer padding (before first and after last band) as a proportion of the step.
-    ///
-    /// Value should be between 0 and 1. Default is 0 (no padding).
+    /// Set outer padding (before first and after last band) as a proportion of the step (`0.0..=1.0`).
     pub fn padding_outer(mut self, padding: f64) -> Self {
         self.padding_outer = padding.clamp(0.0, 1.0);
         self.rescale();
@@ -112,12 +92,7 @@ where
         self
     }
 
-    /// Set the alignment of bands within the range.
-    ///
-    /// Value between 0 and 1:
-    /// - 0: bands start at range start
-    /// - 0.5: bands centered in range (default)
-    /// - 1: bands end at range end
+    /// Set the alignment of bands within the range (`0.0..=1.0`, default `0.5`).
     pub fn align(mut self, align: f64) -> Self {
         self.align = align.clamp(0.0, 1.0);
         self.rescale();
@@ -136,37 +111,39 @@ where
         if n == 0 {
             self.bandwidth = 0.0;
             self.step = 0.0;
+            self.offset = self.range_start.min(self.range_end);
             return;
         }
 
         let reverse = self.range_end < self.range_start;
-        let (start, end) = if reverse {
+        let (start, stop) = if reverse {
             (self.range_end, self.range_start)
         } else {
             (self.range_start, self.range_end)
         };
 
-        // Calculate step and bandwidth
-        // step = (range_end - range_start) / (n - padding_inner + 2 * padding_outer)
-        // bandwidth = step * (1 - padding_inner)
         let n_f = n as f64;
-        self.step = (end - start) / (n_f - self.padding_inner + 2.0 * self.padding_outer).max(1.0);
-        self.bandwidth = self.step * (1.0 - self.padding_inner);
-
+        self.step = (stop - start) / (n_f - self.padding_inner + 2.0 * self.padding_outer).max(1.0);
         if self.round {
             self.step = self.step.floor();
-            self.bandwidth = self.bandwidth.floor();
         }
+        let mut start_offset = start + (stop - start - self.step * (n_f - self.padding_inner)) * self.align;
+        self.bandwidth = self.step * (1.0 - self.padding_inner);
+        if self.round {
+            start_offset = start_offset.round();
+            self.bandwidth = self.bandwidth.round();
+        }
+        self.offset = start_offset;
     }
 
     /// Map a domain value to the start position of its band.
     pub fn scale(&self, value: &D) -> Option<f64> {
-        if let Some(&index) = self.index_map.get(value) {
-            let pos = self.padding_outer * self.step + index as f64 * self.step;
-            let result = self.range_start + pos;
-            return Some(if self.round { result.round() } else { result });
-        }
-        None
+        let &index = self.index_map.get(value)?;
+        let n = self.domain.len();
+        let reverse = self.range_end < self.range_start;
+        let slot = if reverse { n - 1 - index } else { index };
+        let result = self.offset + slot as f64 * self.step;
+        Some(if self.round { result.round() } else { result })
     }
 
     /// Get the bandwidth (width of each band).
@@ -184,7 +161,7 @@ where
         &self.domain
     }
 
-    /// Get the range as (start, end).
+    /// Get the range as `(start, end)`.
     pub fn get_range(&self) -> (f64, f64) {
         (self.range_start, self.range_end)
     }

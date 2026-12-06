@@ -192,3 +192,54 @@ fn test_cubehelix_custom() {
     assert_relative_eq!(start.r, 0.0, epsilon = 0.01);
     assert_relative_eq!(end.r, 1.0, epsilon = 0.01);
 }
+
+#[test]
+fn test_achromatic_hue_preserved_in_hsl_hcl_cubehelix() {
+    let blue = D3Color::rgb(0, 0, 255);
+    let white = D3Color::rgb(255, 255, 255);
+    let gray = D3Color::rgb(128, 128, 128);
+
+    // Blue -> White in HSL should stay pure blue tint (b > r && b >= g), never veer through yellow/green!
+    let hsl_mid = super::interpolate::interpolate_hsl(blue, white)(0.5);
+    assert!(hsl_mid.b > hsl_mid.r + 0.2);
+    assert_relative_eq!(hsl_mid.r, hsl_mid.g, epsilon = 0.02);
+
+    // Gray -> Blue in HCL should preserve blue's hue
+    let hcl_mid = super::interpolate::interpolate_hcl(gray, blue)(0.5);
+    let mid_hcl = super::hcl::Hcl::from_rgb(&hcl_mid);
+    let blue_hcl = super::hcl::Hcl::from_rgb(&blue);
+    let hue_delta = ((mid_hcl.h - blue_hcl.h + 540.0) % 360.0) - 180.0;
+    assert!(hue_delta.abs() < 5.0, "expected blue hue preserved, got delta {hue_delta}");
+
+    // Cubehelix roundtrip on chromatic + gray colors
+    let sample = D3Color::rgb(80, 160, 210);
+    let ch = super::cubehelix::Cubehelix::from_rgb(&sample);
+    let rt = ch.to_rgb();
+    assert_relative_eq!(sample.r, rt.r, epsilon = 0.01);
+    assert_relative_eq!(sample.g, rt.g, epsilon = 0.01);
+    assert_relative_eq!(sample.b, rt.b, epsilon = 0.01);
+    assert_relative_eq!(super::cubehelix::Cubehelix::from_rgb(&gray).s, 0.0, epsilon = 1e-5);
+}
+
+#[test]
+fn test_cubehelix_long_vs_short_and_rgb_gamma_and_hue() {
+    let red = D3Color::rgb(255, 40, 40);
+    let orange = D3Color::rgb(255, 180, 40);
+    let short_mid = super::interpolate::interpolate_cubehelix(red, orange)(0.5);
+    let long_mid = super::interpolate::interpolate_cubehelix_long(red, orange)(0.5);
+    // Short arc stays warm (high red, low blue); long arc swings through cyan/blue!
+    assert!(short_mid.r > long_mid.r);
+    assert!(long_mid.b > short_mid.b);
+
+    let gamma_mid = super::interpolate::RgbInterpolator::new()
+        .gamma(2.2)
+        .interpolate(D3Color::rgb(255, 0, 0), D3Color::rgb(0, 0, 255))(0.5);
+    // Gamma 2.2 midpoint is brighter than linear 0.5: (0.5)^(1/2.2) ≈ 0.7297
+    assert_relative_eq!(gamma_mid.r, 0.5_f64.powf(1.0 / 2.2) as f32, epsilon = 0.01);
+    assert_relative_eq!(gamma_mid.b, 0.5_f64.powf(1.0 / 2.2) as f32, epsilon = 0.01);
+
+    let hue_interp = super::interpolate::interpolate_hue(350.0, 20.0);
+    assert_relative_eq!(hue_interp(0.5), 5.0, epsilon = 1e-9);
+    let nan_hue = super::interpolate::interpolate_hue(f64::NAN, 120.0);
+    assert_relative_eq!(nan_hue(0.3), 120.0, epsilon = 1e-9);
+}

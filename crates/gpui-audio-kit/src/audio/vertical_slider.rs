@@ -54,7 +54,6 @@ use misc::format_value_abbrev;
 #[derive(IntoElement)]
 pub struct VerticalSlider {
     id: ElementId,
-    track_id: ElementId,
     value: f64,
     min: f64,
     max: f64,
@@ -81,23 +80,13 @@ pub struct VerticalSlider {
     aria_label: Option<SharedString>,
     aria_role: Option<AriaRole>,
     scroll_requires_alt: bool,
-    /// Cached formatted label with keyboard shortcut indicator.
-    formatted_label: SharedString,
-    /// Cached formatted value display.
-    formatted_value: SharedString,
-    /// Cached min/max scale markers (no-ticks branch), refreshed by setters.
-    formatted_min: SharedString,
-    formatted_max: SharedString,
 }
 
 impl VerticalSlider {
     /// Create a new vertical slider with the given ID
     pub fn new(id: impl Into<ElementId>) -> Self {
-        let id = id.into();
-        let track_id = ElementId::Name(SharedString::from(format!("{id}-track")));
         Self {
-            id,
-            track_id,
+            id: id.into(),
             value: 0.0,
             min: 0.0,
             max: 100.0,
@@ -122,10 +111,6 @@ impl VerticalSlider {
             aria_label: None,
             aria_role: None,
             scroll_requires_alt: false,
-            formatted_label: SharedString::default(),
-            formatted_value: SharedString::default(),
-            formatted_min: format_value_abbrev(0.0),
-            formatted_max: format_value_abbrev(100.0),
         }
     }
 
@@ -139,44 +124,36 @@ impl VerticalSlider {
     /// after min/max are known
     pub fn value(mut self, value: f64) -> Self {
         self.value = value;
-        self.formatted_value = self.format_value();
         self
     }
 
     /// Set the minimum value
     pub fn min(mut self, min: f64) -> Self {
         self.min = min;
-        self.formatted_value = self.format_value();
-        self.formatted_min = format_value_abbrev(min);
         self
     }
 
     /// Set the maximum value
     pub fn max(mut self, max: f64) -> Self {
         self.max = max;
-        self.formatted_value = self.format_value();
-        self.formatted_max = format_value_abbrev(max);
         self
     }
 
     /// Set the unit label (e.g., "dB", "Hz", "%", ":1")
     pub fn unit(mut self, unit: impl Into<SharedString>) -> Self {
         self.unit = unit.into();
-        self.formatted_value = self.format_value();
         self
     }
 
     /// Set the display label
     pub fn label(mut self, label: impl Into<SharedString>) -> Self {
         self.label = Some(label.into());
-        self.formatted_label = self.format_label();
         self
     }
 
     /// Set the keyboard shortcut key for the label
     pub fn shortcut_key(mut self, key: char) -> Self {
         self.shortcut_key = Some(key);
-        self.formatted_label = self.format_label();
         self
     }
 
@@ -1176,7 +1153,8 @@ impl RenderOnce for VerticalSlider {
         // Clamp before formatting and accessibility registration so the
         // displayed value, slider position, and ARIA range remain consistent.
         self.value = self.value.clamp(self.min, self.max);
-        self.formatted_value = self.format_value();
+        let value_str = self.format_value();
+        let formatted_label = self.format_label();
 
         self.register_accessible(cx);
 
@@ -1196,11 +1174,6 @@ impl RenderOnce for VerticalSlider {
             let clamped_peak = peak_value.clamp(self.min, self.max);
             self.value_to_normalized(clamped_peak) as f32
         });
-
-        let formatted_label = self.formatted_label;
-        let value_str = self.formatted_value;
-        let formatted_min = self.formatted_min;
-        let formatted_max = self.formatted_max;
 
         let track_width = self.size.track_width(&self.design_tokens);
         let track_height = self
@@ -1276,8 +1249,8 @@ impl RenderOnce for VerticalSlider {
             value_str,
         ));
 
-        // Track ID for click-to-position handling
-        let track_id = self.track_id.clone();
+        // Track ID for click-to-position handling (zero-allocation tuple ElementId).
+        let track_id = ElementId::from((element_id.clone(), "track"));
 
         // Track corners follow the meter corner-radius design token so a
         // brutalist preset can render a square-cornered fader and a softer
@@ -1315,8 +1288,8 @@ impl RenderOnce for VerticalSlider {
         } else {
             container = container.child(track);
             container = container.child(build_scale_markers(
-                formatted_min,
-                formatted_max,
+                format_value_abbrev(min),
+                format_value_abbrev(max),
                 palette.scale,
             ));
         }

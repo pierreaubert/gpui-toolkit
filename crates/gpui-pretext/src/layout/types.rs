@@ -1,6 +1,5 @@
 use std::borrow::Cow;
 use std::cell::RefCell;
-use std::collections::HashMap;
 use std::sync::Arc;
 
 use super::misc::map_analysis_chunks_to_prepared_chunks;
@@ -8,7 +7,7 @@ use crate::analysis::{
     SegmentBreakKind, TextAnalysis, ends_with_closing_quote, is_cjk, is_kinsoku_end,
     is_kinsoku_start, is_left_sticky_punctuation,
 };
-use crate::line_break::{KPItem, PreparedLineChunk};
+use crate::line_break::{KpItemCacheStore, PreparedLineChunk};
 use crate::measurement::{EngineProfile, MeasureCache, TextMeasure};
 /// Main public API for text measurement and layout, ported from chenglou/pretext.
 ///
@@ -52,7 +51,7 @@ pub(super) struct PreparedCore {
     /// the segment range being laid out and the parameters that affect item
     /// construction, so repeated optimal layouts of the same prepared text with
     /// the same parameters avoid rebuilding the item vector.
-    pub(super) kp_item_cache: RefCell<HashMap<KpItemCacheKey, Arc<[KPItem]>>>,
+    pub(super) kp_item_cache: RefCell<KpItemCacheStore>,
 }
 
 /// Key for caching Knuth-Plass item lists inside the prepared-text core.
@@ -132,7 +131,7 @@ pub(super) fn measure_analysis(
                 discretionary_hyphen_width: 0.0,
                 tab_stop_advance: 0.0,
                 chunks: Vec::new(),
-                kp_item_cache: RefCell::new(HashMap::new()),
+                kp_item_cache: RefCell::new(KpItemCacheStore::new()),
             },
             include_segments.then(Vec::new),
         );
@@ -384,7 +383,7 @@ pub(super) fn measure_analysis(
         discretionary_hyphen_width,
         tab_stop_advance,
         chunks: prepared_chunks,
-        kp_item_cache: RefCell::new(HashMap::new()),
+        kp_item_cache: RefCell::new(KpItemCacheStore::new()),
     };
 
     let segs = include_segments.then_some(segments);

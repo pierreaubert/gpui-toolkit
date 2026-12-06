@@ -2,6 +2,24 @@
 
 ## Unreleased
 
+## 2026-12-06
+
+### Review 20261205 implementation (items 1-6)
+
+Version bumps for every crate changed by the 2026-12-05 review follow-up
+(performance, algorithmic/soundness fixes, `gpui-px` parity with `gpui-d3rs`,
+`gpui-d3rs` D3.js v7 parity, `TextEditor`/`CodeEditor`, and upgraded
+`MarkdownView`); see each crate's own CHANGELOG for details.
+
+- gpui-android 0.11.2, gpui-au 0.11.2, gpui-audio-kit 0.11.1,
+  gpui-builder 0.11.2, gpui-d3rs 0.11.4, gpui-dataset-transformation 0.11.3,
+  gpui-design 0.11.1, gpui-foreign-parent 0.11.2, gpui-ios 0.11.2,
+  gpui-keybinding 0.11.1, gpui-layout-expr 0.11.3, gpui-linux-foreign 0.11.2,
+  gpui-macos-platform-view 0.11.2, gpui-pretext 0.11.2, gpui-profiler 0.11.1,
+  gpui-px 0.11.2, gpui-scene3d 0.11.3, gpui-showcase 0.11.2,
+  gpui-spinorama 0.11.7, gpui-themes 0.11.1, gpui-ui-kit 0.11.3,
+  gpui-ui-kit-macros 0.11.1, gpui-web-foreign 0.11.2.
+
 ## 2026-11-13
 
 ### Audit 20261113 implementation (steps 0-17)

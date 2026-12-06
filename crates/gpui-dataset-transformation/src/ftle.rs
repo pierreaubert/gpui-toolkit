@@ -50,39 +50,44 @@ pub fn ftle(
         .field(Association::Point, field_name)
         .ok_or_else(|| TransformError::FieldNotFound(field_name.into()))?;
     let dt = duration / steps as f64;
-    let advect = |mut p: [f64; 3]| -> Option<[f64; 3]> {
+    let advect = |mut p: [f64; 3], mut last_cell: Option<usize>| -> Option<[f64; 3]> {
         let mut time = t0;
+        let mut v_curr = sampler.velocity_at_with_hint(p, time, &mut last_cell)?;
         for _ in 0..steps {
-            p = sampler.rk2(p, time, dt)?;
+            let (next, v_next) =
+                sampler.rk2_from_velocity(p, v_curr, time, dt, &mut last_cell)?;
+            p = next;
+            v_curr = v_next;
             time += dt;
         }
         Some(p)
     };
-    let mut values = Vec::with_capacity(base.point_count());
-    for (index, &point) in base.positions.iter().enumerate() {
-        if !source.is_valid(index) || sampler.velocity_at(point, t0).is_none() {
-            values.push(f64::NAN);
-            continue;
+    let values = crate::parallel::parallel_map(base.point_count(), |index| {
+        let point = base.positions[index];
+        let mut seed_cell = None;
+        if !source.is_valid(index)
+            || sampler
+                .velocity_at_with_hint(point, t0, &mut seed_cell)
+                .is_none()
+        {
+            return f64::NAN;
         }
         let mut gradient = [[0.0f64; 3]; 3];
-        let mut valid = true;
         for axis in 0..3 {
             let mut plus = point;
             let mut minus = point;
             plus[axis] += epsilon;
             minus[axis] -= epsilon;
-            if let (Some(a), Some(b)) = (advect(plus), advect(minus)) {
+            if let (Some(a), Some(b)) = (advect(plus, seed_cell), advect(minus, seed_cell)) {
                 for component in 0..3 {
                     gradient[component][axis] = (a[component] - b[component]) / (2.0 * epsilon);
                 }
             } else {
-                valid = false;
-                break;
+                return f64::NAN;
             }
         }
-        if !valid || !gradient.iter().flatten().all(|v| v.is_finite()) {
-            values.push(f64::NAN);
-            continue;
+        if !gradient.iter().flatten().all(|v| v.is_finite()) {
+            return f64::NAN;
         }
         // Cauchy-Green C = F^T F (symmetric).
         let mut c = [[0.0; 3]; 3];
@@ -93,16 +98,15 @@ pub fn ftle(
         }
         let (eigenvalues, _) = symmetric_eigen(c);
         if !eigenvalues.iter().all(|v| v.is_finite()) {
-            values.push(f64::NAN);
-            continue;
+            return f64::NAN;
         }
         let lambda_max = eigenvalues.iter().copied().fold(0.0, f64::max);
-        values.push(if lambda_max > 0.0 {
+        if lambda_max > 0.0 {
             0.5 * lambda_max.ln() / duration.abs()
         } else {
             f64::NAN
-        });
-    }
+        }
+    });
     let mut out = base.clone();
     out.point_data.retain(|f| f.name.as_ref() != "ftle");
     let mut field = Field::scalar("ftle", values);

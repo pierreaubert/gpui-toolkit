@@ -1,4 +1,4 @@
-use d3rs::shape::ScatterPoint;
+use d3rs::shape::{ScatterPoint, SymbolType};
 use std::sync::Arc;
 
 pub(super) type ScatterDataCache = Option<(Arc<[f64]>, Arc<[f64]>, Arc<[ScatterPoint]>)>;
@@ -12,6 +12,7 @@ pub(super) struct ScatterSeries {
     pub(super) color: u32,
     pub(super) point_radius: f32,
     pub(super) opacity: f32,
+    pub(super) symbol: Option<SymbolType>,
     /// Cache of mapped points keyed by source `(x, y)` `Arc` pointer equality.
     pub(super) data_cache: ScatterDataCache,
 }

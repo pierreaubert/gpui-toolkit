@@ -30,6 +30,7 @@
 //! - [`BandScale`]: Divide range into bands for categorical data (bar charts)
 //! - [`PointScale`]: Position categorical data at points (scatter plots)
 
+mod extra;
 mod linear;
 mod log;
 mod ordinal;
@@ -42,6 +43,7 @@ mod threshold;
 mod ticks;
 mod traits;
 
+pub use extra::{IdentityScale, PiecewiseScale, RadialScale};
 pub use linear::LinearScale;
 pub use log::LogScale;
 pub use ordinal::{BandScale, OrdinalScale, PointScale};

@@ -49,6 +49,9 @@ fn slider_value_from_drag(
 /// Standalone color picker view for use in dialogs
 pub struct ColorPickerView {
     color: Color,
+    /// Retained float `(hue, saturation, lightness)` in `[0, 1]` so hitting
+    /// `L = 0%`/`100%` or `S = 0%` preserves Hue and Saturation.
+    hsl: (f32, f32, f32),
     original_color: Color,
     mode: ColorPickerMode,
     label: SharedString,
@@ -59,6 +62,7 @@ impl ColorPickerView {
     pub fn new(label: impl Into<SharedString>, color: Color) -> Self {
         Self {
             color,
+            hsl: color.to_hsl(),
             original_color: color,
             mode: ColorPickerMode::RGB,
             label: label.into(),
@@ -74,21 +78,37 @@ impl ColorPickerView {
     /// Set color
     pub fn set_color(&mut self, color: Color) {
         self.color = color;
+        self.hsl = color.to_hsl();
         self.original_color = color;
+    }
+
+    fn sync_hsl_from_rgb(&mut self) {
+        let (h, s, l) = self.color.to_hsl();
+        // Preserve hue on achromatic colors and preserve saturation at black/white.
+        let kept_h = if s <= 1e-5 { self.hsl.0 } else { h };
+        let kept_s = if l <= 1e-5 || l >= 1.0 - 1e-5 {
+            self.hsl.1
+        } else {
+            s
+        };
+        self.hsl = (kept_h, kept_s, l);
     }
 
     fn update_red(&mut self, value: u8, cx: &mut Context<Self>) {
         self.color.r = value;
+        self.sync_hsl_from_rgb();
         cx.notify();
     }
 
     fn update_green(&mut self, value: u8, cx: &mut Context<Self>) {
         self.color.g = value;
+        self.sync_hsl_from_rgb();
         cx.notify();
     }
 
     fn update_blue(&mut self, value: u8, cx: &mut Context<Self>) {
         self.color.b = value;
+        self.sync_hsl_from_rgb();
         cx.notify();
     }
 
@@ -98,20 +118,23 @@ impl ColorPickerView {
     }
 
     fn update_hue(&mut self, value: f32, cx: &mut Context<Self>) {
-        let (_, s, l) = self.color.to_hsl();
-        self.color = Color::from_hsl(value, s, l).with_alpha(f32::from(self.color.a) / 255.0);
+        self.hsl.0 = value.clamp(0.0, 1.0);
+        let (h, s, l) = self.hsl;
+        self.color = Color::from_hsl(h, s, l).with_alpha(f32::from(self.color.a) / 255.0);
         cx.notify();
     }
 
     fn update_saturation(&mut self, value: f32, cx: &mut Context<Self>) {
-        let (h, _, l) = self.color.to_hsl();
-        self.color = Color::from_hsl(h, value, l).with_alpha(f32::from(self.color.a) / 255.0);
+        self.hsl.1 = value.clamp(0.0, 1.0);
+        let (h, s, l) = self.hsl;
+        self.color = Color::from_hsl(h, s, l).with_alpha(f32::from(self.color.a) / 255.0);
         cx.notify();
     }
 
     fn update_lightness(&mut self, value: f32, cx: &mut Context<Self>) {
-        let (h, s, _) = self.color.to_hsl();
-        self.color = Color::from_hsl(h, s, value).with_alpha(f32::from(self.color.a) / 255.0);
+        self.hsl.2 = value.clamp(0.0, 1.0);
+        let (h, s, l) = self.hsl;
+        self.color = Color::from_hsl(h, s, l).with_alpha(f32::from(self.color.a) / 255.0);
         cx.notify();
     }
 
@@ -125,6 +148,7 @@ impl ColorPickerView {
 
     fn reset_color(&mut self, cx: &mut Context<Self>) {
         self.color = self.original_color;
+        self.hsl = self.original_color.to_hsl();
         cx.notify();
     }
 
@@ -255,6 +279,12 @@ impl ColorPickerView {
                             cx.stop_propagation();
                         }),
                     )
+                    .on_mouse_up_out(
+                        MouseButton::Left,
+                        cx.listener(|this, _event, _window, _cx| {
+                            this.active_drag = None;
+                        }),
+                    )
                     // Double-click to reset
                     .on_click(cx.listener(move |this, event: &ClickEvent, _window, cx| {
                         if event.click_count() == 2 {
@@ -313,25 +343,65 @@ impl ColorPickerView {
         cx: &mut Context<Self>,
     ) {
         match (mode, label) {
-            (ColorPickerMode::RGB, "R") => this.update_red(new_val as u8, cx),
-            (ColorPickerMode::RGB, "G") => this.update_green(new_val as u8, cx),
-            (ColorPickerMode::RGB, "B") => this.update_blue(new_val as u8, cx),
+            (ColorPickerMode::RGB, "R") => {
+                this.update_red(new_val.round().clamp(0.0, 255.0) as u8, cx);
+            }
+            (ColorPickerMode::RGB, "G") => {
+                this.update_green(new_val.round().clamp(0.0, 255.0) as u8, cx);
+            }
+            (ColorPickerMode::RGB, "B") => {
+                this.update_blue(new_val.round().clamp(0.0, 255.0) as u8, cx);
+            }
             (ColorPickerMode::HSL, "H") => this.update_hue(new_val / 360.0, cx),
             (ColorPickerMode::HSL, "S") => this.update_saturation(new_val / 100.0, cx),
             (ColorPickerMode::HSL, "L") => this.update_lightness(new_val / 100.0, cx),
-            (_, "A") => this.update_alpha(new_val as u8, cx),
+            (_, "A") => this.update_alpha(new_val.round().clamp(0.0, 255.0) as u8, cx),
             _ => {}
         }
     }
 }
 
 impl Render for ColorPickerView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if let Some(drag) = self.active_drag {
+            let entity = cx.entity().clone();
+            window.on_mouse_event(move |event: &MouseMoveEvent, phase, _window, cx| {
+                if phase != gpui::DispatchPhase::Bubble {
+                    return;
+                }
+                if event.pressed_button != Some(MouseButton::Left) {
+                    entity.update(cx, |this, _| this.active_drag = None);
+                    return;
+                }
+                let max = match (drag.mode, drag.label) {
+                    (ColorPickerMode::HSL, "H") => 360.0,
+                    (ColorPickerMode::HSL, "S" | "L") => 100.0,
+                    _ => 255.0,
+                };
+                let new_val = slider_value_from_drag(
+                    drag.start_value,
+                    drag.start_x,
+                    event.position.x.into(),
+                    200.0,
+                    max,
+                );
+                entity.update(cx, |this, cx| {
+                    Self::apply_slider_value(this, drag.mode, drag.label, new_val, cx);
+                });
+            });
+            let entity_up = cx.entity().clone();
+            window.on_mouse_event(move |_event: &gpui::MouseUpEvent, phase, _window, cx| {
+                if phase == gpui::DispatchPhase::Capture {
+                    entity_up.update(cx, |this, _| this.active_drag = None);
+                }
+            });
+        }
+
         let color = self.color;
         let original = self.original_color;
         let hex_string = color.to_hex_string();
         let mode = self.mode;
-        let (h, s, l) = color.to_hsl();
+        let (h, s, l) = self.hsl;
         let (orig_h, orig_s, orig_l) = original.to_hsl();
 
         div()

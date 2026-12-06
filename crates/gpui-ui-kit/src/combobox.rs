@@ -140,12 +140,58 @@ impl ComboboxOption {
     }
 }
 
+fn contains_case_insensitive_prelowered(label: &str, raw_query: &str, query_lower: &str) -> bool {
+    if raw_query.is_empty() {
+        return true;
+    }
+    if label.is_ascii() && raw_query.is_ascii() {
+        let q = raw_query.as_bytes();
+        return label
+            .as_bytes()
+            .windows(q.len())
+            .any(|window| window.eq_ignore_ascii_case(q));
+    }
+    label.to_lowercase().contains(query_lower)
+}
+
 /// Case-insensitive substring match on the option label.
 pub fn default_combobox_filter(query: &str, option: &ComboboxOption) -> bool {
     if query.is_empty() {
         return true;
     }
+    if option.label.is_ascii() && query.is_ascii() {
+        let q = query.as_bytes();
+        return option
+            .label
+            .as_bytes()
+            .windows(q.len())
+            .any(|window| window.eq_ignore_ascii_case(q));
+    }
     option.label.to_lowercase().contains(&query.to_lowercase())
+}
+
+fn combobox_next_highlighted(
+    disabled_flags: &[bool],
+    current: Option<usize>,
+    step_down: bool,
+) -> Option<usize> {
+    let len = disabled_flags.len();
+    if len == 0 {
+        return None;
+    }
+    if step_down {
+        let start = current.map_or(0, |idx| idx.saturating_add(1));
+        if let Some(pos) = (start..len).find(|&i| !disabled_flags[i]) {
+            return Some(pos);
+        }
+        current.filter(|&i| i < len && !disabled_flags[i])
+    } else {
+        let end = current.map_or(len, |idx| idx.min(len));
+        if let Some(pos) = (0..end).rev().find(|&i| !disabled_flags[i]) {
+            return Some(pos);
+        }
+        current.filter(|&i| i < len && !disabled_flags[i])
+    }
 }
 
 /// A filterable dropdown combobox.
@@ -205,11 +251,12 @@ impl Combobox {
 
     /// Refresh stable option ids, scoped to the group id (see `Select`).
     fn refresh_option_ids(&mut self) {
-        self.option_ids = self
-            .options
-            .iter()
-            .enumerate()
-            .map(|(idx, _)| (self.id.clone(), idx.to_string()).into())
+        let base: SharedString = match &self.id {
+            ElementId::Name(name) => name.clone(),
+            other => other.to_string().into(),
+        };
+        self.option_ids = (0..self.options.len())
+            .map(|idx| ElementId::named_usize(base.clone(), idx))
             .collect();
     }
 
@@ -331,16 +378,32 @@ impl Combobox {
     ///
     /// Pure and unit-testable: filtering never touches GPUI state.
     pub fn filtered_indices(&self) -> Vec<usize> {
-        let query = self.query.to_string();
-        self.options
-            .iter()
-            .enumerate()
-            .filter(|(_, option)| match &self.filter {
-                Some(filter) => filter(&query, option),
-                None => default_combobox_filter(&query, option),
-            })
-            .map(|(index, _)| index)
-            .collect()
+        let query = self.query.as_ref();
+        if let Some(filter) = &self.filter {
+            self.options
+                .iter()
+                .enumerate()
+                .filter(|(_, option)| filter(query, option))
+                .map(|(index, _)| index)
+                .collect()
+        } else {
+            if query.is_empty() {
+                return (0..self.options.len()).collect();
+            }
+            let query_lower = if query.is_ascii() {
+                String::new()
+            } else {
+                query.to_lowercase()
+            };
+            self.options
+                .iter()
+                .enumerate()
+                .filter(|(_, option)| {
+                    contains_case_insensitive_prelowered(&option.label, query, &query_lower)
+                })
+                .map(|(index, _)| index)
+                .collect()
+        }
     }
 
     /// Build into an element with an explicit theme.
@@ -383,7 +446,11 @@ impl Combobox {
             .maybe_state(self.disabled, AriaState::Disabled);
 
         let query_id: ElementId = (self.id.clone(), "query").into();
-        let filtered = self.filtered_indices();
+        let filtered = if self.is_open && !self.disabled {
+            self.filtered_indices()
+        } else {
+            Vec::new()
+        };
         let selected_value = self.selected.clone();
         // Handlers fan out to several closures; share them up front.
         let on_query_change = self.on_query_change;
@@ -440,24 +507,42 @@ impl Combobox {
         }
         if let Some(handler) = on_query_change {
             let handler_rc = std::rc::Rc::new(handler);
-            query_input = query_input.on_change(move |text, window, cx| {
+            query_input = query_input.on_text_change(move |text, window, cx| {
                 handler_rc(SharedString::from(text.to_string()), window, cx);
             });
         }
         trigger = trigger.child(div().flex_1().child(query_input));
 
         if !self.disabled
+            && !self.is_open
             && let Some(toggle) = on_toggle.clone()
         {
-            let next_open = !self.is_open;
             trigger = trigger.cursor_pointer().on_mouse_down(
                 MouseButton::Left,
                 move |_event, window, cx| {
+                    toggle(true, window, cx);
+                },
+            );
+        }
+
+        let mut chevron = div()
+            .id((self.id.clone(), "chevron"))
+            .text_xs()
+            .text_color(theme.arrow_color)
+            .child("▼");
+        if !self.disabled
+            && let Some(toggle) = on_toggle.clone()
+        {
+            let next_open = !self.is_open;
+            chevron = chevron.cursor_pointer().on_mouse_down(
+                MouseButton::Left,
+                move |_event, window, cx| {
+                    cx.stop_propagation();
                     toggle(next_open, window, cx);
                 },
             );
         }
-        trigger = trigger.child(div().text_xs().text_color(theme.arrow_color).child("▼"));
+        trigger = trigger.child(chevron);
 
         container = container.child(apply_native_accessibility(
             trigger,
@@ -501,6 +586,10 @@ impl Combobox {
 
             let select_rc = on_select.clone();
             let toggle_rc = on_toggle.clone();
+            let fallback_base: SharedString = match &self.id {
+                ElementId::Name(name) => name.clone(),
+                other => other.to_string().into(),
+            };
             for (position, option_index) in filtered.iter().enumerate() {
                 let option = &self.options[*option_index];
                 let is_selected = selected_value.as_ref() == Some(&option.value);
@@ -509,7 +598,7 @@ impl Combobox {
                     .option_ids
                     .get(*option_index)
                     .cloned()
-                    .unwrap_or_else(|| (self.id.clone(), option_index.to_string()).into());
+                    .unwrap_or_else(|| ElementId::named_usize(fallback_base.clone(), *option_index));
 
                 let mut option_el = div()
                     .id(option_id)
@@ -517,7 +606,8 @@ impl Combobox {
                     .px_3()
                     .py(px(6.0))
                     .cursor_pointer()
-                    .text_sm();
+                    .text_sm()
+                    .child(option.label.clone());
 
                 if option.disabled {
                     option_el = option_el
@@ -583,7 +673,6 @@ impl Combobox {
         // Keyboard: arrows move highlight, Enter selects, Escape closes.
         // Highlight state is parent-owned; report through the callbacks.
         if !self.disabled {
-            let option_count = filtered.len();
             let highlighted = self.highlighted_index;
             let highlight_rc = on_highlight.clone();
             let select_rc = on_select.clone();
@@ -592,21 +681,23 @@ impl Combobox {
                 .iter()
                 .map(|index| self.options[*index].value.clone())
                 .collect();
+            let filtered_disabled: Vec<bool> = filtered
+                .iter()
+                .map(|index| self.options[*index].disabled)
+                .collect();
             container = container.on_key_down(move |event, window, cx| {
                 match event.keystroke.key.as_str() {
                     "down" => {
-                        let next = highlighted.map_or(0, |current| {
-                            (current + 1).min(option_count.saturating_sub(1))
-                        });
-                        if option_count > 0
+                        if let Some(next) =
+                            combobox_next_highlighted(&filtered_disabled, highlighted, true)
                             && let Some(ref handler) = highlight_rc
                         {
                             handler(next, window, cx);
                         }
                     }
                     "up" => {
-                        let next = highlighted.map_or(0, |current| current.saturating_sub(1));
-                        if option_count > 0
+                        if let Some(next) =
+                            combobox_next_highlighted(&filtered_disabled, highlighted, false)
                             && let Some(ref handler) = highlight_rc
                         {
                             handler(next, window, cx);
@@ -614,6 +705,7 @@ impl Combobox {
                     }
                     "enter" => {
                         if let Some(current) = highlighted
+                            && filtered_disabled.get(current) == Some(&false)
                             && let Some(value) = filtered_values.get(current)
                         {
                             if let Some(ref handler) = select_rc {
@@ -726,5 +818,26 @@ mod tests {
     fn query_input_id_is_scoped_to_group() {
         let combo = Combobox::new("test");
         let _ = combo.query_input_id();
+    }
+
+    #[test]
+    fn highlight_navigation_skips_disabled_options() {
+        let disabled = [true, false, true, false, true];
+        assert_eq!(combobox_next_highlighted(&disabled, None, true), Some(1));
+        assert_eq!(combobox_next_highlighted(&disabled, Some(1), true), Some(3));
+        assert_eq!(combobox_next_highlighted(&disabled, Some(3), true), Some(3));
+        assert_eq!(
+            combobox_next_highlighted(&disabled, None, false),
+            Some(3)
+        );
+        assert_eq!(
+            combobox_next_highlighted(&disabled, Some(3), false),
+            Some(1)
+        );
+        assert_eq!(
+            combobox_next_highlighted(&disabled, Some(1), false),
+            Some(1)
+        );
+        assert_eq!(combobox_next_highlighted(&[true, true], None, true), None);
     }
 }

@@ -318,7 +318,7 @@ const FEATURE_PARITY_ENTRIES: &[FeatureParityEntry] = &[
         d3_area: "d3-array, d3-scale, d3-format, d3-time, d3-time-format, d3-color, d3-interpolate",
         gpui_d3rs_modules: "array, scale, format, time, time::format, color, interpolate",
         status: FeatureParityStatus::CoreImplemented,
-        evidence: "Core modules exist with unit, golden, or example coverage for statistics, ticks, scales, numeric formatting, UTC time intervals, D3-style UTC time formatting, colors, and interpolation.",
+        evidence: "Core modules cover Shewchuk fsum/fcumsum, O(N) quickselect quantiles, Identity/Radial/Piecewise/Log/Band/Point scales, significant-digit SI formatting with variable grouping & numerals, UTC format/parse/iso_parse & multi-step TimeScale ticks, CSS4 color parsing + Oklab/Oklch/Cubehelix + ColorBrewer/Observable10 schemes, and fixed van Wijk-Nuij zoom + gamma/achromatic color interpolation.",
         release_requirement: "Attach benchmark and example coverage if these modules are highlighted as production-stable.",
     },
     FeatureParityEntry {
@@ -326,8 +326,24 @@ const FEATURE_PARITY_ENTRIES: &[FeatureParityEntry] = &[
         d3_area: "d3-shape, d3-contour, d3-geo, d3-fetch",
         gpui_d3rs_modules: "shape, contour, geo, fetch",
         status: FeatureParityStatus::CoreImplemented,
-        evidence: "Shape, contour, geo, and fetch modules exist with examples and focused tests, including path/golden coverage; ContourRing::try_area validates finite ring points before area computation.",
+        evidence: "Shape (tangent-rounded arcs, Steffen monotone curves, streamgraph wiggle/inside-out stacks), contour (bidirectional open marching squares + separable KDE contourDensity), geo (EqualEarth, NaturalEarth1, geo_circle, antimeridian bounds/contains/area), and fetch/DSV modules are covered by unit and golden tests.",
         release_requirement: "Document input-size and malformed-data limits for untrusted datasets.",
+    },
+    FeatureParityEntry {
+        id: "shape-path",
+        d3_area: "d3-path",
+        gpui_d3rs_modules: "shape::path",
+        status: FeatureParityStatus::CoreImplemented,
+        evidence: "PathBuilder supports move_to, line_to, quadratic_curve_to, bezier_curve_to, arc, arc_to, rect, round(digits), Path::from_svg_path parsing, and bounded-depth adaptive curve flattening.",
+        release_requirement: "Keep SVG path roundtrip and flattening recursion guard tests green.",
+    },
+    FeatureParityEntry {
+        id: "fetch-dsv",
+        d3_area: "d3-dsv",
+        gpui_d3rs_modules: "fetch",
+        status: FeatureParityStatus::CoreImplemented,
+        evidence: "Delimiter-separated value parsing and formatting (parse_dsv, parse_csv, parse_tsv, format_dsv, format_csv, format_tsv, auto_type) handle RFC 4180 quoting and custom delimiters.",
+        release_requirement: "Document streaming/memory bounds for very large CSV files.",
     },
     FeatureParityEntry {
         id: "shape-pie",
@@ -1091,5 +1107,25 @@ mod tests {
         assert!(markdown.contains("quadtree"));
         assert!(markdown.contains("try_compute/240x720"));
         assert!(markdown.contains("criterion-bench"));
+    }
+
+    #[test]
+    fn d3_v7_parity_highlights_smoke_check() {
+        let report = feature_parity_report();
+        assert!(report.entries.iter().any(|e| e.id == "shape-path" && e.d3_area == "d3-path"));
+        assert!(report.entries.iter().any(|e| e.id == "fetch-dsv" && e.d3_area == "d3-dsv"));
+
+        // Verify cross-module D3 v7 parity fixes end-to-end
+        assert_eq!(crate::format::format(".4s")(1234.0), "1.234k");
+        assert_eq!(
+            crate::color::D3Color::parse("rebeccapurple"),
+            Some(crate::color::D3Color::rgb(102, 51, 153))
+        );
+        let p = crate::shape::path::Path::from_svg_path("M0,0L10,20Z").expect("valid SVG path");
+        assert_eq!(p.commands().len(), 3);
+        let z0 = crate::interpolate::zoom::ZoomView::new(0.0, 0.0, 100.0);
+        let z1 = crate::interpolate::zoom::ZoomView::new(100.0, 0.0, 100.0);
+        let ze = crate::interpolate::zoom::interpolate_zoom(z0, z1)(1.0);
+        assert!((ze.size - 100.0).abs() < 1e-6);
     }
 }

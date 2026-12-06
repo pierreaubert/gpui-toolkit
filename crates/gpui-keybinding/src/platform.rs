@@ -51,44 +51,49 @@ pub fn format_key_label(key_spec: &str) -> Cow<'static, str> {
 }
 
 fn format_single_key(key_spec: &str) -> Cow<'static, str> {
-    // Fast path: no modifiers means we can return the formatted key name
-    // without allocating a String.
+    // Fast path: no '-' means no modifiers, or bare "-" minus key.
     if !key_spec.contains('-') {
         return format_key_name(key_spec);
     }
+    if key_spec == "-" {
+        return Cow::Borrowed("-");
+    }
 
-    // Track whether we are still in the modifier portion. The final part after
-    // the last '-' is the key name; a trailing '-' means the whole spec is the
-    // key.
-    if let Some((head, tail)) = key_spec.rsplit_once('-') {
-        let (head, tail) = if tail.is_empty() {
-            if head.is_empty() || head.ends_with('-') {
-                return Cow::Owned(key_spec.to_string());
-            }
-            (head, "-")
-        } else {
-            (head, tail)
-        };
-
-        let mut out = String::new();
-        for part in head.split('-') {
-            if !out.is_empty() {
-                out.push('+');
-            }
-            match modifier_label(part) {
-                Some(label) => out.push_str(label),
-                None => out.push_str(&capitalize(part)),
-            }
+    // Handle modified minus key in both `"ctrl--"` and `"ctrl-"` forms before
+    // general `rsplit_once('-')` so the trailing `"-"` key separates cleanly.
+    let (head, tail) = if let Some(mod_head) = key_spec
+        .strip_suffix("--")
+        .or_else(|| key_spec.strip_suffix('-'))
+    {
+        if mod_head.is_empty() || mod_head.split('-').any(str::is_empty) {
+            return Cow::Owned(key_spec.to_string());
         }
+        (mod_head, "-")
+    } else if let Some((mod_head, key_tail)) = key_spec.rsplit_once('-') {
+        if mod_head.is_empty() || key_tail.is_empty() || mod_head.split('-').any(str::is_empty) {
+            return Cow::Owned(key_spec.to_string());
+        }
+        (mod_head, key_tail)
+    } else {
+        return format_key_name(key_spec);
+    };
 
+    let mut out = String::new();
+    for part in head.split('-') {
         if !out.is_empty() {
             out.push('+');
         }
-        out.push_str(&format_key_name(tail));
-        Cow::Owned(out)
-    } else {
-        format_key_name(key_spec)
+        match modifier_label(part) {
+            Some(label) => out.push_str(label),
+            None => out.push_str(&capitalize(part)),
+        }
     }
+
+    if !out.is_empty() {
+        out.push('+');
+    }
+    out.push_str(&format_key_name(tail));
+    Cow::Owned(out)
 }
 
 fn modifier_label(part: &str) -> Option<&'static str> {
@@ -148,6 +153,9 @@ mod tests {
         assert_eq!(format_key_label("ctrl-shift-k"), "Ctrl+Shift+K");
         assert_eq!(format_key_label("alt-left"), "Alt+←");
         assert_eq!(format_key_label("space"), "Space");
+        assert_eq!(format_key_label("-"), "-");
+        assert_eq!(format_key_label("ctrl--"), "Ctrl+-");
+        assert_eq!(format_key_label("ctrl-shift--"), "Ctrl+Shift+-");
     }
 
     #[test]

@@ -11,8 +11,17 @@ use std::sync::Arc;
 // web-time backs it with the JS clock there and std elsewhere.
 use web_time::Instant;
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct SpectrumBarSpan {
+    x0: f32,
+    x1: f32,
+    height: f32,
+}
+
 struct SpectrumPaintState {
     scratch: Vec<f32>,
+    bars: Vec<SpectrumBarSpan>,
+    peaks_scratch: Vec<f32>,
     peaks: SpectrumPeakHold,
     started: Instant,
     frequency_range: (f32, f32),
@@ -27,6 +36,118 @@ fn bar_x_bounds(total_width: f32, bar_count: usize, gap: f32, index: usize) -> (
         step_width * index as f32 + half_gap,
         step_width * (index + 1) as f32 - half_gap,
     )
+}
+
+fn inset_bar_span(raw_x0: f32, raw_x1: f32, gap: f32) -> (f32, f32) {
+    let span = (raw_x1 - raw_x0).max(0.0);
+    let half_gap = gap.clamp(0.0, span) * 0.5;
+    (raw_x0 + half_gap, raw_x1 - half_gap)
+}
+
+/// Map uniform linear FFT bins `0..heights.len()` covering `[min_freq, max_freq]`
+/// onto logarithmic screen X spans `[0, total_width]`, matching
+/// `render_spectrum_frequency_axis`.
+///
+/// - Low-frequency bins stretch across their true logarithmic octave width
+///   `[x(f_k), x(f_{k+1})]` so e.g. a 1 kHz bin lines up with the 1 kHz axis tick.
+/// - High-frequency bins narrower than one visual column are grouped together with
+///   max-pooling so narrowband tones are never lost or collapsed to zero width.
+/// - Invalid frequency ranges (`min_freq <= 0.0 || max_freq <= min_freq` or NaN/Inf)
+///   fall back cleanly to linear column projection.
+fn project_spectrum_bars(
+    heights: &[f32],
+    total_width: f32,
+    min_freq: f32,
+    max_freq: f32,
+    gap: f32,
+    out: &mut Vec<SpectrumBarSpan>,
+) {
+    out.clear();
+    let bin_count = heights.len();
+    if bin_count == 0 || !total_width.is_finite() || total_width <= 0.0 {
+        return;
+    }
+
+    let min_col_width = (gap.max(0.0) + 1.0).min(total_width.max(1.0));
+    let use_log =
+        min_freq.is_finite() && max_freq.is_finite() && min_freq > 0.0 && max_freq > min_freq;
+
+    if !use_log {
+        let step_width = total_width / bin_count as f32;
+        if step_width >= min_col_width {
+            out.reserve(bin_count);
+            for (index, &height) in heights.iter().enumerate() {
+                let (x0, x1) = bar_x_bounds(total_width, bin_count, gap, index);
+                out.push(SpectrumBarSpan { x0, x1, height });
+            }
+        } else {
+            let col_count = ((total_width / min_col_width).floor() as usize).clamp(1, bin_count);
+            out.reserve(col_count);
+            for col in 0..col_count {
+                let start = col * bin_count / col_count;
+                let end = ((col + 1) * bin_count / col_count).max(start + 1);
+                let max_h = heights[start..end]
+                    .iter()
+                    .copied()
+                    .fold(0.0_f32, f32::max);
+                let (x0, x1) = bar_x_bounds(total_width, col_count, gap, col);
+                out.push(SpectrumBarSpan {
+                    x0,
+                    x1,
+                    height: max_h,
+                });
+            }
+        }
+        return;
+    }
+
+    let ln_min = min_freq.ln();
+    let inv_ln_span = 1.0 / (max_freq.ln() - ln_min);
+    let freq_span = max_freq - min_freq;
+    let inv_bins = 1.0 / bin_count as f32;
+    let edge_x = |bin_edge: usize| -> f32 {
+        if bin_edge == 0 {
+            0.0
+        } else if bin_edge >= bin_count {
+            total_width
+        } else {
+            let freq = min_freq + freq_span * (bin_edge as f32 * inv_bins);
+            (((freq.ln() - ln_min) * inv_ln_span).clamp(0.0, 1.0)) * total_width
+        }
+    };
+
+    let mut index = 0;
+    let mut cur_x0 = edge_x(0);
+    while index < bin_count {
+        let next_x = edge_x(index + 1);
+        if next_x - cur_x0 >= min_col_width || index + 1 == bin_count {
+            let (x0, x1) = inset_bar_span(cur_x0, next_x, gap);
+            out.push(SpectrumBarSpan {
+                x0,
+                x1,
+                height: heights[index],
+            });
+            cur_x0 = next_x;
+            index += 1;
+        } else {
+            let mut max_h = heights[index];
+            let mut end = index + 1;
+            let mut col_x1 = next_x;
+            while end < bin_count && (col_x1 - cur_x0) < min_col_width {
+                max_h = max_h.max(heights[end]);
+                end += 1;
+                col_x1 = edge_x(end);
+            }
+            let (x0, x1) = inset_bar_span(cur_x0, col_x1, gap);
+            out.push(SpectrumBarSpan {
+                x0,
+                x1,
+                height: max_h,
+            });
+            cur_x0 = col_x1;
+            index = end;
+        }
+    }
 }
 
 /// GPU-accelerated spectrum analyzer element.
@@ -278,18 +399,12 @@ impl Element for SpectrumElement {
             return;
         }
 
-        window.paint_quad(PaintQuad {
-            bounds,
-            corner_radii: Corners::all(px(self.effective_corner_radius())),
-            background: self.colors.background.into(),
-            border_widths: Edges::default(),
-            border_color: Hsla::transparent_black(),
-            border_style: Default::default(),
-        });
-
         let yellow_threshold = self.db_to_height(-6.0);
         let red_threshold = self.db_to_height(-1.0);
         let meter_height = bounds.size.height;
+        let width: f32 = bounds.size.width.into();
+        let gap = self.effective_bar_gap();
+        let peak_height = self.effective_peak_height();
 
         // Elements are recreated on every view render. Retain the scratch
         // buffer under the element's GlobalElementId so the backing allocation
@@ -297,6 +412,8 @@ impl Element for SpectrumElement {
         let make_state = || {
             Rc::new(RefCell::new(SpectrumPaintState {
                 scratch: Vec::new(),
+                bars: Vec::new(),
+                peaks_scratch: Vec::new(),
                 peaks: SpectrumPeakHold::default(),
                 started: Instant::now(),
                 frequency_range: (self.min_freq, self.max_freq),
@@ -311,17 +428,26 @@ impl Element for SpectrumElement {
             make_state()
         };
         let mut state = state.borrow_mut();
-        self.update_scratch_heights(&mut state.scratch);
+        let SpectrumPaintState { scratch, bars, .. } = &mut *state;
+        self.update_scratch_heights(scratch);
+        project_spectrum_bars(scratch, width, self.min_freq, self.max_freq, gap, bars);
         if state.frequency_range != (self.min_freq, self.max_freq) || !self.peak_hold {
             state.peaks = SpectrumPeakHold::default();
             state.frequency_range = (self.min_freq, self.max_freq);
         }
         if self.peak_hold {
             let now = state.started.elapsed().as_secs_f64();
-            let SpectrumPaintState { scratch, peaks, .. } = &mut *state;
-            peaks.update(scratch, now);
+            let SpectrumPaintState {
+                bars,
+                peaks_scratch,
+                peaks,
+                ..
+            } = &mut *state;
+            peaks_scratch.clear();
+            peaks_scratch.extend(bars.iter().map(|bar| bar.height));
+            peaks.update(peaks_scratch, now);
         }
-        let scratch = &state.scratch;
+        let bars = &state.bars;
 
         #[cfg(feature = "vello")]
         if self.renderer_2d.is_vello() {
@@ -329,10 +455,7 @@ impl Element for SpectrumElement {
             use d3rs::vello2d::kurbo::{BezPath, PathEl, Rect};
             use d3rs::vello2d::peniko::{Brush, Color};
 
-            let width: f32 = bounds.size.width.into();
             let height: f32 = bounds.size.height.into();
-            let yellow_threshold = self.db_to_height(-6.0);
-            let red_threshold = self.db_to_height(-1.0);
             let mut scene = ChartScene::new();
             let color_brush =
                 |color: Rgba| Brush::Solid(Color::new([color.r, color.g, color.b, color.a]));
@@ -343,10 +466,8 @@ impl Element for SpectrumElement {
             );
 
             let mut bands = [BezPath::new(), BezPath::new(), BezPath::new()];
-            let gap = self.effective_bar_gap();
-            let peak_height = self.effective_peak_height();
-            for (index, &ratio) in scratch.iter().enumerate() {
-                let (x0, x1) = bar_x_bounds(width, bar_count, gap, index);
+            for bar in bars {
+                let (x0, x1, ratio) = (bar.x0, bar.x1, bar.height);
                 let y = |value: f32| height - height * value;
                 let segments = [
                     (0usize, ratio.min(yellow_threshold), self.colors.low),
@@ -388,14 +509,13 @@ impl Element for SpectrumElement {
                 }
             }
             if self.peak_hold {
-                for (index, &peak) in state.peaks.heights.iter().enumerate() {
-                    let (x0, x1) = bar_x_bounds(width, bar_count, gap, index);
+                for (bar, &peak) in bars.iter().zip(state.peaks.heights.iter()) {
                     let y = (height * (1.0 - peak)).clamp(0.0, (height - peak_height).max(0.0));
                     scene.fill_rect(
                         Rect::new(
-                            f64::from(x0),
+                            f64::from(bar.x0),
                             f64::from(y),
-                            f64::from(x1),
+                            f64::from(bar.x1),
                             f64::from(y + peak_height),
                         ),
                         color_brush(self.peak_color.unwrap_or(self.colors.high)),
@@ -407,17 +527,25 @@ impl Element for SpectrumElement {
             return;
         }
 
+        window.paint_quad(PaintQuad {
+            bounds,
+            corner_radii: Corners::all(px(self.effective_corner_radius())),
+            background: self.colors.background.into(),
+            border_widths: Edges::default(),
+            border_color: Hsla::transparent_black(),
+            border_style: Default::default(),
+        });
+
         let mut green_path = PathBuilder::fill();
         let mut yellow_path = PathBuilder::fill();
         let mut red_path = PathBuilder::fill();
-        let width: f32 = bounds.size.width.into();
-        let gap = self.effective_bar_gap();
-        let peak_height = self.effective_peak_height();
 
-        for (index, &height_ratio) in scratch.iter().enumerate() {
-            let (x0, x1) = bar_x_bounds(width, bar_count, gap, index);
-            let x0 = bounds.origin.x + px(x0);
-            let x1 = bounds.origin.x + px(x1);
+        for bar in bars {
+            let (x0, x1, height_ratio) = (
+                bounds.origin.x + px(bar.x0),
+                bounds.origin.x + px(bar.x1),
+                bar.height,
+            );
             let green_height = height_ratio.min(yellow_threshold);
             let green_y = bounds.origin.y + meter_height - (meter_height * green_height);
             green_path.move_to(point(x0, bounds.origin.y + meter_height));
@@ -465,14 +593,13 @@ impl Element for SpectrumElement {
             window.paint_path(path, self.colors.high);
         }
         if self.peak_hold {
-            for (index, &peak) in state.peaks.heights.iter().enumerate() {
-                let (x0, x1) = bar_x_bounds(width, bar_count, gap, index);
+            for (bar, &peak) in bars.iter().zip(state.peaks.heights.iter()) {
                 let height: f32 = meter_height.into();
                 let y = (height * (1.0 - peak)).clamp(0.0, (height - peak_height).max(0.0));
                 window.paint_quad(PaintQuad {
                     bounds: Bounds::new(
-                        point(bounds.origin.x + px(x0), bounds.origin.y + px(y)),
-                        size(px(x1 - x0), px(peak_height)),
+                        point(bounds.origin.x + px(bar.x0), bounds.origin.y + px(y)),
+                        size(px(bar.x1 - bar.x0), px(peak_height)),
                     ),
                     corner_radii: Corners::default(),
                     background: self.peak_color.unwrap_or(self.colors.high).into(),
@@ -487,8 +614,8 @@ impl Element for SpectrumElement {
 
 #[cfg(test)]
 mod tests {
-    use super::{SpectrumElement, bar_x_bounds};
-    use crate::spectrum::SpectrumColors;
+    use super::{SpectrumElement, bar_x_bounds, project_spectrum_bars};
+    use crate::spectrum::{SpectrumColors, logarithmic_frequency_position};
     use d3rs::render2d::{Renderer2D, VelloBackend};
     use gpui::{Element, IntoElement, px};
 
@@ -563,5 +690,58 @@ mod tests {
         let element = SpectrumElement::new(vec![0.0]);
         assert_eq!(element.renderer_2d, Renderer2D::default());
         assert_eq!(element.vello_backend, VelloBackend::default());
+    }
+
+    #[test]
+    fn log_projection_aligns_1khz_bin_with_axis_and_preserves_narrowband_tones() {
+        let bin_count = 1024;
+        let min_freq = 20.0_f32;
+        let max_freq = 20_000.0_f32;
+        let width = 600.0_f32;
+
+        // Place unit-height spikes at ~1 kHz and ~10 kHz, zeros elsewhere.
+        let mut heights = vec![0.0_f32; bin_count];
+        let bin_for_freq =
+            |f: f32| (((f - min_freq) / (max_freq - min_freq)) * bin_count as f32) as usize;
+        let k_1k = bin_for_freq(1_000.0);
+        let k_10k = bin_for_freq(10_000.0);
+        heights[k_1k] = 0.85;
+        heights[k_10k] = 0.95;
+
+        let mut bars = Vec::new();
+        project_spectrum_bars(&heights, width, min_freq, max_freq, 1.0, &mut bars);
+
+        // 1 kHz bar must overlap the 1 kHz logarithmic axis coordinate (within 2 px).
+        let axis_1k_x = logarithmic_frequency_position(1_000.0, min_freq, max_freq) * width;
+        let bar_1k = bars
+            .iter()
+            .find(|b| (b.height - 0.85).abs() < 1e-6)
+            .expect("1 kHz spike preserved");
+        assert!(
+            bar_1k.x0 - 2.0 <= axis_1k_x && axis_1k_x <= bar_1k.x1 + 2.0,
+            "1 kHz bar [{}, {}] must align with axis x={axis_1k_x}",
+            bar_1k.x0,
+            bar_1k.x1
+        );
+
+        // 10 kHz narrowband spike must survive high-frequency column max-pooling with >0 width.
+        let axis_10k_x = logarithmic_frequency_position(10_000.0, min_freq, max_freq) * width;
+        let bar_10k = bars
+            .iter()
+            .find(|b| (b.height - 0.95).abs() < 1e-6)
+            .expect("10 kHz narrowband spike preserved via max-pooling");
+        assert!(bar_10k.x1 > bar_10k.x0);
+        assert!(
+            bar_10k.x0 - 2.0 <= axis_10k_x && axis_10k_x <= bar_10k.x1 + 2.0,
+            "10 kHz bar [{}, {}] must align with axis x={axis_10k_x}",
+            bar_10k.x0,
+            bar_10k.x1
+        );
+
+        // Degenerate/non-positive frequency range falls back cleanly to linear spacing.
+        project_spectrum_bars(&[0.2, 0.4, 0.6], 60.0, 0.0, 20_000.0, 2.0, &mut bars);
+        assert_eq!(bars.len(), 3);
+        assert_eq!((bars[0].x0, bars[0].x1), (1.0, 19.0));
+        assert_eq!((bars[1].x0, bars[1].x1), (21.0, 39.0));
     }
 }

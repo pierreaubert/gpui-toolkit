@@ -1,5 +1,19 @@
 # Unreleased
 
+# 0.11.1
+
+## Fixed
+
+- Fixed acronym handling in `to_snake_case` (`XXL` -> `"xxl"`,
+  `HTTPServer` -> `"http_server"`, `AutoEQ` -> `"auto_eq"`).
+- Rewrote `theme_refs_in_expr` in $O(L)$ over `&str` bytes with UTF-8
+  boundary and identifier checks.
+
+## Performance
+
+- Emitted stack array `.children([...])` instead of `vec![...]` and
+  compile-time `concat!` IDs for `VStack`/`HStack` in the `layout!` macro.
+
 # 0.11.0
 
 # 0.10.8

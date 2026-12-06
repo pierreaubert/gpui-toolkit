@@ -83,14 +83,15 @@ pub fn barycentric_2d(p: [f64; 2], a: [f64; 2], b: [f64; 2], c: [f64; 2]) -> Opt
 
 /// Uniform-grid spatial index over 2D-projected triangles for picking.
 /// Grid resolution n = `sqrt(triangle_count).clamp(8`, 128) cells per axis;
-/// cell size = domain extent / n. Deterministic iteration (triangle indices
-/// sorted).
+/// cell size = domain extent / n. Stored in flat CSR `(offsets, entries)` layout
+/// in natural ascending `0..T` insertion order.
 #[derive(Debug, Clone)]
 pub struct TriGridIndex {
     min: [f64; 2],
     inv_cell: [f64; 2],
     dims: [usize; 2],
-    cells: Vec<Vec<u32>>,
+    offsets: Vec<u32>,
+    entries: Vec<u32>,
 }
 
 impl TriGridIndex {
@@ -106,11 +107,20 @@ impl TriGridIndex {
         let extent = [(max[0] - min[0]).max(1e-12), (max[1] - min[1]).max(1e-12)];
         let n = (triangles.len() as f64).sqrt().clamp(8.0, 128.0);
         let dims = [n as usize, n as usize];
+        let num_cells = dims[0] * dims[1];
+        if positions.is_empty() || triangles.is_empty() || !min[0].is_finite() || !min[1].is_finite() {
+            return Self {
+                min: [0.0, 0.0],
+                inv_cell: [1.0, 1.0],
+                dims,
+                offsets: vec![0; num_cells + 1],
+                entries: Vec::new(),
+            };
+        }
         let cell = [extent[0] / dims[0] as f64, extent[1] / dims[1] as f64];
         let inv_cell = [1.0 / cell[0], 1.0 / cell[1]];
-        let mut cells = vec![Vec::new(); dims[0] * dims[1]];
-        for (t, tri) in triangles.iter().enumerate() {
-            // rasterize the triangle's AABB into overlapped cells
+
+        let tri_cell_bounds = |tri: &[u32; 3]| -> ([usize; 2], [usize; 2]) {
             let pts = [
                 positions[tri[0] as usize],
                 positions[tri[1] as usize],
@@ -124,42 +134,94 @@ impl TriGridIndex {
                 hi[1] = hi[1].max(p[1]);
             }
             let c0 = [
-                ((lo[0] - min[0]) * inv_cell[0]) as usize,
-                ((lo[1] - min[1]) * inv_cell[1]) as usize,
+                (((lo[0] - min[0]) * inv_cell[0]).max(0.0) as usize).min(dims[0] - 1),
+                (((lo[1] - min[1]) * inv_cell[1]).max(0.0) as usize).min(dims[1] - 1),
             ];
             let c1 = [
-                (((hi[0] - min[0]) * inv_cell[0]) as usize).min(dims[0] - 1),
-                (((hi[1] - min[1]) * inv_cell[1]) as usize).min(dims[1] - 1),
+                (((hi[0] - min[0]) * inv_cell[0]).max(0.0) as usize).min(dims[0] - 1),
+                (((hi[1] - min[1]) * inv_cell[1]).max(0.0) as usize).min(dims[1] - 1),
             ];
+            (c0, c1)
+        };
+
+        let mut counts = vec![0u32; num_cells];
+        for tri in triangles {
+            let (c0, c1) = tri_cell_bounds(tri);
             for cy in c0[1]..=c1[1] {
+                let row = cy * dims[0];
                 for cx in c0[0]..=c1[0] {
-                    cells[cy * dims[0] + cx].push(t as u32);
+                    counts[row + cx] += 1;
                 }
             }
         }
+
+        let mut offsets = Vec::with_capacity(num_cells + 1);
+        offsets.push(0);
+        let mut total = 0u32;
+        for &count in &counts {
+            total = total.saturating_add(count);
+            offsets.push(total);
+        }
+
+        let mut entries = vec![0u32; total as usize];
+        let mut write_heads = offsets[..num_cells].to_vec();
+        for (t, tri) in triangles.iter().enumerate() {
+            let (c0, c1) = tri_cell_bounds(tri);
+            for cy in c0[1]..=c1[1] {
+                let row = cy * dims[0];
+                for cx in c0[0]..=c1[0] {
+                    let cell_idx = row + cx;
+                    let dst = write_heads[cell_idx] as usize;
+                    entries[dst] = t as u32;
+                    write_heads[cell_idx] += 1;
+                }
+            }
+        }
+
         Self {
             min,
             inv_cell,
             dims,
-            cells,
+            offsets,
+            entries,
         }
     }
 
-    /// Candidate triangles under `p`, sorted for determinism.
-    pub fn query(&self, p: [f64; 2]) -> Vec<u32> {
-        let cx = ((p[0] - self.min[0]) * self.inv_cell[0]) as isize;
-        let cy = ((p[1] - self.min[1]) * self.inv_cell[1]) as isize;
+    /// Zero-allocation slice of candidate triangles under `p`, already sorted in
+    /// ascending `0..T` order.
+    #[inline]
+    pub fn query_slice(&self, p: [f64; 2]) -> &[u32] {
+        if !p[0].is_finite() || !p[1].is_finite() || self.entries.is_empty() {
+            return &[];
+        }
+        let fx = (p[0] - self.min[0]) * self.inv_cell[0];
+        let fy = (p[1] - self.min[1]) * self.inv_cell[1];
+        if fx < 0.0
+            || fy < 0.0
+            || fx > self.dims[0] as f64 + 1.0
+            || fy > self.dims[1] as f64 + 1.0
+        {
+            return &[];
+        }
+        let cx = fx as isize;
+        let cy = fy as isize;
         if cx < 0 || cy < 0 || cx > self.dims[0] as isize || cy > self.dims[1] as isize {
-            return Vec::new();
+            return &[];
         }
         // Mirror the build-side clamp: a point exactly on the max domain
         // boundary (or FP-rounded just past it) maps to the last cell,
         // where boundary-touching triangles were inserted.
         let cx = (cx as usize).min(self.dims[0] - 1);
         let cy = (cy as usize).min(self.dims[1] - 1);
-        let mut out = self.cells[cy * self.dims[0] + cx].clone();
-        out.sort_unstable();
-        out
+        let cell_idx = cy * self.dims[0] + cx;
+        let start = self.offsets[cell_idx] as usize;
+        let end = self.offsets[cell_idx + 1] as usize;
+        &self.entries[start..end]
+    }
+
+    /// Candidate triangles under `p`, sorted in ascending `0..T` order.
+    pub fn query(&self, p: [f64; 2]) -> Vec<u32> {
+        self.query_slice(p).to_vec()
     }
 }
 
@@ -225,8 +287,10 @@ mod tests {
         let idx = TriGridIndex::build(&positions, &triangles);
         // [11.0, 11.0] is the domain max corner and the AABB max of tri 1.
         assert_eq!(idx.query([11.0, 11.0]), vec![1]);
+        assert_eq!(idx.query_slice([11.0, 11.0]), &[1]);
         // Still out of range well past the domain.
         assert!(idx.query([20.0, 20.0]).is_empty());
+        assert!(idx.query_slice([20.0, 20.0]).is_empty());
     }
 
     #[test]

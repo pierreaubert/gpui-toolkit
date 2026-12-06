@@ -114,3 +114,62 @@ fn test_rotation_inverse() {
     assert!((inverted.0 - original.0).abs() < 1e-6);
     assert!((inverted.1 - original.1).abs() < 1e-6);
 }
+
+#[test]
+fn test_geo_antimeridian_area_circle_and_new_projections() {
+    use super::{
+        EqualEarth, GeoJsonGeometry, NaturalEarth1, Projection, geo_area, geo_area_geometry,
+        geo_bounds, geo_circle, geo_contains, geo_contains_geometry,
+    };
+
+    // Octant spherical triangle has exact area pi / 2 steradians
+    let octant = vec![(0.0, 0.0), (90.0, 0.0), (0.0, 90.0), (0.0, 0.0)];
+    assert!((geo_area(&octant) - HALF_PI).abs() < 1e-9);
+
+    // Antimeridian-crossing Fiji box
+    let fiji_box = vec![
+        (175.0, -20.0),
+        (-175.0, -20.0),
+        (-175.0, -10.0),
+        (175.0, -10.0),
+        (175.0, -20.0),
+    ];
+    assert!(geo_contains(&fiji_box, 179.5, -15.0));
+    assert!(geo_contains(&fiji_box, -179.5, -15.0));
+    assert!(!geo_contains(&fiji_box, 0.0, -15.0));
+
+    let ((west, min_lat), (east, max_lat)) = geo_bounds(&fiji_box);
+    assert!((west - 175.0).abs() < 1e-9);
+    assert!((east - (-175.0)).abs() < 1e-9);
+    assert!((min_lat - (-20.0)).abs() < 1e-9);
+    assert!((max_lat - (-10.0)).abs() < 1e-9);
+
+    // Polygon with interior hole subtracts hole area and excludes hole points
+    let outer = vec![(0.0, 0.0), (20.0, 0.0), (20.0, 20.0), (0.0, 20.0), (0.0, 0.0)];
+    let hole = vec![(5.0, 5.0), (5.0, 15.0), (15.0, 15.0), (15.0, 5.0), (5.0, 5.0)];
+    let poly_with_hole = GeoJsonGeometry::Polygon(vec![outer.clone(), hole.clone()]);
+    assert!((geo_area_geometry(&poly_with_hole) - (geo_area(&outer) - geo_area(&hole))).abs() < 1e-12);
+    assert!(!geo_contains_geometry(&poly_with_hole, 10.0, 10.0));
+    assert!(geo_contains_geometry(&poly_with_hole, 2.0, 2.0));
+
+    // geo_circle generates equidistant ring on the sphere
+    let circle = geo_circle((12.5, 41.9), 15.0, 6.0);
+    assert!(circle.len() >= 61);
+    assert_eq!(circle.first(), circle.last());
+    for &(lon, lat) in &circle {
+        assert!((geo_distance(12.5, 41.9, lon, lat) - radians(15.0)).abs() < 1e-9);
+    }
+
+    // EqualEarth & NaturalEarth1 forward + inverse roundtrip
+    let ee = EqualEarth::new().translate(480.0, 250.0);
+    let (ex, ey) = ee.project(-74.0, 40.7);
+    let (elon, elat) = ee.invert(ex, ey).expect("EqualEarth invert");
+    assert!((elon - (-74.0)).abs() < 1e-6);
+    assert!((elat - 40.7).abs() < 1e-6);
+
+    let ne = NaturalEarth1::new().translate(480.0, 250.0);
+    let (nx, ny) = ne.project(139.7, 35.7);
+    let (nlon, nlat) = ne.invert(nx, ny).expect("NaturalEarth1 invert");
+    assert!((nlon - 139.7).abs() < 1e-6);
+    assert!((nlat - 35.7).abs() < 1e-6);
+}

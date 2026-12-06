@@ -40,9 +40,71 @@ use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::{borrow::Borrow, borrow::Cow, char, sync::Arc};
 
+struct TwoGenCache<K, V> {
+    current: HashMap<K, V>,
+    previous: HashMap<K, V>,
+}
+
+impl<K, V> TwoGenCache<K, V> {
+    fn new() -> Self {
+        Self {
+            current: HashMap::new(),
+            previous: HashMap::new(),
+        }
+    }
+
+    fn rotate(&mut self) {
+        self.previous.clear();
+        std::mem::swap(&mut self.current, &mut self.previous);
+    }
+}
+
+#[derive(Default)]
+pub(super) struct LayoutCache {
+    current: HashMap<LayoutCacheKey, Arc<LineLayout>>,
+    previous: HashMap<LayoutCacheKey, Arc<LineLayout>>,
+}
+
+impl LayoutCache {
+    const GENERATION_CAPACITY: usize = 512;
+
+    pub(super) fn get(&self, key: &dyn AsLayoutCacheKeyRef) -> Option<&Arc<LineLayout>> {
+        self.current.get(key).or_else(|| self.previous.get(key))
+    }
+
+    pub(super) fn get_and_promote(
+        &mut self,
+        key_ref: &dyn AsLayoutCacheKeyRef,
+    ) -> Option<Arc<LineLayout>> {
+        if let Some(found) = self.current.get(key_ref) {
+            return Some(Arc::clone(found));
+        }
+        if let Some((key, value)) = self.previous.remove_entry(key_ref) {
+            let cloned = Arc::clone(&value);
+            self.insert(key, value);
+            return Some(cloned);
+        }
+        None
+    }
+
+    pub(super) fn insert(&mut self, key: LayoutCacheKey, value: Arc<LineLayout>) {
+        if self.current.len() >= Self::GENERATION_CAPACITY {
+            self.previous.clear();
+            std::mem::swap(&mut self.current, &mut self.previous);
+        }
+        self.current.insert(key, value);
+    }
+
+    #[cfg(test)]
+    pub(super) fn len(&self) -> usize {
+        self.current.len() + self.previous.len()
+    }
+}
+
 thread_local! {
-    /// Reusable CTFonts for glyph rendering at a given font size.
-    static GLYPH_FONT_CACHE: RefCell<HashMap<(usize, u32), CTFont>> = RefCell::new(HashMap::new());
+    /// Reusable CTFonts for glyph rendering at a given font size (2-gen bounded).
+    static GLYPH_FONT_CACHE: RefCell<TwoGenCache<(usize, u32), CTFont>> =
+        RefCell::new(TwoGenCache::new());
     /// Reusable Core Graphics color spaces for glyph rasterization.
     static GLYPH_COLOR_SPACES: RefCell<Option<(CGColorSpace, CGColorSpace)>> = const { RefCell::new(None) };
 }
@@ -124,7 +186,7 @@ pub(super) struct AuTextSystemState {
     pub(super) font_ids_by_font_key: HashMap<Arc<FontKey>, SmallVec<[FontId; 4]>>,
     pub(super) postscript_names_by_font_id: HashMap<FontId, String>,
     pub(super) is_emoji: Vec<bool>,
-    pub(super) layout_cache: HashMap<LayoutCacheKey, Arc<LineLayout>>,
+    pub(super) layout_cache: LayoutCache,
 }
 
 impl AuTextSystemState {
@@ -132,17 +194,24 @@ impl AuTextSystemState {
         let key = (font_id.0, f32::from(font_size).to_bits());
         GLYPH_FONT_CACHE.with(|cache| {
             let mut cache = cache.borrow_mut();
-            if cache.len() >= 256 && !cache.contains_key(&key) {
-                cache.clear();
+            if let Some(found) = cache.current.get(&key) {
+                return found.clone();
             }
-            cache
-                .entry(key)
-                .or_insert_with(|| {
-                    self.fonts[font_id.0]
-                        .native_font()
-                        .clone_with_font_size(f32::from(font_size) as CGFloat)
-                })
-                .clone()
+            if let Some(found) = cache.previous.remove(&key) {
+                if cache.current.len() >= 256 {
+                    cache.rotate();
+                }
+                cache.current.insert(key, found.clone());
+                return found;
+            }
+            let created = self.fonts[font_id.0]
+                .native_font()
+                .clone_with_font_size(f32::from(font_size) as CGFloat);
+            if cache.current.len() >= 256 {
+                cache.rotate();
+            }
+            cache.current.insert(key, created.clone());
+            created
         })
     }
 
@@ -424,8 +493,11 @@ impl AuTextSystemState {
             font_size,
             runs: font_runs,
         };
-        if let Some(cached) = self.layout_cache.get(&key_ref as &dyn AsLayoutCacheKeyRef) {
-            return Arc::clone(cached);
+        if let Some(cached) = self
+            .layout_cache
+            .get_and_promote(&key_ref as &dyn AsLayoutCacheKeyRef)
+        {
+            return cached;
         }
 
         let key = LayoutCacheKey {
@@ -434,9 +506,6 @@ impl AuTextSystemState {
             runs: font_runs.iter().copied().collect(),
         };
         let result = Arc::new(self.layout_line_uncached(text, font_size, font_runs));
-        if self.layout_cache.len() >= 1_024 {
-            self.layout_cache.clear();
-        }
         self.layout_cache.insert(key, Arc::clone(&result));
         result
     }

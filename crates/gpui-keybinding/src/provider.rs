@@ -139,20 +139,26 @@ pub fn serialize_user_overrides(
 
 /// Apply user overrides on top of a base binding list.
 ///
-/// An override replaces the first base entry with the same description;
-/// overrides with no description match are appended. Duplicate overrides for
-/// the same description resolve last-wins. An empty override list returns the
-/// base list unchanged.
+/// Overrides match `(description, normalized_context)` first so context-scoped
+/// bindings (e.g. `"editorFocus"` vs `"terminalFocus"`) never clobber one
+/// another. When no exact `(description, context)` entry exists, an override
+/// may replace an unscoped (`context: None`) base entry with the same
+/// description; otherwise it is appended. Duplicate overrides resolve
+/// last-wins, and an empty override list returns `base` unchanged.
 pub fn apply_user_overrides(
     mut base: Vec<DocumentedKeybinding>,
     overrides: Vec<DocumentedKeybinding>,
 ) -> Vec<DocumentedKeybinding> {
     for binding in overrides {
-        if let Some(existing) = base
-            .iter_mut()
-            .find(|entry| entry.description == binding.description)
-        {
+        let override_ctx = binding.normalized_context();
+        if let Some(existing) = base.iter_mut().find(|entry| {
+            entry.description == binding.description && entry.normalized_context() == override_ctx
+        }) {
             *existing = binding;
+        } else if let Some(unscoped) = base.iter_mut().find(|entry| {
+            entry.description == binding.description && entry.normalized_context().is_none()
+        }) {
+            *unscoped = binding;
         } else {
             base.push(binding);
         }
@@ -321,5 +327,29 @@ mod tests {
         assert_eq!(merged.len(), 1);
         assert_eq!(merged[0].key, "B");
         assert_eq!(merged[0].normalized_context(), Some("editorTextFocus"));
+    }
+
+    #[test]
+    fn apply_user_overrides_honors_distinct_contexts() {
+        let base = vec![
+            DocumentedKeybinding::new("Ctrl+W", "Close", KeybindingCategory::View)
+                .with_context("editorFocus"),
+            DocumentedKeybinding::new("Ctrl+D", "Close", KeybindingCategory::View)
+                .with_context("terminalFocus"),
+        ];
+        let overrides = vec![
+            DocumentedKeybinding::new("Cmd+D", "Close", KeybindingCategory::View)
+                .with_context("terminalFocus"),
+            DocumentedKeybinding::new("Esc", "Close", KeybindingCategory::View)
+                .with_context("modalFocus"),
+        ];
+        let merged = apply_user_overrides(base, overrides);
+        assert_eq!(merged.len(), 3);
+        assert_eq!(merged[0].key, "Ctrl+W");
+        assert_eq!(merged[0].normalized_context(), Some("editorFocus"));
+        assert_eq!(merged[1].key, "Cmd+D");
+        assert_eq!(merged[1].normalized_context(), Some("terminalFocus"));
+        assert_eq!(merged[2].key, "Esc");
+        assert_eq!(merged[2].normalized_context(), Some("modalFocus"));
     }
 }

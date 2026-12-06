@@ -698,6 +698,45 @@ fn test_contrast_auto_fix_repairs_broken_theme() {
         nearest_passing_color(ok.text_primary, ok.background),
         Some(ok.text_primary)
     );
+
+    // Regression: when `background` is lighter than `surface` (e.g. #2c2c2c vs #181818),
+    // fixing `text_primary/surface` second must NOT clobber `text_primary/background`!
+    let mut split_bg = EditorTheme::dark();
+    split_bg.background = Color::from_hex(0x2e2e2e);
+    split_bg.surface = Color::from_hex(0x141414);
+    split_bg.text_primary = Color::from_hex(0x4a4a4a);
+    assert!(split_bg.validate_accessibility().is_err());
+    let jointly_fixed = split_bg.auto_fix_contrast();
+    jointly_fixed.validate_accessibility().unwrap();
+
+    // Regression: non-integral lightness near 0.333 must still reach L=1.0 / L=0.0 endpoints.
+    let mid_fg = Color::from_hsl(0.37, 0.25, 0.333);
+    let fixed_endpoint = nearest_passing_color(mid_fg, Color::from_hex(0x2b2b2b))
+        .expect("endpoint L=1.0 reachable via binary search");
+    assert!(contrast_ratio(fixed_endpoint, Color::from_hex(0x2b2b2b)) >= WCAG_AA_MIN_RATIO);
+}
+
+#[test]
+fn test_alpha_composited_contrast_and_wcag_appearance_midpoint() {
+    // Fully transparent white over black composites to black -> 1.0:1 contrast, not 21:1.
+    let transparent_white = Color::new(255, 255, 255, 0);
+    let black = Color::from_hex(0x000000);
+    assert!((contrast_ratio(transparent_white, black) - 1.0).abs() < 1e-5);
+
+    // Semi-transparent white over black has intermediate contrast strictly between 1:1 and 21:1.
+    let half_white = Color::new(255, 255, 255, 128);
+    let half_ratio = contrast_ratio(half_white, black);
+    assert!(half_ratio > 3.0 && half_ratio < 10.0);
+
+    // Mid-light paper background (#9a9a9a, L ~ 0.32 > 0.1791 WCAG midpoint, < 0.5)
+    // classifies as Light so dark text is chosen over white text.
+    let mut warm_mid = EditorTheme::light();
+    warm_mid.background = Color::from_hex(0x9a9a9a);
+    assert_eq!(warm_mid.appearance(), ThemeAppearance::Light);
+
+    let mut deep_dark = EditorTheme::dark();
+    deep_dark.background = Color::from_hex(0x3a3a3a);
+    assert_eq!(deep_dark.appearance(), ThemeAppearance::Dark);
 }
 
 #[test]

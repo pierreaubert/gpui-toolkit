@@ -28,6 +28,148 @@
 //! assert!(!zoom.is_zoomed());
 //! ```
 
+use std::fmt;
+
+use crate::scale::{LinearScale, LogScale, Scale};
+
+/// 2D affine pan-zoom transform `(k, x, y)` matching `d3.ZoomTransform` (`point' = point * k + (x, y)`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ZoomTransform {
+    /// Scale factor (`1.0` = identity)
+    pub k: f64,
+    /// Horizontal translation in screen pixels
+    pub x: f64,
+    /// Vertical translation in screen pixels
+    pub y: f64,
+}
+
+impl Default for ZoomTransform {
+    fn default() -> Self {
+        Self::IDENTITY
+    }
+}
+
+impl fmt::Display for ZoomTransform {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "translate({},{}) scale({})", self.x, self.y, self.k)
+    }
+}
+
+impl ZoomTransform {
+    /// Identity transform (`k = 1, x = 0, y = 0`, `d3.zoomIdentity`).
+    pub const IDENTITY: Self = Self {
+        k: 1.0,
+        x: 0.0,
+        y: 0.0,
+    };
+
+    /// Create a transform with scale `k` and translation `(x, y)`.
+    pub const fn new(k: f64, x: f64, y: f64) -> Self {
+        Self { k, x, y }
+    }
+
+    /// Return a new transform translated by `(dx, dy)` in pre-scaled coordinates (`d3.ZoomTransform.translate`).
+    pub fn translate(self, dx: f64, dy: f64) -> Self {
+        Self {
+            k: self.k,
+            x: self.x + self.k * dx,
+            y: self.y + self.k * dy,
+        }
+    }
+
+    /// Translate by `(dx, dy)` in local coordinates (`zoom.translateBy` helper).
+    pub fn translate_by(self, dx: f64, dy: f64) -> Self {
+        self.translate(dx, dy)
+    }
+
+    /// Return a new transform scaled by factor `k` (`d3.ZoomTransform.scale`).
+    pub fn scale(self, k: f64) -> Self {
+        Self {
+            k: self.k * k,
+            x: self.x,
+            y: self.y,
+        }
+    }
+
+    /// Scale by factor `k` around an optional screen-space focal `center` (`zoom.scaleBy`).
+    pub fn scale_by(self, k: f64, center: Option<(f64, f64)>) -> Self {
+        match center {
+            None => self.scale(k),
+            Some((cx, cy)) => {
+                let (px, py) = self.invert((cx, cy));
+                let k_new = self.k * k;
+                Self {
+                    k: k_new,
+                    x: cx - px * k_new,
+                    y: cy - py * k_new,
+                }
+            }
+        }
+    }
+
+    /// Apply this transform to `(x, y)` (`[x * k + tx, y * k + ty]`).
+    pub fn apply(&self, point: (f64, f64)) -> (f64, f64) {
+        (self.apply_x(point.0), self.apply_y(point.1))
+    }
+
+    /// Apply this transform to `x`.
+    pub fn apply_x(&self, x: f64) -> f64 {
+        x * self.k + self.x
+    }
+
+    /// Apply this transform to `y`.
+    pub fn apply_y(&self, y: f64) -> f64 {
+        y * self.k + self.y
+    }
+
+    /// Invert a screen-space point `(x, y)` back to untransformed coordinates.
+    pub fn invert(&self, point: (f64, f64)) -> (f64, f64) {
+        (self.invert_x(point.0), self.invert_y(point.1))
+    }
+
+    /// Invert screen-space `x`.
+    pub fn invert_x(&self, x: f64) -> f64 {
+        (x - self.x) / self.k
+    }
+
+    /// Invert screen-space `y`.
+    pub fn invert_y(&self, y: f64) -> f64 {
+        (y - self.y) / self.k
+    }
+
+    /// Return a copy of `scale` whose domain is transformed along X (`transform.rescaleX`).
+    pub fn rescale_x(&self, scale: &LinearScale) -> LinearScale {
+        let (r0, r1) = scale.range();
+        let d0 = scale.invert(self.invert_x(r0)).unwrap_or(scale.domain().0);
+        let d1 = scale.invert(self.invert_x(r1)).unwrap_or(scale.domain().1);
+        scale.copy().domain(d0, d1)
+    }
+
+    /// Return a copy of `scale` whose domain is transformed along Y (`transform.rescaleY`).
+    pub fn rescale_y(&self, scale: &LinearScale) -> LinearScale {
+        let (r0, r1) = scale.range();
+        let d0 = scale.invert(self.invert_y(r0)).unwrap_or(scale.domain().0);
+        let d1 = scale.invert(self.invert_y(r1)).unwrap_or(scale.domain().1);
+        scale.copy().domain(d0, d1)
+    }
+
+    /// Return a copy of logarithmic `scale` whose domain is transformed along X.
+    pub fn rescale_log_x(&self, scale: &LogScale) -> LogScale {
+        let (r0, r1) = scale.range();
+        let d0 = scale.invert(self.invert_x(r0)).unwrap_or(scale.domain().0);
+        let d1 = scale.invert(self.invert_x(r1)).unwrap_or(scale.domain().1);
+        (*scale).domain(d0, d1)
+    }
+
+    /// Return a copy of logarithmic `scale` whose domain is transformed along Y.
+    pub fn rescale_log_y(&self, scale: &LogScale) -> LogScale {
+        let (r0, r1) = scale.range();
+        let d0 = scale.invert(self.invert_y(r0)).unwrap_or(scale.domain().0);
+        let d1 = scale.invert(self.invert_y(r1)).unwrap_or(scale.domain().1);
+        (*scale).domain(d0, d1)
+    }
+}
+
 /// Zoom state for a 2D chart
 #[derive(Debug, Clone, PartialEq)]
 pub struct ZoomState {
@@ -298,5 +440,26 @@ mod tests {
         // X min should be clamped to positive value (original min)
         assert!(zoom.x_domain().0 >= 20.0);
         assert_eq!(zoom.x_domain().1, 1000.0);
+    }
+
+    #[test]
+    fn test_zoom_transform_apply_invert_rescale() {
+        let t = ZoomTransform::IDENTITY
+            .translate(50.0, -20.0)
+            .scale_by(2.0, Some((100.0, 100.0)));
+        let p = (37.5, 82.0);
+        let screen = t.apply(p);
+        let back = t.invert(screen);
+        assert!((back.0 - p.0).abs() < 1e-9);
+        assert!((back.1 - p.1).abs() < 1e-9);
+        // Focal point (100, 100) stays at (100, 100) relative to pre-scale_by mapping
+        let pre = ZoomTransform::IDENTITY.translate(50.0, -20.0);
+        assert!((t.invert((100.0, 100.0)).0 - pre.invert((100.0, 100.0)).0).abs() < 1e-9);
+
+        let x_scale = LinearScale::new().domain(0.0, 100.0).range(0.0, 500.0);
+        let zoomed_x = ZoomTransform::new(2.0, -250.0, 0.0).rescale_x(&x_scale);
+        assert!((Scale::domain(&zoomed_x).0 - 25.0).abs() < 1e-9);
+        assert!((Scale::domain(&zoomed_x).1 - 75.0).abs() < 1e-9);
+        assert_eq!(ZoomTransform::IDENTITY.to_string(), "translate(0,0) scale(1)");
     }
 }

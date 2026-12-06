@@ -43,7 +43,8 @@ pub use d3rs::interpolate::zoom::{ZoomParams, ZoomView, interpolate_zoom, zoom_d
 pub use d3rs::zoom::{ZoomConfig as ZoomConfigD3, ZoomState as ZoomStateD3};
 #[cfg(feature = "gpui")]
 pub use gpui_render::{
-    render_brush_overlay, render_crosshairs, render_reset_button, render_zoom_indicator,
+    render_brush_overlay, render_crosshairs, render_hover_tooltip, render_reset_button,
+    render_zoom_indicator,
 };
 #[cfg(feature = "gpui")]
 pub use interactive_chart::{

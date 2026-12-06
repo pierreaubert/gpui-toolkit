@@ -1,5 +1,7 @@
 use super::EDIT_STATES;
 use super::FOCUS_HANDLES;
+use super::FOCUS_SUBS;
+use super::INPUT_ENTITIES;
 use super::TEXT_ORIGINS;
 use gpui::Keystroke;
 
@@ -39,6 +41,25 @@ fn trim_thread_local_storage() -> (usize, usize, usize) {
             if let Some(key) = origins.keys().next().cloned() {
                 origins.remove(&key);
                 origins_evicted += 1;
+            }
+        }
+    });
+
+    FOCUS_SUBS.with(|subs| {
+        let mut subs = subs.borrow_mut();
+        while subs.len() > MAX_THREAD_LOCAL_INPUT_STATES {
+            if let Some(key) = subs.keys().next().cloned() {
+                subs.remove(&key);
+            }
+        }
+    });
+
+    INPUT_ENTITIES.with(|entities| {
+        let mut entities = entities.borrow_mut();
+        entities.retain(|_, weak| weak.upgrade().is_some());
+        while entities.len() > MAX_THREAD_LOCAL_INPUT_STATES {
+            if let Some(key) = entities.keys().next().cloned() {
+                entities.remove(&key);
             }
         }
     });
@@ -87,6 +108,15 @@ pub fn clear_all_input_states() {
     });
     EDIT_STATES.with(|states| {
         states.borrow_mut().clear();
+    });
+    FOCUS_SUBS.with(|subs| {
+        subs.borrow_mut().clear();
+    });
+    TEXT_ORIGINS.with(|origins| {
+        origins.borrow_mut().clear();
+    });
+    INPUT_ENTITIES.with(|entities| {
+        entities.borrow_mut().clear();
     });
 }
 

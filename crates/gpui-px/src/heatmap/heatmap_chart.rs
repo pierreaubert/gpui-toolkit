@@ -1,16 +1,17 @@
+use crate::color_range::ColorRange;
 use crate::color_scale::ColorScale;
+use crate::colorbar::Colorbar;
 use crate::error::ChartError;
 use crate::{
     ChartAccessibilitySummary, ChartSize, DEFAULT_HEIGHT, DEFAULT_TITLE_FONT_SIZE, DEFAULT_WIDTH,
-    ScaleType, TITLE_AREA_HEIGHT, apply_chart_size, default_design, extent_padded, finite_range,
-    format_range, format_scale, resolved_chart_dimensions, validate_data_array,
-    validate_dimensions, validate_grid_dimensions, validate_monotonic, validate_positive,
-    validate_range, validate_range_log,
+    ScaleType, TITLE_AREA_HEIGHT, apply_chart_size, axis_ticks_for_scale, default_design,
+    extent_padded, finite_range, format_range, format_scale, render_px_axis,
+    resolved_chart_dimensions, validate_data_array, validate_dimensions, validate_grid_dimensions,
+    validate_monotonic, validate_scale_range, validate_scale_values,
 };
-use d3rs::axis::{AxisConfig, DefaultAxisTheme, render_axis};
+use d3rs::axis::{AxisConfig, DefaultAxisTheme};
 use d3rs::grid::{GridConfig, render_grid};
 use d3rs::render2d::{Renderer2D, VelloBackend};
-use d3rs::scale::{LinearScale, LogScale};
 use d3rs::shape::{ContourConfig, HeatmapData};
 use d3rs::text::{GlyphTextConfig, render_glyph_text};
 use gpui::prelude::*;
@@ -21,7 +22,7 @@ use std::sync::Arc;
 /// Heatmap chart builder.
 #[derive(Clone)]
 pub struct HeatmapChart {
-    pub(super) z: Vec<f64>,
+    pub(super) z: Arc<[f64]>,
     pub(super) grid_width: usize,
     pub(super) grid_height: usize,
     pub(super) x_values: Option<Vec<f64>>,
@@ -29,6 +30,9 @@ pub struct HeatmapChart {
     pub(super) x_scale_type: ScaleType,
     pub(super) y_scale_type: ScaleType,
     pub(super) color_scale: ColorScale,
+    pub(super) show_colorbar: bool,
+    pub(super) x_label: Option<String>,
+    pub(super) y_label: Option<String>,
     pub(super) title: Option<String>,
     pub(super) opacity: f32,
     pub(super) renderer_2d: Renderer2D,
@@ -81,7 +85,7 @@ impl HeatmapChart {
         &self,
         options: crate::StaticSvgOptions,
     ) -> Result<String, ChartError> {
-        crate::static_export::render_heatmap_svg(
+        crate::static_export::render_heatmap_svg_with_meta(
             self.title.as_deref(),
             crate::static_export::StaticHeatmapSeries {
                 z: &self.z,
@@ -96,15 +100,31 @@ impl HeatmapChart {
                 color_scale: &self.color_scale,
                 opacity: self.opacity,
             },
+            crate::static_export::StaticHeatmapMeta {
+                x_label: self.x_label.as_deref(),
+                y_label: self.y_label.as_deref(),
+                show_colorbar: self.show_colorbar,
+            },
             options,
         )
+    }
+
+    /// Borrow the shared grid values buffer (`Arc<[f64]>`).
+    pub fn z_arc(&self) -> &Arc<[f64]> {
+        &self.z
+    }
+
+    /// Replace grid values with an existing shared `Arc<[f64]>` without copying.
+    pub fn with_shared_z(mut self, z: Arc<[f64]>) -> Self {
+        self.z = z;
+        self
     }
 
     /// Return structured accessibility metadata for this chart.
     pub fn accessibility_summary(&self) -> ChartAccessibilitySummary {
         let x_range = self.x_values.as_ref().and_then(finite_range);
         let y_range = self.y_values.as_ref().and_then(finite_range);
-        let value_range = finite_range(&self.z);
+        let value_range = finite_range(&*self.z);
         let title = self.title.clone();
         let name = title.as_deref().unwrap_or("Heatmap");
         let description = format!(
@@ -167,6 +187,24 @@ impl HeatmapChart {
     /// Set color scale.
     pub fn color_scale(mut self, scale: ColorScale) -> Self {
         self.color_scale = scale;
+        self
+    }
+
+    /// Show or hide a colorbar alongside the heatmap.
+    pub fn show_colorbar(mut self, show: bool) -> Self {
+        self.show_colorbar = show;
+        self
+    }
+
+    /// Set X-axis title label.
+    pub fn x_label(mut self, label: impl Into<String>) -> Self {
+        self.x_label = Some(label.into());
+        self
+    }
+
+    /// Set Y-axis title label.
+    pub fn y_label(mut self, label: impl Into<String>) -> Self {
+        self.y_label = Some(label.into());
         self
     }
 
@@ -256,12 +294,10 @@ impl HeatmapChart {
             }
             validate_data_array(&v, "x")?;
             validate_monotonic(&v, "x")?;
-            if self.x_scale_type == ScaleType::Log {
-                validate_positive(&v, "x")?;
-            }
+            validate_scale_values(&v, self.x_scale_type, "x")?;
             v
         } else {
-            if self.x_scale_type == ScaleType::Log {
+            if self.x_scale_type.requires_positive() {
                 return Err(ChartError::InvalidData {
                     field: "x",
                     reason: "log scale requires explicit positive x values",
@@ -282,12 +318,10 @@ impl HeatmapChart {
             }
             validate_data_array(&v, "y")?;
             validate_monotonic(&v, "y")?;
-            if self.y_scale_type == ScaleType::Log {
-                validate_positive(&v, "y")?;
-            }
+            validate_scale_values(&v, self.y_scale_type, "y")?;
             v
         } else {
-            if self.y_scale_type == ScaleType::Log {
+            if self.y_scale_type.requires_positive() {
                 return Err(ChartError::InvalidData {
                     field: "y",
                     reason: "log scale requires explicit positive y values",
@@ -297,10 +331,10 @@ impl HeatmapChart {
         };
 
         // Define margins
-        let margin_left = 50.0;
-        let margin_bottom = 30.0;
+        let margin_left = if self.y_label.is_some() { 64.0 } else { 50.0 };
+        let margin_bottom = if self.x_label.is_some() { 44.0 } else { 30.0 };
         let margin_top = 10.0;
-        let margin_right = 20.0;
+        let margin_right = if self.show_colorbar { 76.0 } else { 20.0 };
 
         // Calculate plot area (reserve space for title if present)
         let title_height = if self.title.is_some() {
@@ -316,18 +350,10 @@ impl HeatmapChart {
 
         // Validate explicit ranges
         if let Some([min, max]) = self.x_range {
-            if self.x_scale_type == ScaleType::Log {
-                validate_range_log(min, max, "x_range")?;
-            } else {
-                validate_range(min, max, "x_range")?;
-            }
+            validate_scale_range(min, max, self.x_scale_type, "x_range")?;
         }
         if let Some([min, max]) = self.y_range {
-            if self.y_scale_type == ScaleType::Log {
-                validate_range_log(min, max, "y_range")?;
-            } else {
-                validate_range(min, max, "y_range")?;
-            }
+            validate_scale_range(min, max, self.y_scale_type, "y_range")?;
         }
 
         // Calculate domains with padding, or use explicit ranges if set
@@ -341,9 +367,10 @@ impl HeatmapChart {
         } else {
             extent_padded(&y_values, 0.0)
         };
+        let (z_min, z_max) = extent_padded(&self.z, 0.0);
 
         // Create HeatmapData
-        let heatmap_data = HeatmapData::new(x_values, y_values, self.z);
+        let heatmap_data = HeatmapData::new(x_values, y_values, self.z.to_vec());
 
         // Build config with color scale
         let color_fn = self.color_scale.to_fn();
@@ -355,233 +382,90 @@ impl HeatmapChart {
             .vello_backend(self.vello_backend);
 
         let theme = DefaultAxisTheme;
-        let x_axis_config = AxisConfig::bottom().with_design(&design);
-        let y_axis_config = AxisConfig::left().with_design(&design);
+        let mut x_axis_config = AxisConfig::bottom().with_design(&design);
+        if let Some(ref xl) = self.x_label {
+            x_axis_config = x_axis_config.with_title(xl.clone());
+        }
+        let mut y_axis_config = AxisConfig::left().with_design(&design);
+        if let Some(ref yl) = self.y_label {
+            y_axis_config = y_axis_config.with_title(yl.clone());
+        }
         let grid_config = GridConfig::default().with_design(&design);
 
-        // Build the element based on scale types
-        let chart_content: AnyElement = match (self.x_scale_type, self.y_scale_type) {
-            (ScaleType::Linear, ScaleType::Linear) => {
-                let x_scale = LinearScale::new()
-                    .domain(x_min, x_max)
-                    .range(0.0, plot_width);
-                let y_scale = LinearScale::new()
-                    .domain(y_min, y_max)
-                    .range(plot_height, 0.0);
-
+        let x_scale = crate::PxScale::new(self.x_scale_type, x_min, x_max, 0.0, plot_width);
+        let y_scale = crate::PxScale::new(self.y_scale_type, y_min, y_max, plot_height, 0.0);
+        let x_ticks =
+            axis_ticks_for_scale(&x_scale, self.x_scale_type, x_axis_config.tick_count, None);
+        let y_ticks =
+            axis_ticks_for_scale(&y_scale, self.y_scale_type, y_axis_config.tick_count, None);
+        let mut chart_row = div()
+            .flex()
+            .child(render_px_axis(
+                &y_scale,
+                &y_axis_config,
+                plot_height as f32,
+                &theme,
+                y_ticks.as_deref(),
+            ))
+            .child(
                 div()
                     .flex()
-                    .child(render_axis(
-                        &y_scale,
-                        &y_axis_config,
-                        plot_height as f32,
-                        &theme,
-                    ))
+                    .flex_col()
                     .child(
                         div()
-                            .flex()
-                            .flex_col()
-                            .child(
-                                div()
-                                    .w(px(plot_width as f32))
-                                    .h(px(plot_height as f32))
-                                    .relative()
-                                    .overflow_hidden()
-                                    .bg(rgb(0xf8f8f8))
-                                    .child(render_grid(
-                                        &x_scale,
-                                        &y_scale,
-                                        &grid_config,
-                                        plot_width as f32,
-                                        plot_height as f32,
-                                        &theme,
-                                    ))
-                                    .child(div().absolute().inset_0().size_full().child({
-                                        render_heatmap_selected(
-                                            heatmap_data,
-                                            &x_scale,
-                                            &y_scale,
-                                            &config,
-                                            self.renderer_2d,
-                                            self.vello_backend,
-                                        )
-                                    })),
-                            )
-                            .child(render_axis(
+                            .w(px(plot_width as f32))
+                            .h(px(plot_height as f32))
+                            .relative()
+                            .overflow_hidden()
+                            .bg(rgb(0xf8f8f8))
+                            .child(render_grid(
                                 &x_scale,
-                                &x_axis_config,
+                                &y_scale,
+                                &grid_config,
                                 plot_width as f32,
+                                plot_height as f32,
                                 &theme,
-                            )),
+                            ))
+                            .child(div().absolute().inset_0().size_full().child({
+                                render_heatmap_selected(
+                                    heatmap_data,
+                                    &x_scale,
+                                    &y_scale,
+                                    &config,
+                                    self.renderer_2d,
+                                    self.vello_backend,
+                                )
+                            })),
                     )
-                    .into_any_element()
-            }
-            (ScaleType::Log, ScaleType::Linear) => {
-                let x_scale = LogScale::new()
-                    .domain(x_min.max(1e-10), x_max)
-                    .range(0.0, plot_width);
-                let y_scale = LinearScale::new()
-                    .domain(y_min, y_max)
-                    .range(plot_height, 0.0);
+                    .child(render_px_axis(
+                        &x_scale,
+                        &x_axis_config,
+                        plot_width as f32,
+                        &theme,
+                        x_ticks.as_deref(),
+                    )),
+            );
 
+        if self.show_colorbar {
+            let cb_range = if (z_max - z_min).abs() <= f64::EPSILON {
+                ColorRange::Auto
+            } else {
+                ColorRange::Fixed {
+                    min: z_min,
+                    max: z_max,
+                }
+            };
+            let cb = Colorbar::new("")
+                .color_scale(self.color_scale.clone())
+                .range(cb_range);
+            chart_row = chart_row.child(
                 div()
-                    .flex()
-                    .child(render_axis(
-                        &y_scale,
-                        &y_axis_config,
-                        plot_height as f32,
-                        &theme,
-                    ))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .child(
-                                div()
-                                    .w(px(plot_width as f32))
-                                    .h(px(plot_height as f32))
-                                    .relative()
-                                    .overflow_hidden()
-                                    .bg(rgb(0xf8f8f8))
-                                    .child(render_grid(
-                                        &x_scale,
-                                        &y_scale,
-                                        &grid_config,
-                                        plot_width as f32,
-                                        plot_height as f32,
-                                        &theme,
-                                    ))
-                                    .child(div().absolute().inset_0().size_full().child({
-                                        render_heatmap_selected(
-                                            heatmap_data,
-                                            &x_scale,
-                                            &y_scale,
-                                            &config,
-                                            self.renderer_2d,
-                                            self.vello_backend,
-                                        )
-                                    })),
-                            )
-                            .child(render_axis(
-                                &x_scale,
-                                &x_axis_config,
-                                plot_width as f32,
-                                &theme,
-                            )),
-                    )
-                    .into_any_element()
-            }
-            (ScaleType::Linear, ScaleType::Log) => {
-                let x_scale = LinearScale::new()
-                    .domain(x_min, x_max)
-                    .range(0.0, plot_width);
-                let y_scale = LogScale::new()
-                    .domain(y_min.max(1e-10), y_max)
-                    .range(plot_height, 0.0);
+                    .ml(px(8.0))
+                    .child(cb.render(&design, (plot_height as f32).max(24.0))),
+            );
+        }
 
-                div()
-                    .flex()
-                    .child(render_axis(
-                        &y_scale,
-                        &y_axis_config,
-                        plot_height as f32,
-                        &theme,
-                    ))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .child(
-                                div()
-                                    .w(px(plot_width as f32))
-                                    .h(px(plot_height as f32))
-                                    .relative()
-                                    .overflow_hidden()
-                                    .bg(rgb(0xf8f8f8))
-                                    .child(render_grid(
-                                        &x_scale,
-                                        &y_scale,
-                                        &grid_config,
-                                        plot_width as f32,
-                                        plot_height as f32,
-                                        &theme,
-                                    ))
-                                    .child(div().absolute().inset_0().size_full().child({
-                                        render_heatmap_selected(
-                                            heatmap_data,
-                                            &x_scale,
-                                            &y_scale,
-                                            &config,
-                                            self.renderer_2d,
-                                            self.vello_backend,
-                                        )
-                                    })),
-                            )
-                            .child(render_axis(
-                                &x_scale,
-                                &x_axis_config,
-                                plot_width as f32,
-                                &theme,
-                            )),
-                    )
-                    .into_any_element()
-            }
-            (ScaleType::Log, ScaleType::Log) => {
-                let x_scale = LogScale::new()
-                    .domain(x_min.max(1e-10), x_max)
-                    .range(0.0, plot_width);
-                let y_scale = LogScale::new()
-                    .domain(y_min.max(1e-10), y_max)
-                    .range(plot_height, 0.0);
-
-                div()
-                    .flex()
-                    .child(render_axis(
-                        &y_scale,
-                        &y_axis_config,
-                        plot_height as f32,
-                        &theme,
-                    ))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .child(
-                                div()
-                                    .w(px(plot_width as f32))
-                                    .h(px(plot_height as f32))
-                                    .relative()
-                                    .overflow_hidden()
-                                    .bg(rgb(0xf8f8f8))
-                                    .child(render_grid(
-                                        &x_scale,
-                                        &y_scale,
-                                        &grid_config,
-                                        plot_width as f32,
-                                        plot_height as f32,
-                                        &theme,
-                                    ))
-                                    .child(div().absolute().inset_0().size_full().child({
-                                        render_heatmap_selected(
-                                            heatmap_data,
-                                            &x_scale,
-                                            &y_scale,
-                                            &config,
-                                            self.renderer_2d,
-                                            self.vello_backend,
-                                        )
-                                    })),
-                            )
-                            .child(render_axis(
-                                &x_scale,
-                                &x_axis_config,
-                                plot_width as f32,
-                                &theme,
-                            )),
-                    )
-                    .into_any_element()
-            }
-        };
+        let chart_content: AnyElement = chart_row.into_any_element();
 
         // Build container with optional title
         let mut container = apply_chart_size(div(), self.chart_size)
@@ -655,7 +539,7 @@ impl HeatmapChart {
 /// ```
 pub fn heatmap(z: &[f64], grid_width: usize, grid_height: usize) -> HeatmapChart {
     HeatmapChart {
-        z: z.to_vec(),
+        z: Arc::from(z),
         grid_width,
         grid_height,
         x_values: None,
@@ -663,6 +547,9 @@ pub fn heatmap(z: &[f64], grid_width: usize, grid_height: usize) -> HeatmapChart
         x_scale_type: ScaleType::Linear,
         y_scale_type: ScaleType::Linear,
         color_scale: ColorScale::default(),
+        show_colorbar: false,
+        x_label: None,
+        y_label: None,
         title: None,
         opacity: 1.0,
         renderer_2d: Renderer2D::default(),

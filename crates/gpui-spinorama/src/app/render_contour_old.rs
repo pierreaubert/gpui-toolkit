@@ -17,79 +17,132 @@ impl SpinoramaApp {
             return None;
         }
 
-        // Get frequency points from first curve (assume all curves have same freq points)
-        let all_freq_points = &curves[0].freq;
-
-        // Filter frequencies to >= 100Hz
-        let freq_start_idx = all_freq_points
-            .iter()
-            .position(|&f| f >= 100.0)
-            .unwrap_or(0);
-        let freq_points: Vec<f64> = all_freq_points
-            .iter()
-            .skip(freq_start_idx)
-            .copied()
-            .collect();
-        let freq_count = freq_points.len();
-
-        // Get angles from curves
-        let angles: Vec<f64> = curves.iter().map(|c| c.angle).collect();
-        let angle_count = angles.len();
-
-        let angle_min = angles.iter().copied().fold(f64::INFINITY, f64::min);
-        let angle_max = angles.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-
-        if freq_count == 0 || angle_count == 0 {
-            return None;
-        }
-
-        // Create grid values (angle x frequency), filtered to >= 100Hz
-        let mut grid_values: Vec<f64> = Vec::with_capacity(angle_count * freq_count);
-        let mut spl_min = f64::INFINITY;
-        let mut spl_max = f64::NEG_INFINITY;
-
-        for curve in curves {
-            for &spl in curve.spl.iter().skip(freq_start_idx) {
-                grid_values.push(spl);
-                if spl < spl_min {
-                    spl_min = spl;
-                }
-                if spl > spl_max {
-                    spl_max = spl;
-                }
-            }
-        }
-
-        // Generate contour thresholds (every 3 dB)
-        let threshold_min = ((spl_min / 3.0).floor() * 3.0) as i32;
-        let threshold_max = ((spl_max / 3.0).ceil() * 3.0) as i32;
-        let thresholds: Vec<f64> = (threshold_min..=threshold_max)
-            .step_by(3)
-            .map(f64::from)
-            .collect();
-
-        let log_freq_values: Vec<f64> = freq_points.iter().map(|f| f.ln()).collect();
-        let log_freq_min = 100.0_f64.ln();
-        let log_freq_max = 20000.0_f64.ln();
-
-        let generator = ContourGenerator::new(freq_count, angle_count)
-            .x_values(log_freq_values.clone())
-            .y_values(angles.clone());
-
-        // Generate contours and heatmap data based on render mode
         let is_isoline = render_mode == ContourRenderMode::Isoline;
         let is_surface = render_mode == ContourRenderMode::Surface;
         let is_heatmap = render_mode == ContourRenderMode::Heatmap;
-        // Generate contours for Isoline mode
-        let contours = is_isoline.then(|| generator.contours(&grid_values, &thresholds));
-        // Generate contour bands for Surface mode (filled polygons between levels)
-        let contour_bands = is_surface.then(|| generator.contour_bands(&grid_values, &thresholds));
-        // For heatmap mode, use HeatmapData (renders using quads without anti-aliasing gaps)
-        let heatmap_data = is_heatmap.then(|| HeatmapData::new(
-                log_freq_values.clone(),
-                angles.clone(),
-                grid_values.clone(),
-            ));
+
+        let cached = self
+            .directivity_geometry_cache
+            .borrow()
+            .as_ref()
+            .filter(|cache| {
+                cache.data_revision == self.contour_data_revision && cache.mode == render_mode
+            })
+            .cloned();
+
+        let (angle_min, angle_max, spl_min, spl_max, contours, contour_bands, heatmap_data) =
+            if let Some(cache) = cached {
+                (
+                    cache.angle_range.0,
+                    cache.angle_range.1,
+                    cache.spl_range.0,
+                    cache.spl_range.1,
+                    cache.contours,
+                    cache.bands,
+                    cache.heatmap,
+                )
+            } else {
+                // Get frequency points from first curve (assume all curves have same freq points)
+                let all_freq_points = &curves[0].freq;
+
+                // Filter frequencies to >= 100Hz
+                let freq_start_idx = all_freq_points
+                    .iter()
+                    .position(|&f| f >= 100.0)
+                    .unwrap_or(0);
+                let freq_points: Vec<f64> = all_freq_points
+                    .iter()
+                    .skip(freq_start_idx)
+                    .copied()
+                    .collect();
+                let freq_count = freq_points.len();
+
+                // Get angles from curves
+                let angles: Vec<f64> = curves.iter().map(|c| c.angle).collect();
+                let angle_count = angles.len();
+
+                let angle_min = angles.iter().copied().fold(f64::INFINITY, f64::min);
+                let angle_max = angles.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+
+                if freq_count == 0 || angle_count == 0 {
+                    return None;
+                }
+
+                // Create grid values (angle x frequency), filtered to >= 100Hz
+                let mut grid_values: Vec<f64> = Vec::with_capacity(angle_count * freq_count);
+                let mut spl_min = f64::INFINITY;
+                let mut spl_max = f64::NEG_INFINITY;
+
+                for curve in curves {
+                    for &spl in curve.spl.iter().skip(freq_start_idx) {
+                        grid_values.push(spl);
+                        if spl < spl_min {
+                            spl_min = spl;
+                        }
+                        if spl > spl_max {
+                            spl_max = spl;
+                        }
+                    }
+                }
+
+                // Generate contour thresholds (every 3 dB)
+                let threshold_min = ((spl_min / 3.0).floor() * 3.0) as i32;
+                let threshold_max = ((spl_max / 3.0).ceil() * 3.0) as i32;
+                let thresholds: Vec<f64> = (threshold_min..=threshold_max)
+                    .step_by(3)
+                    .map(f64::from)
+                    .collect();
+
+                let log_freq_values: Vec<f64> = freq_points.iter().map(|f| f.ln()).collect();
+
+                let generator = (is_isoline || is_surface).then(|| {
+                    ContourGenerator::new(freq_count, angle_count)
+                        .x_values(log_freq_values.clone())
+                        .y_values(angles.clone())
+                });
+
+                let contours = is_isoline.then(|| {
+                    Arc::<[d3rs::contour::Contour]>::from(
+                        generator
+                            .as_ref()
+                            .expect("generator built")
+                            .contours(&grid_values, &thresholds),
+                    )
+                });
+                let contour_bands = is_surface.then(|| {
+                    Arc::<[d3rs::contour::ContourBand]>::from(
+                        generator
+                            .as_ref()
+                            .expect("generator built")
+                            .contour_bands(&grid_values, &thresholds),
+                    )
+                });
+                let heatmap_data = is_heatmap
+                    .then(|| Arc::new(HeatmapData::new(log_freq_values, angles, grid_values)));
+
+                *self.directivity_geometry_cache.borrow_mut() = Some(DirectivityGeometryCache {
+                    data_revision: self.contour_data_revision,
+                    mode: render_mode,
+                    spl_range: (spl_min, spl_max),
+                    angle_range: (angle_min, angle_max),
+                    contours: contours.clone(),
+                    bands: contour_bands.clone(),
+                    heatmap: heatmap_data.clone(),
+                });
+
+                (
+                    angle_min,
+                    angle_max,
+                    spl_min,
+                    spl_max,
+                    contours,
+                    contour_bands,
+                    heatmap_data,
+                )
+            };
+
+        let log_freq_min = 100.0_f64.ln();
+        let log_freq_max = 20000.0_f64.ln();
 
         let chart_width = self.content_width;
         let chart_height = (chart_width * 0.625).min(self.content_height * 0.6);
@@ -185,7 +238,7 @@ impl SpinoramaApp {
                                             ))
                                         })
                                         // Render contour bands (for Surface mode) - filled polygons
-                                        .when_some(contour_bands.clone(), |el, bands| {
+                                        .when_some(contour_bands, |el, bands| {
                                             el.child(render_contour_bands(
                                                 bands,
                                                 &freq_scale,
@@ -193,9 +246,9 @@ impl SpinoramaApp {
                                                 &contour_config,
                                             ))
                                         })
-                                        // Render heatmap (for Heatmap mode) - uses quads, no anti-aliasing gaps
-                                        .when_some(heatmap_data.clone(), |el, data| {
-                                            el.child(render_heatmap(
+                                        // Render heatmap (for Heatmap mode) - zero-copy Arc<HeatmapData>
+                                        .when_some(heatmap_data, |el, data| {
+                                            el.child(render_arc_heatmap(
                                                 data,
                                                 &freq_scale,
                                                 &angle_scale,
@@ -215,7 +268,7 @@ impl SpinoramaApp {
                                             ))
                                         })
                                         // Render contour lines (for Isoline mode)
-                                        .when_some(contours.clone(), |el, c| {
+                                        .when_some(contours, |el, c| {
                                             el.child(render_contour(
                                                 c,
                                                 &freq_scale,

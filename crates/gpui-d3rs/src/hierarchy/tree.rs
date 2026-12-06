@@ -4,7 +4,10 @@
 
 use super::{HierarchyError, HierarchyNode, validate_layout_dimension};
 use std::cell::RefCell;
+use std::collections::{HashMap, VecDeque};
 use std::rc::Rc;
+
+type NodeRef<T> = Rc<RefCell<HierarchyNode<T>>>;
 
 /// Tree layout configuration
 #[derive(Clone, Debug)]
@@ -40,6 +43,11 @@ fn default_separation<T>(a: &HierarchyNode<T>, b: &HierarchyNode<T>) -> f64 {
     }
 }
 
+struct SubtreeContour<T> {
+    offset: f64,
+    levels: VecDeque<(f64, NodeRef<T>, f64, NodeRef<T>)>,
+}
+
 impl<T> TreeLayout<T> {
     pub fn new() -> Self {
         Self::default()
@@ -53,7 +61,7 @@ impl<T> TreeLayout<T> {
 
     pub fn node_size(mut self, size: (f64, f64)) -> Self {
         self.node_size = Some(size);
-        self.size = size; // Not strictly used if node_size is set, but keeping consistent
+        self.size = size;
         self
     }
 
@@ -65,19 +73,15 @@ impl<T> TreeLayout<T> {
         self
     }
 
-    pub fn layout(&self, root: Rc<RefCell<HierarchyNode<T>>>)
+    pub fn layout(&self, root: NodeRef<T>)
     where
         T: Clone + 'static,
     {
-        // Assign breadth in leaf order using the configured separation, then
-        // center each parent over its children. This is the tidy-tree invariant:
-        // siblings retain order, subtrees do not overlap, and parents sit at
-        // their descendants' midpoint.
-        self.layout_cluster(root);
+        let _ = self.layout_internal(root, false);
     }
 
-    /// Run the tree layout after validating configured dimensions.
-    pub fn try_layout(&self, root: Rc<RefCell<HierarchyNode<T>>>) -> Result<(), HierarchyError>
+    /// Run the tree layout after validating configured dimensions and separation outputs.
+    pub fn try_layout(&self, root: NodeRef<T>) -> Result<(), HierarchyError>
     where
         T: Clone + 'static,
     {
@@ -89,165 +93,246 @@ impl<T> TreeLayout<T> {
             validate_layout_dimension("height", self.size.1)?;
         }
 
-        self.validate_separation(root.clone())?;
-        self.layout(root);
-        Ok(())
+        // Probe root self-separation so single-node trees still reject invalid callbacks.
+        let self_sep = {
+            let r = root.borrow();
+            (self.separation)(&r, &r)
+        };
+        validate_separation_value(self_sep)?;
+
+        self.layout_internal(root, true)
     }
 
-    // Contour-apportioned tidy tree layout.
-    fn layout_cluster(&self, root: Rc<RefCell<HierarchyNode<T>>>)
+    // Linear O(N) contour-apportioned tidy tree layout with lazy modifier shifts.
+    fn layout_internal(&self, root: NodeRef<T>, checked: bool) -> Result<(), HierarchyError>
     where
         T: Clone + 'static,
     {
-        HierarchyNode::count(root.clone());
-        self.position_tidy(root.clone());
+        let mut prelim_y: HashMap<usize, f64> = HashMap::new();
+        let mut mod_shift: HashMap<usize, f64> = HashMap::new();
 
-        // Second walk matches d3-hierarchy's tree extent normalization
-        // (<https://github.com/d3/d3-hierarchy/blob/main/src/tree.js>):
-        // breadth is mapped to [0, size.1] through the extreme nodes padded
-        // by half a separation unit, so the outermost nodes do not collapse
-        // onto the range edges; depth maps proportionally to [0, size.0].
+        self.position_tidy_linear(root.clone(), checked, &mut prelim_y, &mut mod_shift)?;
+
+        // Check extreme-pair separation before mutating node coordinates in checked mode.
+        let mut resolved_y: HashMap<usize, f64> = HashMap::with_capacity(prelim_y.len());
         let mut max_depth = 0usize;
-        let mut min: Option<(Rc<RefCell<HierarchyNode<T>>>, f64)> = None;
-        let mut max: Option<(Rc<RefCell<HierarchyNode<T>>>, f64)> = None;
-        HierarchyNode::each(root.clone(), |node| {
-            let (breadth, depth) = {
-                let n = node.borrow();
-                (n.y, n.depth)
-            };
-            max_depth = max_depth.max(depth);
-            if min.as_ref().is_none_or(|(_, b)| breadth < *b) {
-                min = Some((node.clone(), breadth));
-            }
-            if max.as_ref().is_none_or(|(_, b)| breadth > *b) {
-                max = Some((node.clone(), breadth));
-            }
-        });
+        let mut min: Option<(NodeRef<T>, f64)> = None;
+        let mut max: Option<(NodeRef<T>, f64)> = None;
 
-        if let Some((node_width, node_height)) = self.node_size {
-            HierarchyNode::each(root, |node| {
-                let mut node = node.borrow_mut();
-                node.x = node.depth as f64 * node_width;
-                node.y *= node_height;
-            });
-            return;
-        }
+        Self::resolve_shifts(
+            root.clone(),
+            0.0,
+            &prelim_y,
+            &mod_shift,
+            &mut resolved_y,
+            &mut max_depth,
+            &mut min,
+            &mut max,
+        );
 
-        let (width, height) = self.size;
         let ((min_node, min_breadth), (max_node, max_breadth)) = min
             .zip(max)
             .expect("layout root always visits at least one node");
-        let same_extreme = Rc::ptr_eq(&min_node, &max_node);
-        let padding = if same_extreme {
-            1.0
+
+        let padding = if self.node_size.is_none() {
+            let same_extreme = Rc::ptr_eq(&min_node, &max_node);
+            if same_extreme {
+                1.0
+            } else {
+                let sep = {
+                    let (left, right) = (min_node.borrow(), max_node.borrow());
+                    (self.separation)(&left, &right)
+                };
+                if checked {
+                    validate_separation_value(sep)?;
+                }
+                sep / 2.0
+            }
         } else {
-            let (left, right) = (min_node.borrow(), max_node.borrow());
-            (self.separation)(&left, &right) / 2.0
+            0.0
         };
+
+        // Commit count & final coordinates.
+        HierarchyNode::count(root.clone());
+
+        if let Some((node_width, node_height)) = self.node_size {
+            HierarchyNode::each(root, |node| {
+                let ptr = node.as_ptr() as usize;
+                let y = resolved_y.get(&ptr).copied().unwrap_or(0.0);
+                let mut nb = node.borrow_mut();
+                nb.x = nb.depth as f64 * node_width;
+                nb.y = y * node_height;
+            });
+            return Ok(());
+        }
+
+        let (width, height) = self.size;
         let translate = padding - min_breadth;
-        let breadth_scale = height / (max_breadth - min_breadth + 2.0 * padding);
+        let denom = max_breadth - min_breadth + 2.0 * padding;
+        let breadth_scale = if denom.is_finite() && denom != 0.0 {
+            height / denom
+        } else {
+            0.0
+        };
         let depth_scale = width / (max_depth as f64).max(1.0);
 
         HierarchyNode::each(root, |node| {
-            let mut n = node.borrow_mut();
-            n.x = n.depth as f64 * depth_scale;
-            n.y = (n.y + translate) * breadth_scale;
+            let ptr = node.as_ptr() as usize;
+            let y = resolved_y.get(&ptr).copied().unwrap_or(0.0);
+            let mut nb = node.borrow_mut();
+            nb.x = nb.depth as f64 * depth_scale;
+            nb.y = (y + translate) * breadth_scale;
         });
-    }
 
-    fn validate_separation(&self, root: Rc<RefCell<HierarchyNode<T>>>) -> Result<(), HierarchyError>
-    where
-        T: Clone + 'static,
-    {
-        let mut nodes = Vec::new();
-        HierarchyNode::each(root, |node| nodes.push(node));
-        for left_index in 0..nodes.len() {
-            for right in &nodes[left_index + 1..] {
-                let left = nodes[left_index].borrow();
-                let right = right.borrow();
-                validate_separation_value((self.separation)(&left, &right))?;
-                validate_separation_value((self.separation)(&right, &left))?;
-            }
-        }
         Ok(())
     }
 
-    #[allow(clippy::type_complexity)]
-    fn position_tidy(
+    #[allow(clippy::too_many_arguments)]
+    fn resolve_shifts(
+        node: NodeRef<T>,
+        acc_shift: f64,
+        prelim_y: &HashMap<usize, f64>,
+        mod_shift: &HashMap<usize, f64>,
+        resolved_y: &mut HashMap<usize, f64>,
+        max_depth: &mut usize,
+        min: &mut Option<(NodeRef<T>, f64)>,
+        max: &mut Option<(NodeRef<T>, f64)>,
+    ) {
+        let ptr = node.as_ptr() as usize;
+        let next_acc = acc_shift + mod_shift.get(&ptr).copied().unwrap_or(0.0);
+        let breadth = prelim_y.get(&ptr).copied().unwrap_or(0.0) + next_acc;
+        resolved_y.insert(ptr, breadth);
+
+        let (depth, children) = {
+            let nb = node.borrow();
+            (nb.depth, nb.children.clone().unwrap_or_default())
+        };
+        *max_depth = (*max_depth).max(depth);
+        if min.as_ref().is_none_or(|(_, b)| breadth < *b) {
+            *min = Some((node.clone(), breadth));
+        }
+        if max.as_ref().is_none_or(|(_, b)| breadth > *b) {
+            *max = Some((node, breadth));
+        }
+
+        for child in children {
+            Self::resolve_shifts(
+                child, next_acc, prelim_y, mod_shift, resolved_y, max_depth, min, max,
+            );
+        }
+    }
+
+    fn position_tidy_linear(
         &self,
-        node: Rc<RefCell<HierarchyNode<T>>>,
-    ) -> Vec<(
-        f64,
-        Rc<RefCell<HierarchyNode<T>>>,
-        f64,
-        Rc<RefCell<HierarchyNode<T>>>,
-    )> {
+        node: NodeRef<T>,
+        checked: bool,
+        prelim_y: &mut HashMap<usize, f64>,
+        mod_shift: &mut HashMap<usize, f64>,
+    ) -> Result<SubtreeContour<T>, HierarchyError> {
+        let ptr = node.as_ptr() as usize;
         let children = node.borrow().children.clone().unwrap_or_default();
         if children.is_empty() {
-            node.borrow_mut().y = 0.0;
-            return vec![(0.0, node.clone(), 0.0, node)];
+            prelim_y.insert(ptr, 0.0);
+            let mut levels = VecDeque::with_capacity(1);
+            levels.push_back((0.0, node.clone(), 0.0, node));
+            return Ok(SubtreeContour {
+                offset: 0.0,
+                levels,
+            });
         }
 
-        let mut combined: Vec<(
-            f64,
-            Rc<RefCell<HierarchyNode<T>>>,
-            f64,
-            Rc<RefCell<HierarchyNode<T>>>,
-        )> = Vec::new();
+        let mut combined: Option<SubtreeContour<T>> = None;
+
         for child in &children {
-            let mut contour = self.position_tidy(child.clone());
-            let shift = combined
-                .iter()
-                .zip(&contour)
-                .map(|((_, _, right, right_node), (left, left_node, _, _))| {
-                    let separation = {
-                        let right_node = right_node.borrow();
-                        let left_node = left_node.borrow();
-                        (self.separation)(&right_node, &left_node)
+            let mut contour = self.position_tidy_linear(child.clone(), checked, prelim_y, mod_shift)?;
+
+            let Some(mut comb) = combined.take() else {
+                combined = Some(contour);
+                continue;
+            };
+
+            let overlap = comb.levels.len().min(contour.levels.len());
+            let mut shift = 0.0_f64;
+            for depth in 0..overlap {
+                let (_, _, raw_right, ref right_node) = comb.levels[depth];
+                let (raw_left, ref left_node, _, _) = contour.levels[depth];
+                let sep = {
+                    let r_ref = right_node.borrow();
+                    let l_ref = left_node.borrow();
+                    (self.separation)(&r_ref, &l_ref)
+                };
+                if checked {
+                    validate_separation_value(sep)?;
+                    let rev_sep = {
+                        let r_ref = right_node.borrow();
+                        let l_ref = left_node.borrow();
+                        (self.separation)(&l_ref, &r_ref)
                     };
-                    right + separation - left
-                })
-                .fold(0.0_f64, f64::max);
+                    validate_separation_value(rev_sep)?;
+                }
+                let right = raw_right + comb.offset;
+                let left = raw_left + contour.offset;
+                shift = shift.max(right + sep - left);
+            }
 
             if shift > 0.0 {
-                HierarchyNode::each(child.clone(), |descendant| {
-                    descendant.borrow_mut().y += shift;
-                });
-                for (left, _, right, _) in &mut contour {
-                    *left += shift;
-                    *right += shift;
-                }
+                mod_shift.insert(child.as_ptr() as usize, shift);
+                contour.offset += shift;
             }
 
-            if combined.is_empty() {
-                combined = contour;
-                continue;
-            }
-            for (depth, entry) in contour.into_iter().enumerate() {
-                if let Some(existing) = combined.get_mut(depth) {
-                    if entry.0 < existing.0 {
-                        existing.0 = entry.0;
-                        existing.1 = entry.1.clone();
+            // Small-to-large contour merge in O(min(len(comb), len(contour))).
+            if comb.levels.len() >= contour.levels.len() {
+                let delta = contour.offset - comb.offset;
+                for depth in 0..overlap {
+                    let (c_left, ref c_left_node, c_right, ref c_right_node) = contour.levels[depth];
+                    let adj_left = c_left + delta;
+                    let adj_right = c_right + delta;
+                    let existing = &mut comb.levels[depth];
+                    if adj_left < existing.0 {
+                        existing.0 = adj_left;
+                        existing.1 = c_left_node.clone();
                     }
-                    if entry.2 > existing.2 {
-                        existing.2 = entry.2;
-                        existing.3 = entry.3;
+                    if adj_right > existing.2 {
+                        existing.2 = adj_right;
+                        existing.3 = c_right_node.clone();
                     }
-                } else {
-                    combined.push(entry);
                 }
+                combined = Some(comb);
+            } else {
+                let delta = comb.offset - contour.offset;
+                for depth in 0..overlap {
+                    let (e_left, ref e_left_node, e_right, ref e_right_node) = comb.levels[depth];
+                    let adj_left = e_left + delta;
+                    let adj_right = e_right + delta;
+                    let target = &mut contour.levels[depth];
+                    // Preserve left-to-right tie-breaking (`existing` was to the left of `contour`).
+                    if adj_left <= target.0 {
+                        target.0 = adj_left;
+                        target.1 = e_left_node.clone();
+                    }
+                    if adj_right > target.2 {
+                        target.2 = adj_right;
+                        target.3 = e_right_node.clone();
+                    }
+                }
+                combined = Some(contour);
             }
         }
 
-        let position = f64::midpoint(
-            children.first().unwrap().borrow().y,
-            children.last().unwrap().borrow().y,
-        );
-        node.borrow_mut().y = position;
-        let mut contour = Vec::with_capacity(combined.len() + 1);
-        contour.push((position, node.clone(), position, node));
-        contour.extend(combined);
-        contour
+        let mut comb = combined.expect("non-empty children produces contour");
+        let first_ptr = children.first().unwrap().as_ptr() as usize;
+        let last_ptr = children.last().unwrap().as_ptr() as usize;
+        let first_y =
+            prelim_y.get(&first_ptr).copied().unwrap_or(0.0) + mod_shift.get(&first_ptr).copied().unwrap_or(0.0);
+        let last_y =
+            prelim_y.get(&last_ptr).copied().unwrap_or(0.0) + mod_shift.get(&last_ptr).copied().unwrap_or(0.0);
+        let position = f64::midpoint(first_y, last_y);
+        prelim_y.insert(ptr, position);
+
+        let rel_pos = position - comb.offset;
+        comb.levels
+            .push_front((rel_pos, node.clone(), rel_pos, node));
+        Ok(comb)
     }
 }
 
@@ -264,6 +349,8 @@ fn validate_separation_value(value: f64) -> Result<(), HierarchyError> {
 #[cfg(test)]
 mod tests {
     use super::{HierarchyError, HierarchyNode, TreeLayout};
+    use std::cell::RefCell;
+    use std::rc::Rc;
 
     #[test]
     fn try_layout_matches_permissive_layout_for_valid_dimensions() {
@@ -317,8 +404,6 @@ mod tests {
 
     #[test]
     fn layout_applies_custom_leaf_separation() {
-        // Tidy breadths are (0, 1, 1.5); d3 extent padding (s = 0.5) maps
-        // them through (b + 0.5) * (120 / 2.5).
         let (root, first_leaf, second_leaf, third_leaf) = sample_tree();
 
         TreeLayout::new()
@@ -353,8 +438,6 @@ mod tests {
             .try_layout(root)
             .unwrap();
 
-        // Tidy breadths are (0, 1, 3, 4); d3 extent padding (s = 1) maps them
-        // through (b + 1) * (120 / 6).
         assert_eq!(first_leaf.borrow().y, 20.0);
         assert_eq!(second_leaf.borrow().y, 40.0);
         assert_eq!(third_leaf.borrow().y, 80.0);
@@ -381,8 +464,6 @@ mod tests {
             .try_layout(root)
             .unwrap();
 
-        // Tidy breadths are (0, 4); d3 extent padding (s = 2) maps them
-        // through (b + 2) * (100 / 8).
         assert_eq!(first.borrow().y, 25.0);
         assert_eq!(second.borrow().y, 75.0);
     }
@@ -450,7 +531,4 @@ mod tests {
 
         (root, first_leaf, second_leaf, third_leaf)
     }
-
-    use std::cell::RefCell;
-    use std::rc::Rc;
 }

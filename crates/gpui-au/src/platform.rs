@@ -28,6 +28,8 @@ use std::{
 };
 
 use super::AuWindow;
+use crate::params::AuParameterTree;
+use gpui_foreign_parent::EditorHandle;
 
 pub struct AuPlatform {
     // Executors and the text system are cloneable handles kept outside the
@@ -36,6 +38,8 @@ pub struct AuPlatform {
     background_executor: BackgroundExecutor,
     foreground_executor: ForegroundExecutor,
     text_system: Arc<dyn PlatformTextSystem>,
+    parameters: Arc<AuParameterTree>,
+    opened_handle: Mutex<Option<EditorHandle>>,
     state: Mutex<AuPlatformState>,
 }
 
@@ -60,12 +64,22 @@ impl AuPlatform {
             background_executor: BackgroundExecutor::new(dispatcher.clone()),
             foreground_executor: ForegroundExecutor::new(dispatcher),
             text_system,
+            parameters: Arc::new(AuParameterTree::with_default_plugin_params()),
+            opened_handle: Mutex::new(None),
             state: Mutex::new(AuPlatformState {
                 cursor_style: CursorStyle::Arrow,
                 cursor_visible: true,
                 _finish_launching: None,
             }),
         }
+    }
+
+    pub(crate) fn opened_handle(&self) -> Option<EditorHandle> {
+        *self.opened_handle.lock()
+    }
+
+    pub(crate) fn parameters(&self) -> Arc<AuParameterTree> {
+        Arc::clone(&self.parameters)
     }
 }
 
@@ -135,8 +149,13 @@ impl Platform for AuPlatform {
     ) -> anyhow::Result<Box<dyn PlatformWindow>> {
         use crate::helpers::nslog_verbose;
         nslog_verbose(b"SOTF AuPlatform::open_window: entry");
-        let window = Box::new(AuWindow::new(handle, options));
-        super::window::register_au_window(&window);
+        let window = Box::new(AuWindow::with_parameters(
+            handle,
+            options,
+            Arc::clone(&self.parameters),
+        ));
+        let editor_handle = super::window::register_au_window_instance(&window);
+        *self.opened_handle.lock() = Some(editor_handle);
         nslog_verbose(b"SOTF AuPlatform::open_window: done");
         Ok(window)
     }

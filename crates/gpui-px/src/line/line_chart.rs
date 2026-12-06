@@ -6,20 +6,22 @@ use super::types::LegendClickCallback;
 use super::types::LegendPosition;
 use super::types::LineDataCache;
 use super::types::LineSeries;
+use crate::annotations::render_annotations_gpui;
 use crate::error::ChartError;
 use crate::{
     ChartAccessibilitySummary, ChartAnnotation, ChartAnnotationSummary, ChartLegendItem,
     ChartLegendMarker, ChartLegendSummary, ChartSize, DEFAULT_PADDING_FRACTION,
-    DEFAULT_TITLE_FONT_SIZE, ScaleType, TITLE_AREA_HEIGHT, apply_chart_size, default_design,
-    extent_padded, extent_padded_iter, finite_range_owned, format_range, format_scale,
-    indexed_label, resolved_chart_dimensions, validate_data_array, validate_data_length,
-    validate_dimensions, validate_positive, validate_range, validate_range_log,
+    DEFAULT_TITLE_FONT_SIZE, ErrorBarQuad, IntoTickFormatter, ScaleType, TITLE_AREA_HEIGHT,
+    TickFormatter, apply_chart_size, auto_domain_for_scale, axis_ticks_for_scale, default_design,
+    extent_padded_iter, finite_range_owned, format_range, format_scale, indexed_label,
+    render_error_bars_gpui, render_px_axis, resolved_chart_dimensions, validate_data_array,
+    validate_data_length, validate_dimensions, validate_scale_range, validate_scale_values,
 };
 use d3rs::axis::{AxisConfig, render_axis};
 use d3rs::color::D3Color;
 use d3rs::grid::{GridConfig, render_grid};
 use d3rs::render2d::{Renderer2D, VelloBackend};
-use d3rs::scale::{LinearScale, LogScale, Scale};
+use d3rs::scale::{LinearScale, Scale};
 use d3rs::shape::{CurveType, LineConfig, LinePoint, StrokeDashArray};
 use d3rs::text::{GlyphTextConfig, render_glyph_text};
 use gpui::prelude::*;
@@ -268,7 +270,13 @@ pub struct LineChart {
     pub(super) on_legend_click: Option<LegendClickCallback>,
     /// Optional dash pattern for the primary series
     pub(super) dash_array: Option<StrokeDashArray>,
-    /// Non-rendering annotation metadata for QA and host integrations.
+    /// Optional symmetric Y error bars on the primary series
+    pub(super) error_y: Option<Arc<[f64]>>,
+    /// Custom tick formatters & tick count
+    pub(super) x_tick_format: Option<TickFormatter>,
+    pub(super) y_tick_format: Option<TickFormatter>,
+    pub(super) tick_count: Option<usize>,
+    /// Annotations rendered over the plot area and exposed for QA/host integrations.
     pub(super) annotations: Vec<ChartAnnotation>,
     /// Cache of mapped primary points keyed by source `(x, y)` `Arc` pointer equality.
     pub(super) primary_data_cache: LineDataCache,
@@ -383,7 +391,7 @@ impl LineChart {
             });
         }
 
-        crate::static_export::render_line_svg(
+        crate::static_export::render_line_svg_with_meta(
             self.title.as_deref(),
             self.x_scale_type,
             self.y_scale_type,
@@ -391,6 +399,24 @@ impl LineChart {
             self.y_range,
             self.y2_range,
             &series,
+            crate::static_export::StaticXyMeta {
+                primary_symbol: d3rs::shape::SymbolType::Circle,
+                series_symbols: &[],
+                sizes: None,
+                point_colors: None,
+                color_scale: None,
+                show_colorbar: false,
+                error_x: None,
+                error_y: (!self.hidden_series.contains(&0))
+                    .then_some(self.error_y.as_deref())
+                    .flatten(),
+                x_label: self.x_label.as_deref(),
+                y_label: self.y_label.as_deref(),
+                annotations: &self.annotations,
+                x_tick_format: self.x_tick_format.as_ref(),
+                y_tick_format: self.y_tick_format.as_ref(),
+                tick_count: self.tick_count,
+            },
             options,
         )
     }
@@ -710,6 +736,113 @@ impl LineChart {
     pub fn y_range(mut self, min: f64, max: f64) -> Self {
         self.y_range = Some([min, max]);
         self
+    }
+
+    /// Set custom X-axis tick formatter (`d3-format` specifier such as `".2s"` or closure).
+    pub fn x_tick_format(mut self, format: impl IntoTickFormatter) -> Self {
+        self.x_tick_format = Some(format.into_tick_formatter());
+        self
+    }
+
+    /// Set custom Y-axis tick formatter (`d3-format` specifier such as `".1f"` or closure).
+    pub fn y_tick_format(mut self, format: impl IntoTickFormatter) -> Self {
+        self.y_tick_format = Some(format.into_tick_formatter());
+        self
+    }
+
+    /// Set approximate tick count for X and Y axes.
+    pub fn tick_count(mut self, count: usize) -> Self {
+        self.tick_count = Some(count.max(2));
+        self
+    }
+
+    /// Set symmetric Y error-bar half-heights on the primary series.
+    pub fn error_y(mut self, errors: &[f64]) -> Self {
+        self.error_y = Some(Arc::from(errors));
+        self
+    }
+
+    /// Compute the effective `(x_domain, y_domain)` resolved by this chart,
+    /// including visible per-series `series.x` and excluding [`Self::hidden_series`].
+    #[allow(clippy::type_complexity)]
+    pub fn effective_domains(&self) -> Result<((f64, f64), (f64, f64)), ChartError> {
+        let primary_hidden = self.hidden_series.contains(&0);
+
+        let x_domain = if let Some([min, max]) = self.x_range {
+            validate_scale_range(min, max, self.x_scale_type, "x_range")?;
+            (min, max)
+        } else {
+            let mut x_iter = (!primary_hidden)
+                .then(|| self.x.iter().copied())
+                .into_iter()
+                .flatten()
+                .chain(
+                    self.series
+                        .iter()
+                        .enumerate()
+                        .filter(|(i, _)| !self.hidden_series.contains(&(i + 1)))
+                        .flat_map(|(_, s)| s.x.as_deref().unwrap_or(&self.x).iter().copied()),
+                )
+                .peekable();
+            if x_iter.peek().is_none() {
+                auto_domain_for_scale(
+                    self.x_scale_type,
+                    self.x.iter().copied(),
+                    DEFAULT_PADDING_FRACTION,
+                )
+            } else {
+                auto_domain_for_scale(self.x_scale_type, x_iter, DEFAULT_PADDING_FRACTION)
+            }
+        };
+
+        let y_domain = if let Some([min, max]) = self.y_range {
+            validate_scale_range(min, max, self.y_scale_type, "y_range")?;
+            (min, max)
+        } else {
+            let err_y_iter = (!primary_hidden)
+                .then(|| {
+                    self.error_y.iter().flat_map(|errs| {
+                        self.y
+                            .iter()
+                            .zip(errs.iter())
+                            .flat_map(|(&y, &e)| [y - e, y + e])
+                    })
+                })
+                .into_iter()
+                .flatten();
+            let mut y_iter = (!primary_hidden)
+                .then(|| self.y.iter().copied())
+                .into_iter()
+                .flatten()
+                .chain(
+                    self.series
+                        .iter()
+                        .enumerate()
+                        .filter(|(i, s)| {
+                            !s.use_secondary_axis && !self.hidden_series.contains(&(i + 1))
+                        })
+                        .flat_map(|(_, s)| s.y.iter().copied()),
+                )
+                .chain(err_y_iter)
+                .peekable();
+            if y_iter.peek().is_none() {
+                auto_domain_for_scale(
+                    self.y_scale_type,
+                    self.y.iter().copied(),
+                    DEFAULT_PADDING_FRACTION,
+                )
+            } else if self.y_scale_type.requires_positive() {
+                auto_domain_for_scale(
+                    self.y_scale_type,
+                    y_iter.filter(|&v| v > 0.0),
+                    DEFAULT_PADDING_FRACTION,
+                )
+            } else {
+                auto_domain_for_scale(self.y_scale_type, y_iter, DEFAULT_PADDING_FRACTION)
+            }
+        };
+
+        Ok((x_domain, y_domain))
     }
 
     /// Add an additional data series to the chart.
@@ -1033,10 +1166,11 @@ impl LineChart {
     }
 
     /// Generic chart content builder for any X/Y scale combination.
-    fn build_chart_with_scales<XS, YS>(
+    #[allow(clippy::too_many_arguments)]
+    fn build_chart_with_scales(
         &self,
-        x_scale: &XS,
-        y_scale: &YS,
+        x_scale: &crate::PxScale,
+        y_scale: &crate::PxScale,
         y2_scale: &LinearScale,
         x_axis_config: AxisConfig,
         y_axis_config: AxisConfig,
@@ -1051,11 +1185,7 @@ impl LineChart {
         series_data_configs: &[(Arc<[LinePoint]>, LineConfig)],
         secondary_series_data_configs: &[(Arc<[LinePoint]>, LineConfig)],
         has_secondary_axis: bool,
-    ) -> AnyElement
-    where
-        XS: Scale<f64, f64> + 'static,
-        YS: Scale<f64, f64> + 'static,
-    {
+    ) -> AnyElement {
         let mut plot_area = div()
             .w(px(plot_width as f32))
             .h(px(plot_height as f32))
@@ -1070,6 +1200,39 @@ impl LineChart {
                 plot_height as f32,
                 axis_theme,
             ));
+
+        if !primary_hidden
+            && let Some(errs_y) = &self.error_y
+        {
+            let (y_dom_min, _) = y_scale.domain();
+            let mut ebars = Vec::new();
+            for ((&x, &y), &ey) in self.x.iter().zip(self.y.iter()).zip(errs_y.iter()) {
+                if ey <= 0.0 {
+                    continue;
+                }
+                let lo = if self.y_scale_type.requires_positive() {
+                    (y - ey).max(y_dom_min.max(1e-10))
+                } else {
+                    y - ey
+                };
+                let sx = x_scale.scale(x) as f32;
+                let sy0 = y_scale.scale(lo) as f32;
+                let sy1 = y_scale.scale(y + ey) as f32;
+                ebars.push(ErrorBarQuad {
+                    x0: sx,
+                    y0: sy0,
+                    x1: sx,
+                    y1: sy1,
+                    cap_dx: 3.0,
+                    cap_dy: 0.0,
+                });
+            }
+            let mut err_rgba = D3Color::from_hex(self.color).to_rgba();
+            err_rgba.a = (self.opacity * 0.75).clamp(0.25, 0.9);
+            if let Some(err_el) = render_error_bars_gpui(ebars, err_rgba, 1.25) {
+                plot_area = plot_area.child(err_el);
+            }
+        }
 
         for (index, (series_data, series_config)) in series_data_configs.iter().enumerate() {
             plot_area = plot_area.child(render_line_selected(
@@ -1109,21 +1272,50 @@ impl LineChart {
             ));
         }
 
+        if let Some(ann_el) = render_annotations_gpui(
+            &self.annotations,
+            x_scale,
+            y_scale,
+            None,
+            plot_width as f32,
+            plot_height as f32,
+        ) {
+            plot_area = plot_area.child(ann_el);
+        }
+
+        let x_ticks = axis_ticks_for_scale(
+            x_scale,
+            self.x_scale_type,
+            x_axis_config.tick_count,
+            self.x_tick_format.as_ref(),
+        );
+        let y_ticks = axis_ticks_for_scale(
+            y_scale,
+            self.y_scale_type,
+            y_axis_config.tick_count,
+            self.y_tick_format.as_ref(),
+        );
+
+        let left_axis = render_px_axis(
+            y_scale,
+            &y_axis_config,
+            plot_height as f32,
+            axis_theme,
+            y_ticks.as_deref(),
+        );
+        let bottom_axis = render_px_axis(
+            x_scale,
+            &x_axis_config,
+            plot_width as f32,
+            axis_theme,
+            x_ticks.as_deref(),
+        );
+
         if has_secondary_axis {
             div()
                 .flex()
-                .child(render_axis(
-                    y_scale,
-                    &y_axis_config,
-                    plot_height as f32,
-                    axis_theme,
-                ))
-                .child(div().flex().flex_col().child(plot_area).child(render_axis(
-                    x_scale,
-                    &x_axis_config,
-                    plot_width as f32,
-                    axis_theme,
-                )))
+                .child(left_axis)
+                .child(div().flex().flex_col().child(plot_area).child(bottom_axis))
                 .child(render_axis(
                     y2_scale,
                     &y2_axis_config,
@@ -1134,18 +1326,8 @@ impl LineChart {
         } else {
             div()
                 .flex()
-                .child(render_axis(
-                    y_scale,
-                    &y_axis_config,
-                    plot_height as f32,
-                    axis_theme,
-                ))
-                .child(div().flex().flex_col().child(plot_area).child(render_axis(
-                    x_scale,
-                    &x_axis_config,
-                    plot_width as f32,
-                    axis_theme,
-                )))
+                .child(left_axis)
+                .child(div().flex().flex_col().child(plot_area).child(bottom_axis))
                 .into_any_element()
         }
     }
@@ -1160,6 +1342,17 @@ impl LineChart {
         validate_data_length(self.x.len(), self.y.len(), "x", "y")?;
         validate_dimensions(layout_width, layout_height)?;
 
+        if let Some(ref err_y) = self.error_y {
+            validate_data_array(err_y, "error_y")?;
+            validate_data_length(self.y.len(), err_y.len(), "y", "error_y")?;
+            if err_y.iter().any(|&v| v < 0.0) {
+                return Err(ChartError::InvalidData {
+                    field: "error_y",
+                    reason: "error_y values must be non-negative",
+                });
+            }
+        }
+
         // Validate all additional series
         for series in &self.series {
             validate_data_array(&series.y, "series.y")?;
@@ -1167,25 +1360,18 @@ impl LineChart {
                 // Series has custom X values
                 validate_data_array(x, "series.x")?;
                 validate_data_length(x.len(), series.y.len(), "series.x", "series.y")?;
-                if self.x_scale_type == ScaleType::Log {
-                    validate_positive(x, "series.x")?;
-                }
+                validate_scale_values(x, self.x_scale_type, "series.x")?;
             } else {
                 // Series shares primary X values
                 validate_data_length(self.x.len(), series.y.len(), "x", "series.y")?;
             }
-            if self.y_scale_type == ScaleType::Log {
-                validate_positive(&series.y, "series.y")?;
+            if !series.use_secondary_axis {
+                validate_scale_values(&series.y, self.y_scale_type, "series.y")?;
             }
         }
 
-        // Validate positive values for log scales
-        if self.x_scale_type == ScaleType::Log {
-            validate_positive(&self.x, "x")?;
-        }
-        if self.y_scale_type == ScaleType::Log {
-            validate_positive(&self.y, "y")?;
-        }
+        validate_scale_values(&self.x, self.x_scale_type, "x")?;
+        validate_scale_values(&self.y, self.y_scale_type, "y")?;
 
         // Check if we have secondary axis series
         let has_secondary_axis = self.series.iter().any(|s| s.use_secondary_axis);
@@ -1200,7 +1386,7 @@ impl LineChart {
             }
             f64::from(axis.total_size())
         };
-        let margin_bottom = 30.0;
+        let margin_bottom = 30.0 + if self.x_label.is_some() { 18.0 } else { 0.0 };
         let margin_top = 10.0;
         let margin_right = if has_secondary_axis {
             60.0
@@ -1215,9 +1401,6 @@ impl LineChart {
             0.0
         };
 
-        // Calculate legend dimensions based on position
-        // Formula: color_indicator_width + gap + estimated_text_width + padding
-        // Color indicator: 16px, gap: 8px (gap_2), padding: 8px (p_2 on both sides)
         let legend_gap = 20.0; // Gap between chart and legend
 
         // Count legend items and calculate max label length
@@ -1261,10 +1444,7 @@ impl LineChart {
 
         // Determine legend position (auto-select if not explicit)
         let legend_position = if has_legend_items && !self.legend_position_explicit {
-            // Calculate plot dimensions and aspect ratios for each position
             let target_ratio = f64::from(self.graph_ratio);
-
-            // Helper to calculate how close a ratio is to target
             let ratio_distance = |plot_w: f64, plot_h: f64| -> f64 {
                 if plot_w <= 0.0 || plot_h <= 0.0 {
                     return f64::MAX;
@@ -1273,24 +1453,19 @@ impl LineChart {
                 (ratio - target_ratio).abs()
             };
 
-            // Left/Right: subtract legend width from available width
             let lr_plot_width =
                 base_available_width - f64::from(vertical_legend_width + legend_gap);
             let lr_plot_height = base_available_height;
             let lr_distance = ratio_distance(lr_plot_width, lr_plot_height);
 
-            // Top/Bottom: subtract legend height from available height
             let tb_plot_width = base_available_width;
             let tb_plot_height =
                 base_available_height - f64::from(horizontal_legend_height + legend_gap);
             let tb_distance = ratio_distance(tb_plot_width, tb_plot_height);
 
-            // Choose the orientation that gives ratio closest to target
             if lr_distance <= tb_distance {
-                // Vertical legend is better - choose Right as default
                 LegendPosition::Right
             } else {
-                // Horizontal legend is better - choose Bottom as default
                 LegendPosition::Bottom
             }
         } else {
@@ -1336,83 +1511,23 @@ impl LineChart {
             - f64::from(height_for_legend))
         .max(0.0);
 
-        // Validate explicit ranges
-        if let Some([min, max]) = self.x_range {
-            if self.x_scale_type == ScaleType::Log {
-                validate_range_log(min, max, "x_range")?;
-            } else {
-                validate_range(min, max, "x_range")?;
-            }
-        }
-        if let Some([min, max]) = self.y_range {
-            if self.y_scale_type == ScaleType::Log {
-                validate_range_log(min, max, "y_range")?;
-            } else {
-                validate_range(min, max, "y_range")?;
-            }
-        }
+        // Compute effective X and Y domains (including visible custom `series.x` and excluding `hidden_series`)
+        let ((x_min, x_max), (y_min, y_max)) = self.effective_domains()?;
 
-        // Calculate domains with padding - include all series in Y-axis range
-        // Use user-provided ranges if set, otherwise auto-calculate from data
-        let (x_min, x_max) = if let Some([min, max]) = self.x_range {
-            // User-specified range - use exactly as provided (no padding)
-            (min, max)
-        } else if self.x_scale_type == ScaleType::Log {
-            // For log scale, use multiplicative padding to avoid going negative
-            let min = self.x.iter().copied().fold(f64::INFINITY, f64::min);
-            let max = self.x.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-            let padding_factor = 1.0 + DEFAULT_PADDING_FRACTION;
-            (min / padding_factor, max * padding_factor)
-        } else {
-            extent_padded(&self.x, DEFAULT_PADDING_FRACTION)
-        };
-
-        // Compute primary Y domain without allocating a combined vector.
-        let (y_min, y_max) = if let Some([min, max]) = self.y_range {
-            // User-specified range - use exactly as provided (no padding)
-            (min, max)
-        } else if self.y_scale_type == ScaleType::Log {
-            // For log scale, use multiplicative padding
-            let (min, max) = self
-                .y
-                .iter()
-                .chain(
-                    self.series
-                        .iter()
-                        .filter(|s| !s.use_secondary_axis)
-                        .flat_map(|s| s.y.iter()),
-                )
-                .copied()
-                .fold((f64::INFINITY, f64::NEG_INFINITY), |(min, max), val| {
-                    (min.min(val), max.max(val))
-                });
-            let padding_factor = 1.0 + DEFAULT_PADDING_FRACTION;
-            (min / padding_factor, max * padding_factor)
-        } else {
-            extent_padded_iter(
-                self.y
-                    .iter()
-                    .chain(
-                        self.series
-                            .iter()
-                            .filter(|s| !s.use_secondary_axis)
-                            .flat_map(|s| s.y.iter()),
-                    )
-                    .copied(),
-                DEFAULT_PADDING_FRACTION,
-            )
-        };
-
-        // Calculate secondary Y axis domain if needed
+        // Calculate secondary Y axis domain if needed (excluding hidden series)
         let (y2_min, y2_max) = if has_secondary_axis {
             if let Some([min, max]) = self.y2_range {
+                validate_scale_range(min, max, ScaleType::Linear, "y2_range")?;
                 (min, max)
             } else {
                 let mut secondary_iter = self
                     .series
                     .iter()
-                    .filter(|s| s.use_secondary_axis)
-                    .flat_map(|s| s.y.iter())
+                    .enumerate()
+                    .filter(|(i, s)| {
+                        s.use_secondary_axis && !self.hidden_series.contains(&(i + 1))
+                    })
+                    .flat_map(|(_, s)| s.y.iter())
                     .copied()
                     .peekable();
                 if secondary_iter.peek().is_none() {
@@ -1427,13 +1542,15 @@ impl LineChart {
 
         // Create data points for primary series, reusing the cache when the
         // source `Arc`s have not changed.
-        // Check if primary series is hidden
         let primary_hidden = self.hidden_series.contains(&0);
 
         let primary_data = cached_line_points(&self.x, &self.y, &mut self.primary_data_cache);
-        // Big-data path: decimate to a fixed render budget past 10k points.
-        // The cache above keeps full resolution for export and hit-testing.
-        let primary_render_data = crate::decimation::decimate_line_points(&primary_data);
+        let x_viewport = self.x_range;
+        let primary_render_data = crate::decimation::decimate_line_points_in_viewport(
+            &primary_data,
+            x_viewport,
+            crate::decimation::DECIMATION_BUDGET,
+        );
 
         // Create configs for primary series
         let mut primary_config = LineConfig::from_design(&design)
@@ -1451,15 +1568,17 @@ impl LineChart {
         let mut series_data_configs: Vec<(Arc<[LinePoint]>, LineConfig)> = Vec::new();
         let mut secondary_series_data_configs: Vec<(Arc<[LinePoint]>, LineConfig)> = Vec::new();
         for (i, series) in self.series.iter_mut().enumerate() {
-            // Series index is i+1 (primary is 0)
             if self.hidden_series.contains(&(i + 1)) {
-                continue; // Skip hidden series
+                continue;
             }
 
-            // Use custom X values if provided, otherwise use primary X values
             let x_values = series.x.as_ref().unwrap_or(&self.x);
             let series_points = cached_line_points(x_values, &series.y, &mut series.data_cache);
-            let series_points = crate::decimation::decimate_line_points(&series_points);
+            let series_points = crate::decimation::decimate_line_points_in_viewport(
+                &series_points,
+                x_viewport,
+                crate::decimation::DECIMATION_BUDGET,
+            );
 
             let mut series_config = LineConfig::from_design(&design)
                 .stroke_color(D3Color::from_hex(series.color))
@@ -1492,192 +1611,64 @@ impl LineChart {
             .domain(y2_min, y2_max)
             .range(plot_height, 0.0);
 
-        let chart_content: AnyElement = match (self.x_scale_type, self.y_scale_type) {
-            (ScaleType::Linear, ScaleType::Linear) => {
-                let x_scale = LinearScale::new()
-                    .domain(x_min, x_max)
-                    .range(0.0, plot_width);
-                let y_scale = LinearScale::new()
-                    .domain(y_min, y_max)
-                    .range(plot_height, 0.0);
+        let x_scale = crate::PxScale::new(self.x_scale_type, x_min, x_max, 0.0, plot_width);
+        let y_scale = crate::PxScale::new(self.y_scale_type, y_min, y_max, plot_height, 0.0);
 
-                let mut y_axis_config = AxisConfig::left().with_design(&design);
-                if let Some(ref label) = self.y_label {
-                    y_axis_config = y_axis_config.with_title(label.clone());
-                }
+        let mut y_axis_config = AxisConfig::left().with_design(&design);
+        if let Some(tc) = self.tick_count {
+            y_axis_config = y_axis_config.with_ticks(tc);
+        }
+        if matches!(self.y_scale_type, ScaleType::Log) && self.y_tick_format.is_none() {
+            let y_ticks = generate_log_ticks(y_min, y_max);
+            y_axis_config = y_axis_config
+                .with_tick_values(y_ticks)
+                .with_formatter(format_log_tick);
+        }
+        if let Some(ref label) = self.y_label {
+            y_axis_config = y_axis_config.with_title(label.clone());
+        }
 
-                let mut x_axis_config = AxisConfig::bottom()
-                    .with_design(&design)
-                    // Budget room for a signed numeric label and its neighbors.
-                    .with_ticks(((plot_width / 56.0) as usize).clamp(2, 20));
-                if let Some(ref label) = self.x_label {
-                    x_axis_config = x_axis_config.with_title(label.clone());
-                }
+        let mut x_axis_config = AxisConfig::bottom().with_design(&design);
+        if matches!(self.x_scale_type, ScaleType::Log) && self.x_tick_format.is_none() {
+            let x_ticks = generate_log_ticks(x_min, x_max);
+            x_axis_config = x_axis_config
+                .with_tick_values(x_ticks)
+                .with_label_angle(-45.0)
+                .with_formatter(format_log_tick);
+        } else {
+            let default_tc = ((plot_width / 56.0) as usize).clamp(2, 20);
+            x_axis_config = x_axis_config.with_ticks(self.tick_count.unwrap_or(default_tc));
+        }
+        if let Some(ref label) = self.x_label {
+            x_axis_config = x_axis_config.with_title(label.clone());
+        }
 
-                let mut y2_axis_config = AxisConfig::right().with_design(&design);
-                if let Some(ref label) = self.y2_label {
-                    y2_axis_config = y2_axis_config.with_title(label.clone());
-                }
+        let mut y2_axis_config = AxisConfig::right().with_design(&design);
+        if let Some(tc) = self.tick_count {
+            y2_axis_config = y2_axis_config.with_ticks(tc);
+        }
+        if let Some(ref label) = self.y2_label {
+            y2_axis_config = y2_axis_config.with_title(label.clone());
+        }
 
-                self.build_chart_with_scales(
-                    &x_scale,
-                    &y_scale,
-                    &y2_scale,
-                    x_axis_config,
-                    y_axis_config,
-                    y2_axis_config,
-                    plot_width,
-                    plot_height,
-                    &grid_config,
-                    &axis_theme,
-                    primary_hidden,
-                    &primary_render_data,
-                    &primary_config,
-                    &series_data_configs,
-                    &secondary_series_data_configs,
-                    has_secondary_axis,
-                )
-            }
-            (ScaleType::Log, ScaleType::Linear) => {
-                let x_scale = LogScale::new().domain(x_min, x_max).range(0.0, plot_width);
-                let y_scale = LinearScale::new()
-                    .domain(y_min, y_max)
-                    .range(plot_height, 0.0);
-
-                let mut y_axis_config = AxisConfig::left().with_design(&design);
-                if let Some(ref label) = self.y_label {
-                    y_axis_config = y_axis_config.with_title(label.clone());
-                }
-
-                let x_ticks = generate_log_ticks(x_min, x_max);
-                let mut x_axis_config = AxisConfig::bottom()
-                    .with_design(&design)
-                    .with_tick_values(x_ticks)
-                    .with_label_angle(-45.0)
-                    .with_formatter(format_log_tick);
-                if let Some(ref label) = self.x_label {
-                    x_axis_config = x_axis_config.with_title(label.clone());
-                }
-
-                let mut y2_axis_config = AxisConfig::right().with_design(&design);
-                if let Some(ref label) = self.y2_label {
-                    y2_axis_config = y2_axis_config.with_title(label.clone());
-                }
-
-                self.build_chart_with_scales(
-                    &x_scale,
-                    &y_scale,
-                    &y2_scale,
-                    x_axis_config,
-                    y_axis_config,
-                    y2_axis_config,
-                    plot_width,
-                    plot_height,
-                    &grid_config,
-                    &axis_theme,
-                    primary_hidden,
-                    &primary_render_data,
-                    &primary_config,
-                    &series_data_configs,
-                    &secondary_series_data_configs,
-                    has_secondary_axis,
-                )
-            }
-            (ScaleType::Linear, ScaleType::Log) => {
-                let x_scale = LinearScale::new()
-                    .domain(x_min, x_max)
-                    .range(0.0, plot_width);
-                let y_scale = LogScale::new().domain(y_min, y_max).range(plot_height, 0.0);
-
-                let y_ticks = generate_log_ticks(y_min, y_max);
-                let mut y_axis_config = AxisConfig::left()
-                    .with_design(&design)
-                    .with_tick_values(y_ticks)
-                    .with_formatter(format_log_tick);
-                if let Some(ref label) = self.y_label {
-                    y_axis_config = y_axis_config.with_title(label.clone());
-                }
-
-                let mut x_axis_config = AxisConfig::bottom()
-                    .with_design(&design)
-                    // Budget room for a signed numeric label and its neighbors.
-                    .with_ticks(((plot_width / 56.0) as usize).clamp(2, 20));
-                if let Some(ref label) = self.x_label {
-                    x_axis_config = x_axis_config.with_title(label.clone());
-                }
-
-                let mut y2_axis_config = AxisConfig::right().with_design(&design);
-                if let Some(ref label) = self.y2_label {
-                    y2_axis_config = y2_axis_config.with_title(label.clone());
-                }
-
-                self.build_chart_with_scales(
-                    &x_scale,
-                    &y_scale,
-                    &y2_scale,
-                    x_axis_config,
-                    y_axis_config,
-                    y2_axis_config,
-                    plot_width,
-                    plot_height,
-                    &grid_config,
-                    &axis_theme,
-                    primary_hidden,
-                    &primary_render_data,
-                    &primary_config,
-                    &series_data_configs,
-                    &secondary_series_data_configs,
-                    has_secondary_axis,
-                )
-            }
-            (ScaleType::Log, ScaleType::Log) => {
-                let x_scale = LogScale::new().domain(x_min, x_max).range(0.0, plot_width);
-                let y_scale = LogScale::new().domain(y_min, y_max).range(plot_height, 0.0);
-
-                let y_ticks = generate_log_ticks(y_min, y_max);
-                let mut y_axis_config = AxisConfig::left()
-                    .with_design(&design)
-                    .with_tick_values(y_ticks)
-                    .with_formatter(format_log_tick);
-                if let Some(ref label) = self.y_label {
-                    y_axis_config = y_axis_config.with_title(label.clone());
-                }
-
-                let x_ticks = generate_log_ticks(x_min, x_max);
-                let mut x_axis_config = AxisConfig::bottom()
-                    .with_design(&design)
-                    .with_tick_values(x_ticks)
-                    .with_label_angle(-45.0)
-                    .with_formatter(format_log_tick);
-                if let Some(ref label) = self.x_label {
-                    x_axis_config = x_axis_config.with_title(label.clone());
-                }
-
-                let mut y2_axis_config = AxisConfig::right().with_design(&design);
-                if let Some(ref label) = self.y2_label {
-                    y2_axis_config = y2_axis_config.with_title(label.clone());
-                }
-
-                self.build_chart_with_scales(
-                    &x_scale,
-                    &y_scale,
-                    &y2_scale,
-                    x_axis_config,
-                    y_axis_config,
-                    y2_axis_config,
-                    plot_width,
-                    plot_height,
-                    &grid_config,
-                    &axis_theme,
-                    primary_hidden,
-                    &primary_render_data,
-                    &primary_config,
-                    &series_data_configs,
-                    &secondary_series_data_configs,
-                    has_secondary_axis,
-                )
-            }
-        };
+        let chart_content = self.build_chart_with_scales(
+            &x_scale,
+            &y_scale,
+            &y2_scale,
+            x_axis_config,
+            y_axis_config,
+            y2_axis_config,
+            plot_width,
+            plot_height,
+            &grid_config,
+            &axis_theme,
+            primary_hidden,
+            &primary_render_data,
+            &primary_config,
+            &series_data_configs,
+            &secondary_series_data_configs,
+            has_secondary_axis,
+        );
 
         // Collect legend items if enabled
         // Collect legend items: (series_index, color, label)

@@ -8,6 +8,8 @@ use std::sync::{
     Arc, Mutex, OnceLock,
     atomic::{AtomicU64, Ordering},
 };
+#[cfg(any(target_os = "ios", target_os = "tvos"))]
+use std::sync::atomic::AtomicBool;
 
 use std::collections::HashMap;
 
@@ -154,6 +156,22 @@ impl IosAccessibilityNode {
         }
         Ok(())
     }
+
+    fn shallow_clone(&self) -> Self {
+        Self {
+            id: self.id.clone(),
+            role: self.role,
+            label: self.label.clone(),
+            hint: self.hint.clone(),
+            value: self.value.clone(),
+            frame: self.frame,
+            enabled: self.enabled,
+            selected: self.selected,
+            expanded: self.expanded,
+            actions: self.actions.clone(),
+            children: Vec::new(),
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -204,16 +222,21 @@ impl IosAccessibilitySnapshot {
     }
 
     fn flatten_root(&self) -> Vec<IosAccessibilityNode> {
+        fn count_accessible(node: &IosAccessibilityNode) -> usize {
+            usize::from(node.is_accessible_element())
+                + node.children.iter().map(count_accessible).sum::<usize>()
+        }
+
         fn visit(node: &IosAccessibilityNode, out: &mut Vec<IosAccessibilityNode>) {
             if node.is_accessible_element() {
-                out.push(node.clone());
+                out.push(node.shallow_clone());
             }
             for child in &node.children {
                 visit(child, out);
             }
         }
 
-        let mut nodes = Vec::new();
+        let mut nodes = Vec::with_capacity(count_accessible(&self.root));
         visit(&self.root, &mut nodes);
         nodes
     }
@@ -483,9 +506,26 @@ pub fn compute_accessibility_diff_into(
 
 static ACCESSIBILITY_SNAPSHOT: OnceLock<Mutex<Option<Arc<IosAccessibilitySnapshot>>>> =
     OnceLock::new();
+#[cfg(any(target_os = "ios", target_os = "tvos"))]
+static ACCESSIBILITY_SNAPSHOT_DIRTY: AtomicBool = AtomicBool::new(false);
 static ACCESSIBILITY_ACTION_CALLBACK: OnceLock<Mutex<Option<AccessibilityActionCallback>>> =
     OnceLock::new();
 static ACCESSIBILITY_ACTION_CALLBACK_GENERATION: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(any(target_os = "ios", target_os = "tvos"))]
+fn is_main_thread() -> bool {
+    unsafe extern "C" {
+        fn pthread_main_np() -> std::ffi::c_int;
+    }
+    // SAFETY: `pthread_main_np` is a thread-safe Darwin libSystem query taking
+    // no arguments and returning 1 on the main thread, 0 otherwise.
+    unsafe { pthread_main_np() != 0 }
+}
+
+#[cfg(any(target_os = "ios", target_os = "tvos"))]
+pub(crate) fn take_accessibility_snapshot_dirty() -> bool {
+    ACCESSIBILITY_SNAPSHOT_DIRTY.swap(false, Ordering::AcqRel)
+}
 
 fn snapshot_slot() -> &'static Mutex<Option<Arc<IosAccessibilitySnapshot>>> {
     ACCESSIBILITY_SNAPSHOT.get_or_init(|| Mutex::new(None))
@@ -500,7 +540,14 @@ pub fn set_accessibility_snapshot(snapshot: IosAccessibilitySnapshot) -> Result<
     *snapshot_slot().lock().unwrap() = Some(Arc::new(snapshot));
 
     #[cfg(any(target_os = "ios", target_os = "tvos"))]
-    crate::ios::ffi::gpui_ios_refresh_accessibility();
+    {
+        if is_main_thread() {
+            ACCESSIBILITY_SNAPSHOT_DIRTY.store(false, Ordering::Release);
+            crate::ios::ffi::gpui_ios_refresh_accessibility();
+        } else {
+            ACCESSIBILITY_SNAPSHOT_DIRTY.store(true, Ordering::Release);
+        }
+    }
 
     Ok(())
 }

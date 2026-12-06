@@ -13,46 +13,6 @@ impl SpinoramaApp {
             );
         };
 
-        // Build surface data from contour data
-        let freq_values = contour_data.freq.clone();
-        let angle_values = contour_data.angles.clone();
-        let spl_values = contour_data.spl.clone();
-        let freq_count = contour_data.freq_count;
-        let angle_count = contour_data.angle_count;
-
-        // Reshape SPL values into 2D grid [angle][freq]
-        let mut z_values = Vec::with_capacity(angle_count);
-        for i in 0..angle_count {
-            let start = i * freq_count;
-            let end = start + freq_count;
-            if end <= spl_values.len() {
-                z_values.push(
-                    spl_values[start..end]
-                        .iter()
-                        .map(|value| value.clamp(CONTOUR_SPL_RANGE.0, CONTOUR_SPL_RANGE.1))
-                        .collect(),
-                );
-            } else {
-                // Should not happen if data is consistent, but handle gracefully
-                z_values.push(vec![0.0; freq_count]);
-            }
-        }
-
-        let surface_data = Surface3DData::from_grid(freq_values, angle_values, z_values)
-            .with_log_x(true)
-            .with_x_label("Frequency (Hz)")
-            .with_x_range(100.0, 20000.0)
-            .with_x_ticks(vec![
-                100.0, 200.0, 500.0, 1000.0, 2000.0, 5000.0, 10000.0, 20000.0,
-            ])
-            .with_y_label("Angle (deg)")
-            .with_y_ticks(vec![
-                -180.0, -120.0, -60.0, 0.0, 60.0, 120.0, 180.0,
-            ])
-            .with_z_label("SPL (dB)")
-            .with_z_range(CONTOUR_SPL_RANGE.0, CONTOUR_SPL_RANGE.1)
-            .with_z_ticks(vec![-30.0, -20.0, -10.0, 0.0, 3.0]);
-
         let colormap = self.contour_colormap.surface_colormap();
 
         let bg = theme.surface;
@@ -63,7 +23,7 @@ impl SpinoramaApp {
             .opacity(self.surface_opacity)
             .isolines(self.surface_isolines)
             .show_grid(self.surface_show_grid)
-            .plot_type(SurfacePlotType::Cartesian) // Set plot type
+            .plot_type(SurfacePlotType::Cartesian)
             .camera_position(
                 // Published pictures sit further back so the whole
                 // surface (incl. the low front edge) fits the frame
@@ -82,21 +42,65 @@ impl SpinoramaApp {
             state.update_camera();
         }
 
-        // Create element with shared state
-        // Retain the registration across GPUI frame submission and interaction.
-        let surface_element = if let Some(element) = self.surface_element.as_mut() {
-            if self.surface_data_revision != self.contour_data_revision {
-                element.set_data(surface_data);
-            }
+        // Gate Surface3DData::from_grid behind element/revision check so interactive
+        // camera orbits and style toggles do not rebuild the 3D surface grid every frame.
+        let surface_element = if let Some(element) = self.surface_element.as_mut()
+            && self.surface_data_revision == self.contour_data_revision
+        {
             element.set_config(config);
             element.clone()
         } else {
-            let element = Surface3DElement::new(surface_data, config)
-                .with_state(self.surface_state.clone());
-            self.surface_element = Some(element.clone());
+            let freq_values = contour_data.freq.clone();
+            let angle_values = contour_data.angles.clone();
+            let spl_values = &contour_data.spl;
+            let freq_count = contour_data.freq_count;
+            let angle_count = contour_data.angle_count;
+
+            // Reshape SPL values into 2D grid [angle][freq]
+            let mut z_values = Vec::with_capacity(angle_count);
+            for i in 0..angle_count {
+                let start = i * freq_count;
+                let end = start + freq_count;
+                if end <= spl_values.len() {
+                    z_values.push(
+                        spl_values[start..end]
+                            .iter()
+                            .map(|value| value.clamp(CONTOUR_SPL_RANGE.0, CONTOUR_SPL_RANGE.1))
+                            .collect(),
+                    );
+                } else {
+                    z_values.push(vec![0.0; freq_count]);
+                }
+            }
+
+            let surface_data = Surface3DData::from_grid(freq_values, angle_values, z_values)
+                .with_log_x(true)
+                .with_x_label("Frequency (Hz)")
+                .with_x_range(100.0, 20000.0)
+                .with_x_ticks(vec![
+                    100.0, 200.0, 500.0, 1000.0, 2000.0, 5000.0, 10000.0, 20000.0,
+                ])
+                .with_y_label("Angle (deg)")
+                .with_y_ticks(vec![
+                    -180.0, -120.0, -60.0, 0.0, 60.0, 120.0, 180.0,
+                ])
+                .with_z_label("SPL (dB)")
+                .with_z_range(CONTOUR_SPL_RANGE.0, CONTOUR_SPL_RANGE.1)
+                .with_z_ticks(vec![-30.0, -20.0, -10.0, 0.0, 3.0]);
+
+            let element = if let Some(element) = self.surface_element.as_mut() {
+                element.set_data(surface_data);
+                element.set_config(config);
+                element.clone()
+            } else {
+                let element = Surface3DElement::new(surface_data, config)
+                    .with_state(self.surface_state.clone());
+                self.surface_element = Some(element.clone());
+                element
+            };
+            self.surface_data_revision = self.contour_data_revision;
             element
         };
-        self.surface_data_revision = self.contour_data_revision;
 
         // Colormap selector
         let colormaps = [
@@ -227,19 +231,17 @@ impl SpinoramaApp {
             .child(surface_element)
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(|this, event: &MouseDownEvent, _, cx| {
+                cx.listener(|this, event: &MouseDownEvent, _, _cx| {
                     let mut state = this.surface_state.borrow_mut();
                     state.dragging = true;
                     state.last_mouse = Some(event.position);
-                    cx.notify();
                 }),
             )
             .on_mouse_up(
                 MouseButton::Left,
-                cx.listener(|this, _: &MouseUpEvent, _, cx| {
+                cx.listener(|this, _: &MouseUpEvent, _, _cx| {
                     let mut state = this.surface_state.borrow_mut();
                     state.dragging = false;
-                    cx.notify();
                 }),
             )
             .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| {

@@ -310,10 +310,14 @@ fn draw_actor(
     // Screen triangles with their mean depth, for transparent sorting.
     let mut triangles: Vec<ScreenTriangle> = Vec::new();
     for chunk in &geometry.chunks {
+        if chunk.indices.is_empty() {
+            continue;
+        }
         let view_projection =
             camera.view_projection_relative_to(chunk.origin, width as f32 / height as f32);
-        let visibility = geometry
+        let visibility = chunk
             .bounds
+            .or(geometry.bounds)
             .map_or(BoundsVisibility::Intersecting, |bounds| {
                 classify_bounds(bounds, chunk.origin, &view_projection)
             });

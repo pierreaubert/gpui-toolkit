@@ -56,16 +56,18 @@ pub fn lic(
     }
     let values: Vec<f64> = crate::parallel::parallel_map(dataset.point_count(), |index| {
         let origin = dataset.positions[index];
-        if tracer.velocity(origin).is_none() {
+        let mut origin_cell = None;
+        let Some(v_origin) = tracer.velocity_with_hint(origin, &mut origin_cell) else {
             return f64::NAN;
-        }
+        };
         let mut sum = noise(origin, step, seed);
         let mut count = 1.0;
         for direction in [1.0, -1.0] {
             let mut p = origin;
+            let mut v_curr = v_origin;
+            let mut last_cell = origin_cell;
             for _ in 0..kernel_steps {
-                let Some(v) = tracer.velocity(p) else { break };
-                let Some(dir) = crate::streamline::unit_direction(v) else {
+                let Some(dir) = crate::streamline::unit_direction(v_curr) else {
                     break;
                 };
                 let next = [
@@ -73,10 +75,14 @@ pub fn lic(
                     p[1] + direction * step * dir[1],
                     p[2] + direction * step * dir[2],
                 ];
-                if next == p || tracer.velocity(next).is_none() {
+                if next == p {
                     break;
                 }
+                let Some(v_next) = tracer.velocity_with_hint(next, &mut last_cell) else {
+                    break;
+                };
                 p = next;
+                v_curr = v_next;
                 sum += noise(p, step, seed);
                 count += 1.0;
             }

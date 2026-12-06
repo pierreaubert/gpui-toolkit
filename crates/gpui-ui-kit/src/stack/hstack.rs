@@ -9,14 +9,8 @@ use gpui::prelude::{
 };
 use gpui::{AnyElement, App, Div, ElementId, Pixels, Window, div, px, relative};
 use gpui_design::DesignSystem;
+use std::panic::Location;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
-
-static HSTACK_COUNTER: AtomicU64 = AtomicU64::new(1);
-
-fn next_hstack_id() -> ElementId {
-    ElementId::Name(format!("hstack-{}", HSTACK_COUNTER.fetch_add(1, Ordering::Relaxed)).into())
-}
 
 /// A horizontal stack (row) layout
 ///
@@ -40,12 +34,14 @@ pub struct HStack {
     pub(super) max_width: Option<Pixels>,
     pub(super) max_height: Option<Pixels>,
     pub(super) design: Option<Arc<DesignSystem>>,
-    pub(super) id: ElementId,
+    pub(super) id: Option<ElementId>,
+    pub(super) caller: &'static Location<'static>,
     pub(super) scrollable_on_mobile: Option<bool>,
 }
 
 impl HStack {
     /// Create a new horizontal stack
+    #[track_caller]
     pub fn new() -> Self {
         Self {
             children: Vec::new(),
@@ -65,7 +61,8 @@ impl HStack {
             max_width: None,
             max_height: None,
             design: None,
-            id: next_hstack_id(),
+            id: None,
+            caller: Location::caller(),
             scrollable_on_mobile: None,
         }
     }
@@ -207,7 +204,7 @@ impl HStack {
 
     /// Set an explicit element ID.
     pub fn id(mut self, id: impl Into<ElementId>) -> Self {
-        self.id = id.into();
+        self.id = Some(id.into());
         self
     }
 
@@ -312,23 +309,21 @@ impl HStack {
             StackJustify::SpaceEvenly => stack,
         };
 
-        for child in self.children {
-            stack = stack.child(child);
-        }
-
-        stack
+        stack.children(self.children)
     }
 }
 
 impl Default for HStack {
+    #[track_caller]
     fn default() -> Self {
         Self::new()
     }
 }
 
 impl RenderOnce for HStack {
-    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let id = self.id.clone();
+    fn render(mut self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let explicit_id = self.id.take();
+        let caller = self.caller;
         let should_scroll = self.scrollable_on_mobile.unwrap_or(true)
             && self.overflow_x != StackOverflow::Hidden
             && is_mobile(window, cx);
@@ -340,13 +335,16 @@ impl RenderOnce for HStack {
         let stack = self.build_with_design(&design);
 
         if should_scroll {
+            let base_id = explicit_id.unwrap_or(ElementId::CodeLocation(*caller));
             div()
-                .id((id, "scroll"))
+                .id((base_id, "scroll"))
                 .w_full()
                 .h_full()
                 .overflow_x_scroll()
                 .child(stack)
                 .into_any_element()
+        } else if let Some(id) = explicit_id {
+            stack.id(id).into_any_element()
         } else {
             stack.into_any_element()
         }

@@ -158,9 +158,11 @@ fn all_theme_sources() -> Vec<&'static str> {
     sources.extend(split_pane::SplitPaneTheme::THEME_SOURCES);
     sources.extend(status_bar::StatusBarTheme::THEME_SOURCES);
     sources.extend(step_indicator::StepIndicatorTheme::THEME_SOURCES);
+    sources.extend(syntax::SyntaxTheme::THEME_SOURCES);
     sources.extend(table::TableTheme::THEME_SOURCES);
     sources.extend(tabs::TabsTheme::THEME_SOURCES);
     sources.extend(tag::TagTheme::THEME_SOURCES);
+    sources.extend(text_editor::TextEditorTheme::THEME_SOURCES);
     sources.extend(time_input::TimeInputTheme::THEME_SOURCES);
     sources.extend(timestamp::TimestampTheme::THEME_SOURCES);
     sources.extend(toggle::ToggleTheme::THEME_SOURCES);

@@ -13,7 +13,7 @@ use super::super::state::{
 use super::super::theme::WorkflowTheme;
 use super::draw::draw_connection;
 use super::draw::draw_connection_preview;
-use super::misc::port_screen_position;
+use super::misc::{node_effective_dimensions, port_screen_position, port_world_position};
 use super::types::ClipboardData;
 use super::types::GraphChangeCallback;
 use super::types::NodeDoubleClickCallback;
@@ -26,6 +26,7 @@ use gpui::{
     MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Render, ScrollDelta,
     ScrollWheelEvent, SharedString, StatefulInteractiveElement, Styled, Window, canvas, div, px,
 };
+use rustc_hash::FxHashSet;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
@@ -44,7 +45,7 @@ type ConnectionRenderData = (Position, Position, bool, LinkType, NodeId, NodeId)
 struct WorkflowRenderSnapshot {
     key: u64,
     connections: Arc<[ConnectionRenderData]>,
-    node_screen_rects: Arc<[(NodeId, ObstacleRect)]>,
+    node_world_rects: Arc<[(NodeId, ObstacleRect)]>,
 }
 
 /// Workflow canvas component
@@ -209,44 +210,47 @@ impl WorkflowCanvas {
             .execute(Box::new(AddNodeCommand { node }), &mut self.state.graph);
     }
 
-    /// Remove selected nodes
+    /// Remove selected nodes and connections as a single atomic undoable `CompositeCommand`.
     pub fn remove_selected(&mut self) {
-        let selected: Vec<NodeId> = self
+        let selected_nodes: FxHashSet<NodeId> = self
             .state
             .selection
             .selected_nodes
             .iter()
             .copied()
             .collect();
-
-        for node_id in selected {
-            if let Some(node) = self.state.graph.nodes.get(&node_id).cloned() {
-                // Collect all connections to/from this node
-                let connections: Vec<Connection> = self
-                    .state
-                    .graph
-                    .connections
-                    .iter()
-                    .filter(|c| c.from_node == node_id || c.to_node == node_id)
-                    .cloned()
-                    .collect();
-
-                self.history.execute(
-                    Box::new(RemoveNodeCommand { node, connections }),
-                    &mut self.state.graph,
-                );
-            }
-        }
-
-        // Also remove selected connections
-        let selected_conns: Vec<_> = self
+        let selected_conns: FxHashSet<_> = self
             .state
             .selection
             .selected_connections
             .iter()
             .copied()
             .collect();
+
+        let mut composite = CompositeCommand::new("Remove selected");
+        let mut claimed_conns: FxHashSet<super::super::state::ConnectionId> = FxHashSet::default();
+
+        for &node_id in &selected_nodes {
+            if let Some(node) = self.state.graph.nodes.get(&node_id).cloned() {
+                let connections: Vec<Connection> = self
+                    .state
+                    .graph
+                    .connections
+                    .iter()
+                    .filter(|c| {
+                        (c.from_node == node_id || c.to_node == node_id)
+                            && claimed_conns.insert(c.id)
+                    })
+                    .cloned()
+                    .collect();
+                composite.add(Box::new(RemoveNodeCommand { node, connections }));
+            }
+        }
+
         for conn_id in selected_conns {
+            if claimed_conns.contains(&conn_id) {
+                continue;
+            }
             if let Some(conn) = self
                 .state
                 .graph
@@ -255,11 +259,14 @@ impl WorkflowCanvas {
                 .find(|c| c.id == conn_id)
                 .cloned()
             {
-                self.history.execute(
-                    Box::new(RemoveConnectionCommand { connection: conn }),
-                    &mut self.state.graph,
-                );
+                claimed_conns.insert(conn.id);
+                composite.add(Box::new(RemoveConnectionCommand { connection: conn }));
             }
+        }
+
+        if !composite.commands.is_empty() {
+            self.history
+                .execute(Box::new(composite), &mut self.state.graph);
         }
 
         self.state.selection.clear();
@@ -446,6 +453,39 @@ impl WorkflowCanvas {
         )
     }
 
+    fn hit_test_canvas(&self, screen_pos: Position) -> HitTestResult {
+        let world_port_radius = self.theme.as_ref().map_or(6.0, |t| t.port_radius);
+        if let Some(snapshot) = &self.render_snapshot {
+            return self.hit_tester.hit_test_with_world_node_rects(
+                screen_pos,
+                &self.state.graph,
+                &self.state.viewport,
+                &snapshot.node_world_rects,
+                world_port_radius,
+            );
+        }
+        let world_rects: Vec<(NodeId, ObstacleRect)> = self
+            .state
+            .graph
+            .nodes
+            .values()
+            .map(|node| {
+                let (_, effective_h) = node_effective_dimensions(node);
+                (
+                    node.id,
+                    ObstacleRect::new(node.position.x, node.position.y, node.width, effective_h),
+                )
+            })
+            .collect();
+        self.hit_tester.hit_test_with_world_node_rects(
+            screen_pos,
+            &self.state.graph,
+            &self.state.viewport,
+            &world_rects,
+            world_port_radius,
+        )
+    }
+
     // === Internal event handlers ===
 
     pub(super) fn handle_mouse_down(
@@ -464,12 +504,8 @@ impl WorkflowCanvas {
         // position is in screen coordinates (relative to canvas element)
         let canvas_pos = self.state.viewport.screen_to_canvas(position.x, position.y);
 
-        // Hit test uses screen coordinates for accurate port detection
-        let hit = self.hit_tester.hit_test_with_viewport(
-            position,
-            &self.state.graph,
-            &self.state.viewport,
-        );
+        // Hit test uses screen coordinates + world obstacle rects so detoured edges are clickable
+        let hit = self.hit_test_canvas(position);
 
         match hit {
             HitTestResult::OutputPort(node_id, port_idx) => {
@@ -630,12 +666,7 @@ impl WorkflowCanvas {
             }
             InteractionMode::CreatingConnection => {
                 if let Some(drag) = self.state.connection_drag.take() {
-                    // Hit test uses screen coordinates for accurate port detection
-                    let hit = self.hit_tester.hit_test_with_viewport(
-                        position,
-                        &self.state.graph,
-                        &self.state.viewport,
-                    );
+                    let hit = self.hit_test_canvas(position);
 
                     // Check if we dropped on a valid target port
                     let target = match (drag.is_output, hit) {
@@ -675,11 +706,7 @@ impl WorkflowCanvas {
             }
             InteractionMode::BulkConnecting => {
                 if let Some(drag) = self.state.bulk_connect_drag.take() {
-                    let hit = self.hit_tester.hit_test_with_viewport(
-                        position,
-                        &self.state.graph,
-                        &self.state.viewport,
-                    );
+                    let hit = self.hit_test_canvas(position);
                     if let HitTestResult::Node(target_id) = hit
                         && target_id != drag.from_node
                         && self.execute_bulk_connect(drag.from_node, target_id)
@@ -709,20 +736,7 @@ impl WorkflowCanvas {
     }
 
     pub(super) fn handle_right_click(&mut self, position: Position, cx: &mut Context<Self>) {
-        // Show context menu at click position.
-        // `position` is in screen coordinates relative to the canvas element;
-        // the menu is rendered as a child of the relative canvas div, so the
-        // relative position can be used directly for menu placement.
-        //
-        // We hit-test using the same screen-coordinate path as the mouse-down
-        // handler so that node body, ports, and connections all resolve
-        // consistently. If a node is hit, store its id on the menu state so
-        // the parent can dispatch per-node actions.
-        let hit = self.hit_tester.hit_test_with_viewport(
-            position,
-            &self.state.graph,
-            &self.state.viewport,
-        );
+        let hit = self.hit_test_canvas(position);
         let target_node = match hit {
             HitTestResult::Node(id)
             | HitTestResult::InputPort(id, _)
@@ -744,13 +758,7 @@ impl WorkflowCanvas {
         window: &mut Window,
         cx: &mut App,
     ) {
-        // position is in screen coordinates (relative to canvas element)
-        // Hit test using the actual viewport so zoom and pan are accounted for
-        let hit_result = self.hit_tester.hit_test_with_viewport(
-            position,
-            &self.state.graph,
-            &self.state.viewport,
-        );
+        let hit_result = self.hit_test_canvas(position);
 
         // If a node was double-clicked and we have a callback, call it
         if let HitTestResult::Node(node_id) = hit_result
@@ -935,15 +943,21 @@ impl WorkflowCanvas {
                 self.select_all();
                 cx.notify();
             }
-            // Escape: Clear selection or cancel operation
+            // Escape: Clear selection or cancel operation (restoring dragged node positions)
             key if key == "escape" => {
                 if self.state.context_menu.is_some() {
                     self.state.context_menu = None;
                 } else if self.state.mode != InteractionMode::None {
-                    // Cancel current operation
+                    if let Some(drag) = self.state.node_drag.take() {
+                        for (node_id, orig_pos) in drag.original_positions {
+                            if let Some(node) = self.state.graph.nodes.get_mut(&node_id) {
+                                node.position = orig_pos;
+                            }
+                        }
+                    }
                     self.state.mode = InteractionMode::None;
-                    self.state.node_drag = None;
                     self.state.connection_drag = None;
+                    self.state.bulk_connect_drag = None;
                     self.state.box_selection = None;
                 } else {
                     self.state.selection.clear();
@@ -956,11 +970,11 @@ impl WorkflowCanvas {
 }
 
 impl WorkflowCanvas {
-    fn render_snapshot_key(&self, viewport: ViewportState) -> u64 {
+    /// Keyed in world/canvas coordinates + zoom (independent of `viewport.offset` so
+    /// panning achieves 100% snapshot and connection-path cache hits).
+    fn render_snapshot_key(&self, zoom: f32) -> u64 {
         let mut hasher = DefaultHasher::new();
-        viewport.offset.x.to_bits().hash(&mut hasher);
-        viewport.offset.y.to_bits().hash(&mut hasher);
-        viewport.zoom.to_bits().hash(&mut hasher);
+        zoom.to_bits().hash(&mut hasher);
         self.state.graph.nodes.len().hash(&mut hasher);
         for node in self.state.graph.nodes.values() {
             node.id.hash(&mut hasher);
@@ -968,6 +982,7 @@ impl WorkflowCanvas {
             node.position.y.to_bits().hash(&mut hasher);
             node.width.to_bits().hash(&mut hasher);
             node.height.to_bits().hash(&mut hasher);
+            node.title.hash(&mut hasher);
             node.input_count.hash(&mut hasher);
             node.output_count.hash(&mut hasher);
         }
@@ -987,12 +1002,11 @@ impl WorkflowCanvas {
     }
 
     /// Snapshot inputs for the render cache: connection endpoints and node
-    /// obstacle rects, both in screen coordinates.
+    /// obstacle rects, both in world/canvas coordinates.
     fn snapshot_inputs(
         &self,
-        viewport: ViewportState,
+        zoom: f32,
     ) -> (Arc<[ConnectionRenderData]>, Arc<[(NodeId, ObstacleRect)]>) {
-        // Build connection render data with screen-space port positions
         let connections: Arc<[ConnectionRenderData]> = Arc::from(
             self.state
                 .graph
@@ -1001,10 +1015,8 @@ impl WorkflowCanvas {
                 .filter_map(|conn| {
                     let from_node = self.state.graph.nodes.get(&conn.from_node)?;
                     let to_node = self.state.graph.nodes.get(&conn.to_node)?;
-                    // Calculate port positions in screen coordinates (not canvas coordinates)
-                    let from_pos =
-                        port_screen_position(from_node, conn.from_port, false, &viewport);
-                    let to_pos = port_screen_position(to_node, conn.to_port, true, &viewport);
+                    let from_pos = port_world_position(from_node, conn.from_port, false, zoom);
+                    let to_pos = port_world_position(to_node, conn.to_port, true, zoom);
                     let selected = self.state.selection.is_connection_selected(conn.id);
                     let link_type = conn.link_type;
                     Some((
@@ -1019,27 +1031,26 @@ impl WorkflowCanvas {
                 .collect::<Vec<_>>(),
         );
 
-        // Collect node bounding rects in screen coordinates for obstacle avoidance
-        let node_screen_rects: Arc<[(NodeId, ObstacleRect)]> = Arc::from(
+        let node_world_rects: Arc<[(NodeId, ObstacleRect)]> = Arc::from(
             self.state
                 .graph
                 .nodes
                 .values()
                 .map(|node| {
-                    let sp = viewport.canvas_to_screen(&node.position);
+                    let (_, effective_h) = node_effective_dimensions(node);
                     (
                         node.id,
                         ObstacleRect::new(
-                            sp.x,
-                            sp.y,
-                            node.width * viewport.zoom,
-                            node.height * viewport.zoom,
+                            node.position.x,
+                            node.position.y,
+                            node.width,
+                            effective_h,
                         ),
                     )
                 })
                 .collect::<Vec<_>>(),
         );
-        (connections, node_screen_rects)
+        (connections, node_world_rects)
     }
     /// Drag preview endpoints. Derived (not cloned) from the drag state so
     /// mouse-move renders avoid copying the graph.
@@ -1087,31 +1098,30 @@ impl WorkflowCanvas {
     /// Connections layer: cached paths painted on a canvas element.
     /// Takes `entity` instead of `cx` so the returned element owns
     /// everything and callers keep a free `cx` borrow for later setup.
+    #[allow(clippy::too_many_arguments)]
     fn render_connections_layer(
         &self,
         connections: &Arc<[ConnectionRenderData]>,
         connection_preview_data: Option<(Position, Position, bool)>,
         bulk_preview_data: Option<(Position, Position)>,
-        node_screen_rects: &Arc<[(NodeId, ObstacleRect)]>,
+        node_world_rects: &Arc<[(NodeId, ObstacleRect)]>,
+        viewport: ViewportState,
         entity: Entity<Self>,
         theme: &WorkflowTheme,
         scaled_theme: &WorkflowTheme,
     ) -> impl IntoElement {
         let connections = Arc::clone(connections);
-        let node_screen_rects = Arc::clone(node_screen_rects);
+        let node_world_rects = Arc::clone(node_world_rects);
         let conn_color = theme.connection_color;
         let conn_selected = theme.connection_selected;
         let conn_preview = theme.connection_preview;
-        // Scale connection widths
         let conn_width_fat = scaled_theme.connection_width;
         let conn_width_thin = scaled_theme.connection_width_thin;
-        // Port radius for shortening connection lines
-        let port_radius = scaled_theme.port_radius;
+        let world_port_radius = theme.port_radius;
+        let preview_port_radius = scaled_theme.port_radius;
 
-        // Build connection lines using canvas
         canvas(
             move |bounds, _, cx| {
-                // Update canvas origin for mouse event coordinate translation
                 let origin_x: f32 = bounds.origin.x.into();
                 let origin_y: f32 = bounds.origin.y.into();
                 entity.update(cx, |this, _| {
@@ -1122,7 +1132,7 @@ impl WorkflowCanvas {
                     connection_preview_data,
                     bulk_preview_data,
                     bounds,
-                    Arc::clone(&node_screen_rects),
+                    Arc::clone(&node_world_rects),
                 )
             },
             move |_,
@@ -1131,16 +1141,13 @@ impl WorkflowCanvas {
                 connection_preview_data,
                 bulk_preview_data,
                 bounds,
-                node_screen_rects,
+                node_world_rects,
             ),
                   window,
                   _| {
-                // Use fresh bounds from callback - bounds.origin gives us the canvas element position
                 let origin_x: f32 = bounds.origin.x.into();
                 let origin_y: f32 = bounds.origin.y.into();
 
-                // Draw connections - positions are already in screen coordinates
-                // Shorten lines by port_radius at each end so they don't overlap ports
                 for (from_pos, to_pos, selected, link_type, from_node_id, to_node_id) in
                     connections.iter()
                 {
@@ -1150,13 +1157,11 @@ impl WorkflowCanvas {
                         LinkType::Thin => conn_width_thin,
                     };
 
-                    // Obstacles = all nodes except the connection's source and target.
-                    // Reuse a thread-local buffer instead of allocating per connection.
                     CONNECTION_OBSTACLES.with(|obstacles| {
                         let mut obstacles = obstacles.borrow_mut();
                         obstacles.clear();
                         obstacles.extend(
-                            node_screen_rects
+                            node_world_rects
                                 .iter()
                                 .filter(|(id, _)| id != from_node_id && id != to_node_id)
                                 .map(|(_, r)| *r),
@@ -1168,25 +1173,23 @@ impl WorkflowCanvas {
                             *to_pos,
                             color,
                             width,
-                            port_radius,
+                            world_port_radius,
                             &obstacles,
+                            viewport,
                             origin_x,
                             origin_y,
                         );
                     });
                 }
 
-                // Draw connection preview
                 if let Some((from, to, from_is_port)) = connection_preview_data {
-                    // For preview, only shorten the port end (not the mouse cursor end)
-                    // Use fat width for preview (new connections default to fat)
                     draw_connection_preview(
                         window,
                         from,
                         to,
                         conn_preview,
                         conn_width_fat,
-                        port_radius,
+                        preview_port_radius,
                         from_is_port,
                         origin_x,
                         origin_y,
@@ -1237,7 +1240,12 @@ impl WorkflowCanvas {
         viewport: ViewportState,
         scaled_theme: &WorkflowTheme,
     ) -> Vec<WorkflowNode> {
-        // Build node elements
+        let dragging_set: FxHashSet<NodeId> = self
+            .state
+            .node_drag
+            .as_ref()
+            .map_or_default(|d| d.dragging_nodes.iter().copied().collect());
+
         self.state
             .graph
             .nodes
@@ -1245,11 +1253,7 @@ impl WorkflowCanvas {
             .map(|node| {
                 let screen_pos = viewport.canvas_to_screen(&node.position);
                 let selected = self.state.selection.is_node_selected(node.id);
-                let dragging = self
-                    .state
-                    .node_drag
-                    .as_ref()
-                    .is_some_and(|d| d.dragging_nodes.contains(&node.id));
+                let dragging = !dragging_set.is_empty() && dragging_set.contains(&node.id);
 
                 // Create a modified node data with screen position
                 let mut screen_node = node.clone();
@@ -1355,17 +1359,17 @@ impl Render for WorkflowCanvas {
         let viewport = self.state.viewport;
         let scaled_theme = theme.scale(viewport.zoom);
 
-        let snapshot_key = self.render_snapshot_key(viewport);
+        let snapshot_key = self.render_snapshot_key(viewport.zoom);
         if self
             .render_snapshot
             .as_ref()
             .is_none_or(|snapshot| snapshot.key != snapshot_key)
         {
-            let (connections, node_screen_rects) = self.snapshot_inputs(viewport);
+            let (connections, node_world_rects) = self.snapshot_inputs(viewport.zoom);
             self.render_snapshot = Some(WorkflowRenderSnapshot {
                 key: snapshot_key,
                 connections,
-                node_screen_rects,
+                node_world_rects,
             });
         }
         let snapshot = self
@@ -1373,7 +1377,7 @@ impl Render for WorkflowCanvas {
             .as_ref()
             .expect("workflow render snapshot was initialized");
         let connections = snapshot.connections.clone();
-        let node_screen_rects = snapshot.node_screen_rects.clone();
+        let node_world_rects = snapshot.node_world_rects.clone();
 
         let (connection_preview_data, bulk_preview_data) = self.drag_previews(viewport);
 
@@ -1383,7 +1387,8 @@ impl Render for WorkflowCanvas {
             &connections,
             connection_preview_data,
             bulk_preview_data,
-            &node_screen_rects,
+            &node_world_rects,
+            viewport,
             entity,
             &theme,
             &scaled_theme,

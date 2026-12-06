@@ -5,6 +5,7 @@ use crate::scale::Scale;
 use gpui::prelude::*;
 use gpui::*;
 use std::panic;
+use std::sync::Arc;
 
 /// A batched rectangle for heatmap rendering.
 #[derive(Clone, Debug, PartialEq)]
@@ -24,6 +25,10 @@ pub(super) struct HeatmapQuad {
 /// A custom element for rendering heatmaps as colored quads
 /// This eliminates anti-aliasing gaps between cells
 pub struct HeatmapElement<XS, YS> {
+    /// Element identity for cross-frame quad retention.
+    pub(super) id: ElementId,
+    /// Caller source location.
+    pub(super) source_location: &'static panic::Location<'static>,
     /// The heatmap data
     pub(super) data: HeatmapData,
     /// X scale
@@ -37,7 +42,7 @@ pub struct HeatmapElement<XS, YS> {
     /// Element height
     pub(super) height: Pixels,
     /// Cached batched quads from the last prepaint.
-    pub(super) cached_quads: Vec<HeatmapQuad>,
+    pub(super) cached_quads: Arc<[HeatmapQuad]>,
     /// Generation key for the cached quads.
     pub(super) cache_generation: u64,
 }
@@ -48,7 +53,9 @@ where
     YS: Scale<f64, f64> + Clone,
 {
     /// Create a new heatmap element
+    #[track_caller]
     pub fn new(data: HeatmapData, x_scale: XS, y_scale: YS) -> Self {
+        let source_location = panic::Location::caller();
         // Calculate value range from data
         let value_range = if data.values.is_empty() {
             (0.0, 1.0)
@@ -63,15 +70,23 @@ where
         };
 
         Self {
+            id: ElementId::CodeLocation(*source_location),
+            source_location,
             data,
             x_scale,
             y_scale,
             config: ContourConfig::default(),
             value_range,
             height: px(400.0),
-            cached_quads: Vec::new(),
+            cached_quads: Arc::from([]),
             cache_generation: u64::MAX,
         }
+    }
+
+    /// Override element identity when multiple heatmaps share one call site.
+    pub fn id(mut self, id: impl Into<ElementId>) -> Self {
+        self.id = id.into();
+        self
     }
 
     /// Set the configuration
@@ -137,9 +152,11 @@ where
         y_range_max.to_bits().hash(&mut hasher);
         self.config.fill_opacity.to_bits().hash(&mut hasher);
         hash_color(&self.config.fill_color, &mut hasher);
-        if let Some(ref _scale) = self.config.color_scale {
-            // Custom color functions can't be hashed; only cache when no custom scale.
+        if let Some(ref scale) = self.config.color_scale {
             1u8.hash(&mut hasher);
+            for step in 0..=8 {
+                hash_color(&scale(f64::from(step) / 8.0), &mut hasher);
+            }
         } else {
             0u8.hash(&mut hasher);
         }
@@ -168,10 +185,9 @@ where
 
         let (x_range_min, x_range_max) = self.x_scale.range();
         let (y_range_min, y_range_max) = self.y_scale.range();
-        let x_range_span = (x_range_max - x_range_min).abs();
-        let y_range_span = (y_range_max - y_range_min).abs();
+        let x_range_span = (x_range_max - x_range_min).abs().max(f64::EPSILON);
+        let y_signed_span = y_range_max - y_range_min;
         let x_range_lo = x_range_min.min(x_range_max);
-        let y_range_lo = y_range_min.min(y_range_max);
 
         let mut quads = Vec::new();
 
@@ -181,14 +197,24 @@ where
                 self.data.y_values[yi + 1]
             } else if yi > 0 {
                 y0_data + (y0_data - self.data.y_values[yi - 1])
-            } else {
+            } else if y0_data.abs() > f64::EPSILON {
                 y0_data * 1.1
+            } else {
+                y0_data + 1.0
             };
 
             let y0_scaled = self.y_scale.scale(y0_data);
             let y1_scaled = self.y_scale.scale(y1_data);
-            let y0_norm = ((y0_scaled - y_range_lo) / y_range_span) as f32;
-            let y1_norm = ((y1_scaled - y_range_lo) / y_range_span) as f32;
+            // Invert normalized Y to match Cartesian bottom-to-top axes (`render_left_axis`),
+            // remaining invariant whether `y_scale.range()` is `(0, H)` or `(H, 0)`.
+            let (y0_norm, y1_norm) = if y_signed_span.abs() <= f64::EPSILON {
+                (0.0_f32, 1.0_f32)
+            } else {
+                (
+                    (1.0 - (y0_scaled - y_range_min) / y_signed_span) as f32,
+                    (1.0 - (y1_scaled - y_range_min) / y_signed_span) as f32,
+                )
+            };
             let screen_y0 = origin_y + y0_norm.min(y1_norm) * height;
             let screen_y1 = origin_y + y0_norm.max(y1_norm) * height;
             let cell_height = (screen_y1 - screen_y0).max(1.0) + 0.5;
@@ -221,12 +247,14 @@ where
                 let x0_data = self.data.x_values[xi];
                 let x1_data = if run_end < self.data.width {
                     self.data.x_values[run_end]
-                } else if self.data.width > 0 {
+                } else if self.data.width >= 2 {
                     let last = self.data.x_values[self.data.width - 1];
                     let prev = self.data.x_values[self.data.width - 2];
                     last + (last - prev)
-                } else {
+                } else if x0_data.abs() > f64::EPSILON {
                     x0_data * 1.1
+                } else {
+                    x0_data + 1.0
                 };
 
                 let x0_scaled = self.x_scale.scale(x0_data);
@@ -258,7 +286,7 @@ where
         if self.cache_generation == generation && !self.cached_quads.is_empty() {
             return;
         }
-        self.cached_quads = self.build_quads(&bounds);
+        self.cached_quads = self.build_quads(&bounds).into();
         self.cache_generation = generation;
     }
 }
@@ -292,11 +320,11 @@ where
     type PrepaintState = ();
 
     fn id(&self) -> Option<ElementId> {
-        None
+        Some(self.id.clone())
     }
 
     fn source_location(&self) -> Option<&'static panic::Location<'static>> {
-        None
+        Some(self.source_location)
     }
 
     fn request_layout(
@@ -324,19 +352,37 @@ where
 
     fn prepaint(
         &mut self,
-        _id: Option<&GlobalElementId>,
+        id: Option<&GlobalElementId>,
         _inspector_id: Option<&InspectorElementId>,
         bounds: Bounds<Pixels>,
         _request_layout: &mut Self::RequestLayoutState,
-        _window: &mut Window,
+        window: &mut Window,
         _cx: &mut App,
     ) -> Self::PrepaintState {
-        self.prepare_quads(bounds);
+        if let Some(global_id) = id {
+            let generation = self.compute_generation(&bounds);
+            let quads = window.with_element_state::<(u64, Arc<[HeatmapQuad]>), _>(
+                global_id,
+                |cached, _window| match cached {
+                    Some((cached_gen, cached_quads)) if cached_gen == generation => {
+                        (Arc::clone(&cached_quads), (cached_gen, cached_quads))
+                    }
+                    _ => {
+                        let built: Arc<[HeatmapQuad]> = self.build_quads(&bounds).into();
+                        (Arc::clone(&built), (generation, built))
+                    }
+                },
+            );
+            self.cached_quads = quads;
+            self.cache_generation = generation;
+        } else {
+            self.prepare_quads(bounds);
+        }
     }
 
     fn paint(
         &mut self,
-        _id: Option<&GlobalElementId>,
+        id: Option<&GlobalElementId>,
         _inspector_id: Option<&InspectorElementId>,
         bounds: Bounds<Pixels>,
         _request_layout: &mut Self::RequestLayoutState,
@@ -347,10 +393,28 @@ where
         // `prepaint` already prepares the quads; only fall back if it was
         // skipped (e.g. direct unit-test paint calls).
         if self.cache_generation == u64::MAX {
-            self.prepare_quads(bounds);
+            if let Some(global_id) = id {
+                let generation = self.compute_generation(&bounds);
+                let quads = window.with_element_state::<(u64, Arc<[HeatmapQuad]>), _>(
+                    global_id,
+                    |cached, _window| match cached {
+                        Some((cached_gen, cached_quads)) if cached_gen == generation => {
+                            (Arc::clone(&cached_quads), (cached_gen, cached_quads))
+                        }
+                        _ => {
+                            let built: Arc<[HeatmapQuad]> = self.build_quads(&bounds).into();
+                            (Arc::clone(&built), (generation, built))
+                        }
+                    },
+                );
+                self.cached_quads = quads;
+                self.cache_generation = generation;
+            } else {
+                self.prepare_quads(bounds);
+            }
         }
 
-        for quad in &self.cached_quads {
+        for quad in self.cached_quads.iter() {
             let mut fill_rgba = quad.color.to_rgba();
             fill_rgba.a *= self.config.fill_opacity;
 

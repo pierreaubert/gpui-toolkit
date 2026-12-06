@@ -84,11 +84,15 @@ impl AllocationBudget {
     /// Assert that a measured allocation delta is within this budget.
     #[track_caller]
     pub fn assert_contains(self, measured: AllocSnapshot) {
-        assert!(
-            cfg!(feature = "global-allocator"),
-            "allocation budget '{}' cannot be checked: enable the global-allocator feature",
-            self.operation
-        );
+        #[cfg(not(feature = "global-allocator"))]
+        {
+            let _ = measured;
+            panic!(
+                "allocation budget '{}' cannot be checked: enable the global-allocator feature",
+                self.operation
+            );
+        }
+        #[cfg(feature = "global-allocator")]
         assert!(
             self.contains(measured),
             "allocation budget '{}' exceeded: measured {} calls/{} bytes, allowed {} calls/{} bytes",

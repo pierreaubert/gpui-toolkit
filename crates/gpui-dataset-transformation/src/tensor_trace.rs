@@ -49,8 +49,8 @@ pub fn hyperstreamlines(
             "dataset holds no volume cells".into(),
         ));
     }
-    let sample = |p: [f64; 3]| -> Option<[f64; 3]> {
-        let (tet, weights) = locator.weights(p)?;
+    let sample = |p: [f64; 3], last_cell: &mut Option<usize>| -> Option<[f64; 3]> {
+        let (tet, weights) = locator.weights_with_hint(p, last_cell)?;
         let t = sample_values(tensors, tet, weights)?;
         // Field order xx, yy, zz, xy, yz, xz.
         let matrix = [[t[0], t[3], t[5]], [t[3], t[1], t[4]], [t[5], t[4], t[2]]];
@@ -76,12 +76,18 @@ pub fn hyperstreamlines(
     let mut positions: Vec<[f64; 3]> = Vec::new();
     let mut cells = Vec::new();
     for seed in seeds {
+        let mut seed_cell = None;
+        let Some(seed_dir) = sample(*seed, &mut seed_cell) else {
+            continue;
+        };
         for direction_sign in [1.0, -1.0] {
             let mut line: Vec<[f64; 3]> = vec![*seed];
             let mut p = *seed;
+            let mut curr_dir = seed_dir;
+            let mut last_cell = seed_cell;
             let mut previous: Option<[f64; 3]> = None;
             for _ in 0..max_steps {
-                let Some(mut dir) = sample(p) else { break };
+                let mut dir = curr_dir;
                 if let Some(prev) = previous
                     && dir[0] * prev[0] + dir[1] * prev[1] + dir[2] * prev[2] < 0.0
                 {
@@ -92,7 +98,7 @@ pub fn hyperstreamlines(
                     p[1] + 0.5 * step * direction_sign * dir[1],
                     p[2] + 0.5 * step * direction_sign * dir[2],
                 ];
-                let Some(mut mid_dir) = sample(mid) else {
+                let Some(mut mid_dir) = sample(mid, &mut last_cell) else {
                     break;
                 };
                 if mid_dir[0] * dir[0] + mid_dir[1] * dir[1] + mid_dir[2] * dir[2] < 0.0 {
@@ -103,11 +109,15 @@ pub fn hyperstreamlines(
                     p[1] + step * direction_sign * mid_dir[1],
                     p[2] + step * direction_sign * mid_dir[2],
                 ];
-                if next == p || sample(next).is_none() {
+                if next == p {
                     break;
                 }
+                let Some(next_dir) = sample(next, &mut last_cell) else {
+                    break;
+                };
                 previous = Some(mid_dir);
                 p = next;
+                curr_dir = next_dir;
                 line.push(p);
             }
             if direction_sign < 0.0 {

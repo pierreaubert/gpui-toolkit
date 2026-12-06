@@ -148,15 +148,22 @@ thread_local! {
         RefCell::new(HashMap::new());
 }
 
-fn scroll_area_state(id: &ElementId, focus: Option<FocusHandle>) -> ScrollAreaState {
+fn scroll_area_state(id: &ElementId, make_focus: impl FnOnce() -> FocusHandle) -> ScrollAreaState {
     SCROLL_AREA_STATES.with(|states| {
         let mut states = states.borrow_mut();
-        if !states.contains_key(id) && states.len() >= MAX_SCROLL_AREA_STATES {
-            states.clear();
+        if !states.contains_key(id)
+            && states.len() >= MAX_SCROLL_AREA_STATES
+            && let Some(evict_key) = states
+                .iter()
+                .find(|(_, s)| s.drag.is_none())
+                .or_else(|| states.iter().next())
+                .map(|(k, _)| k.clone())
+        {
+            states.remove(&evict_key);
         }
         let state = states.entry(id.clone()).or_default();
         if state.focus.is_none() {
-            state.focus = focus;
+            state.focus = Some(make_focus());
         }
         state.clone()
     })
@@ -383,10 +390,24 @@ impl ScrollArea {
                     state.last_scroll_activity = Some(Instant::now());
                 });
             });
-            let up_id = area_id;
-            container = container.on_mouse_up(MouseButton::Left, move |_, _window, _cx| {
-                update_scroll_area_state(&up_id, |state| state.drag = None);
+            let wheel_id = area_id.clone();
+            container = container.on_scroll_wheel(move |_event, window, _cx| {
+                update_scroll_area_state(&wheel_id, |state| {
+                    state.last_scroll_activity = Some(Instant::now());
+                });
+                if auto_hide && !recently_scrolled {
+                    window.refresh();
+                }
             });
+            let up_id = area_id.clone();
+            let up_out_id = area_id;
+            container = container
+                .on_mouse_up(MouseButton::Left, move |_, _window, _cx| {
+                    update_scroll_area_state(&up_id, |state| state.drag = None);
+                })
+                .on_mouse_up_out(MouseButton::Left, move |_, _window, _cx| {
+                    update_scroll_area_state(&up_out_id, |state| state.drag = None);
+                });
         }
 
         let mut viewport = div().id((self.id, "viewport")).w_full();
@@ -441,7 +462,7 @@ impl RenderOnce for ScrollArea {
         // The thread-local registry is the single source of truth
         // (mouse handlers mutate it between renders); rendering reads
         // a snapshot. External handles win over the stored one.
-        let mut state = scroll_area_state(&self.id, Some(cx.focus_handle()));
+        let mut state = scroll_area_state(&self.id, || cx.focus_handle());
         if let Some(handle) = &self.external_handle {
             state.handle = handle.clone();
         }

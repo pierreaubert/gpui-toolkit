@@ -2,8 +2,10 @@ use super::connection::Connection;
 use super::types::ConnectionId;
 use super::types::NodeId;
 use super::workflow_node_data::WorkflowNodeData;
+use rustc_hash::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use smallvec::SmallVec;
+use std::collections::HashMap;
 
 /// The complete workflow graph
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -91,24 +93,29 @@ impl WorkflowGraph {
         self.connections.retain(|c| c.id != connection_id);
     }
 
-    /// Check if adding an edge from -> to would create a cycle
+    /// Check if adding an edge from -> to would create a cycle in O(V + E)
     pub fn would_create_cycle(&self, from_node: NodeId, to_node: NodeId) -> bool {
-        use std::collections::VecDeque;
+        if from_node == to_node {
+            return true;
+        }
+        let mut adj: FxHashMap<NodeId, SmallVec<[NodeId; 4]>> =
+            FxHashMap::with_capacity_and_hasher(self.nodes.len(), Default::default());
+        for conn in &self.connections {
+            adj.entry(conn.from_node).or_default().push(conn.to_node);
+        }
 
-        let mut visited = HashSet::new();
-        let mut queue = VecDeque::new();
-        queue.push_back(to_node);
+        let mut visited: FxHashSet<NodeId> =
+            FxHashSet::with_capacity_and_hasher(self.nodes.len(), Default::default());
+        let mut stack = vec![to_node];
 
-        while let Some(current) = queue.pop_front() {
+        while let Some(current) = stack.pop() {
             if current == from_node {
                 return true;
             }
-            if visited.insert(current) {
-                for conn in &self.connections {
-                    if conn.from_node == current {
-                        queue.push_back(conn.to_node);
-                    }
-                }
+            if visited.insert(current)
+                && let Some(neighbors) = adj.get(&current)
+            {
+                stack.extend(neighbors.iter().copied());
             }
         }
         false

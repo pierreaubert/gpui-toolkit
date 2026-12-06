@@ -54,8 +54,6 @@ pub fn set_now(t: f64) {
 /// Note: In this implementation, timers run in their own threads,
 /// so this function is primarily for API compatibility with D3.js.
 pub fn timer_flush() {
-    // In D3.js, this processes all pending timers synchronously.
-    // In our threaded implementation, timers run independently,
-    // so this is mostly a no-op. We ensure the epoch is initialized.
     let _ = get_epoch();
+    super::flush_due_timers();
 }
