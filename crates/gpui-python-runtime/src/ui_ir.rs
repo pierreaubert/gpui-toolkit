@@ -709,8 +709,55 @@ pub enum UiNode {
     MeshPlot(MeshPlotNode),
 }
 
+/// Structural caps for untrusted IR: every container validation path
+/// re-enters `UiNode::validate` per child node, so a scoped counter
+/// there bounds recursion depth and total work for programmatic
+/// trees (JSON input is additionally bounded by serde's own limits).
+const MAX_UI_NODE_DEPTH: usize = 64;
+const MAX_UI_NODES: usize = 10_000;
+
+std::thread_local! {
+    static VALIDATE_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static VALIDATE_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Depth scope for `UiNode::validate`; resets the node budget when
+/// the outermost validation finishes (including on error).
+struct ValidateScope;
+
+impl Drop for ValidateScope {
+    fn drop(&mut self) {
+        VALIDATE_DEPTH.with(|depth| {
+            depth.set(depth.get() - 1);
+            if depth.get() == 0 {
+                VALIDATE_COUNT.with(|count| count.set(0));
+            }
+        });
+    }
+}
+
 impl UiNode {
     fn validate(&self) -> Result<(), UiIrError> {
+        let depth = VALIDATE_DEPTH.with(|d| {
+            d.set(d.get() + 1);
+            d.get()
+        });
+        let _scope = ValidateScope;
+        let count = VALIDATE_COUNT.with(|c| {
+            c.set(c.get() + 1);
+            c.get()
+        });
+        if depth > MAX_UI_NODE_DEPTH || count > MAX_UI_NODES {
+            return Err(UiIrError::InvalidPatch {
+                message: format!(
+                    "UI tree exceeds maximum of {MAX_UI_NODE_DEPTH} nesting levels / {MAX_UI_NODES} nodes"
+                ),
+            });
+        }
+        self.validate_inner()
+    }
+
+    fn validate_inner(&self) -> Result<(), UiIrError> {
         match self {
             Self::Vstack(node) | Self::Hstack(node) | Self::Wrap(node) => {
                 for child in &node.children {
@@ -5002,6 +5049,39 @@ mod tests {
             app_with_content(content).validate(),
             Err(UiIrError::InvalidPatch { .. })
         ));
+    }
+
+    #[test]
+    fn deep_and_wide_trees_hit_structural_caps() {
+        // 300-deep programmatic nesting must error, not overflow.
+        let mut node = UiNode::Divider(SimpleNode::default());
+        for _ in 0..300 {
+            node = UiNode::Vstack(StackNode {
+                children: vec![node],
+                ..StackNode::default()
+            });
+        }
+        let error = node.validate().unwrap_err();
+        assert!(
+            matches!(&error, UiIrError::InvalidPatch { message } if message.contains("exceeds maximum")),
+            "{error:?}"
+        );
+        drop(node);
+
+        // Node-count cap: flat but huge.
+        let wide = UiNode::Vstack(StackNode {
+            children: vec![UiNode::Divider(SimpleNode::default()); MAX_UI_NODES + 1],
+            ..StackNode::default()
+        });
+        assert!(matches!(
+            wide.validate(),
+            Err(UiIrError::InvalidPatch { .. })
+        ));
+
+        // The budget resets after a failed validation.
+        UiNode::Divider(SimpleNode::default())
+            .validate()
+            .expect("budget reset after error");
     }
 
     #[test]
