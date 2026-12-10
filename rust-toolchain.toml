@@ -1,5 +1,8 @@
 [toolchain]
-channel = "stable"
+# Pinned to the declared workspace MSRV (Cargo.toml rust-version).
+# CI jobs that say @stable resolve through this file, so the float
+# to a future stable is a deliberate edit here, not a surprise.
+channel = "1.100"
 components = [
   "cargo",
   "clippy",
