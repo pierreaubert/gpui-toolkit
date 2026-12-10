@@ -323,34 +323,50 @@ impl SankeyLayout {
             }
         }
 
-        // Compute depth (longest DAG path from any source)
-        let mut depth = vec![0usize; n];
-        for _ in 0..n {
-            let mut changed = false;
-            for (li, &(si, ti, _)) in resolved_links.iter().enumerate() {
-                if !is_back_edge[li] && si != ti && depth[ti] <= depth[si] {
-                    depth[ti] = depth[si] + 1;
-                    changed = true;
+        // Longest-path depth/height over the DAG. One topological order
+        // (Kahn) plus one pass per direction replaces repeated
+        // relaxation sweeps over every link: links listed in reverse
+        // topological order (a reversed chain) used to need n sweeps,
+        // O(n * links) total.
+        let mut indegree: Vec<usize> = dag_target_links.iter().map(Vec::len).collect();
+        let mut ready: Vec<usize> = (0..n).filter(|&i| indegree[i] == 0).collect();
+        let mut topo: Vec<usize> = Vec::with_capacity(n);
+        while let Some(u) = ready.pop() {
+            topo.push(u);
+            for &li in &dag_source_links[u] {
+                let ti = resolved_links[li].1;
+                indegree[ti] -= 1;
+                if indegree[ti] == 0 {
+                    ready.push(ti);
                 }
             }
-            if !changed {
-                break;
+        }
+        if topo.len() < n {
+            // Unreachable while back-edge removal yields a DAG; keep the
+            // layout total by appending any leftovers in index order.
+            let mut seen = vec![false; n];
+            for &u in &topo {
+                seen[u] = true;
+            }
+            topo.extend((0..n).filter(|&i| !seen[i]));
+        }
+
+        // Compute depth (longest DAG path from any source)
+        let mut depth = vec![0usize; n];
+        for &u in &topo {
+            for &li in &dag_source_links[u] {
+                let ti = resolved_links[li].1;
+                depth[ti] = depth[ti].max(depth[u] + 1);
             }
         }
 
         // Compute height (longest DAG path to any sink)
         let max_depth = depth.iter().copied().max().unwrap_or(0);
         let mut height_val = vec![0usize; n];
-        for _ in 0..n {
-            let mut changed = false;
-            for (li, &(si, ti, _)) in resolved_links.iter().enumerate() {
-                if !is_back_edge[li] && si != ti && height_val[si] <= height_val[ti] {
-                    height_val[si] = height_val[ti] + 1;
-                    changed = true;
-                }
-            }
-            if !changed {
-                break;
+        for &u in topo.iter().rev() {
+            for &li in &dag_source_links[u] {
+                let ti = resolved_links[li].1;
+                height_val[u] = height_val[u].max(height_val[ti] + 1);
             }
         }
 
@@ -899,6 +915,29 @@ mod tests {
                 && node.y1.is_finite()
                 && node.value.is_finite()
         }));
+    }
+
+    #[test]
+    fn reversed_chain_gets_full_depth_and_height() {
+        // Links listed sink-first: the old relaxation needed one sweep
+        // per node here (O(n * links)); the topological pass must still
+        // assign every node its own layer with exact depth/height.
+        let n = 512;
+        let node_names: Vec<String> = (0..n).map(|i| format!("n{i}")).collect();
+        let links: Vec<SankeyLinkInput> = (0..n - 1)
+            .rev()
+            .map(|i| SankeyLinkInput {
+                source: format!("n{i}"),
+                target: format!("n{}", i + 1),
+                value: 1.0,
+            })
+            .collect();
+        let layout = SankeyLayout::new().width(4096.0);
+        let result = layout.compute(&node_names, &links);
+        for (i, node) in result.nodes.iter().enumerate() {
+            assert_eq!(node.depth, i, "depth of {}", node.id);
+            assert_eq!(node.height, n - 1 - i, "height of {}", node.id);
+        }
     }
 
     #[test]
