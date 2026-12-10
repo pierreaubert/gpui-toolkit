@@ -159,9 +159,7 @@ mod tests {
         let capture = Rc::clone(&calls);
         slot.set(move |_: bool| {
             *capture.borrow_mut() += 1;
-            if *capture.borrow() == 1 {
-                panic!("first emit explodes");
-            }
+            assert_ne!(*capture.borrow(), 1, "first emit explodes");
         });
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| slot.emit(true)));
         assert!(result.is_err(), "panic must propagate");

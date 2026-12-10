@@ -490,13 +490,13 @@ mod tests {
     fn depth_cap_boundary_for_chains_and_groups() {
         // Exactly MAX_DEPTH edges parse; one more is a clean error.
         let ok_chain = format!("{}V", "V>".repeat(MAX_DEPTH));
-        assert!(parse_layout(&ok_chain).is_ok());
+        parse_layout(&ok_chain).expect("nesting at the cap must parse");
         let deep_chain = format!("{}V", "V>".repeat(MAX_DEPTH + 1));
         let error = parse_layout(&deep_chain).unwrap_err();
         assert!(error.message.contains("nesting too deep"), "{error}");
 
         let ok_group = format!("{}V{}", "(".repeat(MAX_DEPTH), ")".repeat(MAX_DEPTH));
-        assert!(parse_layout(&ok_group).is_ok());
+        parse_layout(&ok_group).expect("nesting at the cap must parse");
         let deep_group = format!(
             "{}V{}",
             "(".repeat(MAX_DEPTH + 1),
