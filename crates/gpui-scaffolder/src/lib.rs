@@ -11,6 +11,9 @@ use std::path::{Component, Path, PathBuf};
 /// still builds a distinct crate and splits every shared type. These
 /// constants mirror the workspace `gpui` dependency, and a test keeps
 /// them in lockstep with the workspace manifest.
+/// Mirrors the workspace `rust-version`; kept in lockstep by the same
+/// test that pins the `gpui` constants.
+const RUST_VERSION: &str = "1.100";
 const GPUI_VERSION: &str = "0.2.3";
 const GPUI_PACKAGE: &str = "sotf-gpui-toolkit-gpui";
 const GPUI_GIT: &str = "https://github.com/pierreaubert/sotf-3rdparties";
@@ -1376,6 +1379,7 @@ fn cargo_toml(
 name = "{package_name}"
 version = "0.1.0"
 edition = "2024"
+rust-version = "{rust_version}"
 
 [lib]
 name = "{library_name}"
@@ -1388,16 +1392,12 @@ resolver = "3"
 gpui = {{ package = "{gpui_package}", git = "{gpui_git}", version = "{gpui_version}", default-features = false }}
 gpui-miniapp = {{ path = "{miniapp_path}" }}
 gpui-ui-kit = {{ path = "{ui_kit_path}" }}
-# zune-jpeg 0.5.15 accepts zune-core 0.5.2, but that combination does not
-# compile without zune-core's optional log feature. Keep fresh scaffolds on the
-# compatible release until the upstream decoder constrains or fixes the pair.
-zune-core = "=0.5.1"
-# The vendored scheduler no longer compiles backtrace on Apple-mobile
-# targets, so libc no longer needs the pre-0.2.190 pin for its _dyld_*
-# symbols; the new GPUI graph (parking_lot_core 0.10) requires >= 0.2.191.
-libc = "=0.2.191"
+# The GPUI graph (parking_lot_core 0.10) requires libc >= 0.2.191; a
+# fresh scaffold has no lockfile yet, so state the floor explicitly.
+libc = "0.2.191"
 "#,
         package_name = toml_string(&names.package_name),
+        rust_version = RUST_VERSION,
         library_name = toml_string(&names.library_name),
         gpui_version = GPUI_VERSION,
         gpui_package = GPUI_PACKAGE,
@@ -2391,8 +2391,8 @@ mod tests {
         assert!(manifest.contains("gpui-android"));
         assert!(manifest.contains("android-activity"));
         assert!(manifest.contains("android_logger"));
-        assert!(manifest.contains("zune-core = \"=0.5.1\""));
-        assert!(manifest.contains("libc = \"=0.2.191\""));
+        assert!(manifest.contains(&format!("rust-version = \"{RUST_VERSION}\"")));
+        assert!(manifest.contains("libc = \"0.2.191\""));
         // Toolkit crates are patched to this checkout so a scaffolded app
         // never mixes crates.io and path copies; renamed sotf-* crates still
         // cannot patch upstream names and stay unpatched.
@@ -2810,6 +2810,13 @@ mod tests {
                 .and_then(toml::Value::as_bool),
             Some(false)
         );
+        let workspace_rust_version = workspace_manifest
+            .get("workspace")
+            .and_then(|workspace| workspace.get("package"))
+            .and_then(|package| package.get("rust-version"))
+            .and_then(toml::Value::as_str)
+            .context("workspace manifest must declare a rust-version")?;
+        assert_eq!(workspace_rust_version, RUST_VERSION);
         // And the rendered template line is exactly what the local
         // workspace rendering produces, so the smoke-test patch is the
         // identity for a git workspace.
