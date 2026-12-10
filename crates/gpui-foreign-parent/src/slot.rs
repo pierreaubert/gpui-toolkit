@@ -65,13 +65,34 @@ impl<A, R> CallbackSlot<A, R> {
     }
 }
 
+/// Invoke a taken callback, restoring it (unless replaced
+/// re-entrantly) on both the normal and the panicking path, so one
+/// panicking notification cannot silently unregister the callback
+/// for every later emit. The panic itself propagates unchanged.
+fn invoke_restoring<A, R>(
+    slot: &CallbackSlot<A, R>,
+    mut callback: Box<dyn FnMut(A) -> R>,
+    arg: A,
+) -> R {
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| callback(arg)));
+    match result {
+        Ok(value) => {
+            slot.restore(callback);
+            value
+        }
+        Err(payload) => {
+            slot.restore(callback);
+            std::panic::resume_unwind(payload);
+        }
+    }
+}
+
 impl<A> CallbackSlot<A, ()> {
     /// Invoke the callback, if one is installed. Re-entrant `set` calls
     /// during the callback are preserved.
     pub fn emit(&self, arg: A) {
-        if let Some(mut callback) = self.take() {
-            callback(arg);
-            self.restore(callback);
+        if let Some(callback) = self.take() {
+            invoke_restoring(self, callback, arg);
         }
     }
 }
@@ -81,10 +102,8 @@ impl<A, R> CallbackSlot<A, R> {
     /// callback is installed. Re-entrant `set` calls during the
     /// callback are preserved.
     pub fn emit_with(&self, arg: A) -> Option<R> {
-        let mut callback = self.take()?;
-        let result = callback(arg);
-        self.restore(callback);
-        Some(result)
+        let callback = self.take()?;
+        Some(invoke_restoring(self, callback, arg))
     }
 }
 
@@ -132,6 +151,24 @@ impl TransitionCell {
 mod tests {
     use super::*;
     use std::rc::Rc;
+
+    #[test]
+    fn panicking_callback_is_restored_for_later_emits() {
+        let slot = CallbackSlot::new();
+        let calls = Rc::new(RefCell::new(0u32));
+        let capture = Rc::clone(&calls);
+        slot.set(move |_: bool| {
+            *capture.borrow_mut() += 1;
+            if *capture.borrow() == 1 {
+                panic!("first emit explodes");
+            }
+        });
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| slot.emit(true)));
+        assert!(result.is_err(), "panic must propagate");
+        assert!(slot.is_set(), "callback must survive its own panic");
+        slot.emit(true);
+        assert_eq!(*calls.borrow(), 2);
+    }
 
     #[test]
     fn emit_restores_the_callback() {
