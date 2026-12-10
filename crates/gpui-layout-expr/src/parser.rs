@@ -15,7 +15,7 @@ use std::fmt::{Display, Formatter};
 /// Recursive descent recurses per `>` and per parenthesis level; the
 /// cap keeps hostile input (a 200KB run of `A>`) from overflowing the
 /// stack. Legitimate layouts never approach it.
-const MAX_DEPTH: usize = 256;
+pub(crate) const MAX_DEPTH: usize = 256;
 
 /// Maximum total expanded node count allowed across an expression.
 ///
@@ -53,7 +53,14 @@ impl std::error::Error for ParseError {}
 /// assert_eq!(column_for_offset("V > B", 4), 5);
 /// ```
 pub fn column_for_offset(text: &str, offset: usize) -> usize {
-    text[..offset.min(text.len())].chars().count() + 1
+    // Floor to a char boundary: offsets come from byte-oriented
+    // parsing and public callers, and may land inside a multibyte
+    // character (e.g. in a quoted payload), where slicing would panic.
+    let mut end = offset.min(text.len());
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    text[..end].chars().count() + 1
 }
 
 /// Parses a full expression into a sibling forest.
@@ -477,7 +484,38 @@ impl Parser<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_layout;
+    use super::{MAX_DEPTH, column_for_offset, parse_layout};
+
+    #[test]
+    fn depth_cap_boundary_for_chains_and_groups() {
+        // Exactly MAX_DEPTH edges parse; one more is a clean error.
+        let ok_chain = format!("{}V", "V>".repeat(MAX_DEPTH));
+        assert!(parse_layout(&ok_chain).is_ok());
+        let deep_chain = format!("{}V", "V>".repeat(MAX_DEPTH + 1));
+        let error = parse_layout(&deep_chain).unwrap_err();
+        assert!(error.message.contains("nesting too deep"), "{error}");
+
+        let ok_group = format!("{}V{}", "(".repeat(MAX_DEPTH), ")".repeat(MAX_DEPTH));
+        assert!(parse_layout(&ok_group).is_ok());
+        let deep_group = format!(
+            "{}V{}",
+            "(".repeat(MAX_DEPTH + 1),
+            ")".repeat(MAX_DEPTH + 1)
+        );
+        let error = parse_layout(&deep_group).unwrap_err();
+        assert!(error.message.contains("nesting too deep"), "{error}");
+    }
+
+    #[test]
+    fn column_for_offset_floors_to_char_boundary() {
+        // 'é' is two bytes; offsets 1 and 3 land mid-character and
+        // must floor instead of panicking on the slice.
+        assert_eq!(column_for_offset("éé", 0), 1);
+        assert_eq!(column_for_offset("éé", 1), 1);
+        assert_eq!(column_for_offset("éé", 2), 2);
+        assert_eq!(column_for_offset("éé", 3), 2);
+        assert_eq!(column_for_offset("éé", 99), 3);
+    }
 
     #[test]
     fn parses_nesting_and_siblings() {

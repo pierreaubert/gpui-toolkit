@@ -20,28 +20,67 @@ use super::LayoutNode;
 /// assert_eq!(canonical_layout(&nodes), "V > B\"Hi\"");
 /// ```
 pub fn canonical_layout(nodes: &[LayoutNode]) -> String {
-    nodes
-        .iter()
-        .map(canonical_node)
-        .collect::<Vec<_>>()
-        .join(" + ")
+    // Iterative writer over an explicit work stack: a recursive
+    // renderer overflows on deep programmatic trees and copies
+    // O(depth^2) bytes on single-child chains (each level formats
+    // the whole subtree again). One output buffer, O(n) total.
+    enum Work<'a> {
+        Node(&'a LayoutNode),
+        Text(&'static str),
+    }
+    let mut out = String::new();
+    let mut stack: Vec<Work<'_>> = Vec::new();
+    if let Some((first, rest)) = nodes.split_first() {
+        for node in rest.iter().rev() {
+            stack.push(Work::Node(node));
+            stack.push(Work::Text(" + "));
+        }
+        stack.push(Work::Node(first));
+    }
+    while let Some(work) = stack.pop() {
+        match work {
+            Work::Text(text) => out.push_str(text),
+            Work::Node(node) => {
+                write_node_head(&mut out, node);
+                match node.children.as_slice() {
+                    [] => {}
+                    [single] => {
+                        out.push_str(" > ");
+                        stack.push(Work::Node(single));
+                    }
+                    children => {
+                        out.push_str(" > (");
+                        stack.push(Work::Text(")"));
+                        if let Some((first, rest)) = children.split_first() {
+                            for child in rest.iter().rev() {
+                                stack.push(Work::Node(child));
+                                stack.push(Work::Text(" + "));
+                            }
+                            stack.push(Work::Node(first));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
 }
 
-/// Renders one node with its children.
-fn canonical_node(node: &LayoutNode) -> String {
-    let mut text = node.name.clone();
+/// Renders one node's head (name and suffixes, no children).
+fn write_node_head(out: &mut String, node: &LayoutNode) {
+    out.push_str(&node.name);
     if let Some(id) = &node.id {
-        text.push('#');
-        text.push_str(id);
+        out.push('#');
+        out.push_str(id);
     }
     if let Some(modifier) = &node.modifier {
-        text.push('.');
-        text.push_str(modifier);
+        out.push('.');
+        out.push_str(modifier);
     }
     if let Some(payload) = &node.payload {
-        text.push('"');
-        text.push_str(&escape_quoted(payload));
-        text.push('"');
+        out.push('"');
+        out.push_str(&escape_quoted(payload));
+        out.push('"');
     }
     if !node.attrs.is_empty() {
         let attrs = node
@@ -53,25 +92,13 @@ fn canonical_node(node: &LayoutNode) -> String {
             })
             .collect::<Vec<_>>()
             .join(" ");
-        text.push('[');
-        text.push_str(&attrs);
-        text.push(']');
+        out.push('[');
+        out.push_str(&attrs);
+        out.push(']');
     }
     if node.repeat > 1 {
-        text.push('*');
-        text.push_str(&node.repeat.to_string());
-    }
-    match node.children.as_slice() {
-        [] => text,
-        [single] => format!("{text} > {}", canonical_node(single)),
-        children => {
-            let inner = children
-                .iter()
-                .map(canonical_node)
-                .collect::<Vec<_>>()
-                .join(" + ");
-            format!("{text} > ({inner})")
-        }
+        out.push('*');
+        out.push_str(&node.repeat.to_string());
     }
 }
 
@@ -113,40 +140,113 @@ fn quote_attr_value(value: &str) -> String {
 /// assert_eq!(layout_node_count(&nodes), 4);
 /// ```
 pub fn layout_node_count(nodes: &[LayoutNode]) -> usize {
-    nodes
-        .iter()
-        .fold(0usize, |acc, node| acc.saturating_add(count_node(node)))
-}
-
-/// Counts one node with its subtree using saturating arithmetic.
-fn count_node(node: &LayoutNode) -> usize {
-    let children_sum = node
-        .children
-        .iter()
-        .fold(0usize, |acc, child| acc.saturating_add(count_node(child)));
-    node.repeat.saturating_mul(1usize.saturating_add(children_sum))
+    count_forest(nodes, false).unwrap_or(usize::MAX)
 }
 
 /// Checked expanded node count; returns `None` on arithmetic overflow.
 pub(crate) fn checked_layout_node_count(nodes: &[LayoutNode]) -> Option<usize> {
-    fn checked_node(node: &LayoutNode) -> Option<usize> {
-        let mut children_sum = 0usize;
-        for child in &node.children {
-            children_sum = children_sum.checked_add(checked_node(child)?)?;
+    count_forest(nodes, true)
+}
+
+/// Iterative post-order expanded count (`repeat * (1 + children)` per
+/// node), so deep programmatic trees cannot overflow the call stack.
+/// With `checked`, arithmetic overflow yields `None`; otherwise it
+/// saturates.
+fn count_forest(nodes: &[LayoutNode], checked: bool) -> Option<usize> {
+    fn add(a: usize, b: usize, checked: bool) -> Option<usize> {
+        if checked {
+            a.checked_add(b)
+        } else {
+            Some(a.saturating_add(b))
         }
-        1usize.checked_add(children_sum)?.checked_mul(node.repeat)
+    }
+    fn mul(a: usize, b: usize, checked: bool) -> Option<usize> {
+        if checked {
+            a.checked_mul(b)
+        } else {
+            Some(a.saturating_mul(b))
+        }
+    }
+    enum Frame<'a> {
+        Enter(&'a LayoutNode),
+        Exit(&'a LayoutNode),
+    }
+    let mut stack: Vec<Frame<'_>> =
+        nodes.iter().rev().map(Frame::Enter).collect();
+    let mut results: Vec<usize> = Vec::new();
+    while let Some(frame) = stack.pop() {
+        match frame {
+            Frame::Enter(node) => {
+                stack.push(Frame::Exit(node));
+                for child in node.children.iter().rev() {
+                    stack.push(Frame::Enter(child));
+                }
+            }
+            Frame::Exit(node) => {
+                let mut children_sum = 0usize;
+                for _ in 0..node.children.len() {
+                    let child_count = results.pop().expect("child count computed");
+                    children_sum = add(children_sum, child_count, checked)?;
+                }
+                let expanded = mul(add(1, children_sum, checked)?, node.repeat, checked)?;
+                results.push(expanded);
+            }
+        }
     }
     let mut total = 0usize;
-    for node in nodes {
-        total = total.checked_add(checked_node(node)?)?;
+    for count in results {
+        total = add(total, count, checked)?;
     }
     Some(total)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::canonical_layout;
-    use crate::parse_layout;
+    use super::{canonical_layout, layout_node_count};
+    use crate::{LayoutNode, parse_layout};
+
+    /// Builds a single-child chain of `depth` nested `V` nodes.
+    fn deep_chain(depth: usize) -> Vec<LayoutNode> {
+        let mut node = LayoutNode {
+            name: "V".to_owned(),
+            id: None,
+            modifier: None,
+            payload: None,
+            attrs: Vec::new(),
+            repeat: 1,
+            children: Vec::new(),
+            offset: 0,
+        };
+        for _ in 0..depth {
+            node = LayoutNode {
+                children: vec![node],
+                ..LayoutNode {
+                    name: "V".to_owned(),
+                    id: None,
+                    modifier: None,
+                    payload: None,
+                    attrs: Vec::new(),
+                    repeat: 1,
+                    children: Vec::new(),
+                    offset: 0,
+                }
+            };
+        }
+        vec![node]
+    }
+
+    #[test]
+    fn deep_programmatic_trees_do_not_overflow() {
+        // Way past the parser/validator depth cap: counting and
+        // canonicalizing are iterative total functions.
+        let nodes = deep_chain(1_000);
+        assert_eq!(layout_node_count(&nodes), 1_001);
+        let canonical = canonical_layout(&nodes);
+        assert!(canonical.starts_with("V > V > V"));
+        assert_eq!(canonical.matches(" > ").count(), 1_000);
+        // Avoid recursive Vec drop of the 1000-deep tree itself.
+        std::mem::forget(nodes);
+    }
 
     /// Parses, canonicalizes, and reparses, returning both forests.
     fn round_trip(text: &str) -> bool {

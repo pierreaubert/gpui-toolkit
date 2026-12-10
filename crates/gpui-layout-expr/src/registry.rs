@@ -201,9 +201,17 @@ pub fn resolve_layout(
     nodes: &[LayoutNode],
     customs: &CustomComponents,
 ) -> Result<Vec<LayoutNode>, ValidationError> {
+    resolve_forest(nodes, customs, 0)
+}
+
+fn resolve_forest(
+    nodes: &[LayoutNode],
+    customs: &CustomComponents,
+    depth: usize,
+) -> Result<Vec<LayoutNode>, ValidationError> {
     nodes
         .iter()
-        .map(|node| resolve_node(node, customs))
+        .map(|node| resolve_node(node, customs, depth))
         .collect()
 }
 
@@ -211,8 +219,31 @@ pub fn resolve_layout(
 fn resolve_node(
     node: &LayoutNode,
     customs: &CustomComponents,
+    depth: usize,
 ) -> Result<LayoutNode, ValidationError> {
-    let mut resolved = node.clone();
+    // Same depth bound as the parser/validator: programmatic trees
+    // must error here instead of overflowing on the recursive clone.
+    if depth > super::parser::MAX_DEPTH {
+        return Err(ValidationError {
+            offset: node.offset,
+            message: format!(
+                "nesting exceeds maximum depth of {}",
+                super::parser::MAX_DEPTH
+            ),
+        });
+    }
+    // Build field-by-field: `node.clone()` would clone the whole
+    // subtree (recursively) only to replace the children below.
+    let mut resolved = LayoutNode {
+        name: node.name.clone(),
+        id: node.id.clone(),
+        modifier: node.modifier.clone(),
+        payload: node.payload.clone(),
+        attrs: node.attrs.clone(),
+        repeat: node.repeat,
+        children: Vec::new(),
+        offset: node.offset,
+    };
     if let Some(spec) = customs.get(&node.name) {
         spec.base.canonical_name().clone_into(&mut resolved.name);
         match (&spec.modifier, &node.modifier) {
@@ -226,7 +257,7 @@ fn resolve_node(
             (None, _) => {}
         }
     }
-    resolved.children = resolve_layout(&node.children, customs)?;
+    resolved.children = resolve_forest(&node.children, customs, depth + 1)?;
     Ok(resolved)
 }
 
@@ -333,6 +364,27 @@ mod tests {
                 .message
                 .contains("label payload")
         );
+    }
+
+    #[test]
+    fn rejects_deep_programmatic_trees_instead_of_overflowing() {
+        let customs = CustomComponents::empty();
+        let leaf = |children: Vec<crate::LayoutNode>| crate::LayoutNode {
+            name: "V".to_owned(),
+            id: None,
+            modifier: None,
+            payload: None,
+            attrs: Vec::new(),
+            repeat: 1,
+            children,
+            offset: 0,
+        };
+        let mut node = leaf(Vec::new());
+        for _ in 0..300 {
+            node = leaf(vec![node]);
+        }
+        let error = resolve_layout(&[node], &customs).unwrap_err();
+        assert!(error.message.contains("maximum depth"), "{error:?}");
     }
 
     #[test]

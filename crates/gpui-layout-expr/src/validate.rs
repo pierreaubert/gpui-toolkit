@@ -308,7 +308,7 @@ const HEADING_ATTRS: &[&str] = &["level"];
 pub fn validate_layout(nodes: &[LayoutNode]) -> Result<(), ValidationError> {
     let mut ids = HashMap::new();
     for node in nodes {
-        validate_node(node, &mut ids, false)?;
+        validate_node(node, &mut ids, false, 0)?;
     }
     if super::canonical::checked_layout_node_count(nodes)
         .is_none_or(|n| n > super::MAX_EXPANDED_NODES)
@@ -329,11 +329,21 @@ fn validate_node<'a>(
     node: &'a LayoutNode,
     ids: &mut HashMap<&'a str, usize>,
     repeated_ancestor: bool,
+    depth: usize,
 ) -> Result<(), ValidationError> {
     let fail = |message: String| ValidationError {
         offset: node.offset,
         message,
     };
+    // Programmatic trees bypass the parser's depth cap; enforce the
+    // same bound here so a hand-built deep tree errors instead of
+    // overflowing the stack.
+    if depth > super::parser::MAX_DEPTH {
+        return Err(fail(format!(
+            "nesting exceeds maximum depth of {}",
+            super::parser::MAX_DEPTH
+        )));
+    }
     let kind = component_kind(&node.name)
         .ok_or_else(|| fail(format!("unknown component '{}'", node.name)))?;
     if node.repeat < 1 {
@@ -512,7 +522,7 @@ fn validate_node<'a>(
         }
     }
     for child in &node.children {
-        validate_node(child, ids, repeated_ancestor || node.repeat > 1)?;
+        validate_node(child, ids, repeated_ancestor || node.repeat > 1, depth + 1)?;
     }
     Ok(())
 }
@@ -520,7 +530,28 @@ fn validate_node<'a>(
 #[cfg(test)]
 mod tests {
     use super::validate_layout;
-    use crate::parse_layout;
+    use crate::{LayoutNode, parse_layout};
+
+    #[test]
+    fn rejects_deep_programmatic_trees_instead_of_overflowing() {
+        // Build a 300-deep chain by hand (parser cap is 256).
+        let leaf = |children: Vec<LayoutNode>| LayoutNode {
+            name: "V".to_owned(),
+            id: None,
+            modifier: None,
+            payload: None,
+            attrs: Vec::new(),
+            repeat: 1,
+            children,
+            offset: 0,
+        };
+        let mut node = leaf(Vec::new());
+        for _ in 0..300 {
+            node = leaf(vec![node]);
+        }
+        let error = validate_layout(&[node]).unwrap_err();
+        assert!(error.message.contains("maximum depth"), "{error:?}");
+    }
 
     /// Parses and validates, returning the message on failure.
     fn check(text: &str) -> Result<(), String> {
