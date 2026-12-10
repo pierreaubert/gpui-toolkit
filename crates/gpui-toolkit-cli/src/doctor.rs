@@ -294,15 +294,18 @@ fn config_check(dir: &Path) -> DoctorCheck {
             fix: None,
         },
         Some(path) => match read_config_file(&path) {
-            Ok(loaded) => match loaded.customs() {
-                Ok(customs) => DoctorCheck {
+            Ok(loaded) => match loaded.customs().and_then(|customs| {
+                loaded.upgrade_rules().map(|rules| (customs, rules))
+            }) {
+                Ok((customs, rules)) => DoctorCheck {
                     id,
                     status: DoctorStatus::Ok,
                     label,
                     message: format!(
-                        "{} valid ({} custom layout components)",
+                        "{} valid ({} custom layout components, {} upgrade rules)",
                         path.display(),
-                        customs.len()
+                        customs.len(),
+                        rules.len()
                     ),
                     fix: None,
                 },

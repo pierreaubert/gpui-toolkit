@@ -818,6 +818,22 @@ fn doctor_config_check_tracks_toolkit_toml() {
     assert_eq!(check.status, DoctorStatus::Ok);
     assert!(!report.failed());
 
+    // A config that parses but carries an invalid upgrade rule must
+    // fail here, not later when `upgrade --detect` runs.
+    std::fs::write(
+        dir.path().join("toolkit.toml"),
+        "[[upgrade.rules]]\nid = \"Bad Id\"\npattern = \"x\"\nmessage = \"y\"\n",
+    )
+    .unwrap();
+    let report = run_doctor(dir.path());
+    let check = report
+        .checks
+        .iter()
+        .find(|check| check.id == "config")
+        .unwrap();
+    assert_eq!(check.status, DoctorStatus::Fail);
+    assert!(report.failed());
+
     std::fs::write(dir.path().join("toolkit.toml"), "[bogus]\n").unwrap();
     let report = run_doctor(dir.path());
     let check = report
