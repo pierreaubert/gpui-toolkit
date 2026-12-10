@@ -255,22 +255,40 @@ struct MeshPlotElement {
 }
 
 #[cfg(feature = "gpu-2d")]
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone)]
 enum VelloColorScaleKey {
     Builtin(u8),
-    Custom(usize),
+    Custom(Arc<dyn Fn(f64) -> d3rs::color::D3Color + Send + Sync>),
 }
 
 #[cfg(feature = "gpu-2d")]
-#[derive(Clone, PartialEq)]
+impl PartialEq for VelloColorScaleKey {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Builtin(a), Self::Builtin(b)) => a == b,
+            (Self::Custom(a), Self::Custom(b)) => Arc::as_ptr(a).cast::<()>() == Arc::as_ptr(b).cast::<()>(),
+            _ => false,
+        }
+    }
+}
+
+/// Identity key for the retained vello scene.
+///
+/// Buffer fields retain their `Arc`/`Rc` handles and compare by
+/// allocation identity: storing raw addresses would ABA-collide
+/// when a dropped mesh's memory is recycled for a different mesh,
+/// reusing the previous scene. Retaining the handles keeps those
+/// addresses un-reusable while the key lives.
+#[cfg(feature = "gpu-2d")]
+#[derive(Clone)]
 struct VelloChartContentKey {
-    positions_ptr: usize,
-    triangles_ptr: usize,
-    field_values_ptr: Option<usize>,
-    field_valid_ptr: Option<usize>,
+    positions: Arc<[[f64; 3]]>,
+    triangles: Arc<[[u32; 3]]>,
+    field_values: Option<Arc<[f64]>>,
+    field_valid: Option<Arc<[bool]>>,
     field_is_cell_associated: Option<bool>,
-    contour_bands_ptr: usize,
-    isolines_ptr: usize,
+    contour_bands: Rc<Vec<ContourBand>>,
+    isolines: Rc<Vec<IsolineSegment>>,
     mode: MeshRenderMode,
     wireframe: Wireframe,
     color_scale: VelloColorScaleKey,
@@ -280,11 +298,35 @@ struct VelloChartContentKey {
 }
 
 #[cfg(feature = "gpu-2d")]
+impl PartialEq for VelloChartContentKey {
+    fn eq(&self, other: &Self) -> bool {
+        fn arc_eq<T: ?Sized>(a: Option<&Arc<T>>, b: Option<&Arc<T>>) -> bool {
+            match (a, b) {
+                (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                (None, None) => true,
+                _ => false,
+            }
+        }
+        Arc::ptr_eq(&self.positions, &other.positions)
+            && Arc::ptr_eq(&self.triangles, &other.triangles)
+            && arc_eq(self.field_values.as_ref(), other.field_values.as_ref())
+            && arc_eq(self.field_valid.as_ref(), other.field_valid.as_ref())
+            && self.field_is_cell_associated == other.field_is_cell_associated
+            && Rc::ptr_eq(&self.contour_bands, &other.contour_bands)
+            && Rc::ptr_eq(&self.isolines, &other.isolines)
+            && self.mode == other.mode
+            && self.wireframe == other.wireframe
+            && self.color_scale == other.color_scale
+            && self.range == other.range
+            && self.viewport == other.viewport
+            && self.equal_aspect == other.equal_aspect
+    }
+}
+
+#[cfg(feature = "gpu-2d")]
 fn vello_color_scale_key(scale: &ColorScale) -> VelloColorScaleKey {
     match scale {
-        ColorScale::Custom(mapper) => {
-            VelloColorScaleKey::Custom(Arc::as_ptr(mapper).cast::<()>() as usize)
-        }
+        ColorScale::Custom(mapper) => VelloColorScaleKey::Custom(Arc::clone(mapper)),
         builtin => VelloColorScaleKey::Builtin(builtin.to_colormap_index() as u8),
     }
 }
@@ -304,16 +346,14 @@ fn vello_chart_content_key(
     equal_aspect: bool,
 ) -> VelloChartContentKey {
     VelloChartContentKey {
-        positions_ptr: mesh.positions.as_ptr() as usize,
-        triangles_ptr: mesh.triangles.as_ptr() as usize,
-        field_values_ptr: field.map(|field| field.values.as_ptr() as usize),
-        field_valid_ptr: field
-            .and_then(|field| field.valid.as_ref())
-            .map(|valid| valid.as_ptr() as usize),
+        positions: Arc::clone(&mesh.positions),
+        triangles: Arc::clone(&mesh.triangles),
+        field_values: field.map(|field| Arc::clone(&field.values)),
+        field_valid: field.and_then(|field| field.valid.clone()),
         field_is_cell_associated: field
             .map(|field| matches!(field.association, ScalarAssociation::Cell)),
-        contour_bands_ptr: Rc::as_ptr(contour_bands) as usize,
-        isolines_ptr: Rc::as_ptr(isolines) as usize,
+        contour_bands: Rc::clone(contour_bands),
+        isolines: Rc::clone(isolines),
         mode: mode.clone(),
         wireframe,
         color_scale: vello_color_scale_key(color_scale),
@@ -502,7 +542,7 @@ pub struct MeshPlot {
     pub(crate) hidden_toolbar_actions: Vec<PlotToolbarAction>,
     pub(crate) renderer_backend: MeshPlotBackend,
     /// Dirty-flag retained projection cache shared by live interaction
-    /// frames. The cache keys Arc backing pointers as well as the projected
+    /// frames. The cache keys retained Arc identities as well as the projected
     /// plane so declarative parent rerenders reuse O(N + T) work without
     /// retaining stale data after a resource replacement. The `dirty` flag is
     /// set whenever the view plane may have changed (see [`MeshPlot::view`]);
@@ -519,8 +559,14 @@ pub struct MeshPlot {
 
 #[derive(Clone)]
 struct PreparedPlanarFrame {
-    positions_ptr: usize,
-    triangles_ptr: usize,
+    // Source buffers are retained (not just their addresses): a raw
+    // pointer key would ABA-collide when a dropped mesh's allocation
+    // is recycled for a different mesh, silently reusing the stale
+    // projection/topology/domains. Holding the Arcs keeps the
+    // addresses unique for as long as the cache entry lives, so
+    // Arc::ptr_eq is an exact identity test.
+    positions: Arc<[[f64; 3]]>,
+    triangles: Arc<[[u32; 3]]>,
     horizontal: CoordinateAxis,
     vertical: CoordinateAxis,
     projected: Arc<[[f64; 2]]>,
@@ -954,12 +1000,10 @@ impl MeshPlot {
         horizontal: CoordinateAxis,
         vertical: CoordinateAxis,
     ) -> Result<Arc<PreparedPlanarFrame>, ChartError> {
-        let positions_ptr = self.mesh.positions.as_ptr() as usize;
-        let triangles_ptr = self.mesh.triangles.as_ptr() as usize;
         if !self.prepared_planar_frame.is_dirty()
             && let Some(cached) = &self.prepared_planar_frame.cached
-            && cached.positions_ptr == positions_ptr
-            && cached.triangles_ptr == triangles_ptr
+            && Arc::ptr_eq(&cached.positions, &self.mesh.positions)
+            && Arc::ptr_eq(&cached.triangles, &self.mesh.triangles)
             && cached.horizontal == horizontal
             && cached.vertical == vertical
         {
@@ -968,7 +1012,7 @@ impl MeshPlot {
         }
 
         // Mesh validation, projection, domains, and topology construction are
-        // invariant while the geometry and view plane are unchanged. Pointer
+        // invariant while the geometry and view plane are unchanged. Arc
         // identities cover declarative builders that replace Arc storage
         // without updating the retained revision themselves.
         self.mesh.validate()?;
@@ -989,8 +1033,8 @@ impl MeshPlot {
             reason: "mesh projection must contain finite coordinates",
         })?;
         let prepared = Arc::new(PreparedPlanarFrame {
-            positions_ptr,
-            triangles_ptr,
+            positions: Arc::clone(&self.mesh.positions),
+            triangles: Arc::clone(&self.mesh.triangles),
             horizontal,
             vertical,
             projected,
@@ -4575,6 +4619,74 @@ mod tests {
             .unwrap();
         assert!(!Arc::ptr_eq(&first.projected, &changed_plane.projected));
         assert!(!Arc::ptr_eq(&first.topology, &changed_plane.topology));
+    }
+
+    #[test]
+    fn prepared_planar_frame_never_reuses_across_distinct_allocations() {
+        let mut plot = mesh_plot(square_mesh());
+        let first = plot
+            .prepared_planar_frame(CoordinateAxis::X, CoordinateAxis::Y)
+            .unwrap();
+
+        // Replace the geometry with a fresh allocation of identical
+        // content (dropping the old Arcs). Identity-keyed caching must
+        // re-prepare: with raw address keys this could silently reuse
+        // the stale frame when the allocator recycles the address.
+        plot.mesh = square_mesh();
+        let second = plot
+            .prepared_planar_frame(CoordinateAxis::X, CoordinateAxis::Y)
+            .unwrap();
+        assert!(!Arc::ptr_eq(&first, &second));
+        assert_eq!(first.x_domain, second.x_domain);
+        assert_eq!(first.y_domain, second.y_domain);
+
+        // And different content at a fresh allocation re-prepares with
+        // the new domains, not the cached ones.
+        plot.mesh.positions = Arc::from([
+            [0.0, 0.0, 0.0],
+            [4.0, 0.0, 0.0],
+            [4.0, 3.0, 0.0],
+            [0.0, 3.0, 0.0],
+        ]);
+        let third = plot
+            .prepared_planar_frame(CoordinateAxis::X, CoordinateAxis::Y)
+            .unwrap();
+        assert_eq!(third.x_domain, [0.0, 4.0]);
+        assert_eq!(third.y_domain, [0.0, 3.0]);
+    }
+
+    #[cfg(feature = "gpu-2d")]
+    #[test]
+    fn vello_content_key_is_identity_not_address() {
+        let bands = Rc::new(Vec::new());
+        let isolines = Rc::new(Vec::new());
+        let key_for = |mesh: &TriangleMesh, field: &ScalarField| {
+            vello_chart_content_key(
+                mesh,
+                Some(field),
+                &bands,
+                &isolines,
+                &MeshRenderMode::Mesh,
+                Wireframe::Hidden,
+                &ColorScale::Viridis,
+                None,
+                [0.0, 1.0],
+                [0.0, 1.0],
+                false,
+            )
+        };
+        let mesh = square_mesh();
+        let field = vertex_field();
+        let first = key_for(&mesh, &field);
+        assert!(first == key_for(&mesh, &field));
+
+        // Drop the originals (the key retains them), rebuild identical
+        // content: fresh allocations must not compare equal.
+        drop(mesh);
+        drop(field);
+        let mesh2 = square_mesh();
+        let field2 = vertex_field();
+        assert!(first != key_for(&mesh2, &field2));
     }
 
     #[cfg(feature = "gpu-2d")]
