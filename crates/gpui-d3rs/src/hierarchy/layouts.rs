@@ -7,7 +7,8 @@
 
 use super::{HierarchyError, HierarchyNode, validate_layout_dimension, validate_layout_padding};
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashMap};
 use std::marker::PhantomData;
 use std::rc::Rc;
 
@@ -1019,8 +1020,15 @@ fn chain_pair_score(circles: &[PackCircle], chain: &[ChainNode], node: usize) ->
 }
 
 /// Pack `circles` in-place around `(0, 0)` without overlaps using the Wang et al. (2006)
-/// $O(N)$ front-chain tangent circle-packing algorithm (`d3.packSiblings`), returning the
+/// front-chain tangent circle-packing algorithm (`d3.packSiblings`), returning the
 /// minimal enclosing radius.
+///
+/// Cost is O(N * front-chain length): each placement walks the chain to
+/// resolve intersections, like d3. The chain holds only boundary circles,
+/// so typical inputs run near O(N^1.5), but sets whose tiny circles tile
+/// the whole perimeter (fast-shrinking radii) keep the chain at O(N) and
+/// degrade to O(N^2). The closest-pair choice for the next placement is
+/// served from a heap instead of rescanning the chain each round.
 pub fn pack_siblings(circles: &mut [PackCircle]) -> f64 {
     let n = circles.len();
     if n == 0 {
@@ -1069,6 +1077,27 @@ pub fn pack_siblings(circles: &mut [PackCircle]) -> f64 {
         prev: 0,
     });
 
+    // Closest-pair selection without rescanning the chain: a pair's score
+    // depends only on its two circles, which never move once placed, so
+    // push (score, node, next) whenever an adjacency forms and lazily
+    // discard entries whose node left the chain or whose next changed.
+    // Scores are sums of squares (>= 0), so bit order matches value order.
+    let mut in_chain: Vec<bool> = vec![true; 3];
+    let mut pair_heap: BinaryHeap<Reverse<(u64, usize, usize)>> = BinaryHeap::new();
+    let push_pair = |circles: &[PackCircle],
+                         chain: &[ChainNode],
+                         heap: &mut BinaryHeap<Reverse<(u64, usize, usize)>>,
+                         node: usize| {
+        heap.push(Reverse((
+            chain_pair_score(circles, chain, node).to_bits(),
+            node,
+            chain[node].next,
+        )));
+    };
+    for node in 0..3 {
+        push_pair(circles, &chain, &mut pair_heap, node);
+    }
+
     let mut a = 0usize;
     let mut b = 2usize;
 
@@ -1090,9 +1119,17 @@ pub fn pack_siblings(circles: &mut [PackCircle]) -> f64 {
             guard += 1;
             if sj <= sk {
                 if circles_intersect(circles[chain[j].circle_idx], circles[i]) {
+                    // Nodes between a and j leave the chain; each node is
+                    // dropped at most once, so marking stays amortized O(1).
+                    let mut dropped = chain[a].next;
+                    while dropped != j {
+                        in_chain[dropped] = false;
+                        dropped = chain[dropped].next;
+                    }
                     b = j;
                     chain[a].next = b;
                     chain[b].prev = a;
+                    push_pair(circles, &chain, &mut pair_heap, a);
                     place_tangent(
                         circles[chain[b].circle_idx],
                         circles[chain[a].circle_idx],
@@ -1111,9 +1148,15 @@ pub fn pack_siblings(circles: &mut [PackCircle]) -> f64 {
                 j = chain[j].next;
             } else {
                 if circles_intersect(circles[chain[k].circle_idx], circles[i]) {
+                    let mut dropped = chain[k].next;
+                    while dropped != b {
+                        in_chain[dropped] = false;
+                        dropped = chain[dropped].next;
+                    }
                     a = k;
                     chain[a].next = b;
                     chain[b].prev = a;
+                    push_pair(circles, &chain, &mut pair_heap, a);
                     place_tangent(
                         circles[chain[b].circle_idx],
                         circles[chain[a].circle_idx],
@@ -1140,23 +1183,29 @@ pub fn pack_siblings(circles: &mut [PackCircle]) -> f64 {
             next: b,
             prev: a,
         });
+        in_chain.push(true);
         chain[a].next = c_node;
         chain[b].prev = c_node;
+        push_pair(circles, &chain, &mut pair_heap, a);
+        push_pair(circles, &chain, &mut pair_heap, c_node);
 
-        // Select front-chain pair closest to origin for round growth.
-        let mut best_node = a;
-        let mut best_score = chain_pair_score(circles, &chain, a);
-        let mut probe = chain[a].next;
-        while probe != a {
-            let s = chain_pair_score(circles, &chain, probe);
-            if s < best_score {
-                best_score = s;
-                best_node = probe;
+        // Select front-chain pair closest to origin for round growth: the
+        // first heap entry that still names a current adjacency. Every
+        // live pair was pushed when it formed, so this is the same
+        // minimum the old full-chain scan found (exact ties may resolve
+        // to a different equally-close pair).
+        while let Some(Reverse((bits, node, next))) = pair_heap.pop() {
+            if in_chain[node]
+                && chain[node].next == next
+                && chain_pair_score(circles, &chain, node).to_bits() == bits
+            {
+                a = node;
+                b = next;
+                // The pair stays live for later rounds.
+                pair_heap.push(Reverse((bits, node, next)));
+                break;
             }
-            probe = chain[probe].next;
         }
-        a = best_node;
-        b = chain[a].next;
     }
 
     let enc = pack_enclose(circles);
@@ -1862,6 +1911,31 @@ mod tests {
                 assert!(
                     dist + 1e-5 >= ci.r + cj.r,
                     "overlap between circles: dist={dist}, r_sum={}",
+                    ci.r + cj.r
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn pack_siblings_handles_shrinking_radii_at_scale() {
+        // Harmonic radii in descending order: tiny circles tile the
+        // perimeter and keep the front chain long, the case that made
+        // closest-pair selection by full rescan quadratic.
+        let n = 2_000;
+        let mut circles: Vec<PackCircle> = (0..n)
+            .map(|i| PackCircle::from_radius(1.0 / (i + 1) as f64))
+            .collect();
+        let enc_r = pack_siblings(&mut circles);
+        assert!(enc_r.is_finite() && enc_r > 0.0);
+        for i in 0..circles.len() {
+            let ci = circles[i];
+            assert!(ci.x.hypot(ci.y) + ci.r <= enc_r + 1e-4);
+            for cj in &circles[(i + 1)..] {
+                let dist = (ci.x - cj.x).hypot(ci.y - cj.y);
+                assert!(
+                    dist + 1e-4 >= ci.r + cj.r,
+                    "overlap: dist={dist}, r_sum={}",
                     ci.r + cj.r
                 );
             }
