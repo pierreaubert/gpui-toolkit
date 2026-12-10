@@ -146,6 +146,12 @@ fn volume_faces(kind: CellType) -> &'static [[usize; 4]] {
 /// which diagonal each owner would have chosen; surviving faces are
 /// triangulated from the owning cell's node order.
 /// Boundary faces are emitted in canonical node-set order for repeatability.
+///
+/// # Panics
+///
+/// Panics when the volume-face workspace would exceed
+/// [`SurfaceExtractionLimits::default`]; the retained output itself is
+/// unbounded.
 #[must_use]
 pub fn boundary_triangles(dataset: &DataSet) -> Vec<[u32; 3]> {
     let mut triangles = Vec::new();
@@ -159,13 +165,20 @@ pub fn boundary_triangles(dataset: &DataSet) -> Vec<[u32; 3]> {
     }
 }
 
+/// Face-workspace bound for the legacy infallible entry points.
+///
+/// Legacy signatures cannot return workspace errors, so they run under the
+/// [`SurfaceExtractionLimits::default`] bound and panic when a dataset needs
+/// more; new callers should select the explicitly limited API instead.
+fn legacy_max_face_bytes() -> u64 {
+    SurfaceExtractionLimits::default().max_face_bytes
+}
+
 fn visit_boundary<E>(
     dataset: &DataSet,
     visit: impl FnMut(usize, [u32; 3]) -> Result<(), E>,
 ) -> Result<(), E> {
-    // Legacy APIs cannot represent workspace errors. Their allocation behavior
-    // remains infallible; new callers should select the explicitly limited API.
-    match visit_boundary_with_limits(dataset, u64::MAX, visit) {
+    match visit_boundary_with_limits(dataset, legacy_max_face_bytes(), visit) {
         Ok(()) => Ok(()),
         Err(BoundaryError::Callback(error)) => Err(error),
         Err(BoundaryError::Mesh(error)) => panic!("surface extraction failed: {error}"),
@@ -354,8 +367,9 @@ fn visit_face<E>(
 /// The cell IDs are borrowed only during the callback. Ordering and face culling
 /// match [`boundary_triangles`]. No full triangle array is constructed.
 /// Chunk indices remain representable as u32. Source geometry stays immutable.
-/// This legacy API has no face-workspace byte limit; prefer
-/// [`try_for_each_surface_chunk_with_limits`] for constrained or untrusted input.
+/// This legacy API runs under the [`SurfaceExtractionLimits::default`]
+/// face-workspace bound; prefer [`try_for_each_surface_chunk_with_limits`]
+/// for constrained or untrusted input.
 ///
 /// # Errors
 ///
@@ -363,13 +377,20 @@ fn visit_face<E>(
 ///
 /// # Panics
 ///
-/// Panics when `max_triangles` is zero or surface storage cannot be allocated.
+/// Panics when `max_triangles` is zero, when the default face-workspace
+/// bound is exceeded, or when surface storage cannot be allocated.
 pub fn try_for_each_surface_chunk<E>(
     dataset: ValidatedDataSet<'_>,
     max_triangles: usize,
     visit: impl FnMut(SurfaceChunk, &[usize]) -> Result<(), E>,
 ) -> Result<(), E> {
-    match visit_chunks_with_limits(dataset.as_dataset(), max_triangles, u64::MAX, true, visit) {
+    match visit_chunks_with_limits(
+        dataset.as_dataset(),
+        max_triangles,
+        legacy_max_face_bytes(),
+        true,
+        visit,
+    ) {
         Ok(()) => Ok(()),
         Err(BoundaryError::Callback(error)) => Err(error),
         Err(BoundaryError::Mesh(error)) => panic!("surface extraction failed: {error}"),
@@ -570,19 +591,21 @@ impl<F> ChunkBuilder<F> {
 /// Splits the boundary surface into chunks of at most `max_triangles` each.
 ///
 /// Chunks are collected without a full intermediate triangle array. This legacy
-/// convenience API retains all output and has no workspace byte limit. Prefer
+/// convenience API retains all output and runs under the
+/// [`SurfaceExtractionLimits::default`] face-workspace bound. Prefer
 /// [`try_for_each_surface_chunk_with_limits`] for a streaming consumer.
 ///
 /// # Panics
 ///
-/// Panics when `max_triangles` is zero or surface storage cannot be allocated.
+/// Panics when `max_triangles` is zero, when the default face-workspace
+/// bound is exceeded, or when surface storage cannot be allocated.
 #[must_use]
 pub fn surface_chunks(dataset: &DataSet, max_triangles: usize) -> Vec<SurfaceChunk> {
     let mut output = Vec::new();
     let result = visit_chunks_with_limits(
         dataset,
         max_triangles,
-        u64::MAX,
+        legacy_max_face_bytes(),
         false,
         |chunk, _: &[usize]| {
             output.push(chunk);
@@ -761,6 +784,32 @@ mod tests {
             })
         );
         assert!(size_of::<FaceRecord>() <= 32);
+    }
+
+    #[test]
+    fn legacy_face_bound_trips_before_reservation() {
+        // Enough hexahedra that face records alone exceed the legacy bound;
+        // face_workspace reads only cell types, so no real geometry is needed.
+        let bound = legacy_max_face_bytes();
+        let per_hex = 6 * size_of::<FaceRecord>() as u64;
+        let cells = (bound / per_hex + 1) as usize;
+        let dataset = DataSet::new(
+            "oversized",
+            vec![[0.0; 3]; 1],
+            Cells {
+                types: vec![CellType::Hexahedron; cells].into(),
+                offsets: vec![0; cells + 1].into(),
+                connectivity: Vec::new().into(),
+            },
+        );
+        assert_eq!(
+            face_workspace(&dataset, bound),
+            Err(MeshError::ResourceLimit {
+                resource: "surface face workspace bytes",
+                requested: cells as u64 * per_hex,
+                limit: bound,
+            })
+        );
     }
 
     #[test]
