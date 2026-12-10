@@ -312,7 +312,7 @@ mod tests {
             .range(0.0, 500.0)
             .clamp(true);
         assert!(scale.scale(1.0).is_nan());
-        assert!(scale.invert(250.0).is_none_or(|v| v.is_nan()));
+        assert!(scale.invert(250.0).is_none_or(f64::is_nan));
 
         let nan_range = LinearScale::new()
             .domain(0.0, 100.0)
