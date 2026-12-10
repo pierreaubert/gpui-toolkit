@@ -16,3 +16,4 @@ workspace = true
 
 [dependencies]
 web-time = "1.1"
+log = { workspace = true }

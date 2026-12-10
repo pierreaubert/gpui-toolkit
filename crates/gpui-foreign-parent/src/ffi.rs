@@ -11,20 +11,35 @@ use std::ffi::{CStr, c_char};
 /// Contains unwinding panics and returns a primitive ABI fallback.
 ///
 /// Bindings must also validate raw memory contracts and poison affected editor
-/// state. Abort-mode panics and process faults cannot be recovered. Standard
-/// string payloads are dropped; unknown payloads are deliberately leaked because
-/// their destructors could panic again across the ABI. No panic hook is changed.
-/// Copy results cannot run a user destructor when choosing the fallback.
+/// state. Abort-mode panics and process faults cannot be recovered. The
+/// panic is logged before containment (string payloads verbatim) so a caught
+/// panic is diagnosable, not silent. Unknown payloads are deliberately leaked
+/// because their destructors could panic again across the ABI. No panic hook
+/// is changed. Copy results cannot run a user destructor when choosing the
+/// fallback.
 pub fn ffi_boundary<R: Copy>(fallback: R, callback: impl FnOnce() -> R) -> R {
     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(callback)) {
         Ok(value) => value,
         Err(payload) => {
-            let Err(payload) = payload.downcast::<&'static str>() else {
-                return fallback;
+            let payload = match payload.downcast::<&'static str>() {
+                Ok(message) => {
+                    log::error!("gpui-foreign-parent: panic contained at FFI boundary: {message}");
+                    return fallback;
+                }
+                Err(payload) => payload,
             };
-            let Err(payload) = payload.downcast::<String>() else {
-                return fallback;
+            let payload = match payload.downcast::<String>() {
+                Ok(message) => {
+                    log::error!(
+                        "gpui-foreign-parent: panic contained at FFI boundary: {message}"
+                    );
+                    return fallback;
+                }
+                Err(payload) => payload,
             };
+            log::error!(
+                "gpui-foreign-parent: panic with non-string payload contained at FFI boundary"
+            );
             std::mem::forget(payload);
             fallback
         }
