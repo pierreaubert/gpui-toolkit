@@ -3075,7 +3075,7 @@ mod key_popup_tests {
         let window = open_popup(cx);
         let mut cx = VisualTestContext::from_window(window.into(), cx);
         cx.run_until_parked();
-        let started = std::time::Instant::now();
+        let started = web_time::Instant::now();
         for _ in 0..24 {
             cx.simulate_keystrokes("x");
             cx.run_until_parked();

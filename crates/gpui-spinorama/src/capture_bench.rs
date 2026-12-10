@@ -13,7 +13,7 @@ use crate::headless::{draw_capture, make_context, open_app_window};
 use crate::types::{LoadState, PlotSection};
 use gpui::AnyWindowHandle;
 use std::path::Path;
-use std::time::Instant;
+use web_time::Instant;
 
 /// Benchmark viewport in CSS pixels: matches the public site's 1200x800
 /// graph images and the showcase default window size.

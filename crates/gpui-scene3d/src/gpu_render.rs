@@ -1690,7 +1690,7 @@ impl GpuRenderer {
         slice.map_async(wgpu::MapMode::Read, move |result| {
             let _ = sender.send(result);
         });
-        let wait_start = std::time::Instant::now();
+        let wait_start = web_time::Instant::now();
         self.device
             .poll(wgpu::PollType::Wait {
                 submission_index: None,

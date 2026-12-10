@@ -25,7 +25,7 @@ use gpui::{AnyWindowHandle, HeadlessAppContext, WindowHandle};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::time::Instant;
+use web_time::Instant;
 
 /// Render viewport in CSS pixels: matches the public site's 1200x800
 /// graph images (captured at 2x, downscaled by the hardening step).
