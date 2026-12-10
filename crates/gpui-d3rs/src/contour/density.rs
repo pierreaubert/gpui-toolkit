@@ -343,6 +343,20 @@ impl DensityEstimator {
             return;
         }
 
+        // Epanechnikov with a wide kernel: the exact path splats every
+        // point over ~(2*sigma)^2 cells, which is O(N * W * H) once the
+        // support covers the grid. Route those to the binned separable
+        // prefix-sum evaluation (exact for binned positions, O(N + W*H)).
+        if self.kernel == KernelType::Epanechnikov && sigma_x >= 8.0 && sigma_y >= 8.0 && hint_len >= 8
+        {
+            let exact_work =
+                hint_len as f64 * (2.0 * sigma_x + 1.0) * (2.0 * sigma_y + 1.0);
+            if exact_work > 64.0 * (self.width * self.height) as f64 {
+                self.estimate_epanechnikov_fast(points, grid, dx, dy, sigma_x, sigma_y);
+                return;
+            }
+        }
+
         // Exact separable kernel evaluation using true domain distances (px - cell_x),
         // with index range clamping so extreme coordinates never overflow `isize`.
         let support_mult = match self.kernel {
@@ -409,11 +423,134 @@ impl DensityEstimator {
         }
     }
 
+    /// Binned separable Epanechnikov evaluation for wide kernels.
+    ///
+    /// Points are bilinear-binned into a padded histogram (positions
+    /// clamped to the padded extent so far-outside points keep their
+    /// mass at the border instead of vanishing), then each axis is
+    /// convolved in O(cells) via windowed prefix sums of the moments
+    /// a, a*j, a*j^2: the kernel is quadratic on its support, so
+    /// the quadratic kernel over its window expands into those three sums.
+    /// Padding is capped at the grid extent per side, bounding the
+    /// padded buffer at 9x the grid even for bandwidth >> domain.
+    fn estimate_epanechnikov_fast<I>(
+        &self,
+        points: I,
+        grid: &mut [f64],
+        dx: f64,
+        dy: f64,
+        sigma_x: f64,
+        sigma_y: f64,
+    ) where
+        I: Iterator<Item = (f64, f64, f64)>,
+    {
+        let pad_x = (sigma_x.ceil() as usize).min(self.width);
+        let pad_y = (sigma_y.ceil() as usize).min(self.height);
+        let pw = self.width + 2 * pad_x;
+        let ph = self.height + 2 * pad_y;
+        let mut padded = vec![0.0_f64; pw * ph];
+        let mut total_weight = 0.0_f64;
+        let max_fx = (pw - 1) as f64;
+        let max_fy = (ph - 1) as f64;
+        for (px, py, weight) in points {
+            if !(px.is_finite() && py.is_finite() && weight.is_finite()) || weight <= 0.0 {
+                continue;
+            }
+            total_weight += weight;
+            let fx = ((px - self.x0) / dx + pad_x as f64).clamp(0.0, max_fx);
+            let fy = ((py - self.y0) / dy + pad_y as f64).clamp(0.0, max_fy);
+            let ix = (fx.floor() as usize).min(pw - 2);
+            let iy = (fy.floor() as usize).min(ph - 2);
+            let tx = (fx - ix as f64).clamp(0.0, 1.0);
+            let ty = (fy - iy as f64).clamp(0.0, 1.0);
+            let row0 = iy * pw + ix;
+            let row1 = row0 + pw;
+            padded[row0] += weight * (1.0 - tx) * (1.0 - ty);
+            padded[row0 + 1] += weight * tx * (1.0 - ty);
+            padded[row1] += weight * (1.0 - tx) * ty;
+            padded[row1 + 1] += weight * tx * ty;
+        }
+        if total_weight <= 0.0 {
+            return;
+        }
+        let factor = 0.75 / self.bandwidth;
+        epanechnikov_rows(&mut padded, pw, ph, sigma_x, factor);
+        epanechnikov_cols(&mut padded, pw, ph, sigma_y, factor);
+        let inv = 1.0 / total_weight;
+        for y in 0..self.height {
+            let src = (y + pad_y) * pw + pad_x;
+            let dst = y * self.width;
+            for x in 0..self.width {
+                grid[dst + x] = (padded[src + x] * inv).max(0.0);
+            }
+        }
+    }
+
     /// Evaluate the kernel at a domain distance.
     fn kernel_value(&self, x: f64) -> f64 {
         match self.kernel {
             KernelType::Gaussian => gaussian_kernel(x, self.bandwidth),
             KernelType::Epanechnikov => epanechnikov_kernel(x, self.bandwidth),
+        }
+    }
+}
+
+/// One separable Epanechnikov pass over a contiguous 1D slice.
+///
+/// `out[g] = factor * sum_{|g-j| <= R} a[j] * (1 - ((g-j)/sigma)^2)`
+/// with `R = floor(sigma)` (terms beyond sigma would be negative;
+/// the term at exactly sigma is zero). Windowed prefix sums of
+/// a, a*j, a*j^2 make this O(n) for any sigma.
+fn epanechnikov_1d(a: &[f64], out: &mut [f64], sigma: f64, factor: f64, prefix: &mut [f64]) {
+    let n = a.len();
+    debug_assert_eq!(out.len(), n);
+    debug_assert!(prefix.len() >= 3 * (n + 1));
+    let (p0, rest) = prefix.split_at_mut(n + 1);
+    let (p1, p2) = rest.split_at_mut(n + 1);
+    p0[0] = 0.0;
+    p1[0] = 0.0;
+    p2[0] = 0.0;
+    for (j, &value) in a.iter().enumerate() {
+        let fj = j as f64;
+        p0[j + 1] = p0[j] + value;
+        p1[j + 1] = p1[j] + value * fj;
+        p2[j + 1] = p2[j] + value * fj * fj;
+    }
+    let radius = sigma.floor() as usize;
+    let inv_sigma2 = 1.0 / (sigma * sigma);
+    for (g, cell) in out.iter_mut().enumerate() {
+        let lo = g.saturating_sub(radius);
+        let hi = (g + radius + 1).min(n);
+        let s0 = p0[hi] - p0[lo];
+        let s1 = p1[hi] - p1[lo];
+        let s2 = p2[hi] - p2[lo];
+        let fg = g as f64;
+        let quad = fg * fg * s0 - 2.0 * fg * s1 + s2;
+        *cell = factor * (s0 - quad * inv_sigma2).max(0.0);
+    }
+}
+
+fn epanechnikov_rows(data: &mut [f64], width: usize, height: usize, sigma: f64, factor: f64) {
+    let mut scratch = vec![0.0_f64; width];
+    let mut prefix = vec![0.0_f64; 3 * (width + 1)];
+    for y in 0..height {
+        let row = &mut data[y * width..(y + 1) * width];
+        scratch.copy_from_slice(row);
+        epanechnikov_1d(&scratch, row, sigma, factor, &mut prefix);
+    }
+}
+
+fn epanechnikov_cols(data: &mut [f64], width: usize, height: usize, sigma: f64, factor: f64) {
+    let mut column = vec![0.0_f64; height];
+    let mut evaluated = vec![0.0_f64; height];
+    let mut prefix = vec![0.0_f64; 3 * (height + 1)];
+    for x in 0..width {
+        for (slot, y) in column.iter_mut().zip(0..height) {
+            *slot = data[y * width + x];
+        }
+        epanechnikov_1d(&column, &mut evaluated, sigma, factor, &mut prefix);
+        for (value, y) in evaluated.iter().zip(0..height) {
+            data[y * width + x] = *value;
         }
     }
 }
@@ -594,6 +731,66 @@ pub fn try_density_2d(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn epanechnikov_1d_matches_naive_window_sum() {
+        let a: Vec<f64> = (0..40).map(|i| f64::from((i * 7 % 13) as i16) * 0.5).collect();
+        let sigma = 6.4;
+        let factor = 0.75 / 3.2;
+        let mut out = vec![0.0; a.len()];
+        let mut prefix = vec![0.0; 3 * (a.len() + 1)];
+        epanechnikov_1d(&a, &mut out, sigma, factor, &mut prefix);
+        for (g, &got) in out.iter().enumerate() {
+            let mut want = 0.0;
+            for (j, &value) in a.iter().enumerate() {
+                let d = (g as f64 - j as f64) / sigma;
+                if d.abs() < 1.0 {
+                    want += value * (1.0 - d * d);
+                }
+            }
+            want *= factor;
+            assert!(
+                (got - want).abs() < 1e-9 * want.max(1.0),
+                "g={g}: got {got}, want {want}"
+            );
+        }
+    }
+
+    #[test]
+    fn epanechnikov_fast_path_matches_exact_on_repeated_points() {
+        // 48x48 grid over [0,47]^2 (dx = dy = 1), bandwidth 12 (sigma
+        // 12 cells). 200 points stay on the exact path; the same points
+        // repeated 10x cross the work threshold into the fast path and
+        // must produce the same normalized density within binning error.
+        let estimator = DensityEstimator::new()
+            .size(48, 48)
+            .x(0.0, 47.0)
+            .y(0.0, 47.0)
+            .bandwidth(12.0)
+            .kernel(KernelType::Epanechnikov);
+        let base: Vec<(f64, f64)> = (0..200u32)
+            .map(|i| {
+                let h = i.wrapping_mul(2_654_435_761);
+                let x = f64::from(h % 4600) / 100.0 + 0.5;
+                let y = f64::from((h >> 8) % 4600) / 100.0 + 0.5;
+                (x, y)
+            })
+            .collect();
+        let exact = estimator.estimate(&base);
+        let repeated: Vec<(f64, f64)> = base.iter().copied().cycle().take(2000).collect();
+        let fast = estimator.estimate(&repeated);
+        let peak = exact.iter().copied().fold(0.0_f64, f64::max);
+        assert!(peak > 0.0);
+        let worst = exact
+            .iter()
+            .zip(&fast)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0_f64, f64::max);
+        assert!(
+            worst < 0.02 * peak,
+            "fast/exact worst diff {worst} vs peak {peak}"
+        );
+    }
 
     #[test]
     fn test_gaussian_kernel() {
