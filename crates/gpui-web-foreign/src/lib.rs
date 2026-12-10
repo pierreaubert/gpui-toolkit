@@ -1,4 +1,8 @@
-//! Foreign-parent editor embedding for the browser.
+//! Foreign-parent editor embedding for the browser — **experimental,
+//! shell-only**: no renderer ships in-tree yet, so editors created here
+//! run headless (frames drop, nothing paints) until the contract-§16
+//! `gpui_web` fork change provides one. Do not present this crate as
+//! working browser embedding.
 //!
 //! Implements the wasm binding of `docs/foreign-parent-editor-embedding.md`:
 //! GPUI editors that render into page-owned `<canvas>` elements instead of a

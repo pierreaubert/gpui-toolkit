@@ -374,3 +374,30 @@ or a documented host-side reason it cannot be tested in-tree:
 5. Realtime-audio proximity: the AU frame path already avoids
    blocking; do we need a documented upper bound on `draw()` work
    (e.g. scene-complexity budget) for low-latency hosts?
+
+## 16. Browser renderer provider (pending fork change — not implemented)
+
+Status: **not implemented**. `gpui-web-foreign` ships only the host
+shell (canvas observers, rAF pump, input listeners, shared policies)
+and runs **headless**: frames are counted as dropped and nothing is
+painted. Do not claim browser embedding works until this section's
+fork change lands.
+
+Required change, in the `gpui_web` crate of the sotf-3rdparties fork
+(the pinned checkout has no foreign/renderer module today):
+
+1. A constructor that binds the `gpui_web` renderer/platform to a
+   page-owned `HtmlCanvasElement` instead of creating its own
+   full-page canvas, usable as a `gpui_web_foreign::host::ForeignRenderer`
+   provider.
+2. Async WebGPU device init surfaced to the shell (no blocking
+   `device.poll`); resize must accept the shell's debounced physical
+   size, and frame presentation must tolerate the one-frame-behind
+   readback noted in AGENTS.md.
+3. Input/composition delivered by the shell's normalized events
+   (`gpui_web_foreign::input`) instead of `gpui_web`'s own listeners
+   when running under the shell.
+
+Until then the M5b row in §10 and the migration plan read
+"implemented as host shell + renderer seam"; the shell and seam are
+done, the provider is not.
