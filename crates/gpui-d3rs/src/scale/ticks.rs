@@ -1,113 +1,34 @@
 //! Tick generation utilities
 //!
-//! Implements Wilkinson's algorithm for generating nice tick values
+//! Thin scale-facing wrappers over the single implementation in
+//! [`crate::array`]; kept for the established `scale::` API names.
 
 /// Generate nice linear ticks for a given domain
 ///
-/// Uses a simplified version of Wilkinson's algorithm to generate
-/// approximately `count` tick values that are "nice" (round numbers).
-/// Ticks are constrained to start at or after `min` and end at or before `max`.
+/// Delegates to [`crate::array::ticks`]; an empty result (non-finite
+/// domain) falls back to the domain bounds, matching the historical
+/// scale behavior.
 pub fn generate_linear_ticks(min: f64, max: f64, count: usize) -> Vec<f64> {
-    if count == 0 || min == max {
-        return vec![min];
-    }
-
-    let range = max - min;
-    let rough_step = range / (count as f64);
-    let nice_step = nice_number(rough_step, false);
-
-    // Start at the first nice tick >= min
-    let tick_min = (min / nice_step).ceil() * nice_step;
-    // End at the last nice tick <= max
-    let tick_max = (max / nice_step).floor() * nice_step;
-
-    let mut ticks = Vec::new();
-    let mut tick = tick_min;
-
-    // Small epsilon for floating point comparison
-    let epsilon = nice_step * 1e-10;
-
-    while tick <= tick_max + epsilon {
-        ticks.push(tick);
-        tick += nice_step;
-    }
-
-    // Ensure we have at least the domain bounds if no ticks were generated
+    let ticks = crate::array::ticks(min, max, count);
     if ticks.is_empty() {
-        ticks.push(min);
-        ticks.push(max);
+        vec![min, max]
+    } else {
+        ticks
     }
-
-    ticks
 }
 
 /// Find a "nice" number approximately equal to the range
 ///
-/// Nice numbers are 1, 2, or 5 times a power of 10.
-///
-/// If `round` is true, rounds the number, otherwise takes the ceiling.
+/// Delegates to [`crate::array::nice_number`].
 pub fn nice_number(range: f64, round: bool) -> f64 {
-    let exponent = range.log10().floor();
-    let fraction = range / 10_f64.powf(exponent);
-    let nice_fraction = if round {
-        if fraction < 1.5 {
-            1.0
-        } else if fraction < 3.0 {
-            2.0
-        } else if fraction < 7.0 {
-            5.0
-        } else {
-            10.0
-        }
-    } else if fraction <= 1.0 {
-        1.0
-    } else if fraction <= 2.0 {
-        2.0
-    } else if fraction <= 5.0 {
-        5.0
-    } else {
-        10.0
-    };
-
-    nice_fraction * 10_f64.powf(exponent)
+    crate::array::nice_number(range, round)
 }
 
 /// Generate nice logarithmic ticks for a given domain
 ///
-/// Generates ticks at powers of the base, with optional subdivisions.
+/// Delegates to [`crate::array::log_ticks`].
 pub fn generate_log_ticks(min: f64, max: f64, base: f64, subdivisions: bool) -> Vec<f64> {
-    if min <= 0.0 || max <= 0.0 || !base.is_finite() || base <= 1.0 {
-        return vec![];
-    }
-
-    let log_min = min.log(base).floor();
-    let log_max = max.log(base).ceil();
-
-    let mut ticks = Vec::new();
-
-    let mut exp = log_min;
-    while exp <= log_max {
-        let tick = base.powf(exp);
-
-        if tick >= min && tick <= max {
-            ticks.push(tick);
-        }
-
-        // Add subdivisions (e.g., 20, 30, ..., 90 for base 10)
-        if subdivisions && exp < log_max {
-            for i in 2..base.ceil() as i32 {
-                let sub_tick = tick * f64::from(i);
-                if sub_tick >= min && sub_tick <= max {
-                    ticks.push(sub_tick);
-                }
-            }
-        }
-
-        exp += 1.0;
-    }
-
-    ticks.sort_by(f64::total_cmp);
-    ticks
+    crate::array::log_ticks(min, max, base, subdivisions)
 }
 
 #[cfg(test)]
