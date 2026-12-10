@@ -139,6 +139,6 @@ mod browser {
     }
     #[wasm_bindgen]
     pub fn headless_frames(id: u32) -> usize {
-        host::dropped_frames(id)
+        host::dropped_frames(id).unwrap_or(usize::MAX)
     }
 }

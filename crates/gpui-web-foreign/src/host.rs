@@ -391,15 +391,20 @@ pub fn destroy_editor(editor_id: u32) {
 }
 
 /// Frames dropped while headless (no renderer provider attached).
+///
+/// `None` (JS `undefined`) for unknown/stale editor ids, so a destroyed
+/// editor is distinguishable from a healthy editor with zero drops.
 #[wasm_bindgen]
-pub fn dropped_frames(editor_id: u32) -> usize {
-    with_editor(editor_id, |editor| editor.dropped_frames.get()).unwrap_or(0)
+pub fn dropped_frames(editor_id: u32) -> Option<usize> {
+    with_editor(editor_id, |editor| editor.dropped_frames.get())
 }
 
 /// `requestAnimationFrame` ticks coalesced by the frame throttle.
+///
+/// `None` (JS `undefined`) for unknown/stale editor ids.
 #[wasm_bindgen]
-pub fn coalesced_frames(editor_id: u32) -> usize {
-    with_editor(editor_id, |editor| editor.scheduler.coalesced()).unwrap_or(0)
+pub fn coalesced_frames(editor_id: u32) -> Option<usize> {
+    with_editor(editor_id, |editor| editor.scheduler.coalesced())
 }
 
 /// Attach one canvas listener, keeping the closure alive on the editor.
