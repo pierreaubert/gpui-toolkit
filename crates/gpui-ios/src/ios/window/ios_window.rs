@@ -71,6 +71,9 @@ pub(crate) type ShouldCloseCallback = RefCell<Option<Box<dyn FnMut() -> bool>>>;
 pub(crate) type HitTestCallback = RefCell<Option<Box<dyn FnMut() -> Option<WindowControlArea>>>>;
 pub(crate) type CloseCallback = RefCell<Option<Box<dyn FnOnce()>>>;
 
+/// The GPUI window on iOS/tvOS. Main-thread confined by construction:
+/// raw UIKit pointers plus `RefCell`/`Cell` state make it `!Send` and
+/// `!Sync`, so safe code cannot move or share it off the main thread.
 pub(crate) struct IosWindow {
     /// The UIWindow object
     pub(super) window: *mut Object,
@@ -171,9 +174,7 @@ pub(crate) struct IosWindow {
     pub(super) foreign: ForeignParentState,
 }
 
-unsafe impl Send for IosWindow {}
 
-unsafe impl Sync for IosWindow {}
 
 impl Drop for IosWindow {
     fn drop(&mut self) {
