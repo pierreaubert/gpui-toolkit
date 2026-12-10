@@ -17,6 +17,10 @@ use serde::Serialize;
 /// new commands, fields, and error codes are additive and keep this at 1.
 pub const API_VERSION: u32 = 1;
 
+/// Response discriminator carried by every [`ErrorEnvelope`] as its
+/// `type` field, matching the manifest's `"error"` response entries.
+pub const ERROR_TYPE: &str = "error";
+
 /// Typed success envelope wrapping a command payload.
 ///
 /// The `kind` discriminator (serialized as `type`) names the payload
@@ -46,6 +50,9 @@ pub struct Envelope<T: Serialize> {
 pub struct ErrorEnvelope {
     /// Wire version, always [`API_VERSION`].
     pub api_version: u32,
+    /// Payload discriminator, always [`ERROR_TYPE`].
+    #[serde(rename = "type")]
+    pub kind: String,
     /// Human-readable description; wording is not stable.
     pub error: String,
     /// Stable code identifying this failure.
@@ -94,6 +101,7 @@ pub fn success_envelope<T: Serialize>(kind: impl Into<String>, data: T) -> Envel
 pub fn error_envelope(error: &ToolkitError) -> ErrorEnvelope {
     ErrorEnvelope {
         api_version: API_VERSION,
+        kind: ERROR_TYPE.to_owned(),
         error: error.message.clone(),
         code: error.code,
         suggestions: (!error.suggestions.is_empty()).then(|| error.suggestions.clone()),

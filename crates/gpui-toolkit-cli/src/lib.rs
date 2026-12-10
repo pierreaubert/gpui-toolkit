@@ -56,8 +56,8 @@ pub use eject::{
 };
 #[doc(inline)]
 pub use envelope::{
-    API_VERSION, Envelope, ErrorEnvelope, error_envelope, render_json, render_json_compact,
-    success_envelope,
+    API_VERSION, ERROR_TYPE, Envelope, ErrorEnvelope, error_envelope, render_json,
+    render_json_compact, success_envelope,
 };
 #[doc(inline)]
 pub use error_codes::{ErrorCode, Suggestion, ToolkitError};

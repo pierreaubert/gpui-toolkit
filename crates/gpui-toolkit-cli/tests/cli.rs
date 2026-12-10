@@ -34,6 +34,7 @@ fn error_envelope_shape() {
     let text = render_json(&error_envelope(&error)).unwrap();
     let value: serde_json::Value = serde_json::from_str(&text).unwrap();
     assert_eq!(value["apiVersion"], API_VERSION);
+    assert_eq!(value["type"], "error");
     assert_eq!(value["error"], "bad dir");
     assert_eq!(value["code"], "ERR_INVALID_ARGUMENT");
     assert_eq!(value["suggestions"][0]["name"], "init");
