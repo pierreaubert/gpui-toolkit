@@ -47,13 +47,28 @@ pub extern "C" fn gpui_ios_attach_to_view(parent: *mut c_void) -> *mut c_void {
     std::ptr::null_mut()
 }
 
+/// Validate a host-supplied window pointer against the registry.
+///
+/// Returns `None` (and logs) for null or unregistered pointers so FFI
+/// entry points never dereference a stale or forged `window_ptr`.
+fn validated_window(
+    entry: &str,
+    window_ptr: *mut c_void,
+) -> Option<&'static super::super::window::IosWindow> {
+    let window = registered_window(window_ptr as *const super::super::window::IosWindow);
+    if window.is_none() && !window_ptr.is_null() {
+        log::warn!("GPUI iOS: {entry} ignoring unregistered window {window_ptr:p}");
+    }
+    window
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn gpui_ios_detach_view(window_ptr: *mut c_void) {
-    if window_ptr.is_null() {
-        return;
-    }
-    let window = unsafe { &*(window_ptr as *const super::super::window::IosWindow) };
-    window.detach_from_parent_view();
+    gpui_foreign_parent::ffi_boundary((), || {
+        if let Some(window) = validated_window("gpui_ios_detach_view", window_ptr) {
+            window.detach_from_parent_view();
+        }
+    });
 }
 
 #[unsafe(no_mangle)]
@@ -223,14 +238,17 @@ pub extern "C" fn gpui_ios_handle_touch(
     touch_ptr: *mut c_void,
     event_ptr: *mut c_void,
 ) {
-    if window_ptr.is_null() || touch_ptr.is_null() {
+    if touch_ptr.is_null() {
         return;
     }
-    let window = unsafe { &*(window_ptr as *const super::super::window::IosWindow) };
-    window.handle_touch(
-        touch_ptr as *mut objc::runtime::Object,
-        event_ptr as *mut objc::runtime::Object,
-    );
+    gpui_foreign_parent::ffi_boundary((), || {
+        if let Some(window) = validated_window("gpui_ios_handle_touch", window_ptr) {
+            window.handle_touch(
+                touch_ptr as *mut objc::runtime::Object,
+                event_ptr as *mut objc::runtime::Object,
+            );
+        }
+    });
 }
 
 #[inline(never)]
@@ -388,11 +406,14 @@ pub extern "C" fn gpui_ios_handle_pencil_hover(
 
 #[unsafe(no_mangle)]
 pub extern "C" fn gpui_ios_handle_text_input(window_ptr: *mut c_void, text_ptr: *mut c_void) {
-    if window_ptr.is_null() || text_ptr.is_null() {
+    if text_ptr.is_null() {
         return;
     }
-    let window = unsafe { &*(window_ptr as *const super::super::window::IosWindow) };
-    window.handle_text_input(text_ptr as *mut objc::runtime::Object);
+    gpui_foreign_parent::ffi_boundary((), || {
+        if let Some(window) = validated_window("gpui_ios_handle_text_input", window_ptr) {
+            window.handle_text_input(text_ptr as *mut objc::runtime::Object);
+        }
+    });
 }
 
 #[unsafe(no_mangle)]
@@ -402,11 +423,11 @@ pub extern "C" fn gpui_ios_handle_key_event(
     modifiers: u32,
     is_key_down: bool,
 ) {
-    if window_ptr.is_null() {
-        return;
-    }
-    let window = unsafe { &*(window_ptr as *const super::super::window::IosWindow) };
-    window.handle_key_event(key_code, modifiers, is_key_down);
+    gpui_foreign_parent::ffi_boundary((), || {
+        if let Some(window) = validated_window("gpui_ios_handle_key_event", window_ptr) {
+            window.handle_key_event(key_code, modifiers, is_key_down);
+        }
+    });
 }
 
 #[unsafe(no_mangle)]

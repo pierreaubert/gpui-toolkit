@@ -29,6 +29,19 @@ fn test_register_and_unregister_window() {
 }
 
 #[test]
+fn exported_host_entry_points_ignore_unregistered_window_pointers() {
+    let _ = ensure_window_list();
+    // Never registered: every entry point must fail closed without
+    // dereferencing the pointer (previously a raw cast + deref).
+    let bogus = 0x1234 as *mut std::ffi::c_void;
+    gpui_ios_detach_view(bogus);
+    gpui_ios_handle_touch(bogus, bogus, bogus);
+    gpui_ios_handle_text_input(bogus, bogus);
+    gpui_ios_handle_key_event(bogus, 0, 0, false);
+    gpui_ios_request_frame(bogus);
+}
+
+#[test]
 fn exported_host_entry_points_are_null_safe_before_view_attach() {
     assert!(gpui_ios_get_window().is_null());
     assert!(gpui_ios_attach_to_view(std::ptr::null_mut()).is_null());
