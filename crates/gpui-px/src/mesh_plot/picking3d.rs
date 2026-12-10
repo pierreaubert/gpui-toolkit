@@ -19,7 +19,7 @@ pub fn pick_3d<P: AsRef<str>>(
     if let Some(field) = field {
         field.validate(mesh).ok()?;
     }
-    let bvh = MeshBvh::build(mesh);
+    let bvh = MeshBvh::try_build(mesh).ok()?;
     pick_3d_with_bvh(
         mesh,
         field,
@@ -157,7 +157,7 @@ pub fn pick_revolved_3d<P: AsRef<str>>(
         field.validate(source_mesh).ok()?;
     }
     let derived_field = field.map(|field| revolved_field(field, revolved));
-    let bvh = MeshBvh::build(&revolved.mesh);
+    let bvh = MeshBvh::try_build(&revolved.mesh).ok()?;
     pick_revolved_3d_with_bvh(
         source_mesh,
         revolved,

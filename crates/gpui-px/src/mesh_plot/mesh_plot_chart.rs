@@ -4352,7 +4352,7 @@ fn prepare_revolve(
     field: Option<&ScalarField>,
 ) -> Result<PreparedRevolve, ChartError> {
     let revolved = d3rs::mesh::revolve(mesh, spec)?;
-    let bvh = d3rs::mesh::MeshBvh::build(&revolved.mesh);
+    let bvh = d3rs::mesh::MeshBvh::try_build(&revolved.mesh)?;
     let field = field.map(|field| super::picking3d::revolved_field(field, &revolved));
     Ok(PreparedRevolve {
         revolved,

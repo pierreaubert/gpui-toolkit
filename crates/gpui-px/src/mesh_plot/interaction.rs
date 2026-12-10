@@ -814,7 +814,10 @@ impl MeshPlotState {
         {
             return bvh.clone();
         }
-        let bvh = Rc::new(MeshBvh::build(mesh));
+        // Meshes reaching live picking were validated by the plot
+        // builder; a rejected BVH degrades to "no pick hits" rather
+        // than panicking in the interaction path.
+        let bvh = Rc::new(MeshBvh::try_build(mesh).unwrap_or_else(|_| MeshBvh::empty()));
         self.retained_bvh = Some((revision, bvh.clone()));
         bvh
     }
@@ -967,7 +970,7 @@ impl MeshPlotState {
             return Ok((revolved.clone(), bvh.clone()));
         }
         let revolved = Rc::new(d3rs::mesh::revolve(mesh, spec)?);
-        let bvh = Rc::new(MeshBvh::build(&revolved.mesh));
+        let bvh = Rc::new(MeshBvh::try_build(&revolved.mesh)?);
         self.retained_revolve = Some((
             revision,
             mesh.positions.as_ptr() as usize,
@@ -1973,7 +1976,7 @@ mod tests {
         assert!(state.finish_revolve_preparation(&current_key));
         let revolved = d3rs::mesh::revolve(&mesh, &spec).expect("valid profile");
         let prepared = PreparedRevolve {
-            bvh: MeshBvh::build(&revolved.mesh),
+            bvh: MeshBvh::try_build(&revolved.mesh).expect("valid revolved mesh"),
             field: Some(crate::mesh_plot::picking3d::revolved_field(
                 &field, &revolved,
             )),

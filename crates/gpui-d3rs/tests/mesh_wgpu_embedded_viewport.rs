@@ -392,7 +392,7 @@ fn adapter_drag_lod_renders_visible_proxy_and_restores_full_mesh_for_picking() {
         full_image.pixels().any(|pixel| pixel.0[3] != 0),
         "full-resolution restore must remain visibly renderable"
     );
-    let full_bvh = MeshBvh::build(controller.full_mesh());
+    let full_bvh = MeshBvh::try_build(controller.full_mesh()).expect("valid full mesh");
     assert_eq!(
         MeshBounds::from_positions(&controller.full_mesh().positions),
         MeshBounds::from_positions(&controller.active_mesh().positions),

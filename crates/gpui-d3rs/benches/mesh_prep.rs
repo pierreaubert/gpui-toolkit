@@ -106,9 +106,9 @@ fn mesh_prep(c: &mut Criterion) {
         });
 
         group.bench_function(format!("bvh_{triangle_count}_triangles"), |b| {
-            b.iter(|| black_box(MeshBvh::build(&mesh)));
+            b.iter(|| black_box(MeshBvh::try_build(&mesh).expect("valid fixture mesh")));
         });
-        let bvh = MeshBvh::build(&mesh);
+        let bvh = MeshBvh::try_build(&mesh).expect("valid fixture mesh");
         group.bench_function(format!("bvh_query_{triangle_count}_triangles"), |b| {
             b.iter(|| black_box(bvh.ray_cast([0.25, 0.25, 1.0], [0.0, 0.0, -1.0])));
         });

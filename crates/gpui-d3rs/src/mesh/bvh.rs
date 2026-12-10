@@ -4,7 +4,7 @@
 //! All intersection arithmetic remains in `f64`, including the returned ray
 //! parameter and barycentric coordinates.
 
-use super::TriangleMesh;
+use super::{MeshValidationError, TriangleMesh};
 use std::sync::Arc;
 
 const BIN_COUNT: usize = 16;
@@ -107,9 +107,40 @@ pub struct MeshBvh {
 }
 
 impl MeshBvh {
+    /// An empty BVH that hits nothing (fallback when a caller cannot
+    /// build one for a rejected mesh).
+    #[must_use]
+    pub fn empty() -> Self {
+        Self {
+            positions: Arc::from([]),
+            triangles: Arc::from([]),
+            triangle_indices: Vec::new(),
+            nodes: Vec::new(),
+        }
+    }
+
     /// Build a deterministic 16-bin SAH BVH. Triangle order is preserved inside
     /// leaves, so equal-distance hits have a stable tie-break.
-    pub fn build(mesh: &TriangleMesh) -> Self {
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MeshValidationError::IndexOutOfRange`] for the first
+    /// triangle slot naming a vertex outside `mesh.positions` — bad
+    /// indices are rejected, never silently substituted with a
+    /// fabricated vertex.
+    pub fn try_build(mesh: &TriangleMesh) -> Result<Self, MeshValidationError> {
+        for (triangle, tri) in mesh.triangles.iter().enumerate() {
+            for (slot, &index) in tri.iter().enumerate() {
+                if index as usize >= mesh.positions.len() {
+                    return Err(MeshValidationError::IndexOutOfRange {
+                        triangle,
+                        slot,
+                        index,
+                        len: mesh.positions.len(),
+                    });
+                }
+            }
+        }
         let tri_count = mesh.triangles.len();
         let mut triangle_indices: Vec<u32> = (0..tri_count as u32).collect();
         let mut nodes = Vec::with_capacity(if tri_count == 0 {
@@ -123,9 +154,10 @@ impl MeshBvh {
             let mut centroids = Vec::with_capacity(tri_count);
             for tri in mesh.triangles.iter() {
                 let mut bounds = Aabb::empty();
-                let a = mesh.positions.get(tri[0] as usize).copied().unwrap_or([0.0; 3]);
-                let b = mesh.positions.get(tri[1] as usize).copied().unwrap_or(a);
-                let c = mesh.positions.get(tri[2] as usize).copied().unwrap_or(a);
+                // Indices were range-checked above.
+                let a = mesh.positions[tri[0] as usize];
+                let b = mesh.positions[tri[1] as usize];
+                let c = mesh.positions[tri[2] as usize];
                 bounds.include_point(a);
                 bounds.include_point(b);
                 bounds.include_point(c);
@@ -148,12 +180,12 @@ impl MeshBvh {
             );
         }
 
-        Self {
+        Ok(Self {
             positions: mesh.positions.clone(),
             triangles: mesh.triangles.clone(),
             triangle_indices,
             nodes,
-        }
+        })
     }
 
     /// Intersect a ray and return the nearest triangle, ray parameter, and
@@ -475,12 +507,37 @@ mod tests {
     }
 
     #[test]
+    fn out_of_range_indices_are_rejected_not_substituted() {
+        // Previously build() fabricated vertex 0 / vertex a for bad
+        // slots, so corrupt meshes picked against invented geometry.
+        let mesh = mesh(
+            &[[0, 1, 99]],
+            &[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
+        );
+        assert!(matches!(
+            MeshBvh::try_build(&mesh),
+            Err(MeshValidationError::IndexOutOfRange {
+                triangle: 0,
+                slot: 2,
+                index: 99,
+                len: 3
+            })
+        ));
+        assert!(
+            MeshBvh::empty()
+                .ray_cast([0.25, 0.25, 1.0], [0.0, 0.0, -1.0])
+                .is_none()
+        );
+    }
+
+    #[test]
     fn known_hit_returns_triangle_and_barycentric_coordinates() {
         let mesh = mesh(
             &[[0, 1, 2]],
             &[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
         );
-        let hit = MeshBvh::build(&mesh)
+        let hit = MeshBvh::try_build(&mesh)
+            .expect("valid fixture mesh")
             .ray_cast([0.25, 0.25, 1.0], [0.0, 0.0, -1.0])
             .unwrap();
         assert_eq!(hit.0, 0);
@@ -496,7 +553,8 @@ mod tests {
             &[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
         );
         assert!(
-            MeshBvh::build(&mesh)
+            MeshBvh::try_build(&mesh)
+                .expect("valid fixture mesh")
                 .ray_cast([2.0, 2.0, 1.0], [0.0, 0.0, -1.0])
                 .is_none()
         );
@@ -515,7 +573,8 @@ mod tests {
                 [0.0, 1.0, 2.0],
             ],
         );
-        let hit = MeshBvh::build(&mesh)
+        let hit = MeshBvh::try_build(&mesh)
+            .expect("valid fixture mesh")
             .ray_cast([0.2, 0.2, 3.0], [0.0, 0.0, -1.0])
             .unwrap();
         assert_eq!(hit.0, 1);
@@ -532,7 +591,7 @@ mod tests {
                 [0.0, 1_000_000.0, 0.0],
             ],
         );
-        let bvh = MeshBvh::build(&mesh);
+        let bvh = MeshBvh::try_build(&mesh).expect("valid fixture mesh");
         assert_eq!(bvh.triangle_indices.len(), 1, "no 2x dead prefix in BVH");
         let hit = bvh
             .ray_cast([250_000.0, 250_000.0, 10.0], [0.0, 0.0, -1.0])
@@ -552,7 +611,7 @@ mod tests {
             tris.push([base, base + 1, base + 2]);
         }
         let m = mesh(&tris, &pos);
-        let bvh = MeshBvh::build(&m);
+        let bvh = MeshBvh::try_build(&m).expect("valid fixture mesh");
         assert_eq!(bvh.triangle_indices.len(), tris.len());
         let hit = bvh.ray_cast([0.25, 0.25, 1.0], [0.0, 0.0, -1.0]).unwrap();
         assert_eq!(hit.0, 31);

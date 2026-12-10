@@ -200,7 +200,7 @@ fn retained_3d_picking_reuses_the_bvh_and_stable_plot_id_without_allocating() {
         association: ScalarAssociation::Vertex,
         valid: None,
     };
-    let bvh = MeshBvh::build(&mesh);
+    let bvh = MeshBvh::try_build(&mesh).expect("valid fixture mesh");
     let camera = Camera3D::default().with_position(glam::Vec3::new(0.0, 0.0, 3.0));
     let plot_id: Arc<str> = Arc::from("retained-plot");
     assert!(
@@ -270,7 +270,7 @@ fn retained_revolved_picking_reuses_derived_geometry_and_source_ids_without_allo
         values: revolve_field(&source_field, &revolved).into(),
         ..source_field.clone()
     };
-    let bvh = MeshBvh::build(&revolved.mesh);
+    let bvh = MeshBvh::try_build(&revolved.mesh).expect("valid revolved mesh");
     let camera = Camera3D::default().with_position(glam::Vec3::new(0.0, 0.0, 3.0));
     let plot_id: Arc<str> = Arc::from("retained-revolve");
     let pick = pick_revolved_3d_with_bvh(

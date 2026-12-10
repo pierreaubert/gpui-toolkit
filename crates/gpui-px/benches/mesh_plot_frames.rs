@@ -240,7 +240,7 @@ fn retained_pick_bench(c: &mut Criterion) {
     let surface = connected_grid_mesh(200_000, "surface");
     let field = vertex_field(&surface, "height");
     let camera = Camera3D::default().with_position(glam::Vec3::new(0.0, 0.0, 3.0));
-    let bvh = MeshBvh::build(&surface);
+    let bvh = MeshBvh::try_build(&surface).expect("valid fixture mesh");
     let plot_id: Arc<str> = Arc::from("bench-surface");
     group.bench_function("surface_bvh_pick", |b| {
         b.iter(|| {
@@ -268,7 +268,7 @@ fn retained_pick_bench(c: &mut Criterion) {
         values: revolve_field(&source_field, &revolved).into(),
         ..source_field.clone()
     };
-    let revolved_bvh = MeshBvh::build(&revolved.mesh);
+    let revolved_bvh = MeshBvh::try_build(&revolved.mesh).expect("valid revolved mesh");
     let revolved_id: Arc<str> = Arc::from("bench-revolve");
     group.bench_function("revolved_bvh_pick", |b| {
         b.iter(|| {
