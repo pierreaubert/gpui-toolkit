@@ -9,6 +9,12 @@ use std::collections::HashMap;
 
 use gpui_mesh::tetrahedra as tetrahedralize;
 
+/// Upper bound on minted output points: at most 6 tets per volume cell
+/// (hexahedron decomposition) with at most 6 crossed edges per tet.
+fn max_output_points(volume_cells: usize) -> Option<usize> {
+    volume_cells.checked_mul(36)
+}
+
 /// Canonical 6-edge vertex-pair table for a right-handed tetrahedron `[0, 1, 2, 3]`
 /// with `det([p1 - p0, p2 - p0, p3 - p0]) > 0`.
 const TET_EDGES: [[u8; 2]; 6] = [
@@ -176,6 +182,15 @@ pub fn isosurface(
     let volume_cells: Vec<usize> = (0..dataset.cell_count())
         .filter(|&cell| dataset.cells.types[cell].is_volume())
         .collect();
+    // Output points are unique crossed tet edges. Builders mint u32 ids
+    // from `positions.len()`, so prove the total fits before marching
+    // instead of letting ids wrap on huge inputs.
+    if !volume_cells.is_empty() {
+        let bound = max_output_points(volume_cells.len()).ok_or_else(|| {
+            TransformError::Degenerate("output exceeds u32 point indices".into())
+        })?;
+        crate::geometry::output_base(0, bound)?;
+    }
     let locals = crate::parallel::parallel_ranges(volume_cells.len(), |range| {
         let mut builder = IsoBuilder {
             dataset,
@@ -352,5 +367,16 @@ mod tests {
                 "open boundary edge ({a}, {b})"
             );
         }
+    }
+
+    #[test]
+    fn max_output_points_bounds_tet_edges_without_overflowing() {
+        assert_eq!(max_output_points(0), Some(0));
+        assert_eq!(max_output_points(1), Some(36));
+        assert_eq!(max_output_points(usize::MAX), None);
+        // A bound past u32 ids is rejected by the shared output_base gate:
+        // (2^32 / 36) + 1 hexahedra can mint more points than u32 holds.
+        let huge = max_output_points((u32::MAX as usize / 36) + 1).expect("fits usize");
+        crate::geometry::output_base(0, huge).expect_err("bound past u32 ids must be rejected");
     }
 }

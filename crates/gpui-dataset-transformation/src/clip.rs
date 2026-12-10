@@ -8,6 +8,25 @@ use gpui_mesh::{CellType, Cells, DataSet};
 use smallvec::SmallVec;
 use std::collections::HashMap;
 
+/// Upper bound on minted output points: every original node plus edge
+/// crossings. Crossings sit on node pairs of one cell; supported cells
+/// have at most 8 nodes (28 pairs), and surface cells cross only their
+/// boundary edges, so 4 per connectivity entry bounds every kind.
+fn point_bound(points: usize, connectivity: usize) -> Option<usize> {
+    points.checked_add(connectivity.checked_mul(4)?)
+}
+
+/// Builders mint u32 ids from `positions.len()`; prove the total fits
+/// before clipping instead of letting ids wrap on huge inputs.
+fn check_point_bound(dataset: &DataSet) -> Result<(), TransformError> {
+    let bound = point_bound(dataset.point_count(), dataset.cells.connectivity.len())
+        .ok_or_else(|| TransformError::Degenerate("output exceeds u32 point indices".into()))?;
+    if bound > 0 {
+        crate::geometry::output_base(0, bound)?;
+    }
+    Ok(())
+}
+
 /// Canonical vertex identity for topological deduplication without float-bit cracks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum VertexKey {
@@ -255,6 +274,7 @@ pub fn clip_halfspace(
     keep_positive: bool,
 ) -> Result<DataSet, TransformError> {
     dataset.validate()?;
+    check_point_bound(dataset)?;
     let mut builder = Builder::new();
     for cell in 0..dataset.cell_count() {
         let kind = dataset.cells.types[cell];
@@ -403,6 +423,7 @@ fn angle(p: [f64; 3], centre: [f64; 3], u: [f64; 3], v: [f64; 3]) -> f64 {
 /// Returns an error when the input is invalid or holds unsupported cells.
 pub fn slice(dataset: &DataSet, plane: &Plane) -> Result<DataSet, TransformError> {
     dataset.validate()?;
+    check_point_bound(dataset)?;
     let mut builder = Builder::new();
     let mut lines: Vec<(CellType, SmallVec<[u32; 4]>)> = Vec::new();
     for cell in 0..dataset.cell_count() {
@@ -684,5 +705,17 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn point_bound_covers_nodes_and_crossings_without_overflowing() {
+        assert_eq!(point_bound(0, 0), Some(0));
+        // Tetrahedron: 4 nodes, 6 possible crossings, bound must cover both.
+        assert_eq!(point_bound(4, 4), Some(20));
+        assert_eq!(point_bound(usize::MAX, 1), None);
+        assert_eq!(point_bound(0, usize::MAX), None);
+        // A bound past u32 ids is rejected by the shared output_base gate.
+        let huge = point_bound(u32::MAX as usize, 1).expect("fits usize");
+        crate::geometry::output_base(0, huge).expect_err("bound past u32 ids must be rejected");
     }
 }
