@@ -204,6 +204,7 @@ docs-site:
 [group('wasm')]
 wasm-test:
 	RUSTUP_TOOLCHAIN=nightly CARGO_UNSTABLE_BUILD_STD=std,panic_abort CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUNNER=wasm-bindgen-test-runner cargo test --target {{wasm_target}} -p gpui-hello-web
+	RUSTUP_TOOLCHAIN=nightly CARGO_UNSTABLE_BUILD_STD=std,panic_abort CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUNNER=wasm-bindgen-test-runner cargo test --target {{wasm_target}} -p gpui-pretext --test wasm_smoke
 
 # Capture a served wasm app under ?renderer=cpu and ?renderer=auto and diff
 # them. Structural differences are paint-backend divergence bugs of the same

@@ -29,7 +29,14 @@ unicode-segmentation = { workspace = true }
 unicode-bidi = "0.3"
 hashbrown = "0.17"
 
+[target.'cfg(target_family = "wasm")'.dev-dependencies]
+wasm-bindgen-test = "0.3"
+
 [dev-dependencies]
+
+# Criterion (rayon) does not build for wasm; bench-only, so gate it out
+# to keep `cargo test --target wasm32-unknown-unknown --lib` working.
+[target.'cfg(not(target_family = "wasm"))'.dev-dependencies]
 criterion = { workspace = true }
 gpui-profiler = { path = "../gpui-profiler", version = "0.11", features = ["global-allocator"] }
 serde = { workspace = true }
