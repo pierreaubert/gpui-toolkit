@@ -37,7 +37,7 @@ fn bench_many_body(c: &mut Criterion) {
             b.iter_batched(
                 || clone_nodes(&nodes),
                 |clone| {
-                    let mut force = ForceManyBody::new();
+                    let mut force = ForceManyBody::exact();
                     force.force(black_box(1.0), &clone);
                 },
                 criterion::BatchSize::SmallInput,
@@ -72,7 +72,7 @@ fn bench_many_body(c: &mut Criterion) {
         b.iter_batched(
             || clone_nodes(&nodes),
             |clone| {
-                let mut force = ForceManyBody::new();
+                let mut force = ForceManyBody::exact();
                 force.force(black_box(1.0), &clone);
             },
             criterion::BatchSize::SmallInput,

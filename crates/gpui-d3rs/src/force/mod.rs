@@ -915,11 +915,14 @@ pub struct ForceManyBody {
 }
 
 impl Default for ForceManyBody {
+    /// D3 defaults: Barnes-Hut approximation (`theta = 0.9`,
+    /// `distance_min = 1.0`), so a tick costs O(n log n). The exact
+    /// O(n^2) all-pairs path is [`ForceManyBody::exact`].
     fn default() -> Self {
         Self {
             strength: -30.0,
-            theta: f64::INFINITY,
-            distance_min: 0.0,
+            theta: 0.9,
+            distance_min: 1.0,
             distance_max: f64::INFINITY,
         }
     }
@@ -930,12 +933,19 @@ impl ForceManyBody {
         Self::default()
     }
 
-    /// Create a Barnes-Hut accelerated many-body force matching D3's defaults (`theta = 0.9`, `distance_min = 1.0`).
+    /// Create a Barnes-Hut accelerated many-body force matching D3's defaults (`theta = 0.9`, `distance_min = 1.0`); identical to [`ForceManyBody::new`].
     pub fn barnes_hut() -> Self {
+        Self::default()
+    }
+
+    /// Create an exact all-pairs many-body force (`theta = f64::INFINITY`,
+    /// `distance_min = 0.0`). Costs O(n^2) per tick: 10k nodes evaluate
+    /// about 50M pairs per tick, so prefer the default beyond small graphs.
+    pub fn exact() -> Self {
         Self {
             strength: -30.0,
-            theta: 0.9,
-            distance_min: 1.0,
+            theta: f64::INFINITY,
+            distance_min: 0.0,
             distance_max: f64::INFINITY,
         }
     }
@@ -1570,6 +1580,17 @@ fn validate_links_for_nodes(links: &[(usize, usize)], node_count: usize) -> Resu
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn many_body_default_is_barnes_hut_not_exact() {
+        let force = ForceManyBody::new();
+        assert_eq!(force.theta, 0.9);
+        assert_eq!(force.distance_min, 1.0);
+        assert_eq!(force.strength, -30.0);
+        let exact = ForceManyBody::exact();
+        assert!(exact.theta.is_infinite());
+        assert_eq!(exact.distance_min, 0.0);
+    }
     use super::*;
 
     #[test]
@@ -2169,8 +2190,8 @@ mod tests {
         let brute_nodes = clone_nodes(&nodes);
         let bh_nodes = clone_nodes(&nodes);
 
-        ForceManyBody::new().force(1.0, &brute_nodes);
-        ForceManyBody::new().theta(0.0).force(1.0, &bh_nodes);
+        ForceManyBody::exact().force(1.0, &brute_nodes);
+        ForceManyBody::exact().theta(0.0).force(1.0, &bh_nodes);
 
         for (brute, bh) in brute_nodes.iter().zip(bh_nodes.iter()) {
             let b = brute.borrow();

@@ -8,7 +8,7 @@
 //! configuration, and tick counts through `d3rs::force::Simulation` and
 //! asserts numerical parity for both the Barnes-Hut path (`theta(0.9)`,
 //! mirroring d3's own approximation) and the exact brute-force fallback
-//! (`theta = Infinity`, the d3rs default).
+//! (`theta = Infinity`, `ForceManyBody::exact`).
 
 use d3rs::force::{ForceManyBody, Simulation, SimulationNode};
 use serde::Deserialize;
