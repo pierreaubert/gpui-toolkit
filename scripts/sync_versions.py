@@ -23,6 +23,11 @@ VERSION_RE = re.compile(
 WORKSPACE_VERSION = re.compile(
     r"(?ms)(^\[workspace\.package\].*?^version\s*=\s*\")([^\"]+)(\")"
 )
+WORKSPACE_MEMBERS = re.compile(r"(?ms)^\[workspace\]\s*\nmembers\s*=\s*\[(.*?)\]")
+PACKAGE_VERSION = re.compile(
+    r"(?ms)(^\[package\].*?^version\s*=\s*\")([^\"]+)(\")"
+)
+PACKAGE_VERSION_INHERITED = re.compile(r"(?ms)^\[package\].*?^version\.workspace\s*=\s*true")
 PROJECT_VERSION = re.compile(
     r"(?ms)(^\[project\].*?^version\s*=\s*\")([^\"]+)(\")"
 )
@@ -81,6 +86,32 @@ def versions() -> dict[Path, str]:
     return {path: _read_version(path, pattern) for path, pattern in version_files()}
 
 
+def member_versions(workspace_version: str) -> dict[Path, str]:
+    """Return every workspace member's package version.
+
+    Members version independently by patch, but a member left on another
+    major.minor line makes "the X.Y release" ambiguous, so check()
+    rejects that drift. Members inheriting the workspace version count
+    as the workspace version itself.
+    """
+    root_manifest = FILES[0]
+    match = WORKSPACE_MEMBERS.search(root_manifest.read_text(encoding="utf-8"))
+    if match is None:
+        return {}
+    members: dict[Path, str] = {}
+    for relative in re.findall(r'"([^"]+)"', match.group(1)):
+        manifest = root_manifest.parent / relative / "Cargo.toml"
+        text = manifest.read_text(encoding="utf-8")
+        if PACKAGE_VERSION_INHERITED.search(text):
+            members[manifest] = workspace_version
+            continue
+        found = PACKAGE_VERSION.search(text)
+        if found is None:
+            raise ValueError(f"could not find package version in {manifest}")
+        members[manifest] = found.group(2)
+    return members
+
+
 def validate_version(version: str) -> None:
     if VERSION_RE.fullmatch(version) is None:
         raise ValueError(f"invalid semantic version: {version!r}")
@@ -95,6 +126,23 @@ def check(expected: str | None = None, tag: str | None = None) -> str:
 
     version = next(iter(unique))
     validate_version(version)
+    if expected is None:
+        # Plain --check (not the mid-bump verification inside
+        # synchronize(), where members may not have been bumped yet):
+        # every member must sit on the workspace major.minor line.
+        line = tuple(version.split(".")[:2])
+        offenders = {
+            path: value
+            for path, value in member_versions(version).items()
+            if tuple(value.split(".")[:2]) != line
+        }
+        if offenders:
+            details = ", ".join(
+                f"{path.relative_to(ROOT)}={value}" for path, value in offenders.items()
+            )
+            raise ValueError(
+                f"member versions off the {'.'.join(line)}.x line: {details}"
+            )
     if expected is not None and version != expected:
         raise ValueError(f"expected version {expected}, found {version}")
     if tag is not None and tag.removeprefix("v") != version:
