@@ -3,6 +3,7 @@
 //! Inspired by adabraka-ui patterns but compatible with zed's gpui version.
 //! Provides reusable, composable UI components with consistent styling.
 
+#![forbid(unsafe_code)]
 // Allow complex callback types - common in UI code
 #![allow(clippy::type_complexity)]
 // Allow to_* methods that take self by reference - matches GPUI patterns
