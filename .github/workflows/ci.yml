@@ -562,6 +562,9 @@ jobs:
             libegl1-mesa-dev libgl1-mesa-dev
           just qa-release-contract
 
+      - name: Verify toolkit doctor passes on this checkout
+        run: cargo run -p gpui-toolkit-cli -- doctor --dir .
+
   qa-gpui-obvious:
     name: GPUI Obvious QA Gate
     runs-on: ubuntu-latest
