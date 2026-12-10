@@ -104,14 +104,12 @@ fn obstacle_signature(obstacles: &[ObstacleRect]) -> u64 {
 fn filter_corridor_obstacles(
     from: Position,
     to: Position,
-    obstacles: &[ObstacleRect],
+    obstacles: impl Iterator<Item = ObstacleRect>,
     margin: f32,
 ) -> SmallVec<[ObstacleRect; 8]> {
     let min_x = from.x.min(to.x) - margin * 2.0;
     let max_x = from.x.max(to.x) + margin * 2.0;
     obstacles
-        .iter()
-        .copied()
         .filter(|obs| obs.x + obs.w >= min_x && obs.x <= max_x)
         .collect()
 }
@@ -122,7 +120,7 @@ fn filter_corridor_obstacles(
 pub(crate) fn cached_connection_path_with_bounds(
     from: Position,
     to: Position,
-    obstacles: &[ObstacleRect],
+    obstacles: impl Iterator<Item = ObstacleRect>,
     margin: f32,
     tolerance: f32,
 ) -> Arc<CachedConnectionPath> {
@@ -160,7 +158,10 @@ fn cached_connection_path(
     margin: f32,
     tolerance: f32,
 ) -> Arc<[Position]> {
-    Arc::clone(cached_connection_path_with_bounds(from, to, obstacles, margin, tolerance).path())
+    Arc::clone(
+        cached_connection_path_with_bounds(from, to, obstacles.iter().copied(), margin, tolerance)
+            .path(),
+    )
 }
 
 /// Draw a connection line whose endpoints and obstacles are in world/canvas coordinates,

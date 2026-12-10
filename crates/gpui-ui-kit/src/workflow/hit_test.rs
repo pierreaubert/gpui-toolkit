@@ -8,7 +8,6 @@ use super::canvas::{
 use super::state::{
     Connection, ConnectionId, NodeId, Position, ViewportState, WorkflowGraph, WorkflowNodeData,
 };
-use smallvec::SmallVec;
 use std::cell::RefCell;
 
 /// Result of a hit test
@@ -197,16 +196,17 @@ impl HitTester {
                 (from_world, to_world)
             };
 
-            let obstacles: SmallVec<[ObstacleRect; 8]> = world_node_rects
-                .iter()
-                .filter(|(id, _)| *id != conn.from_node && *id != conn.to_node)
-                .map(|(_, r)| *r)
-                .collect();
-
+            // Stream rects (minus this connection's endpoints) into the
+            // corridor filter instead of materializing every node rect
+            // per connection: the collect made each hit test
+            // O(connections * nodes) with an allocation per connection.
             let entry = cached_connection_path_with_bounds(
                 start_w,
                 end_w,
-                &obstacles,
+                world_node_rects
+                    .iter()
+                    .filter(|(id, _)| *id != conn.from_node && *id != conn.to_node)
+                    .map(|(_, r)| *r),
                 CONNECTION_ROUTING_MARGIN,
                 world_flatten_tol,
             );
@@ -349,7 +349,7 @@ impl HitTester {
         let entry = cached_connection_path_with_bounds(
             from_pos,
             to_pos,
-            obstacles,
+            obstacles.iter().copied(),
             CONNECTION_ROUTING_MARGIN,
             CONNECTION_FLATTEN_TOLERANCE,
         );
@@ -585,8 +585,8 @@ mod tests {
 
         // Shared cache: repeated lookups return the identical entry whose
         // stored box contains the detour and rejects far-away points.
-        let first = cached_connection_path_with_bounds(from, to, &[obstacle], 15.0, 2.0);
-        let second = cached_connection_path_with_bounds(from, to, &[obstacle], 15.0, 2.0);
+        let first = cached_connection_path_with_bounds(from, to, [obstacle].into_iter(), 15.0, 2.0);
+        let second = cached_connection_path_with_bounds(from, to, [obstacle].into_iter(), 15.0, 2.0);
         assert!(Arc::ptr_eq(&first, &second));
         assert!(first.contains_with_pad(detour.x, detour.y, 5.0));
         assert!(!first.contains_with_pad(-500.0, -500.0, 5.0));
@@ -598,6 +598,88 @@ mod tests {
                 &graph,
                 &viewport,
                 &[obstacle],
+            ),
+            HitTestResult::Canvas
+        );
+    }
+
+    #[test]
+    fn world_rects_hit_test_finds_connection_among_many_nodes() {
+        use super::super::bezier::ObstacleRect;
+        use super::super::canvas::{
+            CONNECTION_FLATTEN_TOLERANCE, CONNECTION_ROUTING_MARGIN,
+            cached_connection_path_with_bounds, port_world_position,
+        };
+        use super::{Position, ViewportState, WorkflowNodeData};
+
+        // 12 nodes in a row (past the old per-connection SmallVec
+        // inline capacity): the streaming obstacle filter must keep
+        // endpoint exclusion and corridor semantics identical.
+        let mut graph = WorkflowGraph::new();
+        let mut ids = Vec::new();
+        for i in 0..12 {
+            let node = WorkflowNodeData::new("N", Position::new(i as f32 * 300.0, 100.0))
+                .with_ports(1, 1)
+                .with_size(180.0, 100.0);
+            ids.push(graph.add_node(node));
+        }
+        for pair in ids.windows(2) {
+            graph.add_connection(pair[0], 0, pair[1], 0).unwrap();
+        }
+        let rects: Vec<_> = graph
+            .nodes
+            .values()
+            .map(|node| {
+                (
+                    node.id,
+                    ObstacleRect {
+                        x: node.position.x,
+                        y: node.position.y,
+                        w: node.width,
+                        h: node.height,
+                    },
+                )
+            })
+            .collect();
+
+        let target = graph.connections[5].id;
+        let from_node = &graph.nodes[&ids[5]];
+        let to_node = &graph.nodes[&ids[6]];
+        let from_world = port_world_position(from_node, 0, false, 1.0);
+        let to_world = port_world_position(to_node, 0, true, 1.0);
+        let entry = cached_connection_path_with_bounds(
+            from_world,
+            to_world,
+            rects
+                .iter()
+                .filter(|(id, _)| *id != ids[5] && *id != ids[6])
+                .map(|(_, r)| *r),
+            CONNECTION_ROUTING_MARGIN,
+            CONNECTION_FLATTEN_TOLERANCE,
+        );
+        // Segment midpoint: on the (straight, unobstructed) path and
+        // well clear of the port hit radius that takes priority. The
+        // cached entry lookup above also proves the cache key built
+        // from the streamed iterator matches the hit tester's.
+        assert!(entry.contains_with_pad(
+            f32::midpoint(from_world.x, to_world.x),
+            from_world.y,
+            5.0
+        ));
+        let mid = Position::new(f32::midpoint(from_world.x, to_world.x), from_world.y);
+        let tester = HitTester::new();
+        let viewport = ViewportState::default();
+        assert_eq!(
+            tester.hit_test_with_world_node_rects(mid, &graph, &viewport, &rects, 0.0),
+            HitTestResult::Connection(target)
+        );
+        assert_eq!(
+            tester.hit_test_with_world_node_rects(
+                Position::new(-500.0, -500.0),
+                &graph,
+                &viewport,
+                &rects,
+                0.0,
             ),
             HitTestResult::Canvas
         );
