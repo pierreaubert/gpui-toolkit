@@ -13,6 +13,7 @@
 
 use crate::TransformError;
 use gpui_mesh::{CellType, Cells, DataSet};
+use std::collections::HashSet;
 
 /// Delaunay-triangulates points by their XY projection.
 ///
@@ -60,6 +61,10 @@ pub fn delaunay_2d(points: &[[f64; 3]]) -> Result<DataSet, TransformError> {
 }
 
 /// Convex hull of a 3D point set (incremental, horizon retriangulation).
+///
+/// Costs O(points x hull faces): each point scans the current hull once.
+/// That is quadratic on sphere-like sets where every point is a hull
+/// vertex; very large point clouds belong in a dedicated mesher.
 ///
 /// # Errors
 ///
@@ -131,7 +136,20 @@ pub fn convex_hull(points: &[[f64; 3]]) -> Result<DataSet, TransformError> {
         if visible.iter().all(|v| !v) {
             continue; // interior point
         }
-        // Horizon edges: shared by one visible and one hidden face.
+        // Horizon edges: directed edges of visible faces whose reverse
+        // edge belongs to no visible face (the neighbour across them is
+        // hidden). The edge set keeps this O(visible) per point instead
+        // of rescanning every face per edge, which made sphere-like
+        // inputs cubic. Iteration stays in face order so the emitted
+        // face order is deterministic.
+        let mut visible_edges: HashSet<(usize, usize)> = HashSet::new();
+        for (fi, f) in faces.iter().enumerate() {
+            if visible[fi] {
+                for e in 0..3 {
+                    visible_edges.insert((f[e], f[(e + 1) % 3]));
+                }
+            }
+        }
         let mut horizon: Vec<(usize, usize)> = Vec::new();
         for (fi, f) in faces.iter().enumerate() {
             if !visible[fi] {
@@ -139,11 +157,7 @@ pub fn convex_hull(points: &[[f64; 3]]) -> Result<DataSet, TransformError> {
             }
             for e in 0..3 {
                 let edge = (f[e], f[(e + 1) % 3]);
-                // Counts if the neighbour across the reversed edge is hidden.
-                let neighbour_visible = faces.iter().enumerate().any(|(gi, g)| {
-                    gi != fi && visible[gi] && g.contains(&edge.1) && g.contains(&edge.0)
-                });
-                if !neighbour_visible {
+                if !visible_edges.contains(&(edge.1, edge.0)) {
                     horizon.push(edge);
                 }
             }
@@ -259,5 +273,44 @@ mod tests {
             })
             .sum();
         assert!((volume.abs() - 1.0).abs() < 1e-9, "volume {volume}");
+    }
+
+    #[test]
+    fn hull_of_sphere_points_scales_and_closes() {
+        // Fibonacci sphere: every point is a hull vertex, the worst case
+        // that made horizon detection cubic. 800 points stay fast with
+        // the edge set and would take orders of magnitude longer with
+        // per-edge face rescans.
+        let n = 800;
+        let golden = std::f64::consts::PI * (3.0 - 5.0_f64.sqrt());
+        let points: Vec<[f64; 3]> = (0..n)
+            .map(|i| {
+                let y = 1.0 - (i as f64 / (n - 1) as f64) * 2.0;
+                let radius = (1.0 - y * y).sqrt();
+                let theta = golden * i as f64;
+                [theta.cos() * radius, y, theta.sin() * radius]
+            })
+            .collect();
+        let out = convex_hull(&points).unwrap();
+        // Euler for a triangulated sphere with V = n: F = 2V - 4.
+        assert_eq!(out.cell_count(), 2 * n - 4);
+        // Volume approaches the unit sphere from inside.
+        let volume: f64 = (0..out.cell_count())
+            .map(|cell| {
+                let idx = out.cells.cell(cell).unwrap();
+                let (a, b, c) = (
+                    out.positions[idx[0] as usize],
+                    out.positions[idx[1] as usize],
+                    out.positions[idx[2] as usize],
+                );
+                orient([0.0; 3], a, b, c) / 6.0
+            })
+            .sum();
+        let sphere = 4.0 * std::f64::consts::PI / 3.0;
+        assert!(
+            volume > 0.98 * sphere && volume < sphere,
+            "hull volume {volume} vs sphere {sphere}"
+        );
+        assert_eq!(out.validate(), Ok(()));
     }
 }
