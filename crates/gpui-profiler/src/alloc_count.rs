@@ -379,6 +379,11 @@ fn lock_probe<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 /// Treat deltas as regression signals rather than exact per-thread budgets.
 /// The first `sample` on a thread behaves like a reset followed by a sample
 /// and reports a zero delta.
+///
+/// Per-thread state is retained until [`ThreadAllocProbe::forget_current_thread`]
+/// is called: a probe shared with short-lived threads (task executors,
+/// per-request workers) otherwise grows its maps by one entry per thread
+/// that ever sampled it, for the probe's whole lifetime.
 #[derive(Debug, Default)]
 pub struct ThreadAllocProbe {
     baselines: Mutex<HashMap<ThreadId, AllocSnapshot>>,
@@ -458,6 +463,30 @@ impl ThreadAllocProbe {
     /// Clear the calling thread's high-water mark.
     pub fn reset_peak(&self) {
         lock_probe(&self.peaks).remove(&std::thread::current().id());
+    }
+
+    /// Drop every trace of the calling thread (baseline, label, peak).
+    ///
+    /// Call this before a short-lived thread exits when a shared probe
+    /// would otherwise retain its entry forever; `ThreadId`s are never
+    /// reused within a process, so stale entries cannot be confused
+    /// with a later thread -- they only leak. The next `sample` on this
+    /// thread starts over as a first sample (zero delta).
+    pub fn forget_current_thread(&self) {
+        let thread = std::thread::current().id();
+        lock_probe(&self.baselines).remove(&thread);
+        lock_probe(&self.labels).remove(&thread);
+        lock_probe(&self.peaks).remove(&thread);
+    }
+
+    /// Number of threads with retained state in this probe.
+    ///
+    /// Grows by one per thread that samples and never shrinks except
+    /// through [`ThreadAllocProbe::forget_current_thread`]; exposed so
+    /// long-lived probes can be monitored for exactly that growth.
+    #[must_use]
+    pub fn tracked_thread_count(&self) -> usize {
+        lock_probe(&self.baselines).len()
     }
 }
 
@@ -759,6 +788,34 @@ mod tests {
             trace.contains("\"name\":\"a\\\"b\\\\c\""),
             "label must be JSON-escaped: {trace}"
         );
+    }
+
+    #[test]
+    fn thread_probe_forget_releases_thread_state() {
+        let _guard = test_lock();
+        let probe = std::sync::Arc::new(ThreadAllocProbe::new());
+        let worker = {
+            let probe = std::sync::Arc::clone(&probe);
+            std::thread::spawn(move || {
+                probe.sample("worker");
+                probe.forget_current_thread();
+            })
+        };
+        worker.join().unwrap();
+        assert_eq!(probe.tracked_thread_count(), 0);
+
+        // A thread that never forgets is retained (documented leak
+        // shape), and forgetting from this thread does not evict it.
+        let leaker = {
+            let probe = std::sync::Arc::clone(&probe);
+            std::thread::spawn(move || {
+                probe.sample("leaker");
+            })
+        };
+        leaker.join().unwrap();
+        assert_eq!(probe.tracked_thread_count(), 1);
+        probe.forget_current_thread();
+        assert_eq!(probe.tracked_thread_count(), 1);
     }
 
     #[test]
