@@ -30,6 +30,21 @@
 //! - [`BandScale`]: Divide range into bands for categorical data (bar charts)
 //! - [`PointScale`]: Position categorical data at points (scatter plots)
 
+/// `f64::clamp` that never panics: `clamp` asserts `min <= max` and
+/// non-NaN bounds, but scale domains can be NaN (e.g. extent of an
+/// all-NaN field). Non-finite bounds mean "do not clamp" — the value
+/// flows through and downstream arithmetic yields NaN, which
+/// renderers already skip.
+pub(crate) fn clamp_to_finite_bounds(value: f64, a: f64, b: f64) -> f64 {
+    let lo = a.min(b);
+    let hi = a.max(b);
+    if lo.is_finite() && hi.is_finite() {
+        value.clamp(lo, hi)
+    } else {
+        value
+    }
+}
+
 mod extra;
 mod linear;
 mod log;

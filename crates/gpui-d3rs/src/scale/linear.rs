@@ -176,10 +176,7 @@ impl LinearScale {
 impl Scale<f64, f64> for LinearScale {
     fn scale(&self, value: f64) -> f64 {
         let value = if self.clamped {
-            value.clamp(
-                self.domain_min.min(self.domain_max),
-                self.domain_min.max(self.domain_max),
-            )
+            super::clamp_to_finite_bounds(value, self.domain_min, self.domain_max)
         } else {
             value
         };
@@ -193,10 +190,7 @@ impl Scale<f64, f64> for LinearScale {
 
     fn invert(&self, value: f64) -> Option<f64> {
         let value = if self.clamped {
-            value.clamp(
-                self.range_min.min(self.range_max),
-                self.range_min.max(self.range_max),
-            )
+            super::clamp_to_finite_bounds(value, self.range_min, self.range_max)
         } else {
             value
         };
@@ -307,6 +301,25 @@ mod tests {
 
         // Check clamped flag
         assert!(scale.is_clamped());
+    }
+
+    #[test]
+    fn test_linear_scale_nan_domain_clamped_does_not_panic() {
+        // f64::clamp panics on NaN bounds; clamped scales over
+        // degenerate (all-NaN) domains must yield NaN instead.
+        let scale = LinearScale::new()
+            .domain(f64::NAN, f64::NAN)
+            .range(0.0, 500.0)
+            .clamp(true);
+        assert!(scale.scale(1.0).is_nan());
+        assert!(scale.invert(250.0).is_none_or(|v| v.is_nan()));
+
+        let nan_range = LinearScale::new()
+            .domain(0.0, 100.0)
+            .range(f64::NAN, f64::NAN)
+            .clamp(true);
+        assert!(nan_range.scale(50.0).is_nan());
+        assert!(nan_range.invert(1.0).is_none_or(|v| v.is_nan() || v.is_finite()));
     }
 
     #[test]

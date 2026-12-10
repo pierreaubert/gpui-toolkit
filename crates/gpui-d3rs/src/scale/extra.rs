@@ -152,10 +152,7 @@ impl RadialScale {
 impl Scale<f64, f64> for RadialScale {
     fn scale(&self, mut value: f64) -> f64 {
         if self.clamped {
-            value = value.clamp(
-                self.domain_min.min(self.domain_max),
-                self.domain_min.max(self.domain_max),
-            );
+            value = super::clamp_to_finite_bounds(value, self.domain_min, self.domain_max);
         }
         let span = self.domain_max - self.domain_min;
         let sq0 = Self::signed_square(self.range_min);
@@ -260,9 +257,7 @@ impl Scale<f64, f64> for PiecewiseScale {
         let descending = d[k - 1] < d[0];
 
         if self.clamped {
-            let lo = d[0].min(d[k - 1]);
-            let hi = d[0].max(d[k - 1]);
-            value = value.clamp(lo, hi);
+            value = super::clamp_to_finite_bounds(value, d[0], d[k - 1]);
         }
 
         let seg = if descending {
@@ -297,9 +292,7 @@ impl Scale<f64, f64> for PiecewiseScale {
         let descending = r[k - 1] < r[0];
         let mut v = value;
         if self.clamped {
-            let lo = r[0].min(r[k - 1]);
-            let hi = r[0].max(r[k - 1]);
-            v = v.clamp(lo, hi);
+            v = super::clamp_to_finite_bounds(v, r[0], r[k - 1]);
         }
 
         let seg = if descending {

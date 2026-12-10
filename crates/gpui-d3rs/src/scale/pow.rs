@@ -146,10 +146,7 @@ impl PowScale {
 impl Scale<f64, f64> for PowScale {
     fn scale(&self, value: f64) -> f64 {
         let value = if self.clamped {
-            value.clamp(
-                self.domain_min.min(self.domain_max),
-                self.domain_min.max(self.domain_max),
-            )
+            super::clamp_to_finite_bounds(value, self.domain_min, self.domain_max)
         } else {
             value
         };
@@ -168,10 +165,7 @@ impl Scale<f64, f64> for PowScale {
 
     fn invert(&self, value: f64) -> Option<f64> {
         let value = if self.clamped {
-            value.clamp(
-                self.range_min.min(self.range_max),
-                self.range_min.max(self.range_max),
-            )
+            super::clamp_to_finite_bounds(value, self.range_min, self.range_max)
         } else {
             value
         };
