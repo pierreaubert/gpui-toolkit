@@ -123,20 +123,22 @@ gpui-ui-kit-macros = { path = "crates/gpui-ui-kit-macros", version = "0.11" }
 
 # GPUI framework derived from Zed. The dependency keys retain the upstream
 # Rust crate names, while package names are namespaced for crates.io.
-# M6: every sotf-3rdparties dep tracks the fork's default branch (main).
-# The pins must move together: fork crates reference each other, so a split
-# rev would compile two copies of gpui.
-# Zed v1.25.2 stack landed on sotf-3rdparties main via PR #10 (sotf#243);
-# the GPUI family tracks the default branch like every other fork dep.
-gpui = { package = "sotf-gpui-toolkit-gpui", git = "https://github.com/pierreaubert/sotf-3rdparties", version = "0.2.3", default-features = false }
-gpui_apple = { package = "sotf-gpui-toolkit-gpui-apple", git = "https://github.com/pierreaubert/sotf-3rdparties", version = "0.1.0", default-features = false, features = ["font-kit"] }
-gpui_macos = { package = "sotf-gpui-toolkit-gpui-macos", git = "https://github.com/pierreaubert/sotf-3rdparties", version = "0.1.2", default-features = false, features = ["font-kit"] }
-gpui_linux = { package = "sotf-gpui-toolkit-gpui-linux", git = "https://github.com/pierreaubert/sotf-3rdparties", version = "0.1.0", default-features = false }
-gpui_windows = { package = "sotf-gpui-toolkit-gpui-windows", git = "https://github.com/pierreaubert/sotf-3rdparties", version = "0.1.2", default-features = false }
-gpui_wgpu = { package = "sotf-gpui-toolkit-gpui-wgpu", git = "https://github.com/pierreaubert/sotf-3rdparties", version = "0.1.3" }
-gpui_web = { package = "sotf-gpui-toolkit-gpui-web", git = "https://github.com/pierreaubert/sotf-3rdparties", version = "0.1.1" }
-wgpu = { package = "sotf-wgpu",  git = "https://github.com/pierreaubert/sotf-3rdparties", version = "29.0.0" }
-vello = { package = "sotf-vello", git = "https://github.com/pierreaubert/sotf-3rdparties", version = "0.10.0", default-features = false, features = ["wgpu"] }
+# M6: every sotf-3rdparties dep is pinned to the same fork rev (the one
+# recorded in Cargo.lock; the [patch.crates-io] block entry is the one
+# documented exception). The pins must move together -- edit every rev
+# below, then cargo update: fork
+# crates reference each other, so a split rev would compile two copies
+# of gpui.
+# Zed v1.25.2 stack landed on sotf-3rdparties main via PR #10 (sotf#243).
+gpui = { package = "sotf-gpui-toolkit-gpui", git = "https://github.com/pierreaubert/sotf-3rdparties", rev = "e2bd32ed1594103ad31a77b79ae078ff0cf8f395", version = "0.2.3", default-features = false }
+gpui_apple = { package = "sotf-gpui-toolkit-gpui-apple", git = "https://github.com/pierreaubert/sotf-3rdparties", rev = "e2bd32ed1594103ad31a77b79ae078ff0cf8f395", version = "0.1.0", default-features = false, features = ["font-kit"] }
+gpui_macos = { package = "sotf-gpui-toolkit-gpui-macos", git = "https://github.com/pierreaubert/sotf-3rdparties", rev = "e2bd32ed1594103ad31a77b79ae078ff0cf8f395", version = "0.1.2", default-features = false, features = ["font-kit"] }
+gpui_linux = { package = "sotf-gpui-toolkit-gpui-linux", git = "https://github.com/pierreaubert/sotf-3rdparties", rev = "e2bd32ed1594103ad31a77b79ae078ff0cf8f395", version = "0.1.0", default-features = false }
+gpui_windows = { package = "sotf-gpui-toolkit-gpui-windows", git = "https://github.com/pierreaubert/sotf-3rdparties", rev = "e2bd32ed1594103ad31a77b79ae078ff0cf8f395", version = "0.1.2", default-features = false }
+gpui_wgpu = { package = "sotf-gpui-toolkit-gpui-wgpu", git = "https://github.com/pierreaubert/sotf-3rdparties", rev = "e2bd32ed1594103ad31a77b79ae078ff0cf8f395", version = "0.1.3" }
+gpui_web = { package = "sotf-gpui-toolkit-gpui-web", git = "https://github.com/pierreaubert/sotf-3rdparties", rev = "e2bd32ed1594103ad31a77b79ae078ff0cf8f395", version = "0.1.1" }
+wgpu = { package = "sotf-wgpu",  git = "https://github.com/pierreaubert/sotf-3rdparties", rev = "e2bd32ed1594103ad31a77b79ae078ff0cf8f395", version = "29.0.0" }
+vello = { package = "sotf-vello", git = "https://github.com/pierreaubert/sotf-3rdparties", rev = "e2bd32ed1594103ad31a77b79ae078ff0cf8f395", version = "0.10.0", default-features = false, features = ["wgpu"] }
 vello_cpu = { version = "0.3.0" }
 peniko = { version = "0.6.1" }
 kurbo = { version = "0.13.1" }
@@ -178,8 +180,8 @@ block2 = "0.6"
 core-foundation = "0.10"
 core-graphics = "0.25"
 core-text = "22"
-font-kit = { package = "sotf-zed-font-kit", version = "0.14.1-zed", git = "https://github.com/pierreaubert/sotf-3rdparties", default-features = false, features = ["source"] }
-objc = { version = "0.2", package = "sotf-objc", git = "https://github.com/pierreaubert/sotf-3rdparties" }
+font-kit = { package = "sotf-zed-font-kit", version = "0.14.1-zed", git = "https://github.com/pierreaubert/sotf-3rdparties", rev = "e2bd32ed1594103ad31a77b79ae078ff0cf8f395", default-features = false, features = ["source"] }
+objc = { version = "0.2", package = "sotf-objc", git = "https://github.com/pierreaubert/sotf-3rdparties", rev = "e2bd32ed1594103ad31a77b79ae078ff0cf8f395" }
 oslog = "0.2"
 security-framework = "3.7"
 
@@ -320,6 +322,12 @@ codegen-units = 256
 
 [patch.crates-io]
 # Avoid uninhabited Objective-C block statics rejected by future Rust versions.
+# Deliberately NOT the workspace fork rev: cargo patches match by the
+# replacement's package name, and at the workspace rev the fork crate is
+# renamed `sotf-block`, which no longer patches crates.io `block` (cocoa's
+# dependency). 5a4634a is the last rev where it is still named `block`;
+# it is an ancestor of the workspace rev, and `block` is a leaf crate, so
+# the split checkout cannot duplicate any gpui-family crate.
 block = { git = "https://github.com/pierreaubert/sotf-3rdparties", rev = "5a4634af0916b5f53effa5ef6340efd90af32285" }
 # SOTF owned maintenance forks; upstream 2.1.1, local version 2.1.2.
 

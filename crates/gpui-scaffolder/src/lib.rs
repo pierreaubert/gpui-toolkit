@@ -17,7 +17,8 @@ const RUST_VERSION: &str = "1.100";
 const GPUI_VERSION: &str = "0.2.3";
 const GPUI_PACKAGE: &str = "sotf-gpui-toolkit-gpui";
 const GPUI_GIT: &str = "https://github.com/pierreaubert/sotf-3rdparties";
-const SCAFFOLD_TEMPLATE_VERSION: &str = "3";
+const GPUI_REV: &str = "e2bd32ed1594103ad31a77b79ae078ff0cf8f395";
+const SCAFFOLD_TEMPLATE_VERSION: &str = "4";
 /// Name of the native Rust scaffold template.
 pub const DEFAULT_TEMPLATE: &str = "default";
 /// Name of the Python-authored mobile app template (embedded `CPython` hosts,
@@ -1389,7 +1390,7 @@ crate-type = ["rlib", "staticlib", "cdylib"]
 resolver = "3"
 
 [dependencies]
-gpui = {{ package = "{gpui_package}", git = "{gpui_git}", version = "{gpui_version}", default-features = false }}
+gpui = {{ package = "{gpui_package}", git = "{gpui_git}", version = "{gpui_version}", rev = "{gpui_rev}", default-features = false }}
 gpui-miniapp = {{ path = "{miniapp_path}" }}
 gpui-ui-kit = {{ path = "{ui_kit_path}" }}
 # The GPUI graph (parking_lot_core 0.10) requires libc >= 0.2.191; a
@@ -1402,6 +1403,7 @@ libc = "0.2.191"
         gpui_version = GPUI_VERSION,
         gpui_package = GPUI_PACKAGE,
         gpui_git = GPUI_GIT,
+        gpui_rev = GPUI_REV,
         miniapp_path = cargo_path(&dependencies.miniapp),
         ui_kit_path = cargo_path(&dependencies.ui_kit),
     );
@@ -1467,6 +1469,7 @@ title = "{title}"
 gpui_version = "{gpui_version}"
 gpui_package = "{gpui_package}"
 gpui_git = "{gpui_git}"
+gpui_rev = "{gpui_rev}"
 "#,
         generator_version = env!("CARGO_PKG_VERSION"),
         template_version = SCAFFOLD_TEMPLATE_VERSION,
@@ -1478,6 +1481,7 @@ gpui_git = "{gpui_git}"
         gpui_version = GPUI_VERSION,
         gpui_package = GPUI_PACKAGE,
         gpui_git = GPUI_GIT,
+        gpui_rev = GPUI_REV,
     )
 }
 
@@ -2383,7 +2387,7 @@ mod tests {
         assert!(manifest.contains("[workspace]"));
         assert!(manifest.contains("crate-type = [\"rlib\", \"staticlib\", \"cdylib\"]"));
         assert!(manifest.contains(&format!(
-            r#"gpui = {{ package = "{GPUI_PACKAGE}", git = "{GPUI_GIT}", version = "{GPUI_VERSION}", default-features = false }}"#
+            r#"gpui = {{ package = "{GPUI_PACKAGE}", git = "{GPUI_GIT}", version = "{GPUI_VERSION}", rev = "{GPUI_REV}", default-features = false }}"#
         )));
         assert!(manifest.contains("gpui-miniapp"));
         assert!(manifest.contains("gpui-ui-kit"));
@@ -2442,6 +2446,10 @@ mod tests {
         assert_eq!(
             metadata.get("gpui_git").and_then(toml::Value::as_str),
             Some(GPUI_GIT)
+        );
+        assert_eq!(
+            metadata.get("gpui_rev").and_then(toml::Value::as_str),
+            Some(GPUI_REV)
         );
 
         let justfile = fs::read_to_string(scaffolded.app_dir.join("Justfile"))?;
@@ -2666,7 +2674,7 @@ mod tests {
 
         let mut manifest = fs::read_to_string(manifest_path)?;
         let generated_gpui = format!(
-            r#"gpui = {{ package = "{GPUI_PACKAGE}", git = "{GPUI_GIT}", version = "{GPUI_VERSION}", default-features = false }}"#
+            r#"gpui = {{ package = "{GPUI_PACKAGE}", git = "{GPUI_GIT}", version = "{GPUI_VERSION}", rev = "{GPUI_REV}", default-features = false }}"#
         );
         let local_gpui = local_gpui_dependency(&toolkit_root, workspace_gpui)?;
         if !manifest.contains(&generated_gpui) {
@@ -2713,8 +2721,17 @@ mod tests {
                 .get("rev")
                 .and_then(toml::Value::as_str)
                 .with_context(|| format!("workspace crates.io Git patch {name} must have a rev"))?;
+            // Carry a package rename through: the fork's block crate is
+            // published as sotf-block, so an unrenamed patch entry no
+            // longer matches any package at the pinned rev.
+            let package_part = dependency
+                .get("package")
+                .and_then(toml::Value::as_str)
+                .map_or_else(String::new, |package| {
+                    format!("package = \"{}\", ", toml_string(package))
+                });
             manifest.push_str(&format!(
-                "{name} = {{ git = \"{}\", rev = \"{}\" }}\n",
+                "{name} = {{ {package_part}git = \"{}\", rev = \"{}\" }}\n",
                 toml_string(git),
                 toml_string(rev),
             ));
@@ -2805,6 +2822,10 @@ mod tests {
             Some(GPUI_VERSION)
         );
         assert_eq!(
+            workspace_gpui.get("rev").and_then(toml::Value::as_str),
+            Some(GPUI_REV)
+        );
+        assert_eq!(
             workspace_gpui
                 .get("default-features")
                 .and_then(toml::Value::as_bool),
@@ -2826,7 +2847,7 @@ mod tests {
         assert_eq!(
             local_gpui_dependency(&toolkit_root, workspace_gpui)?,
             format!(
-                r#"gpui = {{ package = "{GPUI_PACKAGE}", git = "{GPUI_GIT}", version = "{GPUI_VERSION}", default-features = false }}"#
+                r#"gpui = {{ package = "{GPUI_PACKAGE}", git = "{GPUI_GIT}", version = "{GPUI_VERSION}", rev = "{GPUI_REV}", default-features = false }}"#
             )
         );
         Ok(())
