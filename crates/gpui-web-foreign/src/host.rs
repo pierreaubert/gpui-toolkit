@@ -294,19 +294,6 @@ fn create_editor_inner(
     let _ = input_style.set_property("width", "1px");
     let _ = input_style.set_property("height", "1px");
     let _ = input_style.set_property("opacity", "0");
-    let appended = document
-        .body()
-        .and_then(|body| body.append_child(&input_element).ok())
-        .or_else(|| {
-            canvas
-                .parent_node()
-                .and_then(|parent| parent.append_child(&input_element).ok())
-        });
-    if appended.is_none() {
-        console_error("gpui-web-foreign: could not attach the hidden input element");
-        return 0;
-    }
-
     let state = WebForeignEditor {
         label: label.to_string(),
         editor_id: Cell::new(0),
@@ -337,6 +324,24 @@ fn create_editor_inner(
         return 0;
     };
     with_editor(editor_id, |editor| editor.editor_id.set(editor_id));
+
+    // Attach the hidden input only now that creation cannot fail above:
+    // appending before the registry insert would leak the element into
+    // the page on token-exhaustion paths (state Drop removes it, but do
+    // not rely on drop-during-failed-insert for DOM cleanup).
+    let appended = document
+        .body()
+        .and_then(|body| body.append_child(&input_element).ok())
+        .or_else(|| {
+            canvas
+                .parent_node()
+                .and_then(|parent| parent.append_child(&input_element).ok())
+        });
+    if appended.is_none() {
+        console_error("gpui-web-foreign: could not attach the hidden input element");
+        destroy_editor(editor_id);
+        return 0;
+    }
 
     // Forward transition-only focus/hover to the renderer.
     with_editor(editor_id, |editor| {
