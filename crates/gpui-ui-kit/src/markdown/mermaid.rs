@@ -244,8 +244,22 @@ impl MermaidDiagram {
     }
 }
 
+/// Caps for untrusted markdown input: beyond these, parsing fails
+/// with a clean error instead of spending unbounded layout time.
+const MAX_MERMAID_SOURCE_BYTES: usize = 256 * 1024;
+const MAX_MERMAID_LINES: usize = 8_192;
+const MAX_MERMAID_NODES: usize = 2_048;
+const MAX_MERMAID_EDGES: usize = 8_192;
+
 /// Parse a Mermaid source snippet into a theme-independent [`MermaidDiagram`].
 pub fn parse_mermaid(source: &str) -> Result<MermaidDiagram, MermaidError> {
+    if source.len() > MAX_MERMAID_SOURCE_BYTES {
+        return Err(MermaidError {
+            message: format!(
+                "Mermaid diagram exceeds maximum of {MAX_MERMAID_SOURCE_BYTES} bytes"
+            ),
+        });
+    }
     let cleaned = strip_comments_and_frontmatter(source);
     let mut lines = cleaned
         .lines()
@@ -259,6 +273,15 @@ pub fn parse_mermaid(source: &str) -> Result<MermaidDiagram, MermaidError> {
         });
     };
 
+    let rest: Vec<&str> = lines.collect();
+    if rest.len() > MAX_MERMAID_LINES {
+        return Err(MermaidError {
+            message: format!(
+                "Mermaid diagram exceeds maximum of {MAX_MERMAID_LINES} lines"
+            ),
+        });
+    }
+
     let header_lower = header.to_ascii_lowercase();
     if header_lower.starts_with("flowchart") || header_lower.starts_with("graph") {
         let dir_token = header
@@ -267,20 +290,16 @@ pub fn parse_mermaid(source: &str) -> Result<MermaidDiagram, MermaidError> {
             .unwrap_or("TD")
             .trim_end_matches(';');
         let direction = parse_direction(dir_token)?;
-        let rest: Vec<&str> = lines.collect();
         parse_flowchart(direction, &rest).map(MermaidDiagram::Flowchart)
     } else if header_lower == "sequencediagram" || header_lower.starts_with("sequencediagram ") {
-        let rest: Vec<&str> = lines.collect();
         parse_sequence_diagram(&rest).map(MermaidDiagram::Sequence)
     } else if header_lower == "statediagram-v2"
         || header_lower == "statediagram"
         || header_lower.starts_with("statediagram ")
         || header_lower.starts_with("statediagram-v2 ")
     {
-        let rest: Vec<&str> = lines.collect();
         parse_state_diagram(&rest).map(MermaidDiagram::State)
     } else if header_lower.starts_with("xychart-beta") || header_lower.starts_with("xychart") {
-        let rest: Vec<&str> = lines.collect();
         parse_xychart(&rest).map(MermaidDiagram::XyChart)
     } else {
         Err(MermaidError {
@@ -419,6 +438,7 @@ fn parse_flowchart(
         });
     }
 
+    check_graph_size(&nodes, &edges)?;
     Ok(layout_sugiyama(direction, nodes, edges))
 }
 
@@ -789,6 +809,20 @@ fn measure_node_box(label: &str, shape: FlowNodeShape) -> (f32, f32) {
     }
 }
 
+/// Enforces the node/edge caps before the super-linear layout passes.
+fn check_graph_size(nodes: &[RawFlowNode], edges: &[RawFlowEdge]) -> Result<(), MermaidError> {
+    if nodes.len() > MAX_MERMAID_NODES || edges.len() > MAX_MERMAID_EDGES {
+        return Err(MermaidError {
+            message: format!(
+                "Mermaid diagram exceeds maximum of {MAX_MERMAID_NODES} nodes / {MAX_MERMAID_EDGES} edges ({} nodes, {} edges)",
+                nodes.len(),
+                edges.len()
+            ),
+        });
+    }
+    Ok(())
+}
+
 fn layout_sugiyama(
     direction: FlowDirection,
     raw_nodes: Vec<RawFlowNode>,
@@ -806,21 +840,32 @@ fn layout_sugiyama(
     let mut color = vec![0u8; n]; // 0 = unvisited, 1 = active, 2 = done
     let mut reversed_pairs: std::collections::HashSet<(usize, usize)> =
         std::collections::HashSet::new();
+    // Iterative DFS with an explicit (node, child-index) stack: a
+    // recursive walk overflows the call stack on a long user-supplied
+    // chain (`A-->B-->C...`). Same color/back-edge semantics.
     fn dfs_cycle(
-        u: usize,
+        start: usize,
         adj: &[Vec<usize>],
         color: &mut [u8],
         reversed: &mut std::collections::HashSet<(usize, usize)>,
     ) {
-        color[u] = 1;
-        for &v in &adj[u] {
+        color[start] = 1;
+        let mut stack: Vec<(usize, usize)> = vec![(start, 0)];
+        while let Some(&mut (u, ref mut child_idx)) = stack.last_mut() {
+            if *child_idx >= adj[u].len() {
+                color[u] = 2;
+                stack.pop();
+                continue;
+            }
+            let v = adj[u][*child_idx];
+            *child_idx += 1;
             if color[v] == 1 {
                 reversed.insert((u, v));
             } else if color[v] == 0 {
-                dfs_cycle(v, adj, color, reversed);
+                color[v] = 1;
+                stack.push((v, 0));
             }
         }
-        color[u] = 2;
     }
     for i in 0..n {
         if color[i] == 0 {
@@ -898,28 +943,14 @@ fn layout_sugiyama(
     for pass in 0..6usize {
         if pass.is_multiple_of(2) {
             for (l, nodes_at_l) in layer_nodes.iter_mut().enumerate().take(num_layers).skip(1) {
-                nodes_at_l.sort_by(|&a, &b| {
-                    let bary_a = neighbor_barycenter(a, l - 1, &dag_in, &dag_out, &layers, &pos_in_layer);
-                    let bary_b = neighbor_barycenter(b, l - 1, &dag_in, &dag_out, &layers, &pos_in_layer);
-                    bary_a
-                        .partial_cmp(&bary_b)
-                        .unwrap_or(std::cmp::Ordering::Equal)
-                        .then_with(|| a.cmp(&b))
-                });
+                sort_by_barycenter(nodes_at_l, l - 1, &dag_in, &dag_out, &layers, &pos_in_layer);
                 for (rank, &u) in nodes_at_l.iter().enumerate() {
                     pos_in_layer[u] = rank;
                 }
             }
         } else {
             for l in (0..num_layers.saturating_sub(1)).rev() {
-                layer_nodes[l].sort_by(|&a, &b| {
-                    let bary_a = neighbor_barycenter(a, l + 1, &dag_in, &dag_out, &layers, &pos_in_layer);
-                    let bary_b = neighbor_barycenter(b, l + 1, &dag_in, &dag_out, &layers, &pos_in_layer);
-                    bary_a
-                        .partial_cmp(&bary_b)
-                        .unwrap_or(std::cmp::Ordering::Equal)
-                        .then_with(|| a.cmp(&b))
-                });
+                sort_by_barycenter(&mut layer_nodes[l], l + 1, &dag_in, &dag_out, &layers, &pos_in_layer);
                 for (rank, &u) in layer_nodes[l].iter().enumerate() {
                     pos_in_layer[u] = rank;
                 }
@@ -1050,6 +1081,39 @@ fn layout_sugiyama(
         edges,
         width: total_w,
         height: total_h,
+    }
+}
+
+/// Sorts one layer by neighbor barycenter with keys computed once per
+/// node. (A comparator recomputing barycenters would re-walk
+/// adjacency inside every comparison: O(L log L * degree).) The key
+/// depends only on the *adjacent* layer's positions, which do not
+/// change while this layer sorts, so precomputing is exact.
+fn sort_by_barycenter(
+    layer: &mut [usize],
+    neighbor_layer: usize,
+    dag_in: &[Vec<usize>],
+    dag_out: &[Vec<usize>],
+    layers: &[usize],
+    pos_in_layer: &[usize],
+) {
+    let mut keyed: Vec<(usize, f32)> = layer
+        .iter()
+        .map(|&node| {
+            (
+                node,
+                neighbor_barycenter(node, neighbor_layer, dag_in, dag_out, layers, pos_in_layer),
+            )
+        })
+        .collect();
+    keyed.sort_by(|&(a, bary_a), &(b, bary_b)| {
+        bary_a
+            .partial_cmp(&bary_b)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.cmp(&b))
+    });
+    for (slot, (node, _)) in layer.iter_mut().zip(keyed) {
+        *slot = node;
     }
 }
 
@@ -1221,6 +1285,7 @@ fn parse_state_diagram(lines: &[&str]) -> Result<LayeredGraphLayout, MermaidErro
         });
     }
 
+    check_graph_size(&nodes, &edges)?;
     Ok(layout_sugiyama(direction, nodes, edges))
 }
 
@@ -2584,4 +2649,37 @@ pub fn render_mermaid_block(
                 .text_color(theme.code_text)
                 .child(source.clone()),
         )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{MermaidDiagram, parse_mermaid};
+
+    #[test]
+    fn long_chain_layouts_without_stack_overflow() {
+        // 1500-node chain: recursive cycle-DFS used to overflow here.
+        let mut source = String::from("flowchart TD\n");
+        for i in 0..1_499 {
+            source.push_str(&format!("n{i} --> n{}\n", i + 1));
+        }
+        let diagram = parse_mermaid(&source).expect("long chain parses");
+        let MermaidDiagram::Flowchart(layout) = diagram else {
+            panic!("expected flowchart");
+        };
+        assert_eq!(layout.nodes.len(), 1_500);
+    }
+
+    #[test]
+    fn oversized_diagrams_fail_with_clean_error() {
+        let mut source = String::from("flowchart TD\n");
+        for i in 0..2_100 {
+            source.push_str(&format!("n{i} --> n{}\n", i + 1));
+        }
+        let error = parse_mermaid(&source).unwrap_err();
+        assert!(error.message.contains("exceeds maximum"), "{error:?}");
+
+        let huge = format!("flowchart TD\n{}", "A --> B\n".repeat(40_000));
+        let error = parse_mermaid(&huge).unwrap_err();
+        assert!(error.message.contains("exceeds maximum"), "{error:?}");
+    }
 }
