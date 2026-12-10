@@ -359,3 +359,54 @@ impl<'a> Parser<'a> {
         self.emit(instruction, arity)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui_mesh::Cells;
+
+    fn dataset() -> DataSet {
+        DataSet::new("expr-test", vec![[0.0; 3]], Cells::from_cells(&[]))
+    }
+
+    #[test]
+    fn nesting_at_depth_cap_parses_one_more_is_rejected() {
+        // Each unary minus is one `unary()` frame, and the innermost
+        // operand adds one more: MAX_DEPTH - 1 minuses peak exactly at
+        // the cap, MAX_DEPTH minuses cross it.
+        let at_cap = format!("{}1", "-".repeat(MAX_DEPTH - 1));
+        Expression::new(&dataset(), &at_cap).expect("nesting at the cap must parse");
+
+        let past_cap = format!("{}1", "-".repeat(MAX_DEPTH));
+        match Expression::new(&dataset(), &past_cap) {
+            Ok(_) => panic!("nesting past the cap must be rejected"),
+            Err(error) => assert!(
+                error.to_string().contains("nesting exceeds 128 levels"),
+                "unexpected error: {error}"
+            ),
+        }
+    }
+
+    #[test]
+    fn source_and_instruction_caps_reject_oversize_input() {
+        let long_source = "1".repeat(MAX_SOURCE_BYTES + 1);
+        match Expression::new(&dataset(), &long_source) {
+            Ok(_) => panic!("source past 64 KiB must be rejected"),
+            Err(error) => assert!(
+                error.to_string().contains("64 KiB"),
+                "unexpected error: {error}"
+            ),
+        }
+
+        // "1+1+1+..." emits one Number and one Binary per term after the
+        // first; MAX_INSTRUCTIONS terms stay under, well past it errors.
+        let many_terms = vec!["1"; MAX_INSTRUCTIONS].join("+");
+        match Expression::new(&dataset(), &many_terms) {
+            Ok(_) => panic!("bytecode past the instruction cap must be rejected"),
+            Err(error) => assert!(
+                error.to_string().contains("instruction"),
+                "unexpected error: {error}"
+            ),
+        }
+    }
+}

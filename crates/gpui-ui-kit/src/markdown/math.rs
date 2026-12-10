@@ -1339,7 +1339,7 @@ pub fn render_math_node(node: &MathNode, color: Rgba, compact: bool) -> Div {
 
 #[cfg(test)]
 mod tests {
-    use super::{MathNode, format_inline_math, parse_math};
+    use super::{MAX_MATH_DEPTH, MathNode, format_inline_math, parse_math};
 
     #[test]
     fn absurd_nesting_truncates_instead_of_overflowing() {
@@ -1367,5 +1367,31 @@ mod tests {
             MathNode::Row(_)
         ));
         assert_eq!(format_inline_math("x + 1"), "x + 1");
+    }
+
+    #[test]
+    fn nesting_at_depth_cap_parses_one_more_truncates() {
+        // The entry sequence is depth 1 and each brace group adds one
+        // frame: MAX_MATH_DEPTH - 1 braces peak exactly at the cap and
+        // keep the payload; one more brace truncates it away.
+        let at_cap = format!(
+            "{}x{}",
+            "{".repeat(MAX_MATH_DEPTH - 1),
+            "}".repeat(MAX_MATH_DEPTH - 1)
+        );
+        assert!(
+            parse_math(&at_cap).to_inline_string().contains('x'),
+            "nesting at the cap must keep its payload"
+        );
+
+        let past_cap = format!(
+            "{}x{}",
+            "{".repeat(MAX_MATH_DEPTH),
+            "}".repeat(MAX_MATH_DEPTH)
+        );
+        assert!(
+            !parse_math(&past_cap).to_inline_string().contains('x'),
+            "nesting past the cap must truncate the payload"
+        );
     }
 }
