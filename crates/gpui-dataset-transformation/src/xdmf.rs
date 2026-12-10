@@ -68,10 +68,81 @@ fn u32_bytes(values: &[u32]) -> Vec<u8> {
     out
 }
 
+/// Escapes a value for double-quoted XML attributes.
+fn escape_xml_attr(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for ch in value.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+/// Escapes a value for XML element text.
+fn escape_xml_text(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for ch in value.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+/// Reverses the named XML entities the writer emits.
+fn unescape_xml(value: &str) -> String {
+    value
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&amp;", "&")
+}
+
+/// Sidecar file stem: only safe filename characters survive, so a
+/// dataset or field name can never traverse directories.
+fn sanitize_file_stem(name: &str) -> String {
+    let stem: String = name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if stem.is_empty() { "dataset".into() } else { stem }
+}
+
+/// Rejects sidecar references that could escape the document folder.
+fn check_sidecar_name(file: &str) -> Result<(), String> {
+    if file.is_empty()
+        || file.contains('/')
+        || file.contains('\\')
+        || file.split(['/', '\\']).any(|part| part == "..")
+        || file.starts_with('.')
+    {
+        return Err(format!("unsafe XDMF sidecar name '{file}'"));
+    }
+    Ok(())
+}
+
 fn data_item(out: &mut String, name: &str, dims: &str, number_type: &str, file: &str) {
     let _ = write!(
         out,
-        "<DataItem Name=\"{name}\" Dimensions=\"{dims}\" NumberType=\"{number_type}\" Precision=\"8\" Endian=\"Little\" Format=\"Binary\">{file}</DataItem>"
+        "<DataItem Name=\"{}\" Dimensions=\"{dims}\" NumberType=\"{number_type}\" Precision=\"8\" Endian=\"Little\" Format=\"Binary\">{}</DataItem>",
+        escape_xml_attr(name),
+        escape_xml_text(file)
     );
 }
 
@@ -81,7 +152,7 @@ fn data_item(out: &mut String, name: &str, dims: &str, number_type: &str, file: 
 /// under exactly those names for [`read_xdmf`] to find them.
 #[must_use]
 pub fn write_xdmf(dataset: &DataSet) -> XdmfBundle {
-    let base = dataset.id.replace(['/', '\\', ' '], "_");
+    let base = sanitize_file_stem(&dataset.id);
     let mut binaries: Vec<(String, Vec<u8>)> = Vec::new();
     let points_file = format!("{base}_points.bin");
     let points: Vec<f64> = dataset.positions.iter().flatten().copied().collect();
@@ -108,7 +179,7 @@ pub fn write_xdmf(dataset: &DataSet) -> XdmfBundle {
         xml,
         "<Xdmf Version=\"3.0\"><Domain><Grid Name=\"{}\" GridType=\"Uniform\">\
          <Geometry GeometryType=\"XYZ\">",
-        dataset.id
+        escape_xml_attr(&dataset.id)
     );
     data_item(
         &mut xml,
@@ -149,13 +220,13 @@ pub fn write_xdmf(dataset: &DataSet) -> XdmfBundle {
             };
             let components = field.data.components();
             let flat = crate::validity::canonical_flat(field);
-            let file = format!("{base}_{}.bin", field.name.replace(['/', '\\', ' '], "_"));
+            let file = format!("{base}_{}.bin", sanitize_file_stem(&field.name));
             let count = flat.len() / components.max(1);
             binaries.push((file.clone(), f64_bytes(&flat)));
             let _ = write!(
                 xml,
                 "<Attribute Name=\"{}\" AttributeType=\"{attribute_type}\" Center=\"{center}\">",
-                field.name
+                escape_xml_attr(&field.name)
             );
             data_item(
                 &mut xml,
@@ -171,14 +242,12 @@ pub fn write_xdmf(dataset: &DataSet) -> XdmfBundle {
                     .iter()
                     .map(|valid| if *valid { 1.0 } else { 0.0 })
                     .collect();
-                let file = format!(
-                    "{base}_{}.bin",
-                    companion_name.replace(['/', '\\', ' '], "_")
-                );
+                let file = format!("{base}_{}.bin", sanitize_file_stem(&companion_name));
                 binaries.push((file.clone(), f64_bytes(&companion)));
                 let _ = write!(
                     xml,
-                    "<Attribute Name=\"{companion_name}\" AttributeType=\"Scalar\" Center=\"{center}\">"
+                    "<Attribute Name=\"{}\" AttributeType=\"Scalar\" Center=\"{center}\">",
+                    escape_xml_attr(&companion_name)
                 );
                 data_item(
                     &mut xml,
@@ -211,10 +280,31 @@ pub fn read_xdmf(xml: &str, resolve: impl Fn(&str) -> Option<Vec<u8>>) -> Result
             .find(|(n, _, _)| n == name)
             .ok_or_else(|| format!("XDMF document lacks DataItem '{name}'"))
     };
-    let load_f64 = |name: &str| -> Result<Vec<f64>, String> {
-        let (_, _, file) = item(name)?;
+    // Declared dimensions must match the resolved sidecar exactly:
+    // never size allocations or trust counts the bytes do not back.
+    let load_checked = |name: &str, elem_bytes: usize| -> Result<Vec<u8>, String> {
+        let (_, dims, file) = item(name)?;
+        check_sidecar_name(file)?;
         let bytes = resolve(file).ok_or_else(|| format!("cannot resolve sidecar '{file}'"))?;
-        Ok(bytes
+        let expected = dims
+            .split_whitespace()
+            .try_fold(1usize, |acc, d| {
+                d.parse::<usize>()
+                    .ok()
+                    .and_then(|d| acc.checked_mul(d))
+            })
+            .and_then(|count| count.checked_mul(elem_bytes))
+            .ok_or_else(|| format!("DataItem '{name}' has invalid Dimensions '{dims}'"))?;
+        if bytes.len() != expected {
+            return Err(format!(
+                "sidecar '{file}' holds {} bytes but Dimensions '{dims}' require {expected}",
+                bytes.len()
+            ));
+        }
+        Ok(bytes)
+    };
+    let load_f64 = |name: &str| -> Result<Vec<f64>, String> {
+        Ok(load_checked(name, 8)?
             .as_chunks::<8>()
             .0
             .iter()
@@ -222,9 +312,7 @@ pub fn read_xdmf(xml: &str, resolve: impl Fn(&str) -> Option<Vec<u8>>) -> Result
             .collect())
     };
     let load_u32 = |name: &str| -> Result<Vec<u32>, String> {
-        let (_, _, file) = item(name)?;
-        let bytes = resolve(file).ok_or_else(|| format!("cannot resolve sidecar '{file}'"))?;
-        Ok(bytes
+        Ok(load_checked(name, 4)?
             .as_chunks::<4>()
             .0
             .iter()
@@ -338,7 +426,7 @@ fn parse_data_items(xml: &str) -> Vec<(String, String, String)> {
             .find("</DataItem>")
             .map_or(after.len(), |c| tag_end + c);
         let file = after[tag_end + 1..close].trim().to_string();
-        items.push((attr("Name"), attr("Dimensions"), file));
+        items.push((unescape_xml(&attr("Name")), attr("Dimensions"), unescape_xml(&file)));
         rest = &after[(close + 11).min(after.len())..];
     }
     items
@@ -362,7 +450,7 @@ fn parse_attributes(xml: &str) -> Vec<(String, String, String)> {
                 tag[from..to].to_string()
             })
         };
-        out.push((attr("Name"), attr("Center"), attr("AttributeType")));
+        out.push((unescape_xml(&attr("Name")), attr("Center"), attr("AttributeType")));
         rest = &after[tag_end..];
     }
     out
@@ -401,6 +489,66 @@ mod tests {
             &[2.5; 8]
         );
         assert_eq!(parsed.validate(), Ok(()));
+    }
+
+    #[test]
+    fn special_characters_round_trip_through_escaped_xml() {
+        let dataset = DataSet::structured_grid("a<b\"&c", [2, 2, 2], [0.0; 3], [1.0; 3])
+            .unwrap()
+            .with_field(Field::scalar("x\"y&z", vec![1.5; 8]));
+        let bundle = write_xdmf(&dataset);
+        assert!(bundle.xml.contains("&quot;"), "xml: {}", bundle.xml);
+        assert!(bundle.xml.contains("&amp;"), "xml: {}", bundle.xml);
+        assert!(
+            bundle
+                .binaries
+                .iter()
+                .all(|(name, _)| !name.contains(['"', '&', '<', '/', ' '])),
+            "sidecar names must be sanitized: {:?}",
+            bundle.binaries.iter().map(|(n, _)| n).collect::<Vec<_>>()
+        );
+        let parsed = read_xdmf(&bundle.xml, |name| {
+            bundle
+                .binaries
+                .iter()
+                .find(|(n, _)| n == name)
+                .map(|(_, bytes)| bytes.clone())
+        })
+        .unwrap();
+        assert!(
+            parsed.field(Association::Point, "x\"y&z").is_some(),
+            "field name must survive the round trip"
+        );
+    }
+
+    #[test]
+    fn rejects_traversing_sidecars_and_dimension_mismatch() {
+        let dataset = DataSet::surface(
+            "s",
+            vec![[0.0; 3], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
+            &[[0, 1, 2]],
+        );
+        let bundle = write_xdmf(&dataset);
+        let resolve = |name: &str| {
+            bundle
+                .binaries
+                .iter()
+                .find(|(n, _)| n == name)
+                .map(|(_, bytes)| bytes.clone())
+        };
+        let evil = bundle
+            .xml
+            .replace("s_points.bin", "../evil.bin");
+        let error = read_xdmf(&evil, resolve).unwrap_err();
+        assert!(error.contains("unsafe XDMF sidecar"), "got: {error}");
+
+        let tampered = bundle.xml.replace(
+            "Dimensions=\"3 3\"",
+            "Dimensions=\"999999999 3\"",
+        );
+        assert_ne!(tampered, bundle.xml);
+        let error = read_xdmf(&tampered, resolve).unwrap_err();
+        assert!(error.contains("require"), "got: {error}");
     }
 
     #[test]
