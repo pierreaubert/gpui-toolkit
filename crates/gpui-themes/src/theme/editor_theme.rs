@@ -17,6 +17,7 @@ use std::fmt::Write as _;
 
 /// Complete theme definition with all UI colors
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct EditorTheme {
     /// Theme name for display
     pub name: String,
@@ -1114,7 +1115,11 @@ impl EditorTheme {
 
     /// Load theme from JSON string
     pub fn from_json(json: &str) -> Result<Self, serde_json::Error> {
-        serde_json::from_str(json)
+        let theme: Self = serde_json::from_str(json)?;
+        theme
+            .validate()
+            .map_err(serde::de::Error::custom)?;
+        Ok(theme)
     }
 
     /// Generate Rust code for this theme

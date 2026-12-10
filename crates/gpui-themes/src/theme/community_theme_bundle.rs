@@ -26,7 +26,9 @@ impl CommunityThemeBundle {
     }
 
     pub fn from_json(json: &str) -> Result<Self, serde_json::Error> {
-        serde_json::from_str(json)
+        let bundle: Self = serde_json::from_str(json)?;
+        bundle.validate().map_err(serde::de::Error::custom)?;
+        Ok(bundle)
     }
 
     pub fn validate(&self) -> Result<(), String> {

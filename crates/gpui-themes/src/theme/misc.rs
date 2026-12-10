@@ -44,6 +44,17 @@ pub fn slugify_theme_name(name: &str) -> String {
 
 /// Convert a display name into a conservative Rust function identifier.
 pub(super) fn rust_identifier(name: &str) -> String {
+    // Strict + reserved Rust keywords (2024) plus the path keywords
+    // that are never valid bare identifiers. A theme named e.g.
+    // "match" must not generate `pub fn match()`, which won't compile.
+    const RUST_KEYWORDS: &[&str] = &[
+        "as", "async", "await", "break", "const", "continue", "crate", "dyn", "else", "enum",
+        "extern", "false", "fn", "for", "if", "impl", "in", "let", "loop", "match", "mod", "move",
+        "mut", "pub", "ref", "return", "self", "Self", "static", "struct", "super", "trait",
+        "true", "type", "union", "unsafe", "use", "where", "while", "abstract", "become", "box",
+        "do", "final", "macro", "override", "priv", "typeof", "unsized", "virtual", "yield",
+        "try",
+    ];
     let mut identifier = slugify_theme_name(name).replace('-', "_");
     if identifier
         .chars()
@@ -51,6 +62,9 @@ pub(super) fn rust_identifier(name: &str) -> String {
         .is_none_or(|character| !character.is_ascii_alphabetic() && character != '_')
     {
         identifier.insert_str(0, "theme_");
+    }
+    if RUST_KEYWORDS.contains(&identifier.as_str()) {
+        identifier.push_str("_theme");
     }
     identifier
 }

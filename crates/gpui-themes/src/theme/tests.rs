@@ -17,6 +17,39 @@ use super::types::ThemeAppearance;
 pub use gpui_ui_kit::Color;
 
 #[test]
+fn from_json_validates_and_rejects_unknown_fields() {
+    let mut theme = EditorTheme::dark();
+    theme.band_colors.clear();
+    let json = theme.to_json().unwrap();
+    assert!(
+        EditorTheme::from_json(&json).is_err(),
+        "empty band_colors must fail validation on load"
+    );
+
+    let good = EditorTheme::dark().to_json().unwrap();
+    let with_unknown = good.replacen('{', "{\"definitely_not_a_theme_field\": true,", 1);
+    assert!(
+        EditorTheme::from_json(&with_unknown).is_err(),
+        "unknown fields must be denied"
+    );
+    EditorTheme::from_json(&good).expect("valid theme still loads");
+}
+
+#[test]
+fn keyword_theme_names_generate_compilable_identifiers() {
+    for keyword in ["match", "Self", "crate", "fn", "type"] {
+        let mut theme = EditorTheme::dark();
+        theme.name = keyword.into();
+        let code = theme.to_rust_code();
+        assert!(
+            !code.contains(&format!("pub fn {}(", keyword.to_lowercase())),
+            "keyword {keyword} leaked as a bare fn name: {}",
+            &code[..code.len().min(120)]
+        );
+    }
+}
+
+#[test]
 fn community_bundle_replaces_a_gallery_entry_with_the_same_id() {
     let theme = EditorTheme::dark();
     let mut manifest = CommunityThemeManifest::for_theme(&theme);
