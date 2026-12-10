@@ -14,6 +14,54 @@ fn fractional_bounds(min: f32, max: f32) -> (f32, f32) {
     (min, max.max(min))
 }
 
+/// Candidate-index storage with the same contract as `FreezeMask`:
+/// inline for typical containers (<= 64 entries, zero heap allocation
+/// in the steady-state resize path), spilling to a Vec only for wide
+/// containers.
+struct IndexList {
+    inline: [usize; 64],
+    len: usize,
+    spill: Vec<usize>,
+}
+
+impl IndexList {
+    fn new() -> Self {
+        Self {
+            inline: [0; 64],
+            len: 0,
+            spill: Vec::new(),
+        }
+    }
+
+    fn push(&mut self, idx: usize) {
+        if self.spill.is_empty() && self.len < 64 {
+            self.inline[self.len] = idx;
+        } else {
+            if self.spill.is_empty() {
+                self.spill.extend_from_slice(&self.inline[..self.len]);
+            }
+            self.spill.push(idx);
+        }
+        self.len += 1;
+    }
+
+    fn as_slice(&self) -> &[usize] {
+        if self.spill.is_empty() {
+            &self.inline[..self.len]
+        } else {
+            &self.spill
+        }
+    }
+
+    fn as_mut_slice(&mut self) -> &mut [usize] {
+        if self.spill.is_empty() {
+            &mut self.inline[..self.len]
+        } else {
+            &mut self.spill
+        }
+    }
+}
+
 pub(super) fn allocate_main_axis(
     children: &mut [ChildInfo],
     nodes: &[LayoutNode<'_>],
@@ -74,34 +122,34 @@ pub(super) fn allocate_main_axis(
 
     // Pass C: Priority-based collapse if minimums exceed remaining
     if total_minimums > space_after_fixed {
+        // Order candidates once by the collapse key (priority ascending,
+        // later siblings first on ties). Priorities do not change while
+        // collapsing, so one sort yields the identical sequence that
+        // repeatedly rescanning for the minimum produced, in O(s log s)
+        // instead of O(s) per collapsed child.
+        let mut candidates = IndexList::new();
+        for (idx, child) in children.iter().enumerate() {
+            if !child.user_collapsed
+                && !child.solver_collapsed
+                && nodes[child.node_index].collapsible()
+            {
+                candidates.push(idx);
+            }
+        }
+        candidates.as_mut_slice().sort_by(|&a, &b| {
+            nodes[children[a].node_index]
+                .priority()
+                .partial_cmp(&nodes[children[b].node_index].priority())
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| b.cmp(&a))
+        });
         let mut current_minimums = total_minimums;
         let mut current_space = space_after_fixed;
         let mut visible_count = initial_visible;
-        while current_minimums > current_space {
-            // Select the next lowest-priority candidate in place. Typical UI
-            // sibling counts are small, and this avoids allocating/sorting an
-            // index vector in the resize hot path.
-            let Some(idx) = children
-                .iter()
-                .enumerate()
-                .filter(|(_, child)| {
-                    !child.user_collapsed
-                        && !child.solver_collapsed
-                        && nodes[child.node_index].collapsible()
-                })
-                .min_by(|(a_index, a), (b_index, b)| {
-                    nodes[a.node_index]
-                        .priority()
-                        .partial_cmp(&nodes[b.node_index].priority())
-                        .unwrap_or(std::cmp::Ordering::Equal)
-                        // Equal priorities preserve declaration order by
-                        // overflowing later siblings first.
-                        .then_with(|| b_index.cmp(a_index))
-                })
-                .map(|(idx, _)| idx)
-            else {
+        for &idx in candidates.as_slice() {
+            if current_minimums <= current_space {
                 break;
-            };
+            }
             children[idx].solver_collapsed = true;
             current_minimums -= nodes[children[idx].node_index].sizing().min_size();
             if visible_count > 1 {
@@ -225,16 +273,29 @@ pub(super) fn distribute_remaining(
                 }
             }
         } else {
+            // Rounds below touch only fractional participants; collecting
+            // their indices once (in child order, so every sum and scan
+            // keeps its exact float behaviour) keeps wide containers
+            // from rescanning every sibling per round.
+            let mut participants = IndexList::new();
+            for (idx, child) in children.iter().enumerate() {
+                if !child.user_collapsed
+                    && !child.solver_collapsed
+                    && matches!(nodes[child.node_index].sizing(), Sizing::Fractional { .. })
+                {
+                    participants.push(idx);
+                }
+            }
             let mut frozen = FreezeMask::new(children.len());
             let mut frac_pool = distributable;
             loop {
                 let mut unfrozen_ratio = 0.0_f32;
                 let mut unfrozen_count = 0usize;
-                for (idx, child) in children.iter().enumerate() {
-                    if child.user_collapsed || child.solver_collapsed || frozen.is_frozen(idx) {
+                for &idx in participants.as_slice() {
+                    if frozen.is_frozen(idx) {
                         continue;
                     }
-                    let node = &nodes[child.node_index];
+                    let node = &nodes[children[idx].node_index];
                     if let Sizing::Fractional { initial, .. } = node.sizing() {
                         let ratio =
                             sanitize_ratio(prefs.ratio_for(node.id(), axis).unwrap_or(initial));
@@ -247,11 +308,11 @@ pub(super) fn distribute_remaining(
                 }
                 let unfrozen_desired = unfrozen_ratio * distributable;
                 let mut any_clamped = false;
-                for (idx, child) in children.iter_mut().enumerate() {
-                    if child.user_collapsed || child.solver_collapsed || frozen.is_frozen(idx) {
+                for &idx in participants.as_slice() {
+                    if frozen.is_frozen(idx) {
                         continue;
                     }
-                    let node = &nodes[child.node_index];
+                    let node = &nodes[children[idx].node_index];
                     if let Sizing::Fractional { initial, min, max } = node.sizing() {
                         let ratio =
                             sanitize_ratio(prefs.ratio_for(node.id(), axis).unwrap_or(initial));
@@ -262,13 +323,13 @@ pub(super) fn distribute_remaining(
                             ratio * distributable
                         };
                         if raw < min_b {
-                            child.allocated_size = min_b;
+                            children[idx].allocated_size = min_b;
                             frozen.freeze(idx);
                             frac_pool = (frac_pool - min_b).max(0.0);
                             used_by_fractional += min_b;
                             any_clamped = true;
                         } else if raw > max_b {
-                            child.allocated_size = max_b;
+                            children[idx].allocated_size = max_b;
                             frozen.freeze(idx);
                             frac_pool = (frac_pool - max_b).max(0.0);
                             used_by_fractional += max_b;
@@ -277,11 +338,11 @@ pub(super) fn distribute_remaining(
                     }
                 }
                 if !any_clamped {
-                    for (idx, child) in children.iter_mut().enumerate() {
-                        if child.user_collapsed || child.solver_collapsed || frozen.is_frozen(idx) {
+                    for &idx in participants.as_slice() {
+                        if frozen.is_frozen(idx) {
                             continue;
                         }
-                        let node = &nodes[child.node_index];
+                        let node = &nodes[children[idx].node_index];
                         if let Sizing::Fractional { initial, .. } = node.sizing() {
                             let ratio =
                                 sanitize_ratio(prefs.ratio_for(node.id(), axis).unwrap_or(initial));
@@ -290,7 +351,7 @@ pub(super) fn distribute_remaining(
                             } else {
                                 ratio * distributable
                             };
-                            child.allocated_size = alloc;
+                            children[idx].allocated_size = alloc;
                             used_by_fractional += alloc;
                         }
                     }
@@ -334,6 +395,24 @@ pub(super) fn distribute_remaining(
                 };
             }
         }
+        return;
+    }
+
+    // Wide containers take the sorted path: the freeze loop below
+    // rescans every child per round, which is quadratic when many
+    // items clamp in cascade. The threshold matches the FreezeMask
+    // inline capacity, so typical containers keep the exact loop (and
+    // its bit-identical float behaviour) and zero allocation.
+    let flex_count = children
+        .iter()
+        .filter(|child| {
+            !child.user_collapsed
+                && !child.solver_collapsed
+                && matches!(nodes[child.node_index].sizing(), Sizing::Flex { .. })
+        })
+        .count();
+    if flex_count > 64 {
+        distribute_flex_sorted(children, nodes, flex_remaining);
         return;
     }
 
@@ -398,6 +477,71 @@ pub(super) fn distribute_remaining(
                 }
             }
             break;
+        }
+    }
+}
+
+/// Flex distribution for wide containers (> 64 flex children).
+///
+/// Freezing condition for an item is `pool * (weight / total_weight)
+/// < min`, i.e. `weight / min < total_weight / pool`. Sorting by
+/// `weight / min` ascending turns the freeze cascade into one walk:
+/// freezing an item only raises the threshold, so once an item does
+/// not clamp, no later one does either. O(f log f) overall instead of
+/// a full rescan per freeze round. Pool arithmetic subtracts in
+/// threshold order rather than child order, so results can differ
+/// from the rescan loop by float rounding, never more.
+fn distribute_flex_sorted(children: &mut [ChildInfo], nodes: &[LayoutNode<'_>], flex_remaining: f32) {
+    struct Candidate {
+        idx: usize,
+        min: f32,
+        weight: f32,
+    }
+    let mut flex_pool = flex_remaining;
+    let mut candidates: Vec<Candidate> = Vec::new();
+    for (idx, child) in children.iter_mut().enumerate() {
+        if child.user_collapsed || child.solver_collapsed {
+            continue;
+        }
+        if let Sizing::Flex { min, weight } = nodes[child.node_index].sizing() {
+            let min_clean = if min.is_finite() { min.max(0.0) } else { 0.0 };
+            if !weight.is_finite() || weight <= 0.0 {
+                child.allocated_size = min_clean;
+                flex_pool = (flex_pool - min_clean).max(0.0);
+            } else {
+                candidates.push(Candidate {
+                    idx,
+                    min: min_clean,
+                    weight,
+                });
+            }
+        }
+    }
+    // Sum in child order before sorting, matching the rescan loop's
+    // first-round total.
+    let mut unfrozen_weight: f32 = candidates.iter().map(|c| c.weight).sum();
+    candidates.sort_by(|a, b| (a.weight / a.min).total_cmp(&(b.weight / b.min)));
+
+    let mut split = candidates.len();
+    for (pos, candidate) in candidates.iter().enumerate() {
+        if unfrozen_weight <= 0.0 {
+            split = pos;
+            break;
+        }
+        let tentative = flex_pool * (candidate.weight / unfrozen_weight);
+        if tentative < candidate.min {
+            children[candidate.idx].allocated_size = candidate.min;
+            flex_pool = (flex_pool - candidate.min).max(0.0);
+            unfrozen_weight -= candidate.weight;
+        } else {
+            split = pos;
+            break;
+        }
+    }
+    if unfrozen_weight > 0.0 {
+        for candidate in &candidates[split..] {
+            children[candidate.idx].allocated_size =
+                flex_pool * (candidate.weight / unfrozen_weight);
         }
     }
 }
@@ -525,6 +669,64 @@ mod tests {
         distribute_remaining(&mut children, &nodes, 100.0, Axis::Horizontal, &prefs);
         assert_eq!(children[0].allocated_size, 25.0);
         assert_eq!(children[1].allocated_size, 75.0);
+    }
+
+    #[test]
+    fn collapse_at_scale_collapses_lowest_priorities() {
+        // 300 collapsible children, priorities descending with index so
+        // the tail is least important; room for exactly 100. The sorted
+        // single pass must reproduce the repeated-minimum sequence.
+        let n = 300usize;
+        let ids: Vec<String> = (0..n).map(|i| format!("c{i}")).collect();
+        let nodes: Vec<LayoutNode<'_>> = ids
+            .iter()
+            .enumerate()
+            .map(|(i, id)| collapsible_fixed(id, 10.0, (n - i) as f32))
+            .collect();
+        let prefs = LayoutPreferences::default();
+        let mut children = infos(n);
+        allocate_main_axis(&mut children, &nodes, 1000.0, 0.0, Axis::Horizontal, &prefs);
+        for (i, child) in children.iter().enumerate() {
+            assert_eq!(child.solver_collapsed, i >= 100, "child {i} collapsed state");
+            if i < 100 {
+                assert_eq!(child.allocated_size, 10.0);
+            }
+        }
+    }
+
+    #[test]
+    fn wide_flex_freezes_minimums_in_sorted_path() {
+        // 500 flex children (> 64 sorted-path threshold): half need
+        // min 10, half min 0, pool 3000. Equal split would give 6, so
+        // the min-10 half freezes at 10 and the rest share what is left.
+        let n = 500usize;
+        let ids: Vec<String> = (0..n).map(|i| format!("f{i}")).collect();
+        let nodes: Vec<LayoutNode<'_>> = ids
+            .iter()
+            .enumerate()
+            .map(|(i, id)| flex_slot(id, if i < n / 2 { 10.0 } else { 0.0 }, 1.0))
+            .collect();
+        let prefs = LayoutPreferences::default();
+        let mut children = infos(n);
+        distribute_remaining(&mut children, &nodes, 3000.0, Axis::Horizontal, &prefs);
+        let mut total = 0.0f32;
+        for (i, child) in children.iter().enumerate() {
+            total += child.allocated_size;
+            if i < n / 2 {
+                assert!(
+                    (child.allocated_size - 10.0).abs() < 1e-3,
+                    "child {i} should freeze at min, got {}",
+                    child.allocated_size
+                );
+            } else {
+                assert!(
+                    (child.allocated_size - 2.0).abs() < 1e-3,
+                    "child {i} should share the pool, got {}",
+                    child.allocated_size
+                );
+            }
+        }
+        assert!((total - 3000.0).abs() < 0.5, "total {total}");
     }
 
     #[test]
