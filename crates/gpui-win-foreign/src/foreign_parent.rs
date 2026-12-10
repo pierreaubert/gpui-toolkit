@@ -96,6 +96,47 @@ fn editor_id_of(context: *mut WinContext) -> Option<EditorHandle> {
 // ── Editor ───────────────────────────────────────────────────────────────────
 
 /// One live foreign editor: the child window plus its host/guest policy.
+/// Actual client size of a child window, for resize verification.
+#[repr(C)]
+struct Win32Rect {
+    left: i32,
+    top: i32,
+    right: i32,
+    bottom: i32,
+}
+
+/// Minimal `user32` declaration so resize verification needs no extra
+/// dependency beyond the `gpui_windows` fork surface.
+unsafe extern "system" {
+    fn GetClientRect(hwnd: isize, rect: *mut Win32Rect) -> i32;
+}
+
+fn child_client_size(hwnd: isize) -> Option<(i32, i32)> {
+    let mut rect = Win32Rect {
+        left: 0,
+        top: 0,
+        right: 0,
+        bottom: 0,
+    };
+    // SAFETY: `hwnd` is the live foreign child handle from the fork;
+    // `rect` is a valid out-pointer for the call.
+    if unsafe { GetClientRect(hwnd, &raw mut rect) } == 0 {
+        return None;
+    }
+    Some((rect.right - rect.left, rect.bottom - rect.top))
+}
+
+/// Resize and verify the child actually converged: the fork's
+/// `resize_foreign` only logs `SetWindowPos` failures, so believing
+/// it unconditionally records failed resizes as applied and the
+/// geometry never converges. Returning false re-stashes the size
+/// in the debounce for retry on the next frame tick.
+fn resize_editor(editor: &WinEditor, width: i32, height: i32, scale: f32) -> bool {
+    let foreign = editor.foreign();
+    foreign.resize_foreign(width, height, scale);
+    child_client_size(foreign.child_hwnd()) == Some((width.max(1), height.max(1)))
+}
+
 struct WinEditor {
     foreign: Option<ForeignWindow>,
     throttle: FrameThrottle,
@@ -378,10 +419,7 @@ pub extern "C" fn gpui_win_request_frame(context: *mut WinContext) {
         with_editor(editor_id, |editor| {
             // Converge a debounced resize before drawing (§6).
             editor.debounce.poll(|(width, height)| {
-                editor
-                    .foreign()
-                    .resize_foreign(width, height, editor.latest.get().scale);
-                true
+                resize_editor(editor, width, height, editor.latest.get().scale)
             });
             if !editor.throttle.should_forward() {
                 return;
@@ -418,8 +456,7 @@ pub extern "C" fn gpui_win_resize(context: *mut WinContext, width: f32, height: 
             editor
                 .debounce
                 .submit((geometry.width, geometry.height), |(w, h)| {
-                    editor.foreign().resize_foreign(w, h, geometry.scale);
-                    true
+                    resize_editor(editor, w, h, geometry.scale)
                 });
         });
     });
