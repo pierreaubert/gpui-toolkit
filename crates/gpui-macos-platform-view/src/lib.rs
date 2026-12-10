@@ -32,6 +32,7 @@ mod host;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::{CString, c_char, c_void};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 pub use host::{
@@ -157,9 +158,18 @@ struct FrameRecord {
     painted_at: Instant,
 }
 
+/// Recorded frames are plain data painted on the main thread but read
+/// by the host's follows-the-view loop, so they live in one locked store
+/// every thread reads correctly. (A `thread_local` here made off-main
+/// reads silently return an empty snapshot.) The view registry below
+/// stays thread-local: `ViewHandle` is `!Send` by design.
+static FRAMES: Mutex<BTreeMap<String, FrameRecord>> = Mutex::new(BTreeMap::new());
+
+fn frames() -> std::sync::MutexGuard<'static, BTreeMap<String, FrameRecord>> {
+    FRAMES.lock().expect("frame store lock poisoned")
+}
+
 thread_local! {
-    static FRAMES: RefCell<BTreeMap<String, FrameRecord>> =
-        const { RefCell::new(BTreeMap::new()) };
     static REGISTRY: RefCell<BTreeMap<String, ViewHandle>> =
         const { RefCell::new(BTreeMap::new()) };
     static LAST_APPLIED: RefCell<HashMap<ViewHandle, (MacRect, bool)>> =
@@ -200,11 +210,7 @@ fn record_frame(frame: MacPlatformViewFrame) {
 }
 
 fn record_frame_at(frame: MacPlatformViewFrame, painted_at: Instant) {
-    FRAMES.with(|frames| {
-        frames
-            .borrow_mut()
-            .insert(frame.id.clone(), FrameRecord { frame, painted_at });
-    });
+    frames().insert(frame.id.clone(), FrameRecord { frame, painted_at });
 }
 
 /// Register the native `view` for the [`MacPlatformView`] placeholder
@@ -240,49 +246,42 @@ pub fn registered_view(id: &str) -> Option<ViewHandle> {
 /// Forget the recorded frame for `id` (placeholder unmounted).
 /// Returns whether a frame was recorded.
 pub fn forget_frame(id: &str) -> bool {
-    FRAMES.with(|frames| frames.borrow_mut().remove(id).is_some())
+    frames().remove(id).is_some()
 }
 
 /// Drop frames not repainted within `max_age` and return how many
 /// were dropped. Hosts driving views from [`snapshot_frames`] should
 /// call this once per tick so unmounted placeholders do not linger.
 pub fn prune_stale_frames(max_age: Duration) -> usize {
-    FRAMES.with(|frames| {
-        let mut frames = frames.borrow_mut();
-        let before = frames.len();
-        let now = Instant::now();
-        frames.retain(|_, record| now.duration_since(record.painted_at) <= max_age);
-        before - frames.len()
-    })
+    let mut frames = frames();
+    let before = frames.len();
+    let now = Instant::now();
+    frames.retain(|_, record| now.duration_since(record.painted_at) <= max_age);
+    before - frames.len()
 }
 
 /// Frames of every live [`MacPlatformView`], sorted back-tofront
 /// (`z_index`, then id). Call once per host frame tick.
 pub fn snapshot_frames() -> Vec<MacPlatformViewFrame> {
-    FRAMES.with(|frames| {
-        let mut snapshot: Vec<MacPlatformViewFrame> = frames
-            .borrow()
-            .values()
-            .map(|record| record.frame.clone())
-            .collect();
-        snapshot.sort_by(|left, right| {
-            left.z_index
-                .cmp(&right.z_index)
-                .then_with(|| left.id.cmp(&right.id))
-        });
-        snapshot
-    })
+    let mut snapshot: Vec<MacPlatformViewFrame> =
+        frames().values().map(|record| record.frame.clone()).collect();
+    snapshot.sort_by(|left, right| {
+        left.z_index
+            .cmp(&right.z_index)
+            .then_with(|| left.id.cmp(&right.id))
+    });
+    snapshot
 }
 
 /// The latest frame recorded for `id`, if that view has painted.
 pub fn frame_for(id: &str) -> Option<MacPlatformViewFrame> {
-    FRAMES.with(|frames| frames.borrow().get(id).map(|record| record.frame.clone()))
+    frames().get(id).map(|record| record.frame.clone())
 }
 
 /// Drop all recorded frames and view registrations (host teardown;
 /// also used by tests).
 pub fn clear_frames() {
-    FRAMES.with(|frames| frames.borrow_mut().clear());
+    frames().clear();
     REGISTRY.with(|registry| registry.borrow_mut().clear());
     LAST_APPLIED.with(|applied| applied.borrow_mut().clear());
 }
@@ -425,8 +424,8 @@ struct SnapshotJsonEntry<'a> {
 
 /// Serialize the current frames as JSON, or `None` on serialization failure.
 fn snapshot_json_string() -> Option<String> {
-    FRAMES.with(|frames| {
-        let frames = frames.borrow();
+    let frames = frames();
+    {
         let mut sorted: Vec<&MacPlatformViewFrame> =
             frames.values().map(|record| &record.frame).collect();
         sorted.sort_by(|left, right| {
@@ -448,7 +447,7 @@ fn snapshot_json_string() -> Option<String> {
             })
             .collect();
         serde_json::to_string(&entries).ok()
-    })
+    }
 }
 
 /// JSON snapshot of [`snapshot_frames`] for Swift/ObjC hosts.
@@ -487,6 +486,13 @@ pub unsafe extern "C" fn gpui_macos_platform_views_free_string(ptr: *mut c_char)
 
 #[cfg(test)]
 mod tests {
+    /// The frame store is process-global; serialize tests that mutate it.
+    static TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    fn serial() -> std::sync::MutexGuard<'static, ()> {
+        TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     use super::*;
 
     #[test]
@@ -513,6 +519,7 @@ mod tests {
 
     #[test]
     fn snapshot_sorts_back_to_front() {
+        let _serialized = serial();
         clear_frames();
         record_frame(MacPlatformViewFrame {
             id: "front".into(),
@@ -550,6 +557,7 @@ mod tests {
 
     #[test]
     fn snapshot_json_round_trips() {
+        let _serialized = serial();
         clear_frames();
         record_frame(MacPlatformViewFrame {
             id: "web".into(),
@@ -577,6 +585,7 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn snapshot_json_ffi_returns_null_off_main_thread() {
+        let _serialized = serial();
         // A spawned thread is never the main thread; the FFI must fail
         // closed with null instead of a silently empty snapshot.
         let is_null = std::thread::spawn(|| gpui_macos_platform_views_snapshot_json().is_null())
@@ -614,6 +623,7 @@ mod tests {
 
     #[test]
     fn registry_round_trips_and_unregister_forgets_frame() {
+        let _serialized = serial();
         clear_frames();
         // SAFETY: the registry never dereferences the handle; the
         // dangling pointer is only compared for identity here.
@@ -630,6 +640,7 @@ mod tests {
 
     #[test]
     fn prune_stale_frames_drops_only_unpainted() {
+        let _serialized = serial();
         clear_frames();
         let past = Instant::now().checked_sub(Duration::from_secs(10)).unwrap();
         record_frame_at(test_frame("stale"), past);
@@ -644,7 +655,24 @@ mod tests {
     }
 
     #[test]
+    fn frames_recorded_on_one_thread_are_visible_from_another() {
+        let _serialized = serial();
+        clear_frames();
+        record_frame(test_frame("web"));
+
+        // The host's follows-the-view loop may read from a different
+        // thread than the one paint recorded on; it must see the frame,
+        // not an empty snapshot.
+        let seen = std::thread::spawn(|| frame_for("web").map(|frame| frame.id))
+            .join()
+            .expect("reader thread");
+        assert_eq!(seen.as_deref(), Some("web"));
+        clear_frames();
+    }
+
+    #[test]
     fn snapshot_json_includes_scale_factor() {
+        let _serialized = serial();
         clear_frames();
         record_frame(test_frame("web"));
 
