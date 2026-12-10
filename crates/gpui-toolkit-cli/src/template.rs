@@ -333,7 +333,7 @@ pub fn template_copy(
             format!("refusing to overwrite '{}'", path.display()),
         ));
     }
-    std::fs::write(&path, entry.source).map_err(|error| {
+    crate::atomic_write::write_atomic(&path, entry.source).map_err(|error| {
         ToolkitError::new(
             ErrorCode::WriteFailed,
             format!("cannot write '{}': {error}", path.display()),

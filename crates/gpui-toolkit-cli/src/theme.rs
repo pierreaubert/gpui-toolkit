@@ -191,7 +191,7 @@ pub fn theme_build(
     }
     let (json, token_count) = render_preset(preset)?;
     let path = dir.join(file_name);
-    std::fs::write(&path, &json).map_err(|error| {
+    crate::atomic_write::write_atomic(&path, &json).map_err(|error| {
         ToolkitError::new(
             ErrorCode::WriteFailed,
             format!("cannot write '{}': {error}", path.display()),

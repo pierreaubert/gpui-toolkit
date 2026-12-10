@@ -116,7 +116,7 @@ pub fn run_init(options: &InitOptions) -> Result<InitReceipt, ToolkitError> {
         None => (format!("{block}\n"), false),
         Some(previous) => splice_catalog_block(&previous, &block, &path)?,
     };
-    std::fs::write(&path, content).map_err(|error| {
+    crate::atomic_write::write_atomic(&path, content).map_err(|error| {
         ToolkitError::new(
             ErrorCode::WriteFailed,
             format!("cannot write '{}': {error}", path.display()),

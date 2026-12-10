@@ -12,6 +12,7 @@
 
 // Rust guideline compliant 2026-02-21
 
+mod atomic_write;
 pub mod cli;
 pub mod component;
 pub mod config;

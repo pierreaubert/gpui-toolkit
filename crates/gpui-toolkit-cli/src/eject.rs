@@ -233,14 +233,14 @@ pub fn eject_component_from_root(
                 )
             })?;
             let rewritten = content.replace("crate::", EJECT_CRATE_PREFIX);
-            std::fs::write(&target, rewritten).map_err(|error| {
+            crate::atomic_write::write_atomic(&target, rewritten).map_err(|error| {
                 ToolkitError::new(
                     ErrorCode::WriteFailed,
                     format!("cannot write '{}': {error}", target.display()),
                 )
             })?;
         } else {
-            std::fs::copy(absolute, &target).map_err(|error| {
+            crate::atomic_write::copy_atomic(absolute, &target).map_err(|error| {
                 ToolkitError::new(
                     ErrorCode::WriteFailed,
                     format!("cannot copy '{}': {error}", absolute.display()),

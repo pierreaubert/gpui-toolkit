@@ -284,7 +284,7 @@ pub fn layout_expand_to_file(
             format!("refusing to overwrite '{}'", path.display()),
         ));
     }
-    std::fs::write(&path, &rust).map_err(|error| {
+    crate::atomic_write::write_atomic(&path, &rust).map_err(|error| {
         ToolkitError::new(
             ErrorCode::WriteFailed,
             format!("cannot write '{}': {error}", path.display()),
