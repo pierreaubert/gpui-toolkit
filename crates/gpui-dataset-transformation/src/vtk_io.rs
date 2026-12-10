@@ -165,16 +165,22 @@ pub fn read_vtk(text: &str) -> Result<DataSet, String> {
             "POINTS" => {
                 let count: usize = cursor.parse()?;
                 cursor.next(); // dtype
+                cursor.require_tokens(count, 3, "POINTS")?;
+                positions.reserve(count);
                 for _ in 0..count {
                     positions.push([cursor.parse()?, cursor.parse()?, cursor.parse()?]);
                 }
             }
             "CELLS" => {
                 let count: usize = cursor.parse()?;
-                let _total: usize = cursor.parse()?;
+                let total: usize = cursor.parse()?;
+                // `total` counts every connectivity token incl. the
+                // per-cell sizes, so it bounds the whole block.
+                cursor.require_tokens(total, 1, "CELLS")?;
                 let mut raw: Vec<Vec<u32>> = Vec::with_capacity(count);
                 for _ in 0..count {
                     let n: usize = cursor.parse()?;
+                    cursor.require_tokens(n, 1, "CELLS entry")?;
                     let mut nodes = Vec::with_capacity(n);
                     for _ in 0..n {
                         nodes.push(cursor.parse()?);
@@ -190,6 +196,7 @@ pub fn read_vtk(text: &str) -> Result<DataSet, String> {
             }
             "CELL_TYPES" => {
                 let count: usize = cursor.parse()?;
+                cursor.require_tokens(count, 1, "CELL_TYPES")?;
                 let mut types = Vec::with_capacity(count);
                 for _ in 0..count {
                     let code: u32 = cursor.parse()?;
@@ -322,6 +329,27 @@ struct TokenCursor<'a> {
 }
 
 impl TokenCursor<'_> {
+    fn remaining(&self) -> usize {
+        self.tokens.len() - self.pos
+    }
+
+    /// Fails unless at least `count * per_item` tokens remain, so
+    /// header-declared counts are validated against the actual input
+    /// before any `with_capacity` trusts them (a truncated or hostile
+    /// header otherwise aborts on a giant allocation).
+    fn require_tokens(&self, count: usize, per_item: usize, what: &str) -> Result<(), String> {
+        let needed = count
+            .checked_mul(per_item)
+            .ok_or_else(|| format!("{what} count {count} overflows"))?;
+        if needed > self.remaining() {
+            return Err(format!(
+                "{what} declares {count} entries ({needed} tokens) but only {} tokens remain",
+                self.remaining()
+            ));
+        }
+        Ok(())
+    }
+
     fn next(&mut self) -> Option<String> {
         let token = self.tokens.get(self.pos)?.clone();
         self.pos += 1;
@@ -371,5 +399,21 @@ mod tests {
     #[test]
     fn rejects_a_non_vtk_file() {
         read_vtk("hello\nworld").unwrap_err();
+    }
+
+    #[test]
+    fn rejects_counts_beyond_available_tokens() {
+        // Hostile headers must fail the token-budget check, not abort
+        // on a capacity allocation sized by the declared count.
+        let header = "# vtk DataFile Version 3.0\nt\nASCII\nDATASET UNSTRUCTURED_GRID\n";
+        for hostile in [
+            format!("{header}POINTS 1000000000 double\n0 0 0\n"),
+            format!("{header}POINTS 1 double\n0 0 0\nCELLS 1000000000 4000000000\n3 0 0 0\n"),
+            format!("{header}POINTS 1 double\n0 0 0\nCELLS 1 1000000001\n1000000000 0\n"),
+            format!("{header}POINTS 1 double\n0 0 0\nCELL_TYPES 1000000000\n5\n"),
+        ] {
+            let error = read_vtk(&hostile).unwrap_err();
+            assert!(error.contains("tokens remain"), "{error}");
+        }
     }
 }
