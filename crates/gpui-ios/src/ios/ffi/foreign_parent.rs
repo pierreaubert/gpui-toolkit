@@ -354,6 +354,19 @@ pub unsafe fn gpui_ios_foreign_create_with<V: Render + 'static>(
         return std::ptr::null_mut();
     };
 
+    // Clear any unconsumed handoff on every exit path — including a
+    // panic in the root factory or `open_window` — so the next
+    // unrelated attach cannot claim this parent view.
+    struct PendingParentGuard;
+    impl Drop for PendingParentGuard {
+        fn drop(&mut self) {
+            PENDING_PARENT.with(|pending| {
+                pending.borrow_mut().take();
+            });
+        }
+    }
+    let _pending_guard = PendingParentGuard;
+
     // One-shot handoff so `open_window` routes to the foreign constructor.
     PENDING_PARENT.with(|pending| {
         *pending.borrow_mut() = Some(ParentViewInfo {
