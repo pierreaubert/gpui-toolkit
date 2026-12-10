@@ -9,7 +9,7 @@ categories.workspace = true
 description = "Compact layout expression AST, parser, and validation for gpui-toolkit"
 license.workspace = true
 repository.workspace = true
-publish = false
+readme = "README.md"
 
 [lints]
 workspace = true
