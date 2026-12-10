@@ -87,8 +87,8 @@ ui.vstack([
 
 ## 3D mesh visualization (VTK-class)
 
-Three focused crates bring CFD/FEA-style visualization to the toolkit, all
-at version 0.10.44: `gpui-mesh` (dataset model with VTK-style cells and
+Three focused crates bring CFD/FEA-style visualization to the toolkit:
+`gpui-mesh` (dataset model with VTK-style cells and
 named point/cell fields, bounded surface chunking for large objects),
 `gpui-dataset-transformation` (plane slice/clip, threshold, isosurface,
 streamlines, vorticity/divergence/Q-criterion diagnostics, VTK/VTU/XDMF
@@ -193,7 +193,7 @@ Two open source examples:
 
 ## GPUI Version
 
-This workspace is currently on the `0.10.x` GPUI toolkit line and vendors GPUI
+This workspace is currently on the `0.11.x` GPUI toolkit line and vendors GPUI
 from Zed `v1.25.2`, as recorded in the GPUI snapshot provenance.
 
 The workspace uses local path dependencies for toolkit crates and git

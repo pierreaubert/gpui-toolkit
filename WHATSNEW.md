@@ -1,3 +1,22 @@
+# What is new in 0.11
+
+## 0.11.2
+
+### Hardening release (no new features)
+
+A crate-by-crate audit (see `docs/release-hardening-review.md`) drove
+this release: FFI surfaces moved from raw pointers to registry
+tokens with panic containment, untrusted-input parsers gained
+depth/size budgets, the wasm sync-GPU trap paths now fail loudly,
+packaging was made truthful (wave 1 is `gpui-layout-expr` +
+`gpui-profiler`; everything else is `publish = false` until the
+GPUI fork publishes), and the quadratic hot spots (convex hull,
+sankey relaxation, pack pair selection, layout-solver rescans,
+volume-grid replication) were bounded or removed. Test signal
+improved in parallel: rope/density/oracle property and parity
+tests, layout-expr and markdown fuzz targets, one fewer duplicate
+CI suite, and the MSRV gate now tests the declared Rust 1.100.
+
 # What is new in 0.10
 
 ## 0.10.33

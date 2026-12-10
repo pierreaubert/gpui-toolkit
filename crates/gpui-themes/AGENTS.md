@@ -1,4 +1,4 @@
-# gpui-themes (lib: `gpui_themes`, version: 0.10.8)
+# gpui-themes (lib: `gpui_themes`, version: 0.11.1)
 
 Theme editor and management for GPUI applications.
 

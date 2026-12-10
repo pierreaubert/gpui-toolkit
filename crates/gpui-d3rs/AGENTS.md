@@ -1,4 +1,4 @@
-# gpui-d3rs (lib: `d3rs`, version: 0.10.19)
+# gpui-d3rs (lib: `d3rs`, version: 0.11.4)
 
 D3.js-inspired GPU-accelerated plotting library for GPUI.
 

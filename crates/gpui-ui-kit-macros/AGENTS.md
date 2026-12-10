@@ -1,4 +1,4 @@
-# gpui-ui-kit-macros (proc-macro, version: 0.10.8)
+# gpui-ui-kit-macros (proc-macro, version: 0.11.1)
 
 Procedural macros for the gpui-ui-kit component library.
 

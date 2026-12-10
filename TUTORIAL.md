@@ -482,9 +482,8 @@ not need to write Rust when using a compatible wheel with a bundled host.
 
 ### Install and create the app
 
-Use the matching checkout's Python sources for this tutorial. The public
-package index currently lists 0.9.30 as its latest release, while this checkout
-is 0.10.44; do not silently mix those APIs. From the **checkout root**, create a
+Use the matching checkout's Python sources for this tutorial. This checkout
+is 0.11.2; do not silently mix APIs from another release. From the **checkout root**, create a
 sibling directory, separate from the Rust project:
 
 ```bash
@@ -498,12 +497,12 @@ python -c "import gpui_toolkit; print(gpui_toolkit.__version__)"
 ```
 
 This makes the declarations importable without a package build. The final
-command should print `0.10.44`. IR inspection works immediately; to open a
+command should print `0.11.2`. IR inspection works immediately; to open a
 window, build the native host using [the source steps](#python-source-fallback)
 after creating `counter.py` below.
 
 When a matching wheel is available for your platform, you can instead install
-`gpui-toolkit==0.10.44` in the environment and omit `PYTHONPATH`. Check host
+`gpui-toolkit==0.11.2` in the environment and omit `PYTHONPATH`. Check host
 availability with `python -c "from gpui_toolkit.app import _host_binary; print(_host_binary())"`.
 This private helper is a diagnostic, not an API for application code. A path
 means a host was found; `None` means you need the source-built host. Installing
@@ -644,14 +643,14 @@ copying the package and host separately. For an offline wheel handoff, download
 it on the intended platform (this command requires that release to exist):
 
 ```bash
-python -m pip download --only-binary=:all: --dest wheelhouse gpui-toolkit==0.10.44
+python -m pip download --only-binary=:all: --dest wheelhouse gpui-toolkit==0.11.2
 ```
 
 Copy `counter.py` and `wheelhouse/` to the destination. There, in a new activated
 virtual environment:
 
 ```bash
-python -m pip install --no-index --find-links wheelhouse gpui-toolkit==0.10.44
+python -m pip install --no-index --find-links wheelhouse gpui-toolkit==0.11.2
 GPUI_PYTHON="$(command -v python)" python counter.py
 ```
 
