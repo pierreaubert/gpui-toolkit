@@ -8,11 +8,9 @@
 # variable in the Justfile.
 features = [
     "autoeq",
-    "camera",
     "gpu-2d",
     "gpu-3d",
     "reqwest",
-    "showcase",
     "spinorama",
     "tokio",
     "urlencoding",
