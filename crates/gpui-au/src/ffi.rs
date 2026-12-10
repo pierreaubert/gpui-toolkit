@@ -205,6 +205,19 @@ pub unsafe fn gpui_au_create_with<V: Render + 'static>(
     );
     nslog_verbose(msg.as_bytes());
 
+    // Clear any unconsumed handoff on every exit path — including a
+    // panic in the root factory or `open_window` — so the next
+    // unrelated window cannot claim this NSView.
+    struct PendingViewGuard;
+    impl Drop for PendingViewGuard {
+        fn drop(&mut self) {
+            PENDING_VIEW.with(|pv| {
+                pv.borrow_mut().take();
+            });
+        }
+    }
+    let _pending_guard = PendingViewGuard;
+
     // Store the NSView info in a thread-local so AuWindow::new() can read it
     // during the open_window() call inside app.run().
     PENDING_VIEW.with(|pv| {
