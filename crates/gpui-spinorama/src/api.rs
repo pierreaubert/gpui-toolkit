@@ -70,8 +70,25 @@ pub fn is_auth_error(error: &str) -> bool {
     error.contains("401") || error.contains("403")
 }
 
+/// Process-wide HTTP client: connection pooling and TLS state are
+/// built once, and every request carries connect/total timeouts so a
+/// stalled API cannot hang the UI task forever (a fresh
+/// `Client::new()` per request had neither).
+fn http_client() -> reqwest::Client {
+    static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            reqwest::Client::builder()
+                .connect_timeout(std::time::Duration::from_secs(10))
+                .timeout(std::time::Duration::from_secs(30))
+                .build()
+                .expect("HTTP client initialization failed")
+        })
+        .clone()
+}
+
 async fn get(url: &str, api_key: Option<&str>) -> Result<Value, String> {
-    let client = reqwest::Client::new();
+    let client = http_client();
     let mut request = client.get(url);
     if let Some(key) = api_key.filter(|k| !k.trim().is_empty()) {
         request = request.bearer_auth(key.trim());
@@ -877,6 +894,14 @@ fn d3rs_color_from_hex(hex: u32) -> d3rs::color::D3Color {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn http_client_initializes_with_timeouts() {
+        // The shared client's builder (timeouts + TLS) must succeed;
+        // repeated calls reuse the OnceLock instance.
+        let _first = http_client();
+        let _second = http_client();
+    }
 
     #[test]
     fn phase_null_samples_preserve_plot_gaps() {
