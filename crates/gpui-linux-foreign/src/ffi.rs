@@ -145,10 +145,10 @@ pub extern "C" fn gpui_linux_x11_resize(
 /// Report host focus changes (`active` != 0 means focused).
 /// Null, stale, wrong-backend and wrong-thread tokens do nothing.
 #[unsafe(no_mangle)]
-pub extern "C" fn gpui_linux_x11_set_active(context: *mut LinuxForeignContext, active: bool) {
+pub extern "C" fn gpui_linux_x11_set_active(context: *mut LinuxForeignContext, active: u8) {
     ffi_boundary((), || {
         if let Some(editor_id) = editor_id(context) {
-            linux_x11_set_active(editor_id, active);
+            linux_x11_set_active(editor_id, active != 0);
         }
     });
 }
@@ -156,10 +156,10 @@ pub extern "C" fn gpui_linux_x11_set_active(context: *mut LinuxForeignContext, a
 /// Report host pointer enter/leave (`hovered` != 0 means inside).
 /// Null, stale, wrong-backend and wrong-thread tokens do nothing.
 #[unsafe(no_mangle)]
-pub extern "C" fn gpui_linux_x11_set_hovered(context: *mut LinuxForeignContext, hovered: bool) {
+pub extern "C" fn gpui_linux_x11_set_hovered(context: *mut LinuxForeignContext, hovered: u8) {
     ffi_boundary((), || {
         if let Some(editor_id) = editor_id(context) {
-            linux_x11_set_hovered(editor_id, hovered);
+            linux_x11_set_hovered(editor_id, hovered != 0);
         }
     });
 }
@@ -187,7 +187,7 @@ pub extern "C" fn gpui_linux_x11_mouse_move(
 pub extern "C" fn gpui_linux_x11_mouse_button(
     context: *mut LinuxForeignContext,
     detail: u32,
-    pressed: bool,
+    pressed: u8,
     x: f32,
     y: f32,
     state_mask: u16,
@@ -197,7 +197,7 @@ pub extern "C" fn gpui_linux_x11_mouse_button(
             linux_x11_mouse_button(
                 editor_id,
                 detail,
-                pressed,
+                pressed != 0,
                 x,
                 y,
                 state_mask,
@@ -236,8 +236,8 @@ pub extern "C" fn gpui_linux_x11_scroll(
 pub unsafe extern "C" fn gpui_linux_x11_key(
     context: *mut LinuxForeignContext,
     keysym: u32,
-    pressed: bool,
-    is_repeat: bool,
+    pressed: u8,
+    is_repeat: u8,
     text: *const c_char,
     state_mask: u16,
 ) {
@@ -249,8 +249,8 @@ pub unsafe extern "C" fn gpui_linux_x11_key(
                 linux_x11_key(
                     editor_id,
                     keysym,
-                    pressed,
-                    is_repeat,
+                    pressed != 0,
+                    is_repeat != 0,
                     text.as_deref(),
                     state_mask,
                 );
@@ -373,10 +373,10 @@ pub extern "C" fn gpui_linux_wayland_resize(
 /// Report host focus changes (`active` != 0 means focused).
 /// Null, stale, wrong-backend and wrong-thread tokens do nothing.
 #[unsafe(no_mangle)]
-pub extern "C" fn gpui_linux_wayland_set_active(context: *mut LinuxForeignContext, active: bool) {
+pub extern "C" fn gpui_linux_wayland_set_active(context: *mut LinuxForeignContext, active: u8) {
     ffi_boundary((), || {
         if let Some(editor_id) = editor_id(context) {
-            linux_wayland_set_active(editor_id, active);
+            linux_wayland_set_active(editor_id, active != 0);
         }
     });
 }
@@ -384,10 +384,10 @@ pub extern "C" fn gpui_linux_wayland_set_active(context: *mut LinuxForeignContex
 /// Report host pointer enter/leave (`hovered` != 0 means inside).
 /// Null, stale, wrong-backend and wrong-thread tokens do nothing.
 #[unsafe(no_mangle)]
-pub extern "C" fn gpui_linux_wayland_set_hovered(context: *mut LinuxForeignContext, hovered: bool) {
+pub extern "C" fn gpui_linux_wayland_set_hovered(context: *mut LinuxForeignContext, hovered: u8) {
     ffi_boundary((), || {
         if let Some(editor_id) = editor_id(context) {
-            linux_wayland_set_hovered(editor_id, hovered);
+            linux_wayland_set_hovered(editor_id, hovered != 0);
         }
     });
 }
@@ -416,7 +416,7 @@ pub extern "C" fn gpui_linux_wayland_mouse_move(
 pub extern "C" fn gpui_linux_wayland_mouse_button(
     context: *mut LinuxForeignContext,
     button_code: u32,
-    pressed: bool,
+    pressed: u8,
     x: f32,
     y: f32,
     modifiers: u8,
@@ -426,7 +426,7 @@ pub extern "C" fn gpui_linux_wayland_mouse_button(
             linux_wayland_mouse_button(
                 editor_id,
                 button_code,
-                pressed,
+                pressed != 0,
                 x,
                 y,
                 linux_wayland_modifiers(modifiers),
@@ -472,8 +472,8 @@ pub extern "C" fn gpui_linux_wayland_scroll(
 pub unsafe extern "C" fn gpui_linux_wayland_key(
     context: *mut LinuxForeignContext,
     keysym: u32,
-    pressed: bool,
-    is_repeat: bool,
+    pressed: u8,
+    is_repeat: u8,
     text: *const c_char,
     modifiers: u8,
 ) {
@@ -485,8 +485,8 @@ pub unsafe extern "C" fn gpui_linux_wayland_key(
                 linux_wayland_key(
                     editor_id,
                     keysym,
-                    pressed,
-                    is_repeat,
+                    pressed != 0,
+                    is_repeat != 0,
                     text.as_deref(),
                     linux_wayland_modifiers(modifiers),
                 );

@@ -419,7 +419,8 @@ pub extern "C" fn gpui_win_resize(context: *mut WinContext, width: f32, height: 
 /// Report host focus changes for GPUI window activation state.
 /// Fires the GPUI callback on transition only (§7).
 #[unsafe(no_mangle)]
-pub extern "C" fn gpui_win_set_active(context: *mut WinContext, is_active: bool) {
+pub extern "C" fn gpui_win_set_active(context: *mut WinContext, is_active: u8) {
+    let is_active = is_active != 0;
     ffi_boundary((), || {
         if !is_ui_thread() {
             return;
@@ -440,7 +441,8 @@ pub extern "C" fn gpui_win_set_active(context: *mut WinContext, is_active: bool)
 /// Report whether the pointer is currently inside the child view.
 /// Fires the GPUI callback on transition only (§7).
 #[unsafe(no_mangle)]
-pub extern "C" fn gpui_win_set_hovered(context: *mut WinContext, is_hovered: bool) {
+pub extern "C" fn gpui_win_set_hovered(context: *mut WinContext, is_hovered: u8) {
+    let is_hovered = is_hovered != 0;
     ffi_boundary((), || {
         if !is_ui_thread() {
             return;
