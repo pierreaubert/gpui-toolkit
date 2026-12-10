@@ -81,9 +81,6 @@ pub unsafe fn linux_wayland_create_with<V: Render + 'static>(
         ) else {
             return std::ptr::null_mut();
         };
-        if !claim_ui_thread() {
-            return std::ptr::null_mut();
-        }
         let Some(_attach) = AttachGuard::enter() else {
             return std::ptr::null_mut();
         };
@@ -92,6 +89,13 @@ pub unsafe fn linux_wayland_create_with<V: Render + 'static>(
             Ok(platform) => Rc::new(platform),
             Err(_) => return std::ptr::null_mut(),
         };
+
+        // Claim the UI thread only now that this create's own
+        // validation (host, bounds, platform) has passed, so a failed
+        // first call cannot claim it for the wrong thread.
+        if !claim_ui_thread() {
+            return std::ptr::null_mut();
+        }
 
         // Stash the host record so `open_window` takes it one-shot during
         // `app.run()`.

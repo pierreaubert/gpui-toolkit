@@ -67,9 +67,12 @@ fn init_logger() {
 static UI_THREAD: OnceLock<std::thread::ThreadId> = OnceLock::new();
 
 fn is_ui_thread() -> bool {
+    // Strict: before the first successful create claims the thread,
+    // no thread is the UI thread (exports then no-op instead of
+    // passing the check on an arbitrary first-caller thread).
     UI_THREAD
         .get()
-        .is_none_or(|expected| *expected == std::thread::current().id())
+        .is_some_and(|expected| *expected == std::thread::current().id())
 }
 
 thread_local! {
@@ -200,8 +203,14 @@ pub unsafe fn gpui_win_create_with<V: Render + 'static>(
 ) -> *mut WinContext {
     ffi_boundary(std::ptr::null_mut(), || {
         init_logger();
-        let expected = UI_THREAD.get_or_init(|| std::thread::current().id());
-        if *expected != std::thread::current().id() {
+        // Reject a foreign owner without claiming: the claim below
+        // happens only after this create's own validation passes, so
+        // a failed first call (bad parent/geometry, any thread)
+        // cannot claim the UI thread for itself.
+        if UI_THREAD
+            .get()
+            .is_some_and(|expected| *expected != std::thread::current().id())
+        {
             return std::ptr::null_mut();
         }
         let Some(_creation) = CreationGuard::enter() else {
@@ -216,6 +225,10 @@ pub unsafe fn gpui_win_create_with<V: Render + 'static>(
             log::error!("GPUI Windows foreign: invalid geometry {width}x{height} @{scale}");
             return std::ptr::null_mut();
         };
+        let expected = UI_THREAD.get_or_init(|| std::thread::current().id());
+        if *expected != std::thread::current().id() {
+            return std::ptr::null_mut();
+        }
 
         log::info!(
             "GPUI Windows foreign: create label={label} size={}x{} @{:.1}x parent={parent:p}",
@@ -311,10 +324,6 @@ pub unsafe extern "C" fn gpui_win_create(
     label: *const c_char,
 ) -> *mut WinContext {
     ffi_boundary(std::ptr::null_mut(), || {
-        if !is_ui_thread() {
-            return std::ptr::null_mut();
-        }
-
         init_logger();
 
         if parent.is_null() || label.is_null() {
