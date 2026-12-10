@@ -54,16 +54,38 @@ use gpui::{
 ///
 /// The pointer must be a live `NSView` for as long as the handle is used,
 /// and — like all `AppKit` objects — it may only be used on the main thread.
+/// The handle is deliberately `!Send` and `!Sync` (it wraps a raw pointer
+/// with no `unsafe impl`), so safe code cannot move or share it to another
+/// thread; the host functions additionally assert the main thread before
+/// every `AppKit` call.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ViewHandle {
     view: *mut c_void,
 }
 
-// SAFETY: the handle is only a borrowed pointer; the main-thread-only
-// contract above is documented and matches how GPUI itself is used.
-unsafe impl Send for ViewHandle {}
-// SAFETY: see the Send impl above.
-unsafe impl Sync for ViewHandle {}
+/// Whether the current thread is the main thread (`NSThread.isMainThread`).
+#[cfg(target_os = "macos")]
+pub(crate) fn is_main_thread() -> bool {
+    // SAFETY: `NSThread` and its `isMainThread` class method always exist;
+    // the message takes no arguments and returns a `BOOL`.
+    unsafe { objc2::msg_send![objc2::class!(NSThread), isMainThread] }
+}
+
+/// Panic unless called on the main thread; `what` names the entry point.
+///
+/// # Panics
+///
+/// Panics on macOS when called from any thread other than the main thread,
+/// because `AppKit` objects must not be touched there.
+pub(crate) fn assert_main_thread(what: &str) {
+    #[cfg(target_os = "macos")]
+    assert!(
+        is_main_thread(),
+        "{what} must be called on the main thread (AppKit is main-thread-only)"
+    );
+    #[cfg(not(target_os = "macos"))]
+    let _ = what;
+}
 
 impl ViewHandle {
     /// Wrap a raw `NSView` pointer, returning `None` for null.
@@ -401,14 +423,9 @@ struct SnapshotJsonEntry<'a> {
     scale_factor: f32,
 }
 
-/// JSON snapshot of [`snapshot_frames`] for Swift/ObjC hosts.
-///
-/// The caller owns the returned string and must release it with
-/// `gpui_macos_platform_views_free_string`. Returns null only on
-/// allocation/serialization failure.
-#[unsafe(no_mangle)]
-pub extern "C" fn gpui_macos_platform_views_snapshot_json() -> *mut c_char {
-    let json = FRAMES.with(|frames| {
+/// Serialize the current frames as JSON, or `None` on serialization failure.
+fn snapshot_json_string() -> Option<String> {
+    FRAMES.with(|frames| {
         let frames = frames.borrow();
         let mut sorted: Vec<&MacPlatformViewFrame> =
             frames.values().map(|record| &record.frame).collect();
@@ -430,9 +447,24 @@ pub extern "C" fn gpui_macos_platform_views_snapshot_json() -> *mut c_char {
                 scale_factor: frame.scale_factor,
             })
             .collect();
-        serde_json::to_string(&entries)
-    });
-    let Ok(json) = json else {
+        serde_json::to_string(&entries).ok()
+    })
+}
+
+/// JSON snapshot of [`snapshot_frames`] for Swift/ObjC hosts.
+///
+/// The caller owns the returned string and must release it with
+/// `gpui_macos_platform_views_free_string`. Returns null on
+/// allocation/serialization failure, and on macOS when called from any
+/// thread other than the main thread: frames are recorded on the main
+/// thread, so another thread would silently see an empty registry.
+#[unsafe(no_mangle)]
+pub extern "C" fn gpui_macos_platform_views_snapshot_json() -> *mut c_char {
+    #[cfg(target_os = "macos")]
+    if !is_main_thread() {
+        return std::ptr::null_mut();
+    }
+    let Some(json) = snapshot_json_string() else {
         return std::ptr::null_mut();
     };
     CString::new(json).map_or(std::ptr::null_mut(), CString::into_raw)
@@ -517,7 +549,7 @@ mod tests {
     }
 
     #[test]
-    fn snapshot_json_round_trips_and_frees() {
+    fn snapshot_json_round_trips() {
         clear_frames();
         record_frame(MacPlatformViewFrame {
             id: "web".into(),
@@ -532,20 +564,31 @@ mod tests {
             scale_factor: 2.0,
         });
 
-        let raw = gpui_macos_platform_views_snapshot_json();
-        assert!(!raw.is_null());
-        // SAFETY: raw came from the snapshot function above.
-        let json = unsafe { std::ffi::CStr::from_ptr(raw) }
-            .to_str()
-            .expect("snapshot JSON is UTF-8")
-            .to_owned();
-        // SAFETY: freeing exactly the pointer returned above, once.
-        unsafe { gpui_macos_platform_views_free_string(raw) };
+        // Tests run off the main thread, so exercise the serializer the
+        // FFI wrapper delegates to instead of the FFI entry itself.
+        let json = snapshot_json_string().expect("snapshot serializes");
 
         let parsed: serde_json::Value = serde_json::from_str(&json).expect("valid JSON");
         assert_eq!(parsed[0]["id"], "web");
         assert_eq!(parsed[0]["z_index"], 1);
         clear_frames();
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn snapshot_json_ffi_returns_null_off_main_thread() {
+        // A spawned thread is never the main thread; the FFI must fail
+        // closed with null instead of a silently empty snapshot.
+        let is_null = std::thread::spawn(|| gpui_macos_platform_views_snapshot_json().is_null())
+            .join()
+            .expect("snapshot thread panicked");
+        assert!(is_null);
+    }
+
+    #[test]
+    fn free_string_accepts_null() {
+        // SAFETY: null is the documented no-op case.
+        unsafe { gpui_macos_platform_views_free_string(std::ptr::null_mut()) };
     }
 
     #[test]
@@ -605,15 +648,7 @@ mod tests {
         clear_frames();
         record_frame(test_frame("web"));
 
-        let raw = gpui_macos_platform_views_snapshot_json();
-        assert!(!raw.is_null());
-        // SAFETY: raw came from the snapshot function above.
-        let json = unsafe { std::ffi::CStr::from_ptr(raw) }
-            .to_str()
-            .expect("snapshot JSON is UTF-8")
-            .to_owned();
-        // SAFETY: freeing exactly the pointer returned above, once.
-        unsafe { gpui_macos_platform_views_free_string(raw) };
+        let json = snapshot_json_string().expect("snapshot serializes");
 
         let parsed: serde_json::Value = serde_json::from_str(&json).expect("valid JSON");
         assert_eq!(parsed[0]["scale_factor"], 1.0);

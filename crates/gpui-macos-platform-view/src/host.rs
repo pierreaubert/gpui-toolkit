@@ -13,7 +13,7 @@ use std::ffi::c_void;
 use gpui::Window;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
-use crate::{MacRect, ViewHandle, invalidate_applied_state};
+use crate::{MacRect, ViewHandle, assert_main_thread, invalidate_applied_state};
 #[cfg(target_os = "macos")]
 use crate::{claim_applied_state, registered_view, snapshot_frames};
 
@@ -34,9 +34,12 @@ pub fn gpui_view(window: &Window) -> Option<ViewHandle> {
 
 #[cfg(target_os = "macos")]
 fn ns_view(handle: ViewHandle) -> &'static NSView {
-    // SAFETY: the handle contract requires a live NSView used on the
-    // main thread; the reference is only used for immediate AppKit
-    // calls within the calling function.
+    // Every AppKit dereference in this module goes through here, so this
+    // is the single main-thread gate for the safe host functions.
+    assert_main_thread("gpui-macos-platform-view host functions");
+    // SAFETY: the handle contract requires a live NSView, asserted to be
+    // on the main thread above; the reference is only used for immediate
+    // AppKit calls within the calling function.
     unsafe { &*handle.as_ptr().cast::<NSView>() }
 }
 
