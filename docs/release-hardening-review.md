@@ -289,3 +289,71 @@ Gates for the hardening release (all from repo evidence):
 - Unmeasured: per-crate coverage %, test wall-times, flake rate; whether
   Metal/coverage jobs are required branch-protection checks (GitHub setting,
   not in repo).
+
+## Addendum — fix status, 2026-12-10 (same day, 104 fix commits)
+
+Every finding above was fixed one commit per bug, or is named below as an
+accepted deviation or still-open item. Evidence re-verified at HEAD:
+`cargo check --workspace --all-targets --all-features --tests` green;
+`cargo clippy --workspace --all-targets --all-features -- -D warnings`
+green; `cargo publish --dry-run --locked` passes for both publishable
+crates; aggregate coverage 76.75% with per-crate floors enforced.
+
+- **P0-1/P0-2 packaging**: resolved by scope, not by publishing the fork.
+  `publish = false` on every crate except the wave-1 pair; `cargo metadata`
+  shows exactly `gpui-layout-expr` 0.11.3 and `gpui-profiler` 0.11.1 as
+  publishable, both `cargo package` and publish dry-runs verified today.
+  Publishing `gpui-design`/`gpui-ui-kit-macros` still requires publishing
+  the GPUI fork first — a maintainer decision, now honestly labelled.
+- **P0-3**: `publish_plan` regenerated (`reviewed_on: 2026-12-10`),
+  `all_release_ready` no longer counts Deferred, release-contract lane
+  covers the publishable set, toolkit `doctor` runs in CI.
+- **P0-4**: `ViewHandle` verified `!Send`+`!Sync` by compile probe; AppKit
+  entries assert the main thread. Frame store moved from `thread_local`
+  to a locked global so off-main reads no longer silently return empty.
+- **P0-5/P0-7**: iOS and AU FFI route through registry tokens +
+  `ffi_boundary`; AU audio threads reach parameters via
+  `Arc<AuParameterTree>`; raw-Box double-free class removed.
+- **P0-6**: web-foreign labelled experimental/headless; contract §16
+  written so the pinned fork has a spec to implement against. Still no
+  renderer provider — the gap is documented, not silent.
+- **P1**: all items fixed (scaffolder workspace spec + unpatched check,
+  wasm cfg gates, recursion caps + exhaustive matches, VTK/streamline/XDMF
+  budgets, d3rs ticks/clamp/BVH, foreign-parent slot/debounce/ABI `u8`,
+  themes/python/cli validation, bounded legacy mesh APIs). Two bugs found
+  by the new tests while fixing: mesh-compute WGSL failed to parse (init
+  panicked instead of CPU fallback), and isosurface/clip `u32` id wrap.
+- **§1.1 complexity**: all nine hot spots reworked (Barnes-Hut default,
+  Kahn sankey, edge-set hull, sorted builder allocation, oversized-tet
+  grid, bounded ray march, heap pack, separable density, size-aware
+  probe). Deviation: no wall-clock `t(2n)/t(n)` ratio tests — they flake
+  on shared runners and CI now runs `retries = 0`; instead each fix has
+  correctness-at-scale tests and allocation budgets (force tick contract
+  runs in the Metal lane).
+- **§2 testing**: CI dedup done; 20 dominated zero-assert ui-kit smokes
+  deleted (per-file audit, not the whole tree — the rest carry unique
+  coverage); oracle_compare is a real gate with a committed fixture;
+  rope proptest, layout-expr/markdown fuzz targets, exact cap-boundary
+  tests, `python_extension` Rust tests (via `embedded,_python-extension`
+  because `extension-module` cannot link a test binary), vector-font
+  metric tests, pretext wasm browser tests, timer tests de-flaked,
+  nextest `retries = 0`, per-crate coverage floors for all portable
+  crates. Stale on re-check: gpu3d surface helpers already had tests.
+- **§3 parity**: silent code-level gaps closed (wasm gates, wasm-check
+  membership, clock-script scope, DX12 fallback documented in code).
+  Accepted: themes editor stays in the lib and empty pass-through
+  features stay (workspace feature forwarding depends on them);
+  wrong-OS foreign crates expose documented portable modules only.
+  Runtime parity on Windows/Linux/Wayland still needs real runners and
+  a real DAW — unchanged from §5.
+- **§4 gates**: 1, 2, 4 verified today; 3 and 6 need a clean tree and
+  remain maintainer steps (this worktree still holds uncommitted user
+  files); `cargo deny check` clean; versions synchronized at 0.11.2.
+  `gpui-px` measures 81.0% on macOS against its 83.5% floor — platform
+  measurement delta (session px diff is ~0.4 points max), floor left
+  calibrated to the ubuntu lane.
+- **Still open**: §5 inventory-only crates were not deep-reviewed;
+  non-macOS runtime behavior unverified locally; one pre-existing px
+  GPU adapter-precision test fails in this environment including on the
+  base commit; crates.io publish of the fork-dependent crates; the
+  actual release tag and `qa-release-evidence --require-clean` run.
