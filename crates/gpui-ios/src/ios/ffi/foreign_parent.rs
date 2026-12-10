@@ -244,13 +244,48 @@ fn alloc_editor_id() -> Option<u64> {
     }
 }
 
-/// Opaque context handle passed to/from the host.
+thread_local! {
+    /// Live foreign contexts by editor id. The `*mut IosForeignContext`
+    /// crossing the C ABI is the editor id cast to a pointer, never a
+    /// dereferenceable address: stale, forged, or double-destroyed
+    /// tokens resolve to "no context" instead of freeing or
+    /// dereferencing host memory twice.
+    static FOREIGN_CONTEXTS: RefCell<HashMap<u64, Rc<IosForeignContext>>> =
+        RefCell::new(HashMap::new());
+}
+
+/// Editor instance behind the opaque context token passed to/from the host.
 pub struct IosForeignContext {
     _label: String,
     editor_id: u64,
     /// Pins the `AppCell` past the synchronous foreign `run()`, mirroring
     /// the AU backend's lifetime management.
     _app_cell: Rc<AppCell>,
+}
+
+/// Register a context and return its ABI token (editor id as pointer).
+fn register_foreign_context(context: IosForeignContext) -> *mut IosForeignContext {
+    let editor_id = context.editor_id;
+    FOREIGN_CONTEXTS.with(|contexts| {
+        contexts
+            .borrow_mut()
+            .insert(editor_id, Rc::new(context));
+    });
+    editor_id as *mut IosForeignContext
+}
+
+/// Resolve an ABI token to a live editor id; null/stale/forged → `None`.
+fn live_editor_id(context: *mut IosForeignContext) -> Option<u64> {
+    let editor_id = context as u64;
+    if editor_id == 0 || !is_main_thread() {
+        return None;
+    }
+    FOREIGN_CONTEXTS.with(|contexts| {
+        contexts
+            .borrow()
+            .contains_key(&editor_id)
+            .then_some(editor_id)
+    })
 }
 
 /// Neutral placeholder root for the C entry point.
@@ -362,11 +397,11 @@ pub unsafe fn gpui_ios_foreign_create_with<V: Render + 'static>(
         return std::ptr::null_mut();
     }
 
-    Box::into_raw(Box::new(IosForeignContext {
+    register_foreign_context(IosForeignContext {
         _label: label.to_string(),
         editor_id,
         _app_cell: app_cell,
-    }))
+    })
 }
 
 /// Create a GPUI context embedded in a host `UIView`.
@@ -414,26 +449,26 @@ pub unsafe extern "C" fn gpui_ios_foreign_create(
     })
 }
 
-/// Destroy a foreign GPUI context. Null-safe; each context is destroyed
-/// at most once.
+/// Destroy a foreign GPUI context. Null-safe; destroying twice or
+/// passing a stale token is a no-op.
 /// # Safety
 ///
-/// `context` must be null or a live context from
-/// `gpui_ios_foreign_create`; call on the host main thread.
-/// Each context must be destroyed at most once.
+/// `context` must be null or a context from `gpui_ios_foreign_create`;
+/// call on the host main thread. The pointer is an opaque token, never
+/// a dereferenceable address.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn gpui_ios_foreign_destroy(context: *mut IosForeignContext) {
     ffi_boundary((), || {
-        if context.is_null() {
+        let Some(editor_id) = live_editor_id(context) else {
             return;
-        }
-        // SAFETY: non-null context created by the foreign create entry
-        // point; only the id is read before ownership is taken below.
-        let editor_id = unsafe { (*context).editor_id };
+        };
+        // Take ownership out of the registry first so the token stops
+        // resolving immediately (double destroy resolves to no context).
+        let context = FOREIGN_CONTEXTS.with(|contexts| contexts.borrow_mut().remove(&editor_id));
+        let Some(context) = context else {
+            return;
+        };
         unregister_foreign_window(editor_id);
-        // SAFETY: `context` came from `Box::into_raw` in the foreign create
-        // entry point and the host destroys each context at most once.
-        let context = unsafe { Box::from_raw(context) };
         // Defer the context (AppCell) drop past any active window lease.
         defer_until_idle(editor_id, move || drop(context));
     });
@@ -448,12 +483,9 @@ pub unsafe extern "C" fn gpui_ios_foreign_destroy(context: *mut IosForeignContex
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn gpui_ios_foreign_request_frame(context: *mut IosForeignContext) {
     ffi_boundary((), || {
-        if context.is_null() {
+        let Some(editor_id) = live_editor_id(context) else {
             return;
-        }
-        // SAFETY: non-null context created by the foreign create entry point;
-        // only the id is read.
-        let editor_id = unsafe { (*context).editor_id };
+        };
         with_foreign_window(editor_id, IosWindow::request_frame_foreign);
     });
 }
@@ -471,12 +503,9 @@ pub unsafe extern "C" fn gpui_ios_foreign_resize(
     scale: f32,
 ) {
     ffi_boundary((), || {
-        if context.is_null() {
+        let Some(editor_id) = live_editor_id(context) else {
             return;
-        }
-        // SAFETY: non-null context created by the foreign create entry point;
-        // only the id is read.
-        let editor_id = unsafe { (*context).editor_id };
+        };
         with_foreign_window(editor_id, |window| {
             window.resize_foreign(width, height, scale);
         });
@@ -494,12 +523,9 @@ pub unsafe extern "C" fn gpui_ios_foreign_set_active(
     is_active: bool,
 ) {
     ffi_boundary((), || {
-        if context.is_null() {
+        let Some(editor_id) = live_editor_id(context) else {
             return;
-        }
-        // SAFETY: non-null context created by the foreign create entry point;
-        // only the id is read.
-        let editor_id = unsafe { (*context).editor_id };
+        };
         with_foreign_window(editor_id, |window| window.set_active_foreign(is_active));
     });
 }
@@ -515,12 +541,9 @@ pub unsafe extern "C" fn gpui_ios_foreign_set_hovered(
     is_hovered: bool,
 ) {
     ffi_boundary((), || {
-        if context.is_null() {
+        let Some(editor_id) = live_editor_id(context) else {
             return;
-        }
-        // SAFETY: non-null context created by the foreign create entry point;
-        // only the id is read.
-        let editor_id = unsafe { (*context).editor_id };
+        };
         with_foreign_window(editor_id, |window| {
             window.set_hovered_foreign(is_hovered);
         });
@@ -542,12 +565,9 @@ pub unsafe extern "C" fn gpui_ios_foreign_frame_stats(
     coalesced: *mut usize,
 ) {
     ffi_boundary((), || {
-        if context.is_null() {
+        let Some(editor_id) = live_editor_id(context) else {
             return;
-        }
-        // SAFETY: non-null context created by the foreign create entry point;
-        // only the id is read.
-        let editor_id = unsafe { (*context).editor_id };
+        };
         let (dropped_frames, coalesced_frames) =
             with_foreign_window(editor_id, IosWindow::foreign_frame_stats).unwrap_or((0, 0));
         if !dropped.is_null() {
@@ -590,6 +610,25 @@ mod tests {
                 gpui_ios_foreign_create(std::ptr::null_mut(), 320.0, 200.0, 2.0, std::ptr::null())
                     .is_null()
             );
+        }
+    }
+
+    #[test]
+    fn foreign_entry_points_ignore_stale_tokens() {
+        // SAFETY: the token was never registered, so every export must
+        // fail closed without dereferencing it (previously a raw cast
+        // read `editor_id` through the pointer and destroy freed it).
+        unsafe {
+            let context = 0xF002_u64 as *mut IosForeignContext;
+            gpui_ios_foreign_destroy(context);
+            gpui_ios_foreign_destroy(context);
+            gpui_ios_foreign_request_frame(context);
+            gpui_ios_foreign_resize(context, 320.0, 200.0, 2.0);
+            gpui_ios_foreign_set_active(context, true);
+            gpui_ios_foreign_set_hovered(context, true);
+            let (mut dropped, mut coalesced) = (usize::MAX, usize::MAX);
+            gpui_ios_foreign_frame_stats(context, &raw mut dropped, &raw mut coalesced);
+            assert_eq!((dropped, coalesced), (usize::MAX, usize::MAX));
         }
     }
 
