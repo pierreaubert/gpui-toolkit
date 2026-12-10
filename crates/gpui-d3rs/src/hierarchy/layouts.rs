@@ -1922,9 +1922,9 @@ mod tests {
         // Harmonic radii in descending order: tiny circles tile the
         // perimeter and keep the front chain long, the case that made
         // closest-pair selection by full rescan quadratic.
-        let n = 2_000;
+        let n = 2_000u32;
         let mut circles: Vec<PackCircle> = (0..n)
-            .map(|i| PackCircle::from_radius(1.0 / (i + 1) as f64))
+            .map(|i| PackCircle::from_radius(1.0 / f64::from(i + 1)))
             .collect();
         let enc_r = pack_siblings(&mut circles);
         assert!(enc_r.is_finite() && enc_r > 0.0);
