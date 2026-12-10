@@ -533,7 +533,14 @@ fn contour(plot: &Value) -> Result<ContourPlotData, String> {
     } else {
         numbers(&trace["z"])?
     };
-    if freq.len() < 2 || angles.len() < 2 || spl.len() != freq.len() * angles.len() {
+    // checked_mul: on 32-bit targets (wasm) the raw product of two
+    // large axis lengths wraps, and a wrapped value can compare equal
+    // to a short spl array (e.g. 65536 x 65536 -> 0), smuggling a
+    // bogus grid shape past validation.
+    if freq.len() < 2
+        || angles.len() < 2
+        || freq.len().checked_mul(angles.len()) != Some(spl.len())
+    {
         return Err("Contour grid dimensions do not match".into());
     }
     Ok(ContourPlotData {
@@ -894,6 +901,22 @@ fn d3rs_color_from_hex(hex: u32) -> d3rs::color::D3Color {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn contour_rejects_mismatched_grid_dimensions() {
+        let plot = serde_json::json!({
+            "data": [{"x": [100.0, 200.0, 400.0], "y": [-10.0, 10.0], "z": [[1.0, 2.0, 3.0], [4.0, 5.0]]}]
+        });
+        assert_eq!(
+            contour(&plot).unwrap_err(),
+            "Contour grid dimensions do not match"
+        );
+        let ok = serde_json::json!({
+            "data": [{"x": [100.0, 200.0], "y": [-10.0, 10.0], "z": [[1.0, 2.0], [3.0, 4.0]]}]
+        });
+        let data = contour(&ok).unwrap();
+        assert_eq!((data.freq_count, data.angle_count, data.spl.len()), (2, 2, 4));
+    }
 
     #[test]
     fn http_client_initializes_with_timeouts() {
