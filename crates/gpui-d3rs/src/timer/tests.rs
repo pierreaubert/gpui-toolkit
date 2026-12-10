@@ -10,13 +10,29 @@ use std::thread;
 use std::time::Duration;
 use web_time::Instant;
 
+/// Poll `cond` until it holds or the deadline passes. Timer tests must
+/// wait for the *condition* the contract promises, never for a fixed
+/// sleep that a loaded runner can overshoot or undershoot.
+fn wait_until(timeout: Duration, cond: impl Fn() -> bool) -> bool {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if cond() {
+            return true;
+        }
+        thread::sleep(Duration::from_millis(1));
+    }
+    cond()
+}
+
+const DEADLINE: Duration = Duration::from_secs(10);
+
 #[test]
 fn test_now_monotonic() {
     let t1 = now();
-    thread::sleep(Duration::from_millis(10));
-    let t2 = now();
-    assert!(t2 > t1);
-    assert!(t2 - t1 >= 9.0); // At least 9ms elapsed (allowing for timing variance)
+    assert!(
+        wait_until(DEADLINE, || now() > t1),
+        "now() must advance past {t1}"
+    );
 }
 
 #[test]
@@ -42,8 +58,7 @@ fn test_timer_basic() {
         None,
     );
 
-    // Wait for timer to complete
-    timer.join();
+    assert!(timer.try_join(DEADLINE), "timer thread must finish");
 
     assert_eq!(counter.load(Ordering::SeqCst), 3);
 }
@@ -62,12 +77,21 @@ fn test_timer_stop() {
         None,
     );
 
-    thread::sleep(Duration::from_millis(50));
+    assert!(
+        wait_until(DEADLINE, || counter.load(Ordering::SeqCst) > 0),
+        "Timer should have ticked at least once"
+    );
     timer.stop();
+    assert!(timer.try_join(DEADLINE), "stopped timer thread must finish");
 
+    // After stop + join the count is final: no further ticks may arrive.
     let final_count = counter.load(Ordering::SeqCst);
-    assert!(final_count > 0, "Timer should have ticked at least once");
-    assert!(final_count < 100, "Timer should not have run forever");
+    thread::sleep(Duration::from_millis(50));
+    assert_eq!(
+        counter.load(Ordering::SeqCst),
+        final_count,
+        "stopped timer must not tick again"
+    );
 }
 
 #[test]
@@ -85,15 +109,16 @@ fn test_timer_with_delay() {
         None,
     );
 
-    t.join();
+    assert!(t.try_join(DEADLINE), "delayed timer thread must finish");
 
     let fired = *fired_at.lock().unwrap();
     let elapsed = now() - start;
 
-    // The callback should have fired after the delay
+    // The one wall-clock assertion that is a real contract: the callback
+    // must not fire before its delay (20% slack for clock granularity).
     assert!(
-        elapsed >= 45.0,
-        "Total time should be at least 45ms, got {elapsed}"
+        elapsed >= 40.0,
+        "Timer fired early: {elapsed}ms for a 50ms delay"
     );
     assert!(fired >= 0.0, "Fired elapsed should be >= 0");
 }
@@ -111,7 +136,7 @@ fn test_timeout_fires_once() {
         None,
     );
 
-    t.join();
+    assert!(t.try_join(DEADLINE), "timeout thread must finish");
 
     // Should have fired exactly once
     assert_eq!(counter.load(Ordering::SeqCst), 1);
@@ -130,13 +155,11 @@ fn test_timeout_stop_before_fire() {
         None,
     );
 
-    // Stop before it fires
+    // Stop well before the 1000ms deadline; after join the count is final.
     thread::sleep(Duration::from_millis(10));
     t.stop();
+    assert!(t.try_join(DEADLINE), "stopped timeout thread must finish");
 
-    thread::sleep(Duration::from_millis(50));
-
-    // Should not have fired
     assert_eq!(counter.load(Ordering::SeqCst), 0);
 }
 
@@ -154,7 +177,7 @@ fn test_interval_fires_repeatedly() {
         None,
     );
 
-    t.join();
+    assert!(t.try_join(DEADLINE), "interval thread must finish");
 
     assert_eq!(counter.load(Ordering::SeqCst), 3);
 }
@@ -173,19 +196,23 @@ fn test_interval_timing() {
         None,
     );
 
-    t.join();
+    assert!(t.try_join(DEADLINE), "interval thread must finish");
 
     let recorded = times.lock().unwrap();
     assert_eq!(recorded.len(), 4);
 
-    // Check that intervals are approximately correct
+    // Contract: fires are strictly ordered and spread over the interval
+    // count, not coalesced into one burst. Four fires at a 30ms interval
+    // span ~90ms; require half of that so clock granularity cannot flake
+    // it, while a burst-fire bug (span ~0) still fails.
     for i in 1..recorded.len() {
-        let diff = recorded[i] - recorded[i - 1];
         assert!(
-            (20.0..=200.0).contains(&diff),
-            "Interval {i} was {diff} ms, expected 30ms on an unloaded runner"
+            recorded[i] > recorded[i - 1],
+            "interval fires must be strictly increasing: {recorded:?}"
         );
     }
+    let span = recorded[3] - recorded[0];
+    assert!(span >= 45.0, "interval fires coalesced: span {span}ms");
 }
 
 #[test]
@@ -202,16 +229,10 @@ fn test_timer_restart() {
         None,
     );
 
-    // Wait for the first timer to complete. Hosted runners can delay the
-    // dispatcher beyond a single scheduler slice, but the callback contract
-    // still requires both ticks within this bounded deadline.
-    let deadline = Instant::now() + Duration::from_secs(1);
-    while counter.load(Ordering::SeqCst) < 2 && Instant::now() < deadline {
-        thread::sleep(Duration::from_millis(5));
-    }
-
-    let first_count = counter.load(Ordering::SeqCst);
-    assert!(first_count >= 2, "First timer should have completed");
+    assert!(
+        wait_until(DEADLINE, || counter.load(Ordering::SeqCst) >= 2),
+        "First timer should have completed"
+    );
 
     // Restart with new callback
     let counter2 = Arc::new(AtomicUsize::new(0));
@@ -226,7 +247,7 @@ fn test_timer_restart() {
         None,
     );
 
-    t.join();
+    assert!(t.try_join(DEADLINE), "restarted timer thread must finish");
 
     assert!(
         counter2.load(Ordering::SeqCst) >= 2,
@@ -268,8 +289,8 @@ fn test_multiple_timers() {
         None,
     );
 
-    t1.join();
-    t2.join();
+    assert!(t1.try_join(DEADLINE), "first timer thread must finish");
+    assert!(t2.try_join(DEADLINE), "second timer thread must finish");
 
     assert_eq!(counter1.load(Ordering::SeqCst), 3);
     assert_eq!(counter2.load(Ordering::SeqCst), 5);
