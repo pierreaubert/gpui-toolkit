@@ -19,10 +19,7 @@ use std::sync::atomic::Ordering;
 pub extern "C" fn gpui_ios_initialize() -> *mut c_void {
     install_ios_panic_hook();
     log::info!("GPUI iOS: Initializing");
-    let state = IosAppState {
-        finish_launching: std::cell::UnsafeCell::new(None),
-    };
-    if IOS_APP_STATE.set(state).is_err() {
+    if IOS_APP_STATE.set(IosAppState).is_err() {
         log::error!("GPUI iOS: Already initialized");
         return std::ptr::null_mut();
     }
@@ -74,11 +71,8 @@ pub extern "C" fn gpui_ios_detach_view(window_ptr: *mut c_void) {
 #[unsafe(no_mangle)]
 pub extern "C" fn gpui_ios_did_finish_launching(_app_ptr: *mut c_void) {
     log::info!("GPUI iOS: Did finish launching");
-    if let Some(state) = IOS_APP_STATE.get() {
-        let callback = unsafe { (*state.finish_launching.get()).take() };
-        if let Some(callback) = callback {
-            callback();
-        }
+    if let Some(callback) = super::ios_app_state::take_finish_launching_callback() {
+        callback();
     }
 }
 

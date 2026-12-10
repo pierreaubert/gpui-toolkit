@@ -7,22 +7,35 @@ use super::take::take_asset_source;
 use gpui::{App, AppContext, WindowOptions};
 use std::rc::Rc;
 
-pub(super) struct IosAppState {
-    pub(super) finish_launching: std::cell::UnsafeCell<Option<Box<dyn FnOnce()>>>,
+/// Initialized marker; the launch callback itself is main-thread state.
+pub(super) struct IosAppState;
+
+std::thread_local! {
+    /// Pending `Platform::run` completion callback.
+    ///
+    /// GPUI hands it over as a non-`Send` `Box<dyn FnOnce()>`, and both
+    /// the store (`Platform::run`) and the takes (app-delegate launch,
+    /// `run_app`) happen on the main thread, so a thread-local is the
+    /// sound home for it — no `UnsafeCell` in a `static`.
+    static FINISH_LAUNCHING: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
 }
 
-unsafe impl Send for IosAppState {}
+/// Stash the launch-completion callback for the app-delegate callback.
+pub(super) fn store_finish_launching_callback(callback: Box<dyn FnOnce()>) {
+    FINISH_LAUNCHING.with(|pending| *pending.borrow_mut() = Some(callback));
+}
 
-unsafe impl Sync for IosAppState {}
+/// Take the pending launch-completion callback, if any.
+pub(super) fn take_finish_launching_callback() -> Option<Box<dyn FnOnce()>> {
+    FINISH_LAUNCHING.with(|pending| pending.borrow_mut().take())
+}
 
 pub fn run_app() {
     install_ios_panic_hook();
     log::info!("GPUI iOS: Starting application");
     if IOS_APP_STATE.get().is_none() {
-        let state = IosAppState {
-            finish_launching: std::cell::UnsafeCell::new(None),
-        };
-        let _ = IOS_APP_STATE.set(state);
+        let _ = IOS_APP_STATE.set(IosAppState);
         ensure_window_list();
     }
 
@@ -51,10 +64,7 @@ pub fn run_app() {
         }
     });
 
-    if let Some(state) = IOS_APP_STATE.get() {
-        let callback = unsafe { (*state.finish_launching.get()).take() };
-        if let Some(callback) = callback {
-            callback();
-        }
+    if let Some(callback) = take_finish_launching_callback() {
+        callback();
     }
 }

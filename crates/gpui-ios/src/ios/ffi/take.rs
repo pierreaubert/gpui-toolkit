@@ -4,14 +4,22 @@ use super::consts::APP_CALLBACK;
 use super::consts::ASSET_SOURCE;
 
 pub(super) fn take_app_callback() -> Option<AppCallback> {
-    APP_CALLBACK
-        .get()
-        .and_then(|cell| unsafe { (*cell.0.get()).take() })
+    APP_CALLBACK.get().and_then(|cell| {
+        cell.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+    })
 }
 
 pub(super) fn take_asset_source() -> Option<BoxedAssetSource> {
     ASSET_SOURCE
         .get()
-        .and_then(|cell| unsafe { (*cell.0.get()).take() })
+        .and_then(|cell| {
+            cell.0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take()
+        })
         .map(BoxedAssetSource)
 }
