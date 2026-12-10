@@ -720,6 +720,10 @@ jobs:
           # suite fails here because GPUI_REQUIRE_GPU makes NoAdapter fatal.
           cargo test -p gpui-scene3d -p gpui-dataset-transformation -p gpui-d3rs --features gpu,gpui-scene3d/gpui-gpu,gpui-d3rs/gpu-3d,gpui-d3rs/gpu-2d,gpui-d3rs/gpu-compute --lib --tests
           cargo test -p gpui-scene3d --features gpui-gpu --example interactive_viewer -- --test-threads=1
+          # Allocation contracts use a process-global counting allocator
+          # (profiler feature); they compile empty everywhere else, so run
+          # them explicitly and serially here.
+          cargo test -p gpui-d3rs --features profiler,gpu-compute --test allocation_contracts --test force_allocation_contract -- --test-threads=1
 
       - name: Upload Metal captures, diffs, reports, and contact sheets
         uses: actions/upload-artifact@v4
