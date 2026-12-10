@@ -172,6 +172,13 @@ impl SurfaceKdTree {
     }
 }
 
+/// Query count above which building a locator/k-d tree beats linear
+/// scans: about log2(searchable), clamped so trivial batches never
+/// pay construction and huge ones always index.
+fn index_threshold(searchable: usize) -> usize {
+    searchable.bit_width().clamp(4, 64) as usize
+}
+
 #[inline]
 fn squared_dist(a: [f64; 3], b: [f64; 3]) -> f64 {
     let dx = a[0] - b[0];
@@ -187,17 +194,26 @@ pub(crate) fn samples<'a>(
     points: &'a [[f64; 3]],
 ) -> impl Iterator<Item = Option<f64>> + 'a {
     let values = field.as_scalar().expect("validated scalar probe field");
-    // Small batches cannot amortize index construction. Bounded paired probes
-    // exercise both sides of this cutoff; the linear path needs no index storage.
-    const LINEAR_QUERIES: usize = 64;
+    // Index construction costs O(P log P) against O(queries * P) linear
+    // scans, so break-even sits near log2(P) queries (measured ~20 at
+    // 200k surface points: 0.9 ms/query linear vs ~18 ms flat indexed).
+    // A fixed 64-query cutoff left mid-size batches on huge datasets
+    // paying full scans (64 queries took 3x the indexed time there).
+    // Bounded paired probes exercise both sides of this threshold.
     let all_missing = field
         .valid
         .as_ref()
         .is_some_and(|mask| mask.iter().all(|v| !v));
     let has_volume = dataset.cells.types.iter().any(|kind| kind.is_volume());
-    let locator = (has_volume && !all_missing && points.len() > LINEAR_QUERIES)
+    let searchable = if has_volume {
+        dataset.cell_count()
+    } else {
+        dataset.positions.len()
+    };
+    let use_index = !all_missing && points.len() > index_threshold(searchable);
+    let locator = (has_volume && use_index)
         .then(|| StencilLocator::new(dataset, field.valid.as_deref()));
-    let surface_kdtree = (!has_volume && !all_missing && points.len() > LINEAR_QUERIES)
+    let surface_kdtree = (!has_volume && use_index)
         .then(|| SurfaceKdTree::new(&dataset.positions))
         .flatten();
     points.iter().map(move |&point| {
@@ -271,6 +287,37 @@ mod tests {
         let out = probe(&ds, "f", &[[0.5, 0.5, 0.5], [9.0, 9.0, 9.0]]).unwrap();
         assert_eq!(out[0], Some(1.5));
         assert_eq!(out[1], None);
+    }
+
+    #[test]
+    fn mid_band_queries_use_index_and_match_linear() {
+        // 1600 searchable points -> threshold 11, so a 32-query batch
+        // takes the k-d tree while single probes stay linear; results
+        // must agree query by query (the band the size-based cutoff
+        // newly covers).
+        let side = 40u32;
+        let mut positions = Vec::new();
+        let mut tris = Vec::new();
+        for j in 0..side {
+            for i in 0..side {
+                positions.push([f64::from(i) * 0.3, f64::from(j) * 0.3, 0.0]);
+                if i + 1 < side && j + 1 < side {
+                    let p0 = j * side + i;
+                    tris.push([p0, p0 + 1, p0 + side]);
+                    tris.push([p0 + 1, p0 + side + 1, p0 + side]);
+                }
+            }
+        }
+        let values: Vec<f64> = positions.iter().map(|p| p[0] - p[1]).collect();
+        let ds = DataSet::surface("s", positions, &tris).with_field(Field::scalar("f", values));
+        assert_eq!(index_threshold(ds.positions.len()), 11);
+        let queries: Vec<[f64; 3]> = (0..32)
+            .map(|i| [f64::from(i % 10), f64::from(i % 7) * 0.5, 0.25])
+            .collect();
+        let batch = probe(&ds, "f", &queries).unwrap();
+        for (idx, &q) in queries.iter().enumerate() {
+            assert_eq!(batch[idx], probe(&ds, "f", &[q]).unwrap()[0], "query {idx}");
+        }
     }
 
     #[test]
