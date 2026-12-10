@@ -1057,7 +1057,41 @@ fn rasterize_pixels<S: Fn([f64; 3]) -> [u8; 4]>(
         for axis in 0..3 {
             row[axis] += y_step[axis];
         }
-        for x in min_x..=max_x {
+        // Conservative per-row span clamp: a covered pixel needs every
+        // edge value >= 0 and each edge is linear in x, so solve for
+        // the x interval where all three can hold. Padded by one pixel
+        // against rounding; the per-pixel contains() test still
+        // decides coverage, so output is unchanged while thin diagonal
+        // triangles stop scanning their whole bounding box. Edge
+        // arithmetic on the 1/256 subpixel grid is exact-integer f64
+        // within frame bounds, so jumping `values` to the span start
+        // by multiplication matches the per-pixel accumulation it
+        // replaces.
+        let mut lo = f64::from(min_x);
+        let mut hi = f64::from(max_x);
+        let mut empty = false;
+        for axis in 0..3 {
+            let (e, step) = (values[axis], x_step[axis]);
+            if step > 0.0 {
+                lo = lo.max((f64::from(min_x) - e / step).ceil() - 1.0);
+            } else if step < 0.0 {
+                hi = hi.min((f64::from(min_x) - e / step).floor() + 1.0);
+            } else if e < 0.0 {
+                empty = true;
+            }
+        }
+        if empty || lo > hi {
+            continue;
+        }
+        let lo = lo as u32;
+        let hi = hi as u32;
+        if lo > min_x {
+            let jump = f64::from(lo - min_x);
+            for axis in 0..3 {
+                values[axis] += x_step[axis] * jump;
+            }
+        }
+        for x in lo..=hi {
             let [e0, e1, e2] = values;
             for axis in 0..3 {
                 values[axis] += x_step[axis];
@@ -1093,6 +1127,60 @@ mod tests {
     use super::*;
     use crate::{Actor, TransferFunction};
     use gpui_mesh::{DataSet, Field};
+
+    #[test]
+    fn span_clamped_rasterization_has_no_cracks_or_spill() {
+        fn vertex(x: f32, y: f32) -> ScreenVertex {
+            ScreenVertex {
+                point: (x, y, 0.5),
+                clip_w: 1.0,
+                scalar: 0.0,
+                normal: [0.0, 0.0, 1.0],
+            }
+        }
+        fn fill(
+            triangles: &[[ScreenVertex; 3]],
+            width: u32,
+            height: u32,
+        ) -> Vec<u8> {
+            let mut depth = vec![f32::INFINITY; (width * height) as usize];
+            let mut rgba = vec![0u8; (width * height * 4) as usize];
+            for &triangle in triangles {
+                rasterize_pixels(
+                    triangle,
+                    width,
+                    height,
+                    &mut depth,
+                    &mut rgba,
+                    false,
+                    |_| |_| [255, 0, 0, 255],
+                );
+            }
+            rgba
+        }
+        // Two triangles sharing the diagonal of an 8x8 quad: every
+        // interior pixel (including centers exactly on the shared
+        // edge) must be covered exactly per the top-left rule.
+        let quad = [
+            [vertex(0.5, 0.5), vertex(7.5, 0.5), vertex(7.5, 7.5)],
+            [vertex(0.5, 0.5), vertex(7.5, 7.5), vertex(0.5, 7.5)],
+        ];
+        let rgba = fill(&quad, 8, 8);
+        for y in 1..7usize {
+            for x in 1..7usize {
+                let idx = (y * 8 + x) * 4;
+                assert_eq!(&rgba[idx..idx + 4], &[255, 0, 0, 255], "pixel ({x},{y})");
+            }
+        }
+        // A thin diagonal sliver: covered near its wide end, empty in
+        // the far corners of its bounding box.
+        let sliver = [[vertex(0.5, 0.5), vertex(63.5, 32.5), vertex(0.5, 1.5)]];
+        let rgba = fill(&sliver, 64, 64);
+        let px = |x: usize, y: usize| &rgba[(y * 64 + x) * 4..(y * 64 + x) * 4 + 4];
+        assert_eq!(px(1, 1), &[255, 0, 0, 255]);
+        assert_eq!(px(60, 5), &[0, 0, 0, 0]);
+        assert_eq!(px(32, 16), &[0, 0, 0, 0]);
+    }
 
     #[test]
     fn perspective_varyings_keep_finite_values_and_cancelling_normals_at_extreme_clip_w() {
