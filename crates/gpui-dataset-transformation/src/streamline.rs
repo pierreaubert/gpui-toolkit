@@ -350,9 +350,20 @@ mod tests {
             error.to_string().contains("budget"),
             "unexpected error: {error}"
         );
+        let error = streamlines_adaptive(
+            &ds,
+            "velocity",
+            &seeds,
+            0.1,
+            0.01,
+            1.0,
+            0.01,
+            MAX_STREAMLINE_POINTS,
+        )
+        .unwrap_err();
         assert!(
-            streamlines_adaptive(&ds, "velocity", &seeds, 0.1, 0.01, 1.0, 0.01, MAX_STREAMLINE_POINTS)
-                .is_err()
+            error.to_string().contains("budget"),
+            "unexpected error: {error}"
         );
     }
 
