@@ -178,6 +178,50 @@ impl PythonAppIr {
         for section in &self.sections {
             section.validate()?;
         }
+        self.ensure_unique_ids()
+    }
+
+    /// Section ids must be unique among sections and component ids
+    /// unique among components: patch ops and host events address
+    /// nodes by id via a first-match JSON walk, so duplicates inside
+    /// a namespace make targeting ambiguous. (A section and its root
+    /// content deliberately share an id in the Python API.)
+    fn ensure_unique_ids(&self) -> Result<(), UiIrError> {
+        let mut section_ids: std::collections::HashSet<&str> = std::collections::HashSet::new();
+        for section in &self.sections {
+            if !section_ids.insert(section.id.as_str()) {
+                return Err(UiIrError::InvalidPatch {
+                    message: format!("duplicate section id '{}'", section.id),
+                });
+            }
+        }
+        let tree = serde_json::to_value(self).map_err(|error| UiIrError::InvalidPatch {
+            message: error.to_string(),
+        })?;
+        let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
+        let mut stack: Vec<&Value> = vec![&tree];
+        while let Some(value) = stack.pop() {
+            match value {
+                Value::Object(object) => {
+                    // Only tagged UiNodes (`type` or `kind`) are patch
+                    // targets. Nested payload specs repeat their
+                    // owner's id by design (e.g. mesh_plot spec.id).
+                    let addressable =
+                        object.contains_key("type") || object.contains_key("kind");
+                    if addressable
+                        && let Some(id) = object.get("id").and_then(Value::as_str)
+                        && !seen.insert(id)
+                    {
+                        return Err(UiIrError::InvalidPatch {
+                            message: format!("duplicate id '{id}' in UI tree"),
+                        });
+                    }
+                    stack.extend(object.values());
+                }
+                Value::Array(values) => stack.extend(values.iter()),
+                _ => {}
+            }
+        }
         Ok(())
     }
 
@@ -5049,6 +5093,18 @@ mod tests {
             app_with_content(content).validate(),
             Err(UiIrError::InvalidPatch { .. })
         ));
+    }
+
+    #[test]
+    fn duplicate_component_ids_are_rejected() {
+        assert_invalid_content(serde_json::json!({
+            "type": "vstack",
+            "id": "root",
+            "children": [
+                {"type": "text", "id": "dup", "text": "a"},
+                {"type": "text", "id": "dup", "text": "b"}
+            ]
+        }));
     }
 
     #[test]

@@ -820,9 +820,18 @@ pub fn parse_python_message(line: &[u8], max_bytes: usize) -> Result<PythonMessa
     if line.len() > max_bytes {
         return Err(SessionError::MessageTooLarge { limit: max_bytes });
     }
-    serde_json::from_slice(line).map_err(|error| SessionError::MalformedMessage {
-        message: error.to_string(),
-    })
+    let message: PythonMessage =
+        serde_json::from_slice(line).map_err(|error| SessionError::MalformedMessage {
+            message: error.to_string(),
+        })?;
+    // A snapshot must be a valid app before any host renders it;
+    // patches are validated transactionally at apply time.
+    if let PythonMessage::Snapshot { app_ir } = &message {
+        app_ir.validate().map_err(|error| SessionError::MalformedMessage {
+            message: format!("invalid app snapshot: {error}"),
+        })?;
+    }
+    Ok(message)
 }
 
 #[cfg(test)]
@@ -1034,6 +1043,25 @@ mod tests {
 
         assert_eq!(state.mesh_generation("active"), Some(4));
         assert_eq!(state.mesh_generation("removed"), None);
+    }
+
+    #[test]
+    fn invalid_snapshots_are_rejected_at_parse_time() {
+        // Empty sections: deserializes fine, must fail validation.
+        let line = br#"{"type":"snapshot","app_ir":{"title":"x","sections":[]}}"#;
+        assert!(matches!(
+            parse_python_message(line, DEFAULT_MAX_SESSION_MESSAGE_BYTES),
+            Err(SessionError::MalformedMessage { .. })
+        ));
+        // Duplicate section ids are ambiguous for patch targeting.
+        let dup = br#"{"type":"snapshot","app_ir":{"title":"x","sections":[
+            {"id":"main","label":"A","content":{"type":"text","id":"t1","text":"hi"}},
+            {"id":"main","label":"B","content":{"type":"text","id":"t2","text":"hi"}}
+        ]}}"#;
+        assert!(matches!(
+            parse_python_message(dup, DEFAULT_MAX_SESSION_MESSAGE_BYTES),
+            Err(SessionError::MalformedMessage { .. })
+        ));
     }
 
     #[test]
