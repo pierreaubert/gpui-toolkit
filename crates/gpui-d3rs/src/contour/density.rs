@@ -37,6 +37,12 @@ impl std::error::Error for DensityError {}
 /// let k = gaussian_kernel(0.0, 1.0);
 /// assert!((k - 0.3989422804014327).abs() < 0.0001);
 /// ```
+/// Maximum density-estimation grid cells (1024 x 1024). Estimation
+/// allocates several f64 buffers of this size (padded fast paths up
+/// to 9x), so unbounded dimensions from spec input are an allocation
+/// denial-of-service; [`DensityEstimator::validate`] rejects more.
+pub const MAX_DENSITY_CELLS: usize = 1 << 20;
+
 pub fn gaussian_kernel(x: f64, bandwidth: f64) -> f64 {
     if !bandwidth.is_finite() || bandwidth <= 0.0 {
         return 0.0;
@@ -166,6 +172,19 @@ impl DensityEstimator {
                 "density grid dimensions must be non-zero",
             ));
         }
+        match self.width.checked_mul(self.height) {
+            Some(cells) if cells <= MAX_DENSITY_CELLS => {}
+            Some(cells) => {
+                return Err(DensityError::new(format!(
+                    "density grid {cells} cells exceeds limit {MAX_DENSITY_CELLS}"
+                )));
+            }
+            None => {
+                return Err(DensityError::new(
+                    "density grid dimensions overflow cell count",
+                ));
+            }
+        }
         if !self.bandwidth.is_finite() || self.bandwidth <= 0.0 {
             return Err(DensityError::new(
                 "density bandwidth must be finite and positive",
@@ -196,7 +215,10 @@ impl DensityEstimator {
     pub fn estimate(&self, points: &[(f64, f64)]) -> Vec<f64> {
         match self.try_estimate(points) {
             Ok(grid) => grid,
-            Err(_) => vec![0.0; self.width.saturating_mul(self.height)],
+            // Capped: an invalid oversized config must not turn the
+            // zero fallback into the allocation failure validation
+            // exists to prevent.
+            Err(_) => vec![0.0; self.width.saturating_mul(self.height).min(MAX_DENSITY_CELLS)],
         }
     }
 
@@ -226,7 +248,7 @@ impl DensityEstimator {
     pub fn estimate_weighted(&self, points: &[(f64, f64, f64)]) -> Vec<f64> {
         match self.try_estimate_weighted(points) {
             Ok(grid) => grid,
-            Err(_) => vec![0.0; self.width.saturating_mul(self.height)],
+            Err(_) => vec![0.0; self.width.saturating_mul(self.height).min(MAX_DENSITY_CELLS)],
         }
     }
 
@@ -259,7 +281,13 @@ impl DensityEstimator {
     /// Extract Marching-Squares `Contour`s from a pre-estimated density grid
     /// using this estimator's dimensions and `(x0..x1, y0..y1)` domain.
     pub fn contours_from_grid(&self, grid: &[f64], thresholds: &[f64]) -> Vec<Contour> {
-        if self.width < 2 || self.height < 2 || grid.len() < self.width * self.height {
+        if self.width < 2
+            || self.height < 2
+            || self
+                .width
+                .checked_mul(self.height)
+                .is_none_or(|cells| grid.len() < cells)
+        {
             return thresholds.iter().map(|&t| Contour::new(t)).collect();
         }
         ContourGenerator::new(self.width, self.height)
@@ -754,6 +782,22 @@ mod tests {
                 "g={g}: got {got}, want {want}"
             );
         }
+    }
+
+    #[test]
+    fn oversized_density_grids_are_rejected() {
+        let over = DensityEstimator::new().size(4096, 4096);
+        assert!(over.validate().is_err());
+        assert!(over.try_estimate(&[(0.5, 0.5)]).is_err());
+        // The infallible estimate stays allocation-safe.
+        assert_eq!(over.estimate(&[(0.5, 0.5)]).len(), MAX_DENSITY_CELLS);
+        // Overflowing dimensions are rejected, not wrapped.
+        let huge = DensityEstimator::new().size(usize::MAX, 2);
+        assert!(huge.validate().is_err());
+        assert_eq!(huge.estimate(&[]).len(), MAX_DENSITY_CELLS);
+        assert!(huge.contours(&[(0.5, 0.5)], &[0.1])[0].coordinates.is_empty());
+        // At the cap is fine.
+        assert!(DensityEstimator::new().size(1024, 1024).validate().is_ok());
     }
 
     #[test]
