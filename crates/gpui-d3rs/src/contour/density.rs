@@ -788,7 +788,8 @@ mod tests {
     fn oversized_density_grids_are_rejected() {
         let over = DensityEstimator::new().size(4096, 4096);
         assert!(over.validate().is_err());
-        assert!(over.try_estimate(&[(0.5, 0.5)]).is_err());
+        let error = over.try_estimate(&[(0.5, 0.5)]).unwrap_err();
+        assert!(error.to_string().contains("exceeds limit"), "{error}");
         // The infallible estimate stays allocation-safe.
         assert_eq!(over.estimate(&[(0.5, 0.5)]).len(), MAX_DENSITY_CELLS);
         // Overflowing dimensions are rejected, not wrapped.
@@ -797,7 +798,7 @@ mod tests {
         assert_eq!(huge.estimate(&[]).len(), MAX_DENSITY_CELLS);
         assert!(huge.contours(&[(0.5, 0.5)], &[0.1])[0].coordinates.is_empty());
         // At the cap is fine.
-        assert!(DensityEstimator::new().size(1024, 1024).validate().is_ok());
+        DensityEstimator::new().size(1024, 1024).validate().unwrap();
     }
 
     #[test]
