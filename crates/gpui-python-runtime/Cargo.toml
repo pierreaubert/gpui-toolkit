@@ -53,8 +53,15 @@ native-qa = [
 ]
 perf-test = ["showcase", "gpui/test-support", "dep:gpui_wgpu"]
 python-extension = [
-    "dep:pyo3",
+    "_python-extension",
     "pyo3/extension-module",
+]
+# Extension module deps without `pyo3/extension-module`, so the module can
+# be compiled and unit-tested with a linked interpreter:
+# `cargo test --features embedded,_python-extension`. Internal only; wheel
+# builds use `python-extension`.
+_python-extension = [
+    "dep:pyo3",
     "dep:gpui-d3rs",
     "dep:gpui-px",
     "gpui-px/gpui",

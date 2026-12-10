@@ -30,7 +30,13 @@ pub mod ui_ir;
 
 /// The wheel's private abi3 extension. It exposes pure synchronous work only;
 /// GPUI windows and rendering remain host-owned.
-#[cfg(feature = "python-extension")]
+///
+/// Gated on the internal `_python-extension` feature (implied by
+/// `python-extension`): the public feature adds pyo3's `extension-module`,
+/// which never links libpython, so a `cargo test` binary cannot link
+/// against it. Unit tests run with `--features embedded,_python-extension`,
+/// which links a real interpreter via `embedded`.
+#[cfg(feature = "_python-extension")]
 mod python_extension;
 
 pub use cache::{CacheUpdate, DirtyResources, RetainedSceneCache};

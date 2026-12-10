@@ -9442,3 +9442,106 @@ fn native_module(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(timer_flush, module)?)?;
     Ok(())
 }
+
+// Only linkable with a real libpython (`embedded`); see lib.rs.
+#[cfg(all(test, feature = "embedded"))]
+mod tests {
+    use super::*;
+    use std::collections::HashSet;
+
+    fn assert_ok<T>(result: PyResult<T>) {
+        result.map(|_| ()).expect("expected Ok, got Err");
+    }
+
+    fn assert_err<T>(result: PyResult<T>) {
+        result.map(|_| ()).expect_err("expected Err, got Ok");
+    }
+
+    #[test]
+    fn finite_guards_reject_non_finite_values() {
+        assert_ok(finite_values(&[0.0, -1.5, 1e308]));
+        assert_err(finite_values(&[0.0, f64::NAN]));
+        assert_err(finite_values(&[f64::INFINITY]));
+        assert_err(finite_values(&[f64::NEG_INFINITY, 0.0]));
+        assert_ok(finite_values(&[]));
+        assert_err(finite_keys(vec![1.0, f64::NAN]));
+    }
+
+    #[test]
+    fn sorted_guard_allows_equal_neighbours_rejects_descent() {
+        assert_ok(sorted_values(&[1.0, 1.0, 2.5]));
+        assert_err(sorted_values(&[2.0, 1.0]));
+        assert_ok(sorted_values(&[]));
+        assert_ok(sorted_values(&[7.0]));
+    }
+
+    #[test]
+    fn color_requires_six_hex_digits() {
+        assert_ok(color("#1a2B3c"));
+        assert_ok(color("1a2b3c"));
+        assert_err(color("#12345"));
+        assert_err(color("#1234567"));
+        assert_err(color("#zzzzzz"));
+        assert_err(color(""));
+    }
+
+    #[test]
+    fn numeric_interpolation_validates_and_interpolates() {
+        assert_eq!(interpolate_number(2.0, 4.0, 0.25).unwrap(), 2.5);
+        assert_eq!(interpolate_number(2.0, 4.0, 0.0).unwrap(), 2.0);
+        assert_err(interpolate_number(f64::NAN, 4.0, 0.5));
+        assert_err(interpolate_number(2.0, f64::INFINITY, 0.5));
+        assert_err(interpolate_number(2.0, 4.0, f64::NAN));
+        assert_err(interpolate_round(0, 10, f64::NAN));
+    }
+
+    #[test]
+    fn scale_resolution_requires_exactly_one_source() {
+        assert_ok(resolve_sequential_scale(None, Some("Viridis")));
+        assert_err(resolve_sequential_scale(None, Some("NoSuchScheme")));
+        assert_err(resolve_sequential_scale(None, None));
+        assert_err(resolve_sequential_scale(Some(vec![]), Some("Viridis")));
+        assert_err(resolve_diverging_scale(None, None, None, Some("NoSuchScheme")));
+        assert_err(resolve_diverging_scale(None, None, None, None));
+        assert_err(resolve_diverging_scale(Some(vec![]), None, None, None));
+    }
+
+    #[test]
+    fn px_kind_lookups_reject_unknown_names() {
+        for kind in ["viridis", "plasma", "inferno", "magma", "heat", "coolwarm", "greys"] {
+            assert_ok(px_color_scale(kind));
+        }
+        assert_err(px_color_scale("Viridis"));
+        assert_err(px_color_scale("rainbow"));
+        for mode in ["none", "brush", "pan", "zoom"] {
+            assert_ok(px_interaction_mode(mode));
+        }
+        assert_err(px_interaction_mode("lasso"));
+    }
+
+    #[test]
+    fn interaction_domains_must_be_ordered_and_finite() {
+        assert_ok(px_interaction_domains(0.0, 1.0, -2.0, 2.0));
+        assert_err(px_interaction_domains(1.0, 1.0, 0.0, 1.0));
+        assert_err(px_interaction_domains(2.0, 1.0, 0.0, 1.0));
+        assert_err(px_interaction_domains(0.0, 1.0, 3.0, 3.0));
+        assert_err(px_interaction_domains(0.0, f64::NAN, 0.0, 1.0));
+    }
+
+    #[test]
+    fn finite_f64_orders_and_hashes_like_f64_equality() {
+        let mut keys = finite_keys(vec![3.0, -0.0, 1.0, 0.0, -2.0]).unwrap();
+        keys.sort();
+        assert_eq!(key_values(keys), vec![-2.0, -0.0, 0.0, 1.0, 3.0]);
+        let set: HashSet<FiniteF64> = [FiniteF64(-0.0), FiniteF64(0.0)].into_iter().collect();
+        assert_eq!(set.len(), 1, "-0.0 and 0.0 are equal and must hash equal");
+    }
+
+    #[test]
+    fn f32_color_components_must_be_finite() {
+        assert_ok(d3_color_from_f32(0.1, 0.2, 0.3, None));
+        assert_err(d3_color_from_f32(f32::NAN, 0.2, 0.3, None));
+        assert_err(d3_color_from_f32(0.1, 0.2, 0.3, Some(f32::INFINITY)));
+        assert_err(d3_color_from_hsl(120.0, f32::NAN, 0.5));
+    }
+}

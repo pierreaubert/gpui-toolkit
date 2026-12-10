@@ -72,6 +72,10 @@ jobs:
         env:
           PYTHONPATH: crates/gpui-python-runtime/python
         run: python -m unittest discover -s crates/gpui-python-runtime/python/tests -p 'test_*.py'
+      - name: Run native extension validation tests
+        # extension-module never links libpython, so these run against the
+        # embedded (auto-initialize) build with extension deps enabled.
+        run: cargo test -p gpui-python-runtime --features embedded,_python-extension --lib python_extension
       - name: Verify package version parity
         shell: bash
         run: >-
