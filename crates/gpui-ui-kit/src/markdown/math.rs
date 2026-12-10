@@ -164,14 +164,24 @@ enum StopToken<'a> {
     MatrixCellOrEnd(&'a str),
 }
 
+/// Nesting bound for untrusted LaTeX: every recursion path in this
+/// parser re-enters `parse_sequence`, so capping its depth bounds the
+/// call stack. Real formulas nest a handful of levels.
+const MAX_MATH_DEPTH: usize = 64;
+
 struct MathParser<'a> {
     src: &'a str,
     pos: usize,
+    depth: usize,
 }
 
 impl<'a> MathParser<'a> {
     fn new(src: &'a str) -> Self {
-        Self { src, pos: 0 }
+        Self {
+            src,
+            pos: 0,
+            depth: 0,
+        }
     }
 
     fn peek_char(&self) -> Option<char> {
@@ -201,6 +211,20 @@ impl<'a> MathParser<'a> {
     }
 
     fn parse_sequence(&mut self, stop: StopToken<'_>) -> Vec<MathNode> {
+        self.depth += 1;
+        if self.depth > MAX_MATH_DEPTH {
+            // Absurd nesting: truncate the rest of the formula
+            // (display-only degradation) instead of overflowing.
+            self.depth -= 1;
+            self.pos = self.src.len();
+            return Vec::new();
+        }
+        let items = self.parse_sequence_inner(stop);
+        self.depth -= 1;
+        items
+    }
+
+    fn parse_sequence_inner(&mut self, stop: StopToken<'_>) -> Vec<MathNode> {
         let mut items = Vec::new();
         loop {
             self.skip_whitespace();
@@ -1310,5 +1334,38 @@ pub fn render_math_node(node: &MathNode, color: Rgba, compact: bool) -> Div {
             }
             row
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{MathNode, format_inline_math, parse_math};
+
+    #[test]
+    fn absurd_nesting_truncates_instead_of_overflowing() {
+        // Brace nesting far past the depth cap must return (truncated)
+        // instead of overflowing the parser recursion.
+        let deep = format!("{}x{}", "{".repeat(5_000), "}".repeat(5_000));
+        let _ = parse_math(&deep);
+        let _ = format_inline_math(&deep);
+
+        let nested_frac = format!(
+            "{}{}",
+            r"\frac{".repeat(500),
+            "}".repeat(1_000)
+        );
+        let _ = parse_math(&nested_frac);
+
+        let nested_script = format!("x{}", "^{".repeat(500));
+        let _ = parse_math(&nested_script);
+    }
+
+    #[test]
+    fn ordinary_formulas_still_parse() {
+        assert!(matches!(
+            parse_math(r"\frac{a}{b} + x^{2}"),
+            MathNode::Row(_)
+        ));
+        assert_eq!(format_inline_math("x + 1"), "x + 1");
     }
 }
