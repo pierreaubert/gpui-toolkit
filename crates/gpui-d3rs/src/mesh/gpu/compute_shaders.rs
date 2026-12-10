@@ -13,7 +13,7 @@ pub const MESH_COMPUTE_WGSL: &str = r"
 // on those newer names: NaN is the only value unequal to itself and infinity
 // exceeds the largest finite f32 magnitude.
 fn finite(value: f32) -> bool {
-    return value == value && abs(value) <= 3.402823466e38;
+    return (value == value) && (abs(value) <= 3.402823466e38);
 }
 
 struct PartialRange {
@@ -248,8 +248,8 @@ fn triangle_bands(@builtin(global_invocation_id) id: vec3<u32>) {
     }
     if (a == b && b == c) {
         let in_band = select(
-            a >= levels.lower && a < levels.upper,
-            a >= levels.lower && a <= levels.upper,
+            (a >= levels.lower) && (a < levels.upper),
+            (a >= levels.lower) && (a <= levels.upper),
             levels._padding0 >= 0.5,
         );
         if (!in_band) {

@@ -385,6 +385,10 @@ impl AdapterCompute {
             bind_group_layouts: &[Some(&field_bind_group_layout)],
             immediate_size: 0,
         });
+        // A shader or pipeline the adapter's driver rejects must degrade to
+        // the CPU reference path, not panic via wgpu's uncaptured-error
+        // handler: capture validation errors across construction and bail.
+        let error_scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("mesh_compute_shader"),
             source: wgpu::ShaderSource::Wgsl(super::compute_shaders::MESH_COMPUTE_WGSL.into()),
@@ -440,6 +444,9 @@ impl AdapterCompute {
             compilation_options: Default::default(),
             cache: None,
         });
+        if pollster::block_on(error_scope.pop()).is_some() {
+            return None;
+        }
         Some(Self {
             device,
             queue,
