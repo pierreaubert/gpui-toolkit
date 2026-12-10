@@ -673,6 +673,46 @@ pub(super) fn build_kp_items(
     items
 }
 
+/// Whether some step can never fit on any line, at any tolerance.
+///
+/// A line from breakpoint `a` to `b` is shrink-feasible only when
+/// `width - shrink <= max_width`, where the width/shrink difference
+/// telescopes into per-step deltas of `total_width - total_shrink`
+/// plus the end breakpoint's `break_width - glue_width +
+/// glue_shrink` adjustment. Any line covering step `i` therefore has
+/// `width - shrink >= delta_i + (sum of all negative deltas) -
+/// max_glue_width + min(0, min break_width) + min(0, min
+/// glue_shrink)`. When that bound exceeds `max_width` for some step,
+/// raising the tolerance (which only relaxes the stretch side)
+/// cannot make the chunk feasible, so callers skip the retry ladder
+/// and go straight to the greedy fallback they would reach anyway.
+/// The classic trigger is one unbreakable word wider than the line.
+pub(super) fn kp_shrink_infeasible(items: &[KPItem], max_width: f64) -> bool {
+    if items.len() < 2 {
+        return false;
+    }
+    let mut max_step = f64::NEG_INFINITY;
+    let mut negative_steps = 0.0_f64;
+    let mut max_glue_width = 0.0_f64;
+    let mut min_break_width = 0.0_f64;
+    let mut min_glue_shrink = 0.0_f64;
+    for i in 1..items.len() {
+        let step = (items[i].total_width - items[i - 1].total_width)
+            - (items[i].total_shrink - items[i - 1].total_shrink);
+        max_step = max_step.max(step);
+        if step < 0.0 {
+            negative_steps += step;
+        }
+        max_glue_width = max_glue_width.max(items[i].glue_width);
+        min_break_width = min_break_width.min(items[i].break_width);
+        min_glue_shrink = min_glue_shrink.min(items[i].glue_shrink);
+    }
+    // The solver treats |diff| < 1e-6 as exact fit; only shortcut
+    // clearly infeasible chunks so boundary cases keep solver behaviour.
+    max_step + negative_steps - max_glue_width + min_break_width + min_glue_shrink
+        > max_width + 1e-6
+}
+
 /// Run the Knuth-Plass algorithm on a single chunk of prepared data.
 ///
 /// Returns the chosen breakpoints as (`segment_index`, `grapheme_index`) pairs,

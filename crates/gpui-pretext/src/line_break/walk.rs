@@ -9,6 +9,7 @@ use super::types::PreparedLineBreakData;
 use super::types::breakpoints_to_lines;
 use super::types::build_kp_items;
 use super::types::knuth_plass_chunk;
+use super::types::kp_shrink_infeasible;
 /// Line breaking algorithms, ported from chenglou/pretext.
 ///
 /// Implements both:
@@ -677,19 +678,23 @@ fn walk_optimal_multi_chunk(
 
         let items = build_kp_items(&sub_prepared, profile, params);
 
-        let result = knuth_plass_chunk(&items, max_width, params, params.tolerance).or_else(|| {
-            if params.looseness_recovery {
-                // Retry with progressively larger tolerance.
-                for extra in [2.0, 4.0, 8.0, 16.0] {
-                    let result =
-                        knuth_plass_chunk(&items, max_width, params, params.tolerance + extra);
-                    if result.is_some() {
-                        return result;
+        let result = if kp_shrink_infeasible(&items, max_width) {
+            None
+        } else {
+            knuth_plass_chunk(&items, max_width, params, params.tolerance).or_else(|| {
+                if params.looseness_recovery {
+                    // Retry with progressively larger tolerance.
+                    for extra in [2.0, 4.0, 8.0, 16.0] {
+                        let result =
+                            knuth_plass_chunk(&items, max_width, params, params.tolerance + extra);
+                        if result.is_some() {
+                            return result;
+                        }
                     }
                 }
-            }
-            None
-        });
+                None
+            })
+        };
 
         match result {
             Some(mut breaks) => {
@@ -748,7 +753,9 @@ pub fn walk_prepared_lines_optimal(
     // Single chunk: run KP directly.
     let items = build_kp_items(prepared, profile, params);
 
-    let result =
+    let result = if kp_shrink_infeasible(items.as_ref(), max_width) {
+        None
+    } else {
         knuth_plass_chunk(items.as_ref(), max_width, params, params.tolerance).or_else(|| {
             if params.looseness_recovery {
                 for extra in [2.0, 4.0, 8.0, 16.0] {
@@ -764,7 +771,8 @@ pub fn walk_prepared_lines_optimal(
                 }
             }
             None
-        });
+        })
+    };
 
     match result {
         Some(breaks) => breakpoints_to_lines(prepared, profile, &breaks, &mut on_line),

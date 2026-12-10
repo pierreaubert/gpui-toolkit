@@ -963,6 +963,52 @@ fn test_walk_prepared_lines_optimal_looseness_recovery() {
 }
 
 #[test]
+fn test_optimal_unbreakable_wide_word_matches_greedy() {
+    // One 200-wide unbreakable segment on a 50-wide line: KP is
+    // shrink-infeasible at every tolerance, so the optimal walk must
+    // produce exactly the greedy fallback lines (the infeasibility
+    // shortcut skips the doomed solves without changing output).
+    let prepared = simple_prepared(
+        vec![20.0, 10.0, 200.0, 10.0, 20.0],
+        vec![
+            SegmentBreakKind::Text,
+            SegmentBreakKind::Space,
+            SegmentBreakKind::Text,
+            SegmentBreakKind::Space,
+            SegmentBreakKind::Text,
+        ],
+    );
+    let profile = EngineProfile::default();
+    let mut optimal_lines = Vec::new();
+    let optimal_count = walk_prepared_lines_optimal(
+        &prepared,
+        50.0,
+        &profile,
+        &kp_params(),
+        Some(&mut |line: &InternalLayoutLine| {
+            optimal_lines.push(*line);
+        }),
+    );
+    let mut greedy_lines = Vec::new();
+    let greedy_count = walk_prepared_lines(
+        &prepared,
+        50.0,
+        &profile,
+        Some(&mut |line: &InternalLayoutLine| {
+            greedy_lines.push(*line);
+        }),
+    );
+    assert_eq!(optimal_count, greedy_count);
+    assert_eq!(optimal_lines.len(), greedy_lines.len());
+    for (a, b) in optimal_lines.iter().zip(&greedy_lines) {
+        assert_eq!(a.start_segment_index, b.start_segment_index);
+        assert_eq!(a.end_segment_index, b.end_segment_index);
+        assert_eq!(a.start_grapheme_index, b.start_grapheme_index);
+        assert_eq!(a.end_grapheme_index, b.end_grapheme_index);
+    }
+}
+
+#[test]
 fn test_get_tab_advance() {
     assert_eq!(get_tab_advance(10.0, 0.0), 0.0);
     assert_eq!(get_tab_advance(10.0, 8.0), 6.0);
