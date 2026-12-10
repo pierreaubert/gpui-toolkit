@@ -6,7 +6,7 @@
 //! applied from the next drawn frame, so the surface always converges
 //! to the latest host size.
 
-use std::cell::{Cell, RefCell};
+use std::cell::Cell;
 use std::time::Duration;
 use web_time::Instant;
 
@@ -27,8 +27,12 @@ pub const DEFAULT_RESIZE_DEBOUNCE_INTERVAL: Duration = Duration::from_millis(16)
 #[derive(Debug)]
 pub struct ResizeDebounce<S: Copy> {
     interval: Duration,
-    last_apply: RefCell<Option<Instant>>,
+    last_apply: Cell<Option<Instant>>,
     pending: Cell<Option<S>>,
+    /// True while an `apply` closure runs; a native resize can
+    /// synchronously deliver a newer host size from inside it, and
+    /// that re-entrant submit must queue instead of recursing.
+    applying: Cell<bool>,
 }
 
 impl<S: Copy> ResizeDebounce<S> {
@@ -37,8 +41,9 @@ impl<S: Copy> ResizeDebounce<S> {
     pub fn new(interval: Duration) -> Self {
         Self {
             interval,
-            last_apply: RefCell::new(None),
+            last_apply: Cell::new(None),
             pending: Cell::new(None),
+            applying: Cell::new(false),
         }
     }
 
@@ -53,21 +58,43 @@ impl<S: Copy> ResizeDebounce<S> {
     /// Apply a stashed size ahead of drawing, when the debounce window
     /// has elapsed. A no-op without a pending size.
     pub fn poll(&self, apply: impl FnOnce(S) -> bool) {
-        // A native resize can synchronously deliver a newer host size.
-        // Leave it queued until the current apply returns.
-        let Ok(mut last_apply) = self.last_apply.try_borrow_mut() else {
+        // A native resize can synchronously deliver a newer host size
+        // from inside `apply`. Leave it queued until the current
+        // apply returns; no borrow is held across the call, so the
+        // re-entrant submit works and a panicking apply cannot wedge
+        // the debounce (the guard resets on unwind).
+        if self.applying.get() {
             return;
-        };
+        }
         let Some(size) = self.pending.get() else {
             return;
         };
         let now = Instant::now();
-        if last_apply.is_some_and(|last| now.duration_since(last) < self.interval) {
+        if self
+            .last_apply
+            .get()
+            .is_some_and(|last| now.duration_since(last) < self.interval)
+        {
             return;
         }
         self.pending.set(None);
-        if apply(size) {
-            *last_apply = Some(now);
+        self.applying.set(true);
+        struct ApplyGuard<'a> {
+            applying: &'a Cell<bool>,
+        }
+        impl Drop for ApplyGuard<'_> {
+            fn drop(&mut self) {
+                self.applying.set(false);
+            }
+        }
+        let applied = {
+            let _guard = ApplyGuard {
+                applying: &self.applying,
+            };
+            apply(size)
+        };
+        if applied {
+            self.last_apply.set(Some(now));
         } else if self.pending.get().is_none() {
             self.pending.set(Some(size));
         }
@@ -91,6 +118,30 @@ mod tests {
     use super::*;
     use std::cell::RefCell;
     use std::rc::Rc;
+
+    #[test]
+    fn reentrant_submit_during_apply_queues_the_newer_size() {
+        // A native resize can deliver a newer size synchronously from
+        // inside `apply`; it must queue (not recurse, not be lost).
+        let debounce = Rc::new(ResizeDebounce::new(Duration::ZERO));
+        let applied = Rc::new(RefCell::new(Vec::new()));
+        let capture = Rc::clone(&applied);
+        let debounce_in_apply = Rc::clone(&debounce);
+        debounce.submit(1u32, move |size| {
+            capture.borrow_mut().push(size);
+            debounce_in_apply.submit(2u32, |_| true);
+            true
+        });
+        assert_eq!(*applied.borrow(), vec![1]);
+        assert_eq!(debounce.pending(), Some(2));
+        let capture = Rc::clone(&applied);
+        debounce.poll(move |size| {
+            capture.borrow_mut().push(size);
+            true
+        });
+        assert_eq!(*applied.borrow(), vec![1, 2]);
+        assert_eq!(debounce.pending(), None);
+    }
 
     #[test]
     fn rapid_submit_stashes_newest_until_window_elapses() {
