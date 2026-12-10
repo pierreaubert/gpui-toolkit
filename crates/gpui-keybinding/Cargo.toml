@@ -10,7 +10,7 @@ repository.workspace = true
 readme = "README.md"
 keywords = ["gpui", "keybinding", "ui"]
 categories = ["gui"]
-
+publish = false
 [lints]
 workspace = true
 

@@ -10,7 +10,7 @@ license.workspace = true
 repository.workspace = true
 description = "Retained scene specifications for the GPUI Python wrapper"
 readme = "README.md"
-
+publish = false
 [lints]
 workspace = true
 

@@ -9,7 +9,7 @@ description = "Dataset to dataset transformations: slice, clip, threshold, isosu
 license.workspace = true
 keywords.workspace = true
 categories.workspace = true
-
+publish = false
 [lints]
 workspace = true
 

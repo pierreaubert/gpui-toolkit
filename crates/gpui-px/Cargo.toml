@@ -9,7 +9,7 @@ categories.workspace = true
 license.workspace = true
 repository.workspace = true
 description = "High-level Plotly Express-style charting API built on d3rs and GPUI"
-
+publish = false
 [lints]
 workspace = true
 

@@ -10,7 +10,7 @@ description = "Experimental browser foreign-parent host shell (headless until th
 license.workspace = true
 readme.workspace = true
 repository.workspace = true
-
+publish = false
 [lints]
 workspace = true
 

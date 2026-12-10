@@ -10,7 +10,7 @@ description = "Foreign-parent editor embedding for Linux: GPUI editors in host-o
 license.workspace = true
 readme.workspace = true
 repository.workspace = true
-
+publish = false
 [lints]
 workspace = true
 

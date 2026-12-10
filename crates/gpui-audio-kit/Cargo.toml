@@ -9,7 +9,7 @@ categories.workspace = true
 description = "Audio-focused GPUI components for plugin and playback interfaces"
 license.workspace = true
 repository.workspace = true
-
+publish = false
 [lints]
 workspace = true
 

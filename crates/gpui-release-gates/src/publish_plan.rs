@@ -152,7 +152,7 @@ const PUBLISH_PLAN_ENTRIES: &[PublishPlanEntry] = &[
         status: PublishPlanStatus::BlockedByPredecessor,
         reason: "Proc-macro package whose only toolkit dependency is gpui-layout-expr.",
         evidence: "`cargo package --no-verify` fails on 2026-12-10 with 'no matching package gpui-layout-expr' because gpui-layout-expr is not yet on crates.io; earlier DryRunPassed evidence was stale.",
-        release_requirement: "Publish gpui-layout-expr, then require a clean locked dry-run before publishing.",
+        release_requirement: "Publish gpui-layout-expr, remove publish=false, then require a clean locked dry-run before publishing.",
     },
     PublishPlanEntry {
         crate_name: "gpui-design",
@@ -172,7 +172,7 @@ const PUBLISH_PLAN_ENTRIES: &[PublishPlanEntry] = &[
         status: PublishPlanStatus::Deferred,
         reason: "Package verification resolves the allocation-contract dev-dependency from crates.io.",
         evidence: "2026-08-07 locked dry-run stopped because gpui-profiler is not yet present on crates.io.",
-        release_requirement: "Publish gpui-profiler, then require a clean locked dry-run before including gpui-pretext in a later registry wave.",
+        release_requirement: "Publish gpui-profiler, remove publish=false, then require a clean locked dry-run before including gpui-pretext in a later registry wave.",
     },
     PublishPlanEntry {
         crate_name: "gpui-builder",
@@ -182,7 +182,7 @@ const PUBLISH_PLAN_ENTRIES: &[PublishPlanEntry] = &[
         status: PublishPlanStatus::Deferred,
         reason: "Package verification requires compatible gpui-design and gpui-pretext registry releases.",
         evidence: "Registry predecessors are not all available at the workspace-compatible versions.",
-        release_requirement: "Publish and verify both predecessors, then require a clean locked dry-run.",
+        release_requirement: "Publish and verify both predecessors, remove publish=false, then require a clean locked dry-run.",
     },
     PublishPlanEntry {
         crate_name: "gpui-ui-kit",

@@ -10,7 +10,7 @@ description = "Platform-neutral core for foreign-parent editor embedding (GPUI i
 license.workspace = true
 readme.workspace = true
 repository.workspace = true
-
+publish = false
 [lints]
 workspace = true
 

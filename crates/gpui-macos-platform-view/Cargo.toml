@@ -10,7 +10,7 @@ description = "Embed AppKit NSViews next to GPUI content on macOS: ViewHandle, f
 license.workspace = true
 readme = "README.md"
 repository.workspace = true
-
+publish = false
 [lints]
 workspace = true
 

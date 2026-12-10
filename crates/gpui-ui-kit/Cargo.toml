@@ -10,7 +10,7 @@ description = "A reusable UI component library for GPUI applications"
 license.workspace = true
 repository.workspace = true
 autoexamples = false
-
+publish = false
 [lints]
 workspace = true
 

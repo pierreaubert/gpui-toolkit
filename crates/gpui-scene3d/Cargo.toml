@@ -9,7 +9,7 @@ description = "3D scene rendering for GPUI: camera, transfer functions, chunked 
 license.workspace = true
 keywords.workspace = true
 categories.workspace = true
-
+publish = false
 [lints]
 workspace = true
 

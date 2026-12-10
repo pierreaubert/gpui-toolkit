@@ -9,7 +9,7 @@ description = "Unstructured and structured mesh data model for GPUI visualizatio
 license.workspace = true
 keywords.workspace = true
 categories.workspace = true
-
+publish = false
 [lints]
 workspace = true
 
