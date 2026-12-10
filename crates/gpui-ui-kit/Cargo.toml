@@ -81,6 +81,7 @@ gpui = { workspace = true, features = ["test-support"] }
 gpui_wgpu = { workspace = true }
 rqrr = { workspace = true }
 criterion = { workspace = true }
+proptest = { workspace = true }
 gpui-profiler = { path = "../gpui-profiler", version = "0.11", features = ["global-allocator"] }
 # Examples in `examples/` use the MiniApp shell, which lives in a workspace-
 # only crate (it transitively pulls in non-publishable platform backends).

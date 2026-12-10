@@ -1,9 +1,102 @@
 //! Unit tests for `text_editor` submodules (`rope`, `selection`, `history`, `wrap`, `fold`, `find`).
 
 use super::*;
+use proptest::prelude::*;
 use smallvec::smallvec;
 use std::time::Duration;
 use web_time::Instant;
+
+proptest! {
+    #![proptest_config(ProptestConfig {
+        cases: 128,
+        failure_persistence: None,
+        ..ProptestConfig::default()
+    })]
+
+    /// Random edit sequences must keep the rope byte-identical to a
+    /// plain String oracle: content, summary fields, line views, and
+    /// coordinate conversions after every single edit. Deterministic
+    /// tests cover chosen cases; this hunts the split/merge/CRLF-seam
+    /// interactions nobody picks by hand.
+    #[test]
+    fn rope_random_edits_match_string_oracle(
+        initial in prop::collection::vec(
+            prop::sample::select(vec!['a', 'b', 'c', ' ', '\n', '\r', '\t', 'é', '世', '🦀']),
+            0..200,
+        ),
+        ops in prop::collection::vec(
+            (
+                0..512usize,
+                0..512usize,
+                prop::collection::vec(
+                    prop::sample::select(vec!['x', 'y', ' ', '\n', '\r', 'é', '界', '🚀']),
+                    0..24,
+                ),
+            ),
+            1..40,
+        ),
+    ) {
+        fn byte_of(text: &str, char_idx: usize) -> usize {
+            text.char_indices()
+                .nth(char_idx)
+                .map_or(text.len(), |(byte, _)| byte)
+        }
+        let mut oracle: String = initial.into_iter().collect();
+        let mut rope = TextRope::from_str_slice(&oracle);
+        for (a, b, insert_chars) in &ops {
+            let insert: String = insert_chars.iter().collect();
+            let char_count = oracle.chars().count();
+            let start_char = a % (char_count + 1);
+            let span = char_count - start_char;
+            let end_char = start_char + if span == 0 { 0 } else { b % (span + 1) };
+            let (sb, eb) = (byte_of(&oracle, start_char), byte_of(&oracle, end_char));
+            rope.replace(sb..eb, &insert);
+            oracle.replace_range(sb..eb, &insert);
+
+            rope.assert_invariants();
+            prop_assert_eq!(rope.to_string(), oracle.clone());
+            let summary = rope.summary();
+            prop_assert_eq!(summary.bytes, oracle.len());
+            prop_assert_eq!(summary.chars, oracle.chars().count());
+            prop_assert_eq!(summary.utf16_cu, oracle.encode_utf16().count());
+            prop_assert_eq!(summary.lines, oracle.matches('\n').count());
+            prop_assert_eq!(rope.len(), oracle.len());
+            prop_assert_eq!(rope.line_count(), oracle.matches('\n').count() + 1);
+        }
+
+        // Line views and coordinate conversions against the oracle.
+        let oracle_lines: Vec<&str> = oracle.split('\n').collect();
+        for (row, expected) in oracle_lines.iter().enumerate() {
+            // Only a \r that precedes a \n is a line ending; a lone
+            // trailing \r on the final line is content.
+            let expected = if row + 1 < oracle_lines.len() {
+                expected.strip_suffix('\r').unwrap_or(expected)
+            } else {
+                expected
+            };
+            let line = rope.line_text(row);
+            prop_assert_eq!(line.as_ref(), expected, "row {}", row);
+        }
+        let mut line_start = 0usize;
+        for (row, line) in oracle_lines.iter().enumerate() {
+            prop_assert_eq!(
+                rope.byte_to_point(line_start),
+                TextPoint::new(row, 0),
+                "line start row {}",
+                row
+            );
+            prop_assert_eq!(rope.point_to_byte(TextPoint::new(row, 0)), line_start);
+            line_start += line.len() + 1;
+        }
+        for (char_idx, (byte, _)) in oracle.char_indices().enumerate().step_by(7) {
+            prop_assert_eq!(rope.byte_to_char(byte), char_idx);
+            prop_assert_eq!(rope.char_to_byte(char_idx), byte);
+            let utf16 = oracle[..byte].encode_utf16().count();
+            prop_assert_eq!(rope.byte_to_utf16(byte), utf16);
+            prop_assert_eq!(rope.utf16_to_byte(utf16), byte);
+        }
+    }
+}
 
 #[test]
 fn rope_12k_lines_split_merge_and_clone_independence() {
