@@ -9,6 +9,12 @@
 //! - Tests verify builder patterns work correctly
 //! - Tests verify all variants and sizes are accessible
 //! - Tests verify event handlers can be attached
+//!
+//! Assert-free builder smokes whose component is covered at least as
+//! well by `tests/integration` were deleted (2026 hardening pass);
+//! files remain here only where they carry assertions or variant
+//! coverage the integration twin lacks. New assert-free smokes
+//! belong in the integration tree as render tests instead.
 
 // Form Controls
 mod button_test;
@@ -17,31 +23,20 @@ mod input_test;
 mod interaction_test;
 mod radio_group_test;
 mod select_test;
-mod slider_test;
-mod toggle_test;
 
 // Display Components
 mod accordion_test;
 mod alert_test;
-mod avatar_test;
-mod badge_test;
-mod card_test;
-mod dialog_test;
 mod icon_button_test;
 mod table_test;
 
 // Navigation Components
-mod breadcrumbs_test;
-mod button_set_test;
 mod context_menu_test;
-mod menu_test;
-mod tabs_test;
 
 // Layout Components
 mod pane_divider_test;
 mod sidebar_test;
 mod stack_test;
-mod status_bar_test;
 
 // Color Components
 mod color_picker_test;
@@ -50,27 +45,18 @@ mod color_picker_test;
 mod wizard_test;
 
 // Feedback Components
-mod progress_test;
-mod spinner_test;
 mod text_test;
 mod toast_test;
-mod tooltip_test;
 
 // Overlay Components
-mod confirm_dialog_test;
 mod popover_test;
 
 // Search & Input
 mod scene2d_test;
-mod search_bar_test;
 
 // Data Display
-mod empty_state_test;
-mod keyboard_shortcut_label_test;
-mod qr_test;
 
 // Theme
-mod number_input_test;
 mod theme_test;
 
 // Tier 2 Components
