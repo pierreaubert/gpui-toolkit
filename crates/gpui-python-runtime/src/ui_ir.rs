@@ -881,7 +881,20 @@ impl UiNode {
             Self::Calendar(node) => node.validate(),
             Self::Pagination(node) => node.validate(),
             Self::List(node) => node.validate(),
-            _ => Ok(()),
+            // Leaf nodes with no invariants beyond their serde shape.
+            // Enumerated (no wildcard) so a future variant cannot
+            // silently skip validation — it must land here or in a
+            // validating arm above.
+            Self::Heading(_)
+            | Self::Text(_)
+            | Self::Code(_)
+            | Self::SectionHeader(_)
+            | Self::Badge(_)
+            | Self::Metric(_)
+            | Self::Progress(_)
+            | Self::Spinner(_)
+            | Self::Divider(_)
+            | Self::Spacer(_) => Ok(()),
         }
     }
 }
