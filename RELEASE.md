@@ -7,8 +7,8 @@ source while making narrower stability and registry claims.
 
 | Lane | Current scope | Promise |
 | --- | --- | --- |
-| crates.io wave 1 | `gpui-design`, `gpui-profiler`, `gpui-ui-kit-macros` | GPUI-free packages with locked dry-run, Rust 1.100 MSRV, docs, tests, and dependency gates. |
-| crates.io deferred | `gpui-pretext`, then `gpui-builder` | Publish only after their registry predecessors exist and locked dry-runs pass. |
+| crates.io wave 1 | `gpui-layout-expr`, `gpui-profiler` | GPUI-free packages with locked dry-run, Rust 1.100 MSRV, docs, tests, and dependency gates. |
+| crates.io deferred | `gpui-ui-kit-macros` (after `gpui-layout-expr`), `gpui-design` (after the GPUI fork is published or its `gpui` feature is split out), `gpui-pretext`, then `gpui-builder` | Publish only after their registry predecessors exist and locked dry-runs pass. |
 | source beta | GPUI-dependent UI, audio, theme, chart, showcase, and tooling crates | Available from the signed/tagged source archive; APIs and platform coverage remain pre-1.0 beta. |
 | internal/experimental | aggregate, mobile backends, Audio Unit, scaffolder, and platform delivery artifacts | No registry or production-support claim without the target-specific gates in `qa.md`. |
 
@@ -52,7 +52,7 @@ output directory. It writes `target/release/gpui-toolkit-<version>-rc/` with:
 
 - a deterministic source archive and a standalone visual gallery containing
   17 renderer contact sheets plus Android emulator and iOS/tvOS simulator captures;
-- locked `.crate` archives for the three reviewed wave-1 packages;
+- locked `.crate` archives for the reviewed wave-1 packages;
 - an SPDX 2.3 JSON SBOM and JSON/Markdown license inventory;
 - path-free provenance recording the commit, lockfile digest, tool versions,
   and source epoch; and

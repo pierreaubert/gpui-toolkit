@@ -37,10 +37,14 @@ impl PublishPlanStatus {
     }
 
     /// Return whether this status is sufficient for an external release claim.
+    ///
+    /// `Deferred` is not release-ready: its named prerequisite must land
+    /// first, so a plan containing deferred registry crates must not report
+    /// ready for a registry release claim.
     pub const fn is_release_ready(self) -> bool {
         matches!(
             self,
-            Self::DryRunPassed | Self::SourceReleaseReady | Self::Deferred | Self::Excluded
+            Self::DryRunPassed | Self::SourceReleaseReady | Self::Excluded
         )
     }
 }
@@ -121,14 +125,14 @@ impl PublishPlan {
 
 const PUBLISH_PLAN_ENTRIES: &[PublishPlanEntry] = &[
     PublishPlanEntry {
-        crate_name: "gpui-design",
+        crate_name: "gpui-layout-expr",
         order: 1,
         lane: "public-core",
-        command: "cargo publish --dry-run -p gpui-design",
-        status: PublishPlanStatus::DryRunPassed,
-        reason: "Leaf public-core design crate used by builder and UI kit.",
-        evidence: "Locked dry-run passed from the release branch on 2026-08-07; the optional `gpui` feature remains outside the registry package verification path.",
-        release_requirement: "Re-run from the clean release commit immediately before the explicit publish action.",
+        command: "cargo publish --dry-run -p gpui-layout-expr",
+        status: PublishPlanStatus::PendingDryRun,
+        reason: "GPUI-free layout-expression crate; registry predecessor for gpui-ui-kit-macros.",
+        evidence: "Made publishable 2026-12-10 (was publish=false); `cargo package --no-verify` passed locally, locked publish dry-run not yet run from a clean release commit.",
+        release_requirement: "Run the locked dry-run from the clean release commit, then publish before gpui-ui-kit-macros.",
     },
     PublishPlanEntry {
         crate_name: "gpui-profiler",
@@ -137,7 +141,7 @@ const PUBLISH_PLAN_ENTRIES: &[PublishPlanEntry] = &[
         command: "cargo publish --dry-run -p gpui-profiler",
         status: PublishPlanStatus::DryRunPassed,
         reason: "GPUI-free allocation profiling support and a dev-dependency predecessor for gpui-pretext.",
-        evidence: "Locked dry-run passed from the release branch on 2026-08-07.",
+        evidence: "Locked dry-run passed from the release branch on 2026-08-07; `cargo package --no-verify` re-verified on 2026-12-10.",
         release_requirement: "Publish before attempting the deferred gpui-pretext registry wave.",
     },
     PublishPlanEntry {
@@ -145,14 +149,24 @@ const PUBLISH_PLAN_ENTRIES: &[PublishPlanEntry] = &[
         order: 3,
         lane: "public-core",
         command: "cargo publish --dry-run -p gpui-ui-kit-macros",
-        status: PublishPlanStatus::DryRunPassed,
-        reason: "Standalone proc-macro package with no unpublished runtime dependency.",
-        evidence: "Locked dry-run passed from the release branch on 2026-08-07.",
-        release_requirement: "Re-run from the clean release commit immediately before the explicit publish action.",
+        status: PublishPlanStatus::BlockedByPredecessor,
+        reason: "Proc-macro package whose only toolkit dependency is gpui-layout-expr.",
+        evidence: "`cargo package --no-verify` fails on 2026-12-10 with 'no matching package gpui-layout-expr' because gpui-layout-expr is not yet on crates.io; earlier DryRunPassed evidence was stale.",
+        release_requirement: "Publish gpui-layout-expr, then require a clean locked dry-run before publishing.",
+    },
+    PublishPlanEntry {
+        crate_name: "gpui-design",
+        order: 4,
+        lane: "deferred-registry",
+        command: "cargo publish --dry-run -p gpui-design",
+        status: PublishPlanStatus::Deferred,
+        reason: "Leaf design crate used by builder and UI kit, but its optional `gpui` feature depends on the unpublished sotf-3rdparties fork.",
+        evidence: "`cargo package --no-verify` and `cargo publish --dry-run` fail on 2026-12-10 with 'no matching package sotf-gpui-toolkit-gpui'; crate is publish=false until the fork is on crates.io or the `gpui` code is split into a separate crate.",
+        release_requirement: "Publish the GPUI fork or split the `gpui` feature out, remove publish=false, then require a clean locked dry-run.",
     },
     PublishPlanEntry {
         crate_name: "gpui-pretext",
-        order: 4,
+        order: 5,
         lane: "deferred-registry",
         command: "cargo publish --dry-run -p gpui-pretext",
         status: PublishPlanStatus::Deferred,
@@ -162,7 +176,7 @@ const PUBLISH_PLAN_ENTRIES: &[PublishPlanEntry] = &[
     },
     PublishPlanEntry {
         crate_name: "gpui-builder",
-        order: 5,
+        order: 6,
         lane: "deferred-registry",
         command: "cargo publish --dry-run -p gpui-builder",
         status: PublishPlanStatus::Deferred,
@@ -172,7 +186,7 @@ const PUBLISH_PLAN_ENTRIES: &[PublishPlanEntry] = &[
     },
     PublishPlanEntry {
         crate_name: "gpui-ui-kit",
-        order: 6,
+        order: 7,
         lane: "source-beta",
         command: "just qa && just release-rc <version>",
         status: PublishPlanStatus::SourceReleaseReady,
@@ -182,7 +196,7 @@ const PUBLISH_PLAN_ENTRIES: &[PublishPlanEntry] = &[
     },
     PublishPlanEntry {
         crate_name: "gpui-audio-kit",
-        order: 7,
+        order: 8,
         lane: "source-beta",
         command: "just qa && just release-rc <version>",
         status: PublishPlanStatus::SourceReleaseReady,
@@ -192,7 +206,7 @@ const PUBLISH_PLAN_ENTRIES: &[PublishPlanEntry] = &[
     },
     PublishPlanEntry {
         crate_name: "gpui-keybinding",
-        order: 8,
+        order: 9,
         lane: "source-beta",
         command: "just qa && just release-rc <version>",
         status: PublishPlanStatus::SourceReleaseReady,
@@ -202,7 +216,7 @@ const PUBLISH_PLAN_ENTRIES: &[PublishPlanEntry] = &[
     },
     PublishPlanEntry {
         crate_name: "gpui-themes",
-        order: 9,
+        order: 10,
         lane: "source-beta",
         command: "just qa && just release-rc <version>",
         status: PublishPlanStatus::SourceReleaseReady,
@@ -212,7 +226,7 @@ const PUBLISH_PLAN_ENTRIES: &[PublishPlanEntry] = &[
     },
     PublishPlanEntry {
         crate_name: "gpui-d3rs",
-        order: 10,
+        order: 11,
         lane: "source-beta",
         command: "just qa && just release-rc <version>",
         status: PublishPlanStatus::SourceReleaseReady,
@@ -222,7 +236,7 @@ const PUBLISH_PLAN_ENTRIES: &[PublishPlanEntry] = &[
     },
     PublishPlanEntry {
         crate_name: "gpui-px",
-        order: 11,
+        order: 12,
         lane: "source-beta",
         command: "just qa && just release-rc <version>",
         status: PublishPlanStatus::SourceReleaseReady,
@@ -237,7 +251,7 @@ pub const fn publish_plan() -> PublishPlan {
     PublishPlan {
         schema_version: PUBLISH_PLAN_SCHEMA_VERSION,
         report_type: PUBLISH_PLAN_REPORT_TYPE,
-        reviewed_on: "2026-08-07",
+        reviewed_on: "2026-12-10",
         entries: PUBLISH_PLAN_ENTRIES,
     }
 }
@@ -257,7 +271,7 @@ mod tests {
 
         assert_eq!(plan.schema_version, PUBLISH_PLAN_SCHEMA_VERSION);
         assert_eq!(plan.report_type, PUBLISH_PLAN_REPORT_TYPE);
-        assert_eq!(plan.reviewed_on, "2026-08-07");
+        assert_eq!(plan.reviewed_on, "2026-12-10");
         assert!(!plan.entries.is_empty());
 
         for entry in plan.entries {
@@ -295,6 +309,7 @@ mod tests {
             .collect::<Vec<_>>();
 
         for expected in [
+            "gpui-layout-expr",
             "gpui-design",
             "gpui-profiler",
             "gpui-ui-kit-macros",
@@ -319,12 +334,13 @@ mod tests {
             .map(|entry| entry.crate_name)
             .collect::<Vec<_>>();
 
-        assert!(plan.all_release_ready());
-        assert!(!blocking.contains(&"gpui-design"));
+        assert!(!plan.all_release_ready());
+        assert!(blocking.contains(&"gpui-layout-expr"));
+        assert!(blocking.contains(&"gpui-design"));
         assert!(!blocking.contains(&"gpui-profiler"));
-        assert!(!blocking.contains(&"gpui-ui-kit-macros"));
-        assert!(!blocking.contains(&"gpui-pretext"));
-        assert!(!blocking.contains(&"gpui-builder"));
+        assert!(blocking.contains(&"gpui-ui-kit-macros"));
+        assert!(blocking.contains(&"gpui-pretext"));
+        assert!(blocking.contains(&"gpui-builder"));
         assert!(!blocking.contains(&"gpui-ui-kit"));
     }
 

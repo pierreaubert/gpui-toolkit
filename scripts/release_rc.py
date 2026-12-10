@@ -20,7 +20,7 @@ from typing import Any
 
 SCHEMA_VERSION = 1
 REPORT_TYPE = "gpui-toolkit-release-candidate"
-WAVE_ONE_PACKAGES = ("gpui-design", "gpui-profiler", "gpui-ui-kit-macros")
+WAVE_ONE_PACKAGES = ("gpui-layout-expr", "gpui-profiler")
 SEMVER = re.compile(r"^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$")
 
 
