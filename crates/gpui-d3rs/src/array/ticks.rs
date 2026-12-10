@@ -1,7 +1,11 @@
 //! Tick generation utilities
 //!
 //! Provides functions for generating nice tick values for axes and scales.
-//! Consolidates tick generation from scale/ticks.rs and adds additional utilities.
+//! This is the single tick implementation; `scale::ticks` delegates here.
+
+/// Hard cap on generated ticks: `count`/interval arguments are
+/// caller-controlled, so generation never allocates past this.
+pub const MAX_TICKS: usize = 10_000;
 
 /// Generate nice linear ticks for a given domain.
 ///
@@ -19,9 +23,13 @@
 /// assert!(*t.last().unwrap() >= 100.0);
 /// ```
 pub fn ticks(start: f64, stop: f64, count: usize) -> Vec<f64> {
+    if !start.is_finite() || !stop.is_finite() {
+        return Vec::new();
+    }
     if count == 0 || start == stop {
         return vec![start];
     }
+    let count = count.min(MAX_TICKS);
 
     let (start, stop, reverse) = if start > stop {
         (stop, start, true)
@@ -36,8 +44,11 @@ pub fn ticks(start: f64, stop: f64, count: usize) -> Vec<f64> {
 
     let tick_start = (start / step).ceil() * step;
     let tick_stop = (stop / step).floor() * step;
+    if tick_start > tick_stop {
+        return vec![start];
+    }
 
-    let n = ((tick_stop - tick_start) / step).round() as usize + 1;
+    let n = (((tick_stop - tick_start) / step).round() as usize + 1).min(MAX_TICKS);
     let mut result: Vec<f64> = (0..n).map(|i| tick_start + step * i as f64).collect();
 
     if reverse {
@@ -58,7 +69,7 @@ pub fn ticks(start: f64, stop: f64, count: usize) -> Vec<f64> {
 /// assert_eq!(step, 10.0);
 /// ```
 pub fn tick_step(start: f64, stop: f64, count: usize) -> f64 {
-    if count == 0 {
+    if count == 0 || !start.is_finite() || !stop.is_finite() {
         return 0.0;
     }
 
@@ -82,6 +93,9 @@ pub fn tick_step(start: f64, stop: f64, count: usize) -> f64 {
 ///
 /// Nice values are powers of 10, times 2 or 5.
 pub fn tick_increment(start: f64, stop: f64, count: usize) -> f64 {
+    if !start.is_finite() || !stop.is_finite() {
+        return 0.0;
+    }
     let step = (stop - start) / count.max(1) as f64;
     let power = step.log10().floor();
     let error = step / 10_f64.powf(power);
@@ -199,7 +213,7 @@ pub fn nice_number(range: f64, round: bool) -> f64 {
 /// assert_eq!(t, vec![1.0, 10.0, 100.0, 1000.0]);
 /// ```
 pub fn log_ticks(min: f64, max: f64, base: f64, subdivisions: bool) -> Vec<f64> {
-    if min <= 0.0 || max <= 0.0 || base <= 1.0 {
+    if !min.is_finite() || !max.is_finite() || !base.is_finite() || min <= 0.0 || max <= 0.0 || base <= 1.0 {
         return vec![];
     }
 
@@ -209,18 +223,26 @@ pub fn log_ticks(min: f64, max: f64, base: f64, subdivisions: bool) -> Vec<f64> 
     let mut ticks = Vec::new();
 
     let mut exp = log_min;
-    while exp <= log_max {
+    while exp <= log_max && ticks.len() < MAX_TICKS {
         let tick = base.powf(exp);
 
         if tick >= min && tick <= max {
             ticks.push(tick);
         }
 
-        // Add subdivisions (e.g., 20, 30, ..., 90 for base 10)
+        // Add subdivisions (e.g., 20, 30, ..., 90 for base 10).
+        // Subticks increase with `i`, so stop once past `max` (and at
+        // the global cap) instead of iterating up to a huge base.
         if subdivisions && exp < log_max {
             for i in 2..base.ceil() as i32 {
+                if ticks.len() >= MAX_TICKS {
+                    break;
+                }
                 let sub_tick = tick * f64::from(i);
-                if sub_tick >= min && sub_tick <= max {
+                if sub_tick > max {
+                    break;
+                }
+                if sub_tick >= min {
                     ticks.push(sub_tick);
                 }
             }
@@ -244,14 +266,20 @@ pub fn log_ticks(min: f64, max: f64, base: f64, subdivisions: bool) -> Vec<f64> 
 /// assert_eq!(t, vec![0.0, 20.0, 40.0, 60.0, 80.0, 100.0]);
 /// ```
 pub fn ticks_interval(start: f64, stop: f64, interval: f64) -> Vec<f64> {
-    if interval <= 0.0 || start == stop {
+    if !start.is_finite() || !stop.is_finite() {
+        return Vec::new();
+    }
+    if !interval.is_finite() || interval <= 0.0 || start == stop {
         return vec![start];
     }
 
     let tick_start = (start / interval).ceil() * interval;
     let tick_stop = (stop / interval).floor() * interval;
+    if tick_start > tick_stop {
+        return vec![start];
+    }
 
-    let n = ((tick_stop - tick_start) / interval).round() as usize + 1;
+    let n = (((tick_stop - tick_start) / interval).round() as usize + 1).min(MAX_TICKS);
     (0..n).map(|i| tick_start + interval * i as f64).collect()
 }
 
@@ -272,6 +300,7 @@ pub fn time_ticks(start: f64, stop: f64, count: usize) -> Vec<f64> {
     } else {
         (start, stop, false)
     };
+    let count = count.min(MAX_TICKS);
     let target = (stop - start) / count as f64;
     let candidates = [
         (TimeInterval::Second, 1, duration::SECOND),
@@ -307,6 +336,7 @@ pub fn time_ticks(start: f64, stop: f64, count: usize) -> Vec<f64> {
     let mut result: Vec<f64> = interval
         .range(start, stop.saturating_add(1), step)
         .into_iter()
+        .take(MAX_TICKS)
         .map(|timestamp| timestamp as f64)
         .collect();
     if reverse {
@@ -398,6 +428,22 @@ mod tests {
     fn test_ticks_reverse() {
         let t = ticks(100.0, 0.0, 5);
         assert!(t[0] >= t[1]); // Descending order
+    }
+
+    #[test]
+    fn hostile_inputs_stay_bounded() {
+        assert!(ticks(f64::NAN, 1.0, 10).is_empty());
+        assert!(ticks(0.0, f64::INFINITY, 10).is_empty());
+        assert!(ticks_interval(f64::NAN, 1.0, 0.5).is_empty());
+        assert_eq!(ticks_interval(0.0, 1.0, f64::NAN), vec![0.0]);
+        // Tiny interval over a huge range truncates at the cap.
+        assert_eq!(ticks_interval(0.0, 1e12, 1.0).len(), MAX_TICKS);
+        assert_eq!(ticks(0.0, 100.0, usize::MAX).len(), MAX_TICKS);
+        assert!(log_ticks(1.0, 10.0, f64::INFINITY, true).is_empty());
+        assert!(log_ticks(1.0, 10.0, f64::NAN, true).is_empty());
+        // Huge base with subdivisions must not iterate ~base times.
+        assert!(log_ticks(1.0, 100.0, 1e9, true).len() <= MAX_TICKS);
+        assert!(time_ticks(0.0, 1e12, usize::MAX).len() <= MAX_TICKS);
     }
 
     #[test]

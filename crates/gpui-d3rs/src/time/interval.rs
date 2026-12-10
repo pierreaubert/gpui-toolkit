@@ -95,7 +95,9 @@ pub trait Interval {
         let mut result = Vec::new();
         let mut current = self.ceil(start);
         let mut i = 0;
-        while current < stop {
+        // Hard cap: a caller-controlled span/interval pair must not
+        // materialize unbounded timestamps.
+        while current < stop && result.len() < crate::array::MAX_TICKS {
             if i % step == 0 {
                 result.push(current);
             }
