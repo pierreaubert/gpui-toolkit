@@ -376,11 +376,15 @@ jobs:
       - name: cargo clippy
         run: just lint
 
-      - name: cargo test
+      - name: cargo test (doctests only)
+        # The nextest job runs this exact workspace suite with the same
+        # features on ubuntu; rerunning it here under cargo test cost a
+        # full extra suite per PR for zero signal. Doctests are the one
+        # thing nextest does not execute, so keep only those.
         # gpui-scaffolder contains platform-specific tests (tvOS simulator
         # cargo check) that require nightly + Apple targets; exclude it from the
         # ubuntu CI run.
-        run: cargo test --workspace --exclude gpui-scaffolder --features autoeq,gpu-2d,gpu-3d,reqwest,spinorama,tokio,urlencoding
+        run: cargo test --doc --workspace --exclude gpui-scaffolder --features autoeq,gpu-2d,gpu-3d,reqwest,spinorama,tokio,urlencoding
 
       - name: QA script contracts
         run: just qa-scripts
@@ -776,8 +780,10 @@ jobs:
             --ignore-filename-regex '.*/(tests|benches|examples|target|crates/3rdparties|crates/gpui-au|crates/gpui-android|crates/gpui-ios|crates/gpui-miniapp|crates/.*/bin)/.*'
 
       - name: Enforce coverage ratchet
+        # --no-run: report from the profraw data the HTML pass above just
+        # collected instead of executing the whole suite a second time.
         run: |
-          cargo llvm-cov --workspace --exclude gpui-scaffolder --all-targets \
+          cargo llvm-cov --no-run --workspace --exclude gpui-scaffolder --all-targets \
             --features autoeq,gpu-2d,gpu-3d,reqwest,spinorama,tokio,urlencoding \
             --json --summary-only --output-path target/qa/cov/summary.json \
             --ignore-filename-regex '.*/(tests|benches|examples|target|crates/3rdparties|crates/gpui-au|crates/gpui-android|crates/gpui-ios|crates/gpui-miniapp|crates/.*/bin)/.*'
