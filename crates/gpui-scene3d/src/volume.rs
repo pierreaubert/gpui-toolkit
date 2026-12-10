@@ -325,6 +325,15 @@ impl TetGrid {
     }
 }
 
+/// Hard cap on march iterations per ray. The step floor (diagonal /
+/// 4096) bounds a bounds-clipped ray to 4096 steps in exact
+/// arithmetic, so iterations past twice that mean `t += step`
+/// stopped advancing `t` in floating point (camera vastly farther
+/// than the step); breaking keeps the color accumulated so far
+/// instead of hanging the render. Also scales the default sample
+/// budget when [`VolumeOptions::sample_budget`] is `None`.
+const MAX_MARCH_STEPS_PER_RAY: u32 = 8192;
+
 /// Options for volume raycasting.
 #[derive(Debug, Clone)]
 pub struct VolumeOptions {
@@ -336,7 +345,11 @@ pub struct VolumeOptions {
     pub background: [f32; 4],
     /// Optional total scalar-sample budget for the frame. Pixels past
     /// the budget render as background, bounding worst-case march cost
-    /// (progressive refinement hosts raise it across frames).
+    /// (progressive refinement hosts raise it across frames). `None`
+    /// applies a frame-scaled safety budget of
+    /// `pixels * MAX_MARCH_STEPS_PER_RAY`, which a terminating march
+    /// cannot reach (the step floor bounds steps per ray); it exists
+    /// so a floating-point-stalled march ends instead of hanging.
     pub sample_budget: Option<u64>,
 }
 
@@ -549,6 +562,9 @@ impl VolumeRenderer {
         };
         let planes = crate::scene::local_planes(&options.clip_planes, origin)?;
         let diagonal = bounds.diagonal();
+        // The step floor bounds a bounds-clipped ray to at most 4096
+        // steps; MAX_MARCH_STEPS_PER_RAY doubles that as the hard
+        // iteration cap.
         let step = (diagonal * options.step_fraction).max(diagonal / 4096.0);
         let bg = options.background;
 
@@ -566,7 +582,9 @@ impl VolumeRenderer {
         let opacity_lut: [f32; 256] =
             std::array::from_fn(|i| step_opacity(i as f64 / 255.0, step, diagonal));
         let samples_used = std::sync::atomic::AtomicU64::new(0);
-        let sample_budget = options.sample_budget;
+        let sample_budget = Some(options.sample_budget.unwrap_or_else(|| {
+            (pixels as u64).saturating_mul(u64::from(MAX_MARCH_STEPS_PER_RAY))
+        }));
         let row_stride = width as usize * 4;
 
         let render_rows = |y_start: u32, out_slice: &mut [u8]| {
@@ -610,7 +628,12 @@ impl VolumeRenderer {
                     let mut accumulated = [0.0f32; 4];
                     let mut last_tet: Option<u32> = None;
                     let mut t = t_enter;
+                    let mut steps = 0u32;
                     while t < t_exit && accumulated[3] < 0.98 {
+                        steps += 1;
+                        if steps > MAX_MARCH_STEPS_PER_RAY {
+                            break;
+                        }
                         if sample_budget.is_some_and(|budget| {
                             samples_used.load(std::sync::atomic::Ordering::Relaxed) >= budget
                         }) {
@@ -981,6 +1004,31 @@ mod tests {
         dataset.point_data[0].valid = Some(vec![false; 27].into());
         assert!(!renderer.update_field(&dataset, "p").unwrap());
         assert!(renderer.grid.tets.is_empty());
+    }
+
+    #[test]
+    fn default_budget_never_cuts_a_legitimate_march() {
+        let (dataset, renderer) = constant_volume();
+        let camera = Camera::fitted(dataset.bounds().unwrap());
+        let render_with = |sample_budget: Option<u64>| {
+            renderer
+                .render(
+                    &TransferFunction::viridis([0.0, 1.0]),
+                    &camera,
+                    16,
+                    16,
+                    &VolumeOptions {
+                        // Finest allowed march: clamps to the 4096-step floor.
+                        step_fraction: 1e-12,
+                        sample_budget,
+                        ..Default::default()
+                    },
+                )
+                .unwrap()
+        };
+        let defaulted = render_with(None);
+        let unbounded = render_with(Some(u64::MAX));
+        assert_eq!(defaulted.rgba, unbounded.rgba);
     }
 
     #[test]
