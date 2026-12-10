@@ -381,7 +381,6 @@ pub unsafe extern "C" fn gpui_au_destroy(context: *mut AuContext) {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn gpui_au_request_frame(context: *mut AuContext) {
     ffi_boundary((), || {
-        // SAFETY: forwarded from export contract.
         with_context_window(context, |window| window.request_frame());
     });
 }
@@ -399,7 +398,6 @@ pub unsafe extern "C" fn gpui_au_resize(
     scale: f32,
 ) {
     ffi_boundary((), || {
-        // SAFETY: forwarded from export contract.
         with_context_window(context, |window| {
             window.handle_resize(width, height, scale);
         });
@@ -414,7 +412,6 @@ pub unsafe extern "C" fn gpui_au_resize(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn gpui_au_set_active(context: *mut AuContext, is_active: bool) {
     ffi_boundary((), || {
-        // SAFETY: forwarded from export contract.
         with_context_window(context, |window| window.update_active_status(is_active));
     });
 }
@@ -427,7 +424,6 @@ pub unsafe extern "C" fn gpui_au_set_active(context: *mut AuContext, is_active: 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn gpui_au_set_hovered(context: *mut AuContext, is_hovered: bool) {
     ffi_boundary((), || {
-        // SAFETY: forwarded from export contract.
         with_context_window(context, |window| window.update_hover_status(is_hovered));
     });
 }
@@ -456,7 +452,6 @@ pub unsafe extern "C" fn gpui_au_mouse_down(
             2 => MouseButton::Middle,
             _ => MouseButton::Left,
         };
-        // SAFETY: forwarded from export contract.
         dispatch_to_window(
             context,
             PlatformInput::MouseDown(gpui::MouseDownEvent {
@@ -491,7 +486,6 @@ pub unsafe extern "C" fn gpui_au_mouse_up(
             2 => MouseButton::Middle,
             _ => MouseButton::Left,
         };
-        // SAFETY: forwarded from export contract.
         dispatch_to_window(
             context,
             PlatformInput::MouseUp(gpui::MouseUpEvent {
@@ -519,7 +513,6 @@ pub unsafe extern "C" fn gpui_au_mouse_moved(
         if context.is_null() || !x.is_finite() || !y.is_finite() {
             return;
         }
-        // SAFETY: forwarded from export contract.
         dispatch_to_window(
             context,
             PlatformInput::MouseMove(gpui::MouseMoveEvent {
@@ -552,7 +545,6 @@ pub unsafe extern "C" fn gpui_au_mouse_dragged(
             2 => MouseButton::Middle,
             _ => MouseButton::Left,
         };
-        // SAFETY: forwarded from export contract.
         dispatch_to_window(
             context,
             PlatformInput::MouseMove(gpui::MouseMoveEvent {
@@ -586,7 +578,6 @@ pub unsafe extern "C" fn gpui_au_scroll_wheel(
         {
             return;
         }
-        // SAFETY: forwarded from export contract.
         dispatch_to_window(
             context,
             PlatformInput::ScrollWheel(gpui::ScrollWheelEvent {
@@ -696,7 +687,6 @@ pub unsafe extern "C" fn gpui_au_key_down(
         if context.is_null() {
             return;
         }
-        // SAFETY: forwarded from export contract.
         dispatch_to_window(
             context,
             PlatformInput::KeyDown(gpui::KeyDownEvent {
@@ -731,7 +721,6 @@ pub unsafe extern "C" fn gpui_au_key_up(
         if context.is_null() {
             return;
         }
-        // SAFETY: forwarded from export contract.
         dispatch_to_window(
             context,
             PlatformInput::KeyUp(gpui::KeyUpEvent {
@@ -761,7 +750,6 @@ pub unsafe extern "C" fn gpui_au_insert_text(context: *mut AuContext, text: *con
         // SAFETY: the host passes valid C strings or null; bytes are
         // copied out immediately.
         if let Some(text) = unsafe { optional_c_string(text) } {
-            // SAFETY: forwarded from export contract (`context` checked non-null above).
             with_context_window(context, |window| window.insert_text(&text));
         }
     });
@@ -787,7 +775,6 @@ pub unsafe extern "C" fn gpui_au_set_marked_text(
         // SAFETY: the host passes valid C strings or null; bytes are
         // copied out immediately.
         if let Some(text) = unsafe { optional_c_string(text) } {
-            // SAFETY: forwarded from export contract (`context` checked non-null above).
             with_context_window(context, |window| {
                 window.set_marked_text(&text, selected_location, selected_length);
             });
@@ -802,7 +789,6 @@ pub unsafe extern "C" fn gpui_au_set_marked_text(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn gpui_au_unmark_text(context: *mut AuContext) {
     ffi_boundary((), || {
-        // SAFETY: forwarded from export contract.
         with_context_window(context, |window| window.unmark_text());
     });
 }
@@ -814,7 +800,6 @@ pub unsafe extern "C" fn gpui_au_unmark_text(context: *mut AuContext) {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn gpui_au_delete_backward(context: *mut AuContext) {
     ffi_boundary((), || {
-        // SAFETY: forwarded from export contract.
         with_context_window(context, |window| window.delete_backward());
     });
 }
@@ -831,7 +816,6 @@ pub unsafe extern "C" fn gpui_au_delete_backward(context: *mut AuContext) {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn gpui_au_parameter_count(context: *mut AuContext) -> usize {
     ffi_boundary(0, || {
-        // SAFETY: forwarded from export contract.
         context_parameters(context).map_or(0, |tree| tree.parameter_count())
     })
 }
@@ -850,7 +834,6 @@ pub unsafe extern "C" fn gpui_au_parameter_value(
     ok: *mut bool,
 ) -> f32 {
     ffi_boundary(0.0, || {
-        // SAFETY: forwarded from export contract.
         let value = context_parameters(context).and_then(|tree| tree.get_value(id));
         if !ok.is_null() {
             // SAFETY: `ok` is null-checked; the host passes a writable out flag.
@@ -875,7 +858,6 @@ pub unsafe extern "C" fn gpui_au_parameter_set(
     value: f32,
 ) -> bool {
     ffi_boundary(false, || {
-        // SAFETY: forwarded from export contract.
         context_parameters(context).is_some_and(|tree| tree.set_value(id, value).is_ok())
     })
 }
@@ -896,7 +878,6 @@ pub unsafe extern "C" fn gpui_au_parameter_register(
     name: *const c_char,
 ) -> bool {
     ffi_boundary(false, || {
-        // SAFETY: forwarded from export contract.
         let Some(tree) = context_parameters(context) else {
             return false;
         };
@@ -927,7 +908,6 @@ pub unsafe extern "C" fn gpui_au_save_state(
     written: *mut usize,
 ) -> usize {
     ffi_boundary(0, || {
-        // SAFETY: forwarded from export contract.
         let bytes = context_parameters(context).map_or_else(Vec::new, |tree| tree.capture_state());
         // SAFETY: `out` is null or writable for `capacity` bytes and
         // `written` is null or writable, per the host contract documented
@@ -954,7 +934,6 @@ pub unsafe extern "C" fn gpui_au_frame_stats(
         if context.is_null() {
             return;
         }
-        // SAFETY: forwarded from export contract.
         let (dropped_frames, coalesced_frames) = {
             with_context_window(context, |window| {
                 (window.dropped_frames(), window.coalesced_frames())
@@ -996,7 +975,6 @@ pub unsafe extern "C" fn gpui_au_load_state(
         if context.is_null() || data.is_null() {
             return false;
         }
-        // SAFETY: `context` and `data` are null-checked and documented live/readable.
         let Some(tree) = context_parameters(context) else {
             return false;
         };
