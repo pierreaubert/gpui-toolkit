@@ -82,10 +82,25 @@ struct TetGrid {
     dims: [usize; 3],
     offsets: Vec<u32>,
     entries: Vec<u32>,
+    /// Tetrahedra whose bounds cover more than `MAX_BUCKETS_PER_TET`
+    /// buckets. They are tested at every sample instead of being
+    /// replicated into every bucket they span (one domain-spanning tet
+    /// would otherwise occupy all 64^3 buckets, and a mesh of them
+    /// would need `tets * 64^3` entries).
+    oversized: Vec<u32>,
 }
 
+/// Bucket-replication cap per tetrahedron; wider tetrahedra go to
+/// [`TetGrid::oversized`]. 512 = an 8x8x8 bucket span, far above what a
+/// reasonably graded mesh needs at the chosen grid resolution.
+const MAX_BUCKETS_PER_TET: usize = 512;
+
 impl TetGrid {
-    fn build(dataset: &DataSet, field: &Field, bounds: gpui_mesh::Bounds) -> Self {
+    fn build(
+        dataset: &DataSet,
+        field: &Field,
+        bounds: gpui_mesh::Bounds,
+    ) -> Result<Self, SceneError> {
         let mut tets = Vec::new();
         let mut inverses = Vec::new();
         for cell in 0..dataset.cell_count() {
@@ -134,25 +149,60 @@ impl TetGrid {
             }
             (lo, hi)
         };
-        // CSR counts + prefix sum + cursor fill.
+        if tets.len() > u32::MAX as usize {
+            return Err(SceneError::ResourceLimit {
+                resource: "volume grid tetrahedra",
+                requested: tets.len() as u64,
+                limit: u64::from(u32::MAX),
+            });
+        }
+        // CSR counts + prefix sum + cursor fill. Counts accumulate in
+        // u64 and the total is checked before narrowing to the u32 CSR
+        // arrays; the old u32 counters wrapped silently once replicated
+        // entries passed 2^32.
         let bucket_count = dims[0] * dims[1] * dims[2];
-        let mut offsets: Vec<u32> = vec![0; bucket_count + 1];
+        let mut counts: Vec<u64> = vec![0; bucket_count + 1];
         let ranges: Vec<([usize; 3], [usize; 3])> = tets.iter().map(range_of).collect();
-        for (lo, hi) in &ranges {
-            for k in lo[2]..=hi[2] {
-                for j in lo[1]..=hi[1] {
-                    for i in lo[0]..=hi[0] {
-                        offsets[k * dims[1] * dims[0] + j * dims[0] + i + 1] += 1;
+        let mut oversized: Vec<u32> = Vec::new();
+        let spans: Vec<Option<([usize; 3], [usize; 3])>> = ranges
+            .iter()
+            .enumerate()
+            .map(|(index, &(lo, hi))| {
+                let span = (hi[0] - lo[0] + 1) * (hi[1] - lo[1] + 1) * (hi[2] - lo[2] + 1);
+                if span > MAX_BUCKETS_PER_TET {
+                    oversized.push(index as u32);
+                    None
+                } else {
+                    for k in lo[2]..=hi[2] {
+                        for j in lo[1]..=hi[1] {
+                            for i in lo[0]..=hi[0] {
+                                counts[k * dims[1] * dims[0] + j * dims[0] + i + 1] += 1;
+                            }
+                        }
                     }
+                    Some((lo, hi))
                 }
-            }
-        }
+            })
+            .collect();
         for bucket in 0..bucket_count {
-            offsets[bucket + 1] += offsets[bucket];
+            counts[bucket + 1] += counts[bucket];
         }
+        let total_entries = counts[bucket_count];
+        if total_entries > u64::from(u32::MAX) {
+            return Err(SceneError::ResourceLimit {
+                resource: "volume grid bucket entries",
+                requested: total_entries,
+                limit: u64::from(u32::MAX),
+            });
+        }
+        let offsets: Vec<u32> = counts
+            .iter()
+            .map(|&count| u32::try_from(count).expect("total checked against u32::MAX"))
+            .collect();
         let mut entries: Vec<u32> = vec![0; offsets[bucket_count] as usize];
         let mut cursors = offsets[..bucket_count].to_vec();
-        for (index, (lo, hi)) in ranges.iter().enumerate() {
+        for (index, span) in spans.iter().enumerate() {
+            let Some((lo, hi)) = span else { continue };
             for k in lo[2]..=hi[2] {
                 for j in lo[1]..=hi[1] {
                     for i in lo[0]..=hi[0] {
@@ -163,7 +213,7 @@ impl TetGrid {
                 }
             }
         }
-        Self {
+        Ok(Self {
             tets,
             inverses,
             origin: bounds.min,
@@ -171,7 +221,8 @@ impl TetGrid {
             dims,
             offsets,
             entries,
-        }
+            oversized,
+        })
     }
 
     fn bucket_index(&self, point: [f64; 3]) -> Option<([usize; 3], usize)> {
@@ -198,7 +249,9 @@ impl TetGrid {
     /// point is outside the grid or the cell has candidates.
     fn empty_exit(&self, point: [f64; 3], dir: [f64; 3]) -> Option<f64> {
         let (grid_index, bucket) = self.bucket_index(point)?;
-        if !self.bucket(bucket).is_empty() {
+        // Oversized tetrahedra are in no bucket, so no cell is
+        // skippable while any exist.
+        if !self.bucket(bucket).is_empty() || !self.oversized.is_empty() {
             return None;
         }
         let mut exit = f64::INFINITY;
@@ -253,7 +306,7 @@ impl TetGrid {
             return Some(val);
         }
         let (_, bucket) = self.bucket_index(point)?;
-        for &tet_index in self.bucket(bucket) {
+        for &tet_index in self.bucket(bucket).iter().chain(&self.oversized) {
             if Some(tet_index) == *last_tet {
                 continue;
             }
@@ -344,7 +397,7 @@ impl VolumeRenderer {
         let validity = (0..dataset.point_count())
             .map(|point| field.is_valid(point))
             .collect();
-        let grid = TetGrid::build(dataset, field, bounds);
+        let grid = TetGrid::build(dataset, field, bounds)?;
         Ok(Self {
             positions: dataset.positions.clone(),
             scalars: scalars.clone(),
@@ -794,6 +847,57 @@ mod tests {
             .with_field(Field::scalar("p", vec![0.5; 27]));
         let renderer = VolumeRenderer::new(&dataset, "p").unwrap();
         (dataset, renderer)
+    }
+
+    #[test]
+    fn domain_spanning_tet_goes_oversized_and_still_samples() {
+        // A 10x10x10 grid (thousands of tets, 16^3 buckets) plus one
+        // tetrahedron spanning the whole domain. Replicating the big
+        // tet into every bucket it touches is the unbounded case; it
+        // must land on the oversized list and still be sampled.
+        let grid = DataSet::structured_grid("g", [10, 10, 10], [0.0; 3], [1.0; 3]).unwrap();
+        let mut positions: Vec<[f64; 3]> = grid.positions.to_vec();
+        let big_base = positions.len() as u32;
+        positions.extend_from_slice(&[
+            [0.0, 0.0, 0.0],
+            [30.0, 0.0, 0.0],
+            [0.0, 30.0, 0.0],
+            [0.0, 0.0, 30.0],
+        ]);
+        let mut cells: Vec<(gpui_mesh::CellType, Vec<u32>)> = (0..grid.cell_count())
+            .map(|cell| {
+                (
+                    grid.cells.types[cell],
+                    grid.cells.cell(cell).unwrap().to_vec(),
+                )
+            })
+            .collect();
+        cells.push((
+            gpui_mesh::CellType::Tetra,
+            vec![big_base, big_base + 1, big_base + 2, big_base + 3],
+        ));
+        let refs: Vec<(gpui_mesh::CellType, &[u32])> =
+            cells.iter().map(|(t, n)| (*t, n.as_slice())).collect();
+        let mut scalars = vec![0.5; grid.point_count()];
+        scalars.extend_from_slice(&[3.0; 4]);
+        let dataset = DataSet::new("mixed", positions, gpui_mesh::Cells::from_cells(&refs))
+            .with_field(Field::scalar("p", scalars.clone()));
+        let renderer = VolumeRenderer::new(&dataset, "p").unwrap();
+        let grid_ref = &renderer.grid;
+        assert_eq!(grid_ref.oversized.len(), 1);
+        assert!(
+            grid_ref.entries.len() <= grid_ref.tets.len() * MAX_BUCKETS_PER_TET,
+            "entries {} for {} tets",
+            grid_ref.entries.len(),
+            grid_ref.tets.len()
+        );
+        // Inside the big tet, outside the grid: only the oversized
+        // scan can find it.
+        let outside = grid_ref.sample(&dataset.positions, &scalars, [15.0, 1.0, 1.0]);
+        assert_eq!(outside, Some(3.0));
+        // Inside the grid the bucket tet wins (checked first).
+        let inside = grid_ref.sample(&dataset.positions, &scalars, [4.5, 4.5, 4.5]);
+        assert_eq!(inside, Some(0.5));
     }
 
     #[test]
