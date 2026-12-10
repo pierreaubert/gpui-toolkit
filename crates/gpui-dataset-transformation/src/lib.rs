@@ -93,7 +93,7 @@ pub use particles::{ParticleOptions, StreakOptions, particle_frames, streak_fram
 pub use plane::Plane;
 pub use probe::probe;
 pub use pvd::{PvdEntry, parse_pvd, pvd_part_bytes, read_pvd, write_pvd};
-pub use streamline::{streamlines, streamlines_adaptive};
+pub use streamline::{MAX_STREAMLINE_POINTS, streamlines, streamlines_adaptive};
 pub use surface::{feature_edges, surface_normals};
 pub use surface_io::{read_obj, read_ply, read_stl, write_obj, write_ply, write_stl};
 pub use tensor_trace::hyperstreamlines;

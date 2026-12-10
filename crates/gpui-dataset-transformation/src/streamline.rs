@@ -58,6 +58,26 @@ impl<'a> Tracer<'a> {
     }
 }
 
+/// Hard cap on total traced output points. `seeds * directions *
+/// max_steps` is caller-controlled (Python included), so the worst
+/// case is rejected up front instead of allocating without bound.
+pub const MAX_STREAMLINE_POINTS: usize = 4_000_000;
+
+pub(crate) fn check_point_budget(seed_count: usize, max_steps: usize) -> Result<(), TransformError> {
+    let worst_case = seed_count
+        .checked_mul(2)
+        .and_then(|directions| directions.checked_mul(max_steps.saturating_add(1)))
+        .ok_or_else(|| {
+            TransformError::Degenerate("streamline point budget overflow".into())
+        })?;
+    if worst_case > MAX_STREAMLINE_POINTS {
+        return Err(TransformError::Degenerate(format!(
+            "streamlines would trace up to {worst_case} points, exceeding the {MAX_STREAMLINE_POINTS}-point budget; reduce seeds or max_steps"
+        )));
+    }
+    Ok(())
+}
+
 /// Traces streamlines from seed points through a vector point field.
 ///
 /// Integration is midpoint (RK2) with fixed arc-length-style steps of
@@ -83,6 +103,7 @@ pub fn streamlines(
         ));
     }
     validate_seeds(seeds)?;
+    check_point_budget(seeds.len(), max_steps)?;
     dataset.validate()?;
     let field = dataset
         .field(Association::Point, field_name)
@@ -201,6 +222,7 @@ pub fn streamlines_adaptive(
         ));
     }
     validate_seeds(seeds)?;
+    check_point_budget(seeds.len(), max_steps)?;
     dataset.validate()?;
     let field = dataset
         .field(Association::Point, field_name)
@@ -314,6 +336,25 @@ pub fn streamlines_adaptive(
 mod tests {
     use super::*;
     use gpui_mesh::Field;
+
+    #[test]
+    fn rejects_seed_step_products_over_the_point_budget() {
+        let mut ds = DataSet::structured_grid("g", [2, 2, 2], [0.0; 3], [1.0; 3]).unwrap();
+        let n = ds.point_count();
+        ds.point_data
+            .push(Field::vector("velocity", vec![[1.0, 0.0, 0.0]; n]));
+        let seeds = vec![[0.5, 0.5, 0.5]; 8];
+        let error = streamlines(&ds, "velocity", &seeds, 0.1, MAX_STREAMLINE_POINTS)
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("budget"),
+            "unexpected error: {error}"
+        );
+        assert!(
+            streamlines_adaptive(&ds, "velocity", &seeds, 0.1, 0.01, 1.0, 0.01, MAX_STREAMLINE_POINTS)
+                .is_err()
+        );
+    }
 
     #[test]
     fn traces_through_uniform_flow() {

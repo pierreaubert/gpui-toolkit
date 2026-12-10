@@ -33,6 +33,7 @@ pub fn hyperstreamlines(
         ));
     }
     crate::streamline::validate_seeds(seeds)?;
+    crate::streamline::check_point_budget(seeds.len(), max_steps)?;
     dataset.validate()?;
     let field = dataset
         .field(Association::Point, field_name)
