@@ -210,6 +210,29 @@ impl Drop for IosWindow {
                 (*self.text_input_view).set_ivar(GPUI_WINDOW_IVAR, std::ptr::null::<c_void>());
             }
         }
+
+        // Foreign-parent windows (no UIWindow of their own) added their
+        // Metal view — with the text-input view inside it — to the host's
+        // hierarchy. Take it back out and balance the alloc retains, or
+        // every editor close/reopen leaks a stale visible subview.
+        if self.window.is_null() {
+            unsafe {
+                if !self.view.is_null() {
+                    // SAFETY: `self.view` is this window's retained Metal
+                    // view on the main thread; `removeFromSuperview` is a
+                    // no-op without a superview, and the `release` balances
+                    // the `alloc` in `new_in_parent_view`.
+                    let _: () = msg_send![self.view, removeFromSuperview];
+                    let _: () = msg_send![self.view, release];
+                }
+                if !self.text_input_view.is_null() {
+                    // SAFETY: balances the `alloc` in
+                    // `new_in_parent_view`; the Metal view's subview
+                    // retain keeps it alive until the view deallocates.
+                    let _: () = msg_send![self.text_input_view, release];
+                }
+            }
+        }
     }
 }
 
