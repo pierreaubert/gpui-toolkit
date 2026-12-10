@@ -877,7 +877,6 @@ fn upgrade_detect_finds_calls_not_comments() {
     assert_eq!(error.code, ErrorCode::InvalidArgument);
 }
 
-#[test]
 #[cfg(unix)]
 #[test]
 fn upgrade_detect_does_not_follow_symlinks() {
@@ -901,6 +900,7 @@ fn upgrade_detect_does_not_follow_symlinks() {
     assert_eq!(report.findings[0].file, "lib.rs");
 }
 
+#[test]
 fn upgrade_detect_honors_config_rules() {
     use gpui_toolkit_cli::{LoadedConfig, parse_config, upgrade_detect};
 
