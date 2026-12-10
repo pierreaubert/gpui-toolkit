@@ -6,9 +6,15 @@ use std::fs;
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};
 
+/// The generated app must resolve the exact `gpui` crate instance the
+/// path-based toolkit crates use; a second source with the same version
+/// still builds a distinct crate and splits every shared type. These
+/// constants mirror the workspace `gpui` dependency, and a test keeps
+/// them in lockstep with the workspace manifest.
 const GPUI_VERSION: &str = "0.2.3";
-const GPUI_ZED_TAG: &str = "v1.25.2";
-const SCAFFOLD_TEMPLATE_VERSION: &str = "2";
+const GPUI_PACKAGE: &str = "sotf-gpui-toolkit-gpui";
+const GPUI_GIT: &str = "https://github.com/pierreaubert/sotf-3rdparties";
+const SCAFFOLD_TEMPLATE_VERSION: &str = "3";
 /// Name of the native Rust scaffold template.
 pub const DEFAULT_TEMPLATE: &str = "default";
 /// Name of the Python-authored mobile app template (embedded `CPython` hosts,
@@ -1379,7 +1385,7 @@ crate-type = ["rlib", "staticlib", "cdylib"]
 resolver = "3"
 
 [dependencies]
-gpui = {{ version = "{gpui_version}", git = "https://github.com/zed-industries/zed.git", tag = "{gpui_zed_tag}" }}
+gpui = {{ package = "{gpui_package}", git = "{gpui_git}", version = "{gpui_version}", default-features = false }}
 gpui-miniapp = {{ path = "{miniapp_path}" }}
 gpui-ui-kit = {{ path = "{ui_kit_path}" }}
 # zune-jpeg 0.5.15 accepts zune-core 0.5.2, but that combination does not
@@ -1394,7 +1400,8 @@ libc = "=0.2.191"
         package_name = toml_string(&names.package_name),
         library_name = toml_string(&names.library_name),
         gpui_version = GPUI_VERSION,
-        gpui_zed_tag = GPUI_ZED_TAG,
+        gpui_package = GPUI_PACKAGE,
+        gpui_git = GPUI_GIT,
         miniapp_path = cargo_path(&dependencies.miniapp),
         ui_kit_path = cargo_path(&dependencies.ui_kit),
     );
@@ -1458,7 +1465,8 @@ no_android = {no_android}
 package_name = "{package_name}"
 title = "{title}"
 gpui_version = "{gpui_version}"
-gpui_zed_tag = "{gpui_zed_tag}"
+gpui_package = "{gpui_package}"
+gpui_git = "{gpui_git}"
 "#,
         generator_version = env!("CARGO_PKG_VERSION"),
         template_version = SCAFFOLD_TEMPLATE_VERSION,
@@ -1468,7 +1476,8 @@ gpui_zed_tag = "{gpui_zed_tag}"
         package_name = toml_string(&names.package_name),
         title = toml_string(&names.title),
         gpui_version = GPUI_VERSION,
-        gpui_zed_tag = GPUI_ZED_TAG,
+        gpui_package = GPUI_PACKAGE,
+        gpui_git = GPUI_GIT,
     )
 }
 
@@ -2373,7 +2382,9 @@ mod tests {
         let _: toml::Value = toml::from_str(&manifest)?;
         assert!(manifest.contains("[workspace]"));
         assert!(manifest.contains("crate-type = [\"rlib\", \"staticlib\", \"cdylib\"]"));
-        assert!(manifest.contains(r#"tag = "v1.25.2""#));
+        assert!(manifest.contains(&format!(
+            r#"gpui = {{ package = "{GPUI_PACKAGE}", git = "{GPUI_GIT}", version = "{GPUI_VERSION}", default-features = false }}"#
+        )));
         assert!(manifest.contains("gpui-miniapp"));
         assert!(manifest.contains("gpui-ui-kit"));
         assert!(manifest.contains("gpui-ios"));
@@ -2425,8 +2436,12 @@ mod tests {
             Some("demo-app")
         );
         assert_eq!(
-            metadata.get("gpui_zed_tag").and_then(toml::Value::as_str),
-            Some(GPUI_ZED_TAG)
+            metadata.get("gpui_package").and_then(toml::Value::as_str),
+            Some(GPUI_PACKAGE)
+        );
+        assert_eq!(
+            metadata.get("gpui_git").and_then(toml::Value::as_str),
+            Some(GPUI_GIT)
         );
 
         let justfile = fs::read_to_string(scaffolded.app_dir.join("Justfile"))?;
@@ -2625,15 +2640,14 @@ mod tests {
         Ok(format!("gpui = {{ {} }}", parts.join(", ")))
     }
 
-    /// Keep compile-smoke tests resolving against the local workspace without
-    /// changing the published scaffold template: generated apps intentionally
-    /// point at the public Zed tag, while this test-only replacement redirects
-    /// that dependency to the workspace's renamed (sotf-*) vendored GPUI crate
-    /// using the workspace's own path or git spec, so the scaffolded app and
-    /// the path-based toolkit crates share a single `gpui` source. Any
-    /// crates.io patches still declared by the local workspace manifest are
-    /// inherited; the git flow additionally relies on Cargo's cached git
-    /// checkout when resolving offline.
+    /// Keep compile-smoke tests resolving against the local workspace. The
+    /// template already emits the workspace's own `gpui` git spec, so for a
+    /// git workspace the replacement below is the identity and the smoke
+    /// test checks the shipped line as-is; only a path-based workspace spec
+    /// is rewritten, to its canonicalized snapshot path. Any crates.io
+    /// patches still declared by the local workspace manifest are inherited;
+    /// the git flow additionally relies on Cargo's cached git checkout when
+    /// resolving offline.
     fn patch_scaffold_for_local_workspace(manifest_path: &Path) -> Result<()> {
         let toolkit_root = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../..")
@@ -2652,7 +2666,7 @@ mod tests {
 
         let mut manifest = fs::read_to_string(manifest_path)?;
         let generated_gpui = format!(
-            r#"gpui = {{ version = "{GPUI_VERSION}", git = "https://github.com/zed-industries/zed.git", tag = "{GPUI_ZED_TAG}" }}"#
+            r#"gpui = {{ package = "{GPUI_PACKAGE}", git = "{GPUI_GIT}", version = "{GPUI_VERSION}", default-features = false }}"#
         );
         let local_gpui = local_gpui_dependency(&toolkit_root, workspace_gpui)?;
         if !manifest.contains(&generated_gpui) {
@@ -2762,23 +2776,52 @@ mod tests {
     }
 
     #[test]
-    fn generated_gpui_tag_matches_vendored_revision() -> Result<()> {
-        // Runtime read: the snapshot provenance lives in the
-        // sotf-3rdparties checkout backing this workspace (GitHub-sourced
-        // at the Cargo.lock revision), which a clean source archive does
-        // not contain, so it cannot be an include_str! asset (see
-        // scripts/qa_embedded_assets.py).
-        let third_parties = gpui_release_gates::sotf_third_parties_dir()
-            .context("locate the sotf-3rdparties checkout")?;
-        let vendored_path = third_parties.join("gpui/crates/gpui/VENDORED.md");
-        let vendored = fs::read_to_string(&vendored_path)
-            .with_context(|| format!("read {}", vendored_path.display()))?;
-        let vendored_ref = vendored
-            .lines()
-            .find_map(|line| line.strip_prefix("- Base ref: "))
-            .context("vendored GPUI provenance must declare a base ref")?;
-
-        assert_eq!(GPUI_ZED_TAG, vendored_ref);
+    fn generated_gpui_spec_matches_workspace() -> Result<()> {
+        // The scaffolded app and the path-based toolkit crates must share
+        // one `gpui` crate instance: same package, source, version, and
+        // feature selection as the workspace dependency. A merely equal
+        // version from another source (the old public Zed tag) still
+        // builds a second `gpui` crate and splits every shared type, and
+        // the smoke tests used to patch the shipped line away so nothing
+        // caught the mismatch.
+        let workspace_manifest: toml::Value =
+            toml::from_str(include_str!("../../../Cargo.toml"))?;
+        let workspace_gpui = workspace_manifest
+            .get("workspace")
+            .and_then(|workspace| workspace.get("dependencies"))
+            .and_then(|dependencies| dependencies.get("gpui"))
+            .and_then(toml::Value::as_table)
+            .context("workspace manifest must declare a gpui dependency")?;
+        assert_eq!(
+            workspace_gpui.get("package").and_then(toml::Value::as_str),
+            Some(GPUI_PACKAGE)
+        );
+        assert_eq!(
+            workspace_gpui.get("git").and_then(toml::Value::as_str),
+            Some(GPUI_GIT)
+        );
+        assert_eq!(
+            workspace_gpui.get("version").and_then(toml::Value::as_str),
+            Some(GPUI_VERSION)
+        );
+        assert_eq!(
+            workspace_gpui
+                .get("default-features")
+                .and_then(toml::Value::as_bool),
+            Some(false)
+        );
+        // And the rendered template line is exactly what the local
+        // workspace rendering produces, so the smoke-test patch is the
+        // identity for a git workspace.
+        let toolkit_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../..")
+            .canonicalize()?;
+        assert_eq!(
+            local_gpui_dependency(&toolkit_root, workspace_gpui)?,
+            format!(
+                r#"gpui = {{ package = "{GPUI_PACKAGE}", git = "{GPUI_GIT}", version = "{GPUI_VERSION}", default-features = false }}"#
+            )
+        );
         Ok(())
     }
 
