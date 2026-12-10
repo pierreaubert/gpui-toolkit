@@ -97,6 +97,11 @@ pub(crate) struct IosWindow {
     pub(in super::super) request_frame_callback: RequestFrameCallback,
     /// Coalesces touch/scroll forced renders until the next display-link tick.
     pub(in super::super) forced_frame_pending: Cell<bool>,
+    /// Set when this window's frame callback panicked: further display-link
+    /// frame requests for *this* window are ignored instead of re-panicking
+    /// every tick. Per-window, so one panicking editor cannot brick
+    /// rendering for every other window in the process.
+    pub(in super::super) frame_requests_disabled: Cell<bool>,
     /// Callback for input events
     pub(super) input_callback: InputCallback,
     /// Prevents nested UIKit/FFI input dispatch from borrowing the callback
@@ -396,6 +401,7 @@ impl IosWindow {
                 input_handler: RefCell::new(None),
                 request_frame_callback: RefCell::new(None),
                 forced_frame_pending: Cell::new(false),
+                frame_requests_disabled: Cell::new(false),
                 input_callback: RefCell::new(None),
                 input_dispatching: Cell::new(false),
                 pending_input_events: RefCell::new(VecDeque::new()),

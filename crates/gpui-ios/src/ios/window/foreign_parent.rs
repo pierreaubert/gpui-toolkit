@@ -254,6 +254,7 @@ impl IosWindow {
                 input_handler: RefCell::new(None),
                 request_frame_callback: RefCell::new(None),
                 forced_frame_pending: Cell::new(false),
+                frame_requests_disabled: Cell::new(false),
                 input_callback: RefCell::new(None),
                 input_dispatching: Cell::new(false),
                 pending_input_events: RefCell::new(VecDeque::new()),

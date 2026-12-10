@@ -4,11 +4,10 @@ use super::ios_app_state::IosAppState;
 use super::window_list_wrapper::WindowListWrapper;
 use std::backtrace::Backtrace;
 use std::panic::{self};
-use std::sync::{Once, OnceLock, atomic::AtomicBool};
+use std::sync::{Once, OnceLock};
 
 pub(super) static IOS_APP_STATE: OnceLock<IosAppState> = OnceLock::new();
 
-pub(super) static REQUEST_FRAME_DISABLED: AtomicBool = AtomicBool::new(false);
 
 pub(super) static IOS_PANIC_HOOK: Once = Once::new();
 

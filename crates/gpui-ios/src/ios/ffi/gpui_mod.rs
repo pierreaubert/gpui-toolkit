@@ -1,5 +1,4 @@
 use super::consts::IOS_APP_STATE;
-use super::consts::REQUEST_FRAME_DISABLED;
 use super::consts::current_window;
 use super::consts::ensure_window_list;
 use super::consts::for_each_registered_window;
@@ -13,7 +12,6 @@ use super::misc::panic_payload_message;
 use super::misc::request_frame_for_window;
 use std::ffi::{CStr, c_char, c_void};
 use std::panic::{self, AssertUnwindSafe};
-use std::sync::atomic::Ordering;
 
 #[unsafe(no_mangle)]
 pub extern "C" fn gpui_ios_initialize() -> *mut c_void {
@@ -248,7 +246,7 @@ pub extern "C" fn gpui_ios_handle_touch(
 #[inline(never)]
 #[unsafe(no_mangle)]
 pub extern "C" fn gpui_ios_request_frame(window_ptr: *mut c_void) {
-    if window_ptr.is_null() || REQUEST_FRAME_DISABLED.load(Ordering::Relaxed) {
+    if window_ptr.is_null() {
         return;
     }
     let Some(window) = registered_window(window_ptr as *const super::super::window::IosWindow)
@@ -259,15 +257,18 @@ pub extern "C" fn gpui_ios_request_frame(window_ptr: *mut c_void) {
         );
         return;
     };
+    if window.frame_requests_disabled.get() {
+        return;
+    }
 
     let result = panic::catch_unwind(AssertUnwindSafe(|| {
         request_frame_for_window(window);
     }));
 
     if let Err(payload) = result {
-        REQUEST_FRAME_DISABLED.store(true, Ordering::Relaxed);
+        window.frame_requests_disabled.set(true);
         log::error!(
-            "GPUI iOS: request frame panicked; disabling display-link frame requests: {}",
+            "GPUI iOS: request frame panicked; disabling frame requests for this window: {}",
             panic_payload_message(payload.as_ref())
         );
     }
