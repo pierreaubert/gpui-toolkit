@@ -237,6 +237,7 @@ struct GradientMeterFillElement {
     painter: d3rs::vello2d::VelloScenePainter,
 }
 
+#[cfg_attr(not(feature = "vello"), allow(dead_code))]
 fn meter_gradient_endpoints_and_alphas(
     width: f32,
     height: f32,

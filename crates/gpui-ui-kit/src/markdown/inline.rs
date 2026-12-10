@@ -221,7 +221,7 @@ pub fn is_navigable_link(url: &str) -> bool {
     openable(url) || is_safe_anchor(url)
 }
 
-/// Parse standalone inline Markdown into [`InlineRuns`] (used by legacy [`Markdown`] and helpers).
+/// Parse standalone inline Markdown into [`InlineRuns`] (used by legacy [`super::Markdown`] and helpers).
 pub fn parse_inline_runs(source: &str) -> InlineRuns {
     let mut builder = InlineBuilder::default();
     let mut style = InlineStyle::default();

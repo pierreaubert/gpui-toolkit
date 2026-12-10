@@ -9,6 +9,10 @@ categories.workspace = true
 license.workspace = true
 repository.workspace = true
 description = "Platform-adaptive design system (Apple HIG, Material 3, Fluent, Neutral)"
+# Not publishable while the `gpui` feature depends on the unpublished
+# sotf-3rdparties fork; `cargo package` fails on `sotf-gpui-toolkit-gpui`.
+# Re-enable after the fork is on crates.io or the `gpui` code is split out.
+publish = false
 
 [lints]
 workspace = true
