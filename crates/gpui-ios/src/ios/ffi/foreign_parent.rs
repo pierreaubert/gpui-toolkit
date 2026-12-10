@@ -78,13 +78,39 @@ thread_local! {
     static CURRENT_FOREIGN_WINDOW: Cell<Option<NonNull<IosWindow>>> = const { Cell::new(None) };
 }
 
-fn drain_deferred(slot: &mut ForeignSlot) {
-    if slot.leases == 0 && slot.closing {
-        let deferred = std::mem::take(&mut slot.deferred);
+/// Run `editor_id`'s deferred drops once its slot is closing and idle.
+///
+/// Deferred closures drop the editor context (`AppCell`), whose GPUI
+/// teardown can re-enter this registry, so they must never run while
+/// `FOREIGN_WINDOWS` is borrowed: take them out under the borrow, run
+/// them after releasing it, and only then remove the empty slot.
+fn run_deferred_drops(editor_id: u64) {
+    loop {
+        let deferred = FOREIGN_WINDOWS.with(|windows| {
+            let mut windows = windows.borrow_mut();
+            match windows.get_mut(&editor_id) {
+                Some(slot) if slot.closing && slot.leases == 0 => {
+                    std::mem::take(&mut slot.deferred)
+                }
+                _ => Vec::new(),
+            }
+        });
+        if deferred.is_empty() {
+            break;
+        }
         for drop_deferred in deferred {
             drop_deferred();
         }
     }
+    FOREIGN_WINDOWS.with(|windows| {
+        let mut windows = windows.borrow_mut();
+        let drained = windows.get(&editor_id).is_some_and(|slot| {
+            slot.closing && slot.leases == 0 && slot.deferred.is_empty()
+        });
+        if drained {
+            windows.remove(&editor_id);
+        }
+    });
 }
 
 struct LeaseGuard(u64);
@@ -95,12 +121,9 @@ impl Drop for LeaseGuard {
             let mut windows = windows.borrow_mut();
             if let Some(slot) = windows.get_mut(&self.0) {
                 slot.leases = slot.leases.saturating_sub(1);
-                drain_deferred(slot);
-                if slot.closing && slot.leases == 0 {
-                    windows.remove(&self.0);
-                }
             }
         });
+        run_deferred_drops(self.0);
     }
 }
 
@@ -164,22 +187,21 @@ pub(crate) fn unregister_foreign_window(editor_id: u64) {
     if !is_main_thread() {
         return;
     }
-    FOREIGN_WINDOWS.with(|windows| {
+    let closing_window = FOREIGN_WINDOWS.with(|windows| {
         let mut windows = windows.borrow_mut();
-        if let Some(slot) = windows.get_mut(&editor_id) {
+        windows.get_mut(&editor_id).and_then(|slot| {
             slot.closing = true;
-            let closing_window = slot.window.take();
-            CURRENT_FOREIGN_WINDOW.with(|current| {
-                if current.get() == closing_window {
-                    current.set(None);
-                }
-            });
-            drain_deferred(slot);
-            if slot.leases == 0 {
-                windows.remove(&editor_id);
-            }
-        }
+            slot.window.take()
+        })
     });
+    if closing_window.is_some() {
+        CURRENT_FOREIGN_WINDOW.with(|current| {
+            if current.get() == closing_window {
+                current.set(None);
+            }
+        });
+    }
+    run_deferred_drops(editor_id);
 }
 
 /// Run `drop_deferred` now when `editor_id` has no active lease, or
@@ -569,6 +591,38 @@ mod tests {
                     .is_null()
             );
         }
+    }
+
+    #[test]
+    fn deferred_drops_may_reenter_the_registry() {
+        // Deferred drops run GPUI teardown, which can call back into
+        // the registry; they must not run under the registry borrow
+        // (that panicked with a RefCell double borrow, aborting in Drop).
+        let editor_id = 0xF001;
+        let ran = Rc::new(Cell::new(false));
+        let ran_clone = Rc::clone(&ran);
+        FOREIGN_WINDOWS.with(|windows| {
+            windows.borrow_mut().insert(
+                editor_id,
+                ForeignSlot {
+                    leases: 1,
+                    closing: true,
+                    deferred: vec![Box::new(move || {
+                        // Re-enter while the outer drain is in progress.
+                        unregister_foreign_window(editor_id);
+                        ran_clone.set(true);
+                    })],
+                    ..ForeignSlot::default()
+                },
+            );
+        });
+
+        drop(LeaseGuard(editor_id));
+
+        assert!(ran.get());
+        let slot_gone =
+            FOREIGN_WINDOWS.with(|windows| !windows.borrow().contains_key(&editor_id));
+        assert!(slot_gone);
     }
 
     #[test]
