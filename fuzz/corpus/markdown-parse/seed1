@@ -1,0 +1,10 @@
+# Title
+
+```mermaid
+graph TD
+ A-->B
+```
+
+| a | b |
+|---|---|
+| 1 | $x^2$ |

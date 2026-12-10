@@ -12,6 +12,8 @@ cargo-fuzz = true
 [dependencies]
 gpui-pretext = { path = "../crates/gpui-pretext" }
 gpui-dataset-transformation = { path = "../crates/gpui-dataset-transformation" }
+gpui-layout-expr = { path = "../crates/gpui-layout-expr" }
+gpui-ui-kit = { path = "../crates/gpui-ui-kit" }
 libfuzzer-sys = "0.4"
 
 [[bin]]
@@ -31,6 +33,20 @@ bench = false
 [[bin]]
 name = "vtk-parse"
 path = "fuzz_targets/vtk_parse.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "layout-expr-parse"
+path = "fuzz_targets/layout_expr_parse.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "markdown-parse"
+path = "fuzz_targets/markdown_parse.rs"
 test = false
 doc = false
 bench = false
