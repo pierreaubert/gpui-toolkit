@@ -8,4 +8,6 @@ final-status-level = "flaky"
 
 [profile.ci]
 inherits = "default"
-retries = 1
+# No retries: a flaky test must fail the lane so it gets fixed, not
+# pass on the second attempt and stay flaky.
+retries = 0
