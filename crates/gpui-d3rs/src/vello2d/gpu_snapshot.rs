@@ -91,6 +91,14 @@ thread_local! {
 impl GpuSceneSnapshotter {
     /// Initialize a headless GPU snapshotter with an empty target pool.
     pub fn new() -> Result<Self, SnapshotError> {
+        // Blocking adapter/device init and readback trap on the wasm
+        // main thread; callers fall back to the CPU rasterizer on Err.
+        #[cfg(target_family = "wasm")]
+        {
+            return Err(SnapshotError::Init(
+                "GPU snapshots need blocking wgpu init, unsupported on wasm".to_string(),
+            ));
+        }
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
             backends: wgpu::Backends::all(),
             ..wgpu::InstanceDescriptor::new_without_display_handle()

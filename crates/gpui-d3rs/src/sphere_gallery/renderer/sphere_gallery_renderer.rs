@@ -42,8 +42,18 @@ impl SphereGalleryRenderer {
             return Some((context.device(), context.queue()));
         }
 
-        let (device, queue) = pollster::block_on(Self::create_device())?;
-        Some((Arc::new(device), Arc::new(queue)))
+        // Blocking device creation traps on the wasm main thread
+        // (`Atomics.wait`); on wasm only the shared gpu2d device above
+        // (async init) may be used, and `new` fails until it is ready.
+        #[cfg(not(target_family = "wasm"))]
+        {
+            let (device, queue) = pollster::block_on(Self::create_device())?;
+            Some((Arc::new(device), Arc::new(queue)))
+        }
+        #[cfg(target_family = "wasm")]
+        {
+            None
+        }
     }
 
     /// Create a new renderer
@@ -526,6 +536,13 @@ impl SphereGalleryRenderer {
         selected_index: Option<u32>,
         hovered_index: Option<u32>,
     ) -> Option<Vec<u8>> {
+        // Synchronous readback (`poll(Wait)` + blocking channel recv)
+        // traps on the wasm main thread; pixel readback is native-only.
+        #[cfg(target_family = "wasm")]
+        {
+            let _ = (camera, cell_count, selected_index, hovered_index);
+            return None;
+        }
         if self.vertex_buffer.is_none() || self.width == 0 || self.height == 0 {
             return None;
         }

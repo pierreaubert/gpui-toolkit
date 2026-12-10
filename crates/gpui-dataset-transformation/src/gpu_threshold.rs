@@ -241,6 +241,15 @@ fn read_u32_buffer(
     buffer: &wgpu::Buffer,
     count: usize,
 ) -> Result<Vec<u32>, GpuError> {
+    // Synchronous readback traps on the wasm main thread; there is no
+    // async threshold path yet, so fail loud instead of trapping.
+    #[cfg(target_family = "wasm")]
+    {
+        let _ = (device, queue, buffer, count);
+        return Err(GpuError::Readback(
+            "blocking GPU readback unsupported on wasm".to_string(),
+        ));
+    }
     if count == 0 {
         return Ok(Vec::new());
     }

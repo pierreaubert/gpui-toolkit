@@ -56,8 +56,18 @@ impl Surface3DRenderer {
             return Some((context.device(), context.queue()));
         }
 
-        let (device, queue) = pollster::block_on(Self::create_device())?;
-        Some((Arc::new(device), Arc::new(queue)))
+        // Blocking device creation traps on the wasm main thread
+        // (`Atomics.wait`); on wasm only the shared gpu2d device above
+        // (async init) may be used, and `new` fails until it is ready.
+        #[cfg(not(target_family = "wasm"))]
+        {
+            let (device, queue) = pollster::block_on(Self::create_device())?;
+            Some((Arc::new(device), Arc::new(queue)))
+        }
+        #[cfg(target_family = "wasm")]
+        {
+            None
+        }
     }
 
     /// Create a new renderer with the given configuration
@@ -657,6 +667,13 @@ impl Surface3DRenderer {
         clear_color: wgpu::Color,
         unpremultiply_alpha: bool,
     ) -> Option<Vec<u8>> {
+        // Synchronous readback (`poll(Wait)` + blocking channel recv)
+        // traps on the wasm main thread; pixel readback is native-only.
+        #[cfg(target_family = "wasm")]
+        {
+            let _ = (camera, log_settings, clear_color, unpremultiply_alpha);
+            return None;
+        }
         if self.vertex_buffer.is_none() || self.width == 0 || self.height == 0 {
             return None;
         }

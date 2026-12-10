@@ -229,6 +229,16 @@ impl GpuFlow {
     ///
     /// Returns [`GpuError::NoAdapter`] when no adapter exists.
     pub fn with_power_preference(preference: wgpu::PowerPreference) -> Result<Self, GpuError> {
+        // Blocking on the async constructor traps on the wasm main
+        // thread; wasm hosts must use `new_async` with their executor.
+        #[cfg(target_family = "wasm")]
+        {
+            let _ = preference;
+            return Err(GpuError::Device(
+                "blocking GPU init unsupported on wasm; use new_async".to_string(),
+            ));
+        }
+        #[cfg(not(target_family = "wasm"))]
         pollster::block_on(Self::new_async(preference))
     }
 
@@ -613,6 +623,16 @@ fn read_f32_buffer(
     buffer: &wgpu::Buffer,
     count: usize,
 ) -> Result<Vec<f32>, GpuError> {
+    // Synchronous readback (`poll(Wait)` + blocking channel recv)
+    // traps on the wasm main thread; wasm hosts must use
+    // `read_f32_buffer_async` through their executor.
+    #[cfg(target_family = "wasm")]
+    {
+        let _ = (device, buffer, count);
+        return Err(GpuError::Readback(
+            "blocking GPU readback unsupported on wasm; use read_f32_buffer_async".to_string(),
+        ));
+    }
     let slice = buffer.slice(..);
     let (sender, receiver) = std::sync::mpsc::channel();
     slice.map_async(wgpu::MapMode::Read, move |result| {
