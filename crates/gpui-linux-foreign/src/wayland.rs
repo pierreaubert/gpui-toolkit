@@ -231,6 +231,11 @@ pub fn linux_wayland_resize(editor_id: u64, width: u32, height: u32, scale: f32)
         editor
             .scheduler
             .resize((width, height, scale), |(width, height, scale)| {
+                // The fork's resize_foreign returns () and only logs
+                // failures, so success cannot be verified from here
+                // (unlike the Windows readback). Until the fork
+                // returns a Result, a failed resize is recorded as
+                // applied; see contract section 15, item 6.
                 editor
                     .platform
                     .resize_foreign(editor.window, width, height, scale);

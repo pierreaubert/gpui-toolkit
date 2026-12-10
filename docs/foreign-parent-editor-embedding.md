@@ -374,6 +374,13 @@ or a documented host-side reason it cannot be tested in-tree:
 5. Realtime-audio proximity: the AU frame path already avoids
    blocking; do we need a documented upper bound on `draw()` work
    (e.g. scene-complexity budget) for low-latency hosts?
+6. Linux resize verification: the `gpui_linux` fork's
+   `resize_foreign` returns `()` and only logs failures, so the
+   binding records failed resizes as applied (Windows verifies via
+   child client-rect readback instead). Fork change wanted:
+   `resize_foreign(...) -> Result<(), _>` (or an actual-geometry
+   getter), then thread it through the X11/Wayland debounce applies
+   so failures re-stash and retry like Windows.
 
 ## 16. Browser renderer provider (pending fork change — not implemented)
 
