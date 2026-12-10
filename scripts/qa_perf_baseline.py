@@ -121,6 +121,18 @@ BENCHMARKS: list[BenchSpec] = [
     ),
     BenchSpec(
         "gpui-d3rs",
+        "d3_large_datasets",
+        [],
+        groups=["quadtree", "hexbin", "delaunay", "sankey", "hierarchy"],
+    ),
+    BenchSpec(
+        "gpui-d3rs",
+        "vello2d_bench",
+        ["vello"],
+        groups=["vello2d_scatter"],
+    ),
+    BenchSpec(
+        "gpui-d3rs",
         "path_strings",
         ["gpui", "gpu-2d", "gpu-3d"],
         groups=["path/*", "geo_path/*"],
