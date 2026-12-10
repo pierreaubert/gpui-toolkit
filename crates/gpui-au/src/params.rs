@@ -223,20 +223,24 @@ impl ParamLookup {
         }
     }
 
-    fn from_params(params: &[Arc<AuParameter>]) -> Self {
-        let max_dense = params
-            .iter()
-            .filter_map(|p| (p.id() < Self::DENSE_CAP).then_some(p.id() as usize + 1))
-            .max()
-            .unwrap_or(0);
-        let mut dense = vec![None; max_dense];
-        for param in params {
-            if (param.id() as usize) < dense.len() {
-                dense[param.id() as usize] = Some(Arc::clone(param));
+    /// Next table with `param` inserted. Clones both vectors (O(N)
+    /// Arc bumps) but keeps them ordered incrementally: no re-sort and
+    /// no full rescan per registration. The caller rejects duplicates
+    /// first, so the binary-search position is always a fresh slot.
+    fn inserted(&self, param: &Arc<AuParameter>) -> Self {
+        let mut dense = self.dense.clone();
+        if param.id() < Self::DENSE_CAP {
+            let slot = param.id() as usize;
+            if slot >= dense.len() {
+                dense.resize(slot + 1, None);
             }
+            dense[slot] = Some(Arc::clone(param));
         }
-        let mut sorted_by_id: Vec<Arc<AuParameter>> = params.to_vec();
-        sorted_by_id.sort_unstable_by_key(|p| p.id());
+        let mut sorted_by_id = self.sorted_by_id.clone();
+        let position = sorted_by_id
+            .binary_search_by_key(&param.id(), |p| p.id())
+            .unwrap_or_else(|slot| slot);
+        sorted_by_id.insert(position, Arc::clone(param));
         Self {
             dense,
             sorted_by_id,
@@ -348,6 +352,11 @@ impl AuParameterTree {
     }
 
     /// Register a parameter. Fails on duplicate ids and invalid ranges.
+    ///
+    /// Each registration swaps in a fresh lookup table (O(N) in the
+    /// current parameter count, kept allocation-light by incremental
+    /// insertion); registering all parameters up front at init is the
+    /// intended pattern.
     pub fn add_parameter(
         &self,
         id: u32,
@@ -364,11 +373,12 @@ impl AuParameterTree {
             default_value,
         )?);
         let mut writer = self.writer.lock();
-        if writer.in_order.iter().any(|existing| existing.id() == id) {
+        let current = self.current_lookup();
+        if current.find(id).is_some() {
             return Err(AuParamError::DuplicateParameter(id));
         }
+        let next_lookup = Box::into_raw(Box::new(current.inserted(&param)));
         writer.in_order.push(param);
-        let next_lookup = Box::into_raw(Box::new(ParamLookup::from_params(&writer.in_order)));
         let prev_lookup = self.lookup.swap(next_lookup, Ordering::AcqRel);
         writer.retired.push(prev_lookup);
         Ok(())
@@ -555,6 +565,30 @@ mod tests {
             Err(AuParamError::InvalidRange { id: 9 })
         );
         assert_eq!(tree.parameter_count(), 1);
+    }
+
+    #[test]
+    fn many_parameters_register_and_resolve_in_order() {
+        // 1000 parameters in scrambled id order: incremental table
+        // insertion must keep dense and sparse lookups correct and
+        // snapshot order equal to registration order.
+        let tree = AuParameterTree::new();
+        let ids: Vec<u32> = (0..1000u32).map(|i| (i * 613) % 1000).collect();
+        for &id in &ids {
+            tree.add_parameter(id, format!("p{id}"), 0.0, 1.0, 0.25)
+                .expect("unique ids register");
+        }
+        assert_eq!(tree.parameter_count(), 1000);
+        for &id in &ids {
+            assert_eq!(tree.get_value(id), Some(0.25), "id {id}");
+        }
+        assert_eq!(tree.get_value(1000), None);
+        let snapshot_ids: Vec<u32> = tree.snapshot().into_iter().map(|(id, _)| id).collect();
+        assert_eq!(snapshot_ids, ids);
+        assert_eq!(
+            tree.add_parameter(ids[500], "dup", 0.0, 1.0, 0.5),
+            Err(AuParamError::DuplicateParameter(ids[500]))
+        );
     }
 
     #[test]
