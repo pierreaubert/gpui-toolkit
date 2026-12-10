@@ -9,6 +9,9 @@
 extern "C" {
 #endif
 
+/* Opaque editor token: never dereference. Null, stale, and
+   double-destroyed contexts are accepted by every entry point as
+   no-ops/queries. */
 typedef struct AuContext AuContext;
 
 AuContext *gpui_au_create(
