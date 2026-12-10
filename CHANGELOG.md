@@ -2,6 +2,44 @@
 
 ## Unreleased
 
+### Release hardening (no new features)
+
+Crate-by-crate hardening pass from `docs/release-hardening-review.md`;
+one commit per bug. Highlights by theme:
+
+- Packaging: `publish = false` outside the publishable wave
+  (`gpui-layout-expr`, `gpui-profiler` remain publishable); every
+  `sotf-3rdparties` git dependency pinned to a revision; MSRV declared
+  and CI-tested at 1.100; version-sync, `cargo deny`, and toolkit
+  `doctor` gates wired into CI; scaffolder emits the workspace GPUI
+  spec and generated projects pass an unpatched `cargo check`.
+- Correctness: mesh compute WGSL that failed to parse (adapter init
+  now degrades to the CPU reference instead of panicking); isosurface
+  and clip point ids can no longer wrap past `u32`; mesh caches key on
+  retained `Arc` identity; FFI and foreign-parent boundary fixes
+  across macOS, iOS, Windows, Linux, and wasm.
+- Complexity: Barnes-Hut is the default many-body force (exact mode
+  stays available); Kahn topological order in sankey; horizon edge-set
+  in convex hull; heap-based pack closest-pair; oversized-tet list in
+  the volume grid with a bounded ray march; single-sort builder axis
+  allocation; size-aware probe indexing.
+- Robustness: untrusted-input caps (density grid, scanline spans,
+  contour grids, file parsers) with checked arithmetic; symlink-safe,
+  atomic toolkit-cli file writes; bounded profiler thread registry
+  and pretext measure cache.
+- Testing and CI: oracle comparison is a real gate again; rope
+  proptests against a `String` oracle; fuzz targets for layout-expr
+  and markdown parsers; exact boundary tests for parser depth caps;
+  native Rust tests for the Python extension's validation paths;
+  force-tick allocation contract running in CI; timer tests wait on
+  conditions instead of sleeps and CI no longer retries failures;
+  per-crate coverage floors for all portable crates; duplicated CI
+  test passes removed.
+
+Known limits: Windows and Linux native code paths are not yet
+typechecked on-target (needs CI runners); the `gpui-px` coverage
+floor is calibrated on the ubuntu coverage lane.
+
 ## 2026-12-06
 
 ### Review 20261205 implementation (items 1-6)
