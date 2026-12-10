@@ -154,7 +154,8 @@ impl Platform for AuPlatform {
             options,
             Arc::clone(&self.parameters),
         ));
-        let editor_handle = super::window::register_au_window_instance(&window);
+        let editor_handle = super::window::register_au_window_instance(&window)
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
         *self.opened_handle.lock() = Some(editor_handle);
         nslog_verbose(b"SOTF AuPlatform::open_window: done");
         Ok(window)

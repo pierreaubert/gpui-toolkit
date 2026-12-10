@@ -18,7 +18,7 @@
 
 use super::au_window::AuWindow;
 use crate::params::AuParameterTree;
-use gpui_foreign_parent::EditorHandle;
+use gpui_foreign_parent::{EditorHandle, EditorHandleExhausted};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ptr::NonNull;
@@ -27,20 +27,20 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 static NEXT_AU_HANDLE: AtomicUsize = AtomicUsize::new(1);
 
-fn next_editor_handle() -> EditorHandle {
+fn next_editor_handle() -> Result<EditorHandle, EditorHandleExhausted> {
     let mut current = NEXT_AU_HANDLE.load(Ordering::Relaxed);
     loop {
         let next = current
             .checked_add(1)
             .filter(|_| current != 0)
-            .expect("AU editor handle space exhausted");
+            .ok_or(EditorHandleExhausted)?;
         match NEXT_AU_HANDLE.compare_exchange_weak(
             current,
             next,
             Ordering::Relaxed,
             Ordering::Relaxed,
         ) {
-            Ok(_) => return EditorHandle::from_usize(current).expect("non-zero handle"),
+            Ok(_) => return EditorHandle::from_usize(current).ok_or(EditorHandleExhausted),
             Err(actual) => current = actual,
         }
     }
@@ -179,13 +179,20 @@ where
 }
 
 /// Register a newly boxed `AuWindow` under a fresh [`EditorHandle`].
-pub(crate) fn register_au_window_instance(boxed: &AuWindow) -> EditorHandle {
+///
+/// # Errors
+///
+/// Returns [`EditorHandleExhausted`] when the handle space is exhausted,
+/// so window creation fails cleanly instead of panicking.
+pub(crate) fn register_au_window_instance(
+    boxed: &AuWindow,
+) -> Result<EditorHandle, EditorHandleExhausted> {
     assert!(
         is_main_thread(),
         "AuWindow must only be used on the main thread"
     );
     let ptr = NonNull::from(boxed);
-    let handle = next_editor_handle();
+    let handle = next_editor_handle()?;
     AU_WINDOWS.with(|registry| {
         let mut registry = registry.borrow_mut();
         registry.slots.insert(
@@ -207,7 +214,7 @@ pub(crate) fn register_au_window_instance(boxed: &AuWindow) -> EditorHandle {
         handle.as_usize()
     );
     crate::helpers::nslog_verbose(msg.as_bytes());
-    handle
+    Ok(handle)
 }
 
 /// Register a window and ignore the returned handle (unit-test helper).

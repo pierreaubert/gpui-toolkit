@@ -1101,7 +1101,8 @@ mod tests {
             let window = Rc::new(crate::AuWindow::without_view_with_parameters(Arc::clone(
                 &parameters,
             )));
-            let handle = crate::window::register_au_window_instance(&window);
+            let handle = crate::window::register_au_window_instance(&window)
+                .expect("test editor handle");
             clear_last_opened_instance();
             register_au_context(AuContext {
                 _plugin_type: label.to_owned(),
