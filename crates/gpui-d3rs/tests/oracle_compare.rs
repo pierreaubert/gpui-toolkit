@@ -1,4 +1,9 @@
-//! THROWAWAY oracle comparison (delete after audit).
+//! Projection parity against the d3-geo oracle fixture.
+//!
+//! The fixture is generated from the repo's own d3-geo pin:
+//! `cd crates/gpui-d3rs/golden/geo && node oracle_projections.mjs >
+//! oracle_projections.json`. Committed, so these run as a real gate;
+//! regenerate only when the d3-geo pin moves, and review the diff.
 use d3rs::geo::projection::{
     Albers, ConicEqualArea, Equirectangular, Mercator, Orthographic, Projection, Stereographic,
     TransverseMercator,
@@ -17,25 +22,14 @@ const PTS: [[f64; 2]; 9] = [
     [0.0, 60.0],
 ];
 
-fn oracle() -> Option<serde_json::Value> {
-    let s = std::fs::read_to_string("/tmp/d3oracle/oracle.json").ok()?;
-    serde_json::from_str(&s).ok()
-}
-
-/// Load the node d3-geo oracle, skipping the test when the fixture is
-/// absent. Regenerate it with:
-/// `cd crates/gpui-d3rs/golden/geo && node oracle_projections.mjs > /tmp/d3oracle/oracle.json`
-/// (uses the repo's own d3-geo).
-macro_rules! oracle_or_skip {
-    () => {
-        match oracle() {
-            Some(o) => o,
-            None => {
-                eprintln!("SKIP: /tmp/d3oracle/oracle.json missing; see oracle_or_skip! docs");
-                return;
-            }
-        }
-    };
+fn oracle() -> serde_json::Value {
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/golden/geo/oracle_projections.json"
+    );
+    let s = std::fs::read_to_string(path)
+        .unwrap_or_else(|e| panic!("read oracle fixture {path}: {e} (regenerate per module docs)"));
+    serde_json::from_str(&s).expect("oracle fixture parses as JSON")
 }
 
 fn check(name: &str, expected: &[serde_json::Value], actual: Vec<(f64, f64)>, visible: Vec<bool>) {
@@ -70,7 +64,7 @@ fn project_all<P: Projection>(p: &P) -> (Vec<(f64, f64)>, Vec<bool>) {
 
 #[test]
 fn oracle_plain() {
-    let o = oracle_or_skip!();
+    let o = oracle();
     let get = |k: &str| o[k].as_array().unwrap().clone();
 
     let p = Mercator::new().scale(150.0).translate(0.0, 0.0);
@@ -123,7 +117,7 @@ fn oracle_plain() {
 
 #[test]
 fn oracle_center() {
-    let o = oracle_or_skip!();
+    let o = oracle();
     let get = |k: &str| o[k].as_array().unwrap().clone();
 
     let p = Mercator::new()
@@ -162,7 +156,7 @@ fn oracle_center() {
 
 #[test]
 fn oracle_rotate() {
-    let o = oracle_or_skip!();
+    let o = oracle();
     let get = |k: &str| o[k].as_array().unwrap().clone();
 
     let p = Mercator::new()
@@ -209,7 +203,7 @@ fn oracle_rotate() {
 
 #[test]
 fn oracle_transverse_center() {
-    let o = oracle_or_skip!();
+    let o = oracle();
     let get = |k: &str| o[k].as_array().unwrap().clone();
 
     let p = TransverseMercator::new()
@@ -222,7 +216,7 @@ fn oracle_transverse_center() {
 
 #[test]
 fn oracle_invert() {
-    let o = oracle_or_skip!();
+    let o = oracle();
     let get = |k: &str| o[k].as_array().unwrap().clone();
 
     let p = Mercator::new()
@@ -280,7 +274,7 @@ fn fit_check(name: &str, o: &serde_json::Value, scale: f64, translate: (f64, f64
 
 #[test]
 fn oracle_fit_all_projections() {
-    let o = oracle_or_skip!();
+    let o = oracle();
     // CCW ring: d3 reads it as sphere-minus-box, so every projection fits
     // the whole world here.
     let poly = GeoJsonGeometry::Polygon(vec![vec![
