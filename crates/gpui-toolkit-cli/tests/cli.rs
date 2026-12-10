@@ -878,6 +878,29 @@ fn upgrade_detect_finds_calls_not_comments() {
 }
 
 #[test]
+#[cfg(unix)]
+#[test]
+fn upgrade_detect_does_not_follow_symlinks() {
+    use gpui_toolkit_cli::upgrade_detect;
+
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("lib.rs"),
+        "fn f() { thing.build_with_theme(cx); }
+",
+    )
+    .unwrap();
+    // A directory symlink back to the scan root (cycle) and a file
+    // symlink to the one real file: following either would rescan
+    // combinatorially or double-report.
+    std::os::unix::fs::symlink(dir.path(), dir.path().join("loop")).unwrap();
+    std::os::unix::fs::symlink(dir.path().join("lib.rs"), dir.path().join("alias.rs")).unwrap();
+    let report = upgrade_detect(dir.path(), &[]).unwrap();
+    assert_eq!(report.scanned_files, 1);
+    assert_eq!(report.count, 1);
+    assert_eq!(report.findings[0].file, "lib.rs");
+}
+
 fn upgrade_detect_honors_config_rules() {
     use gpui_toolkit_cli::{LoadedConfig, parse_config, upgrade_detect};
 

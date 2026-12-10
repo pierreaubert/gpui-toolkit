@@ -232,16 +232,23 @@ pub fn upgrade_detect(
 }
 
 /// Collects Rust files under `dir`, skipping hidden and `target/` dirs.
+///
+/// Symlinks are not followed, in either direction of the walk: a
+/// directory symlink can cycle back into the tree (each re-entry
+/// rescans everything below it, combinatorially, until the OS
+/// path-length limit stops it) or escape the scanned root entirely,
+/// and a file symlink would report findings against content outside
+/// the scanned project.
 fn collect_rust_files(dir: &Path, files: &mut Vec<PathBuf>) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
-    let mut sorted: Vec<PathBuf> = entries
+    let mut sorted: Vec<(PathBuf, std::fs::FileType)> = entries
         .filter_map(Result::ok)
-        .map(|entry| entry.path())
+        .filter_map(|entry| entry.file_type().ok().map(|kind| (entry.path(), kind)))
         .collect();
-    sorted.sort();
-    for path in sorted {
+    sorted.sort_by(|left, right| left.0.cmp(&right.0));
+    for (path, kind) in sorted {
         let name = path
             .file_name()
             .and_then(|name| name.to_str())
@@ -249,9 +256,9 @@ fn collect_rust_files(dir: &Path, files: &mut Vec<PathBuf>) {
         if name.starts_with('.') || name == "target" {
             continue;
         }
-        if path.is_dir() {
+        if kind.is_dir() {
             collect_rust_files(&path, files);
-        } else if path.extension().is_some_and(|ext| ext == "rs") {
+        } else if kind.is_file() && path.extension().is_some_and(|ext| ext == "rs") {
             files.push(path);
         }
     }
