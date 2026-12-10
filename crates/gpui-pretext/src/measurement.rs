@@ -309,12 +309,14 @@ impl MeasureCache {
         )
     }
 
-    /// Unbounded retention for callers providing their own memory policy.
-    pub fn unbounded() -> Self {
-        Self::with_budgets(usize::MAX, usize::MAX)
-    }
-
     /// Limits entry count without imposing a byte budget.
+    ///
+    /// Retention memory still scales with `capacity` times the largest
+    /// measured segment; prefer [`Self::with_budgets`] unless the caller
+    /// provides its own byte accounting. (A dedicated `unbounded()`
+    /// constructor used to exist and was removed: unbounded retention
+    /// in a long-lived editor is a leak, and the budget pair makes the
+    /// choice explicit.)
     pub fn with_capacity(capacity: usize) -> Self {
         Self::with_budgets(capacity, usize::MAX)
     }
