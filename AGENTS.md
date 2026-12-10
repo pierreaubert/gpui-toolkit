@@ -33,6 +33,21 @@ The `gpui-toolkit` workspace contains several related crates for building GPUI a
 | `gpui-ui-kit-macros` | Procedural macros for theme derivation and the `layout!` DSL | [README](gpui-ui-kit-macros/README.md) |
 | `gpui-toolkit-cli` | Unified `gpui-toolkit` binary: catalog, templates, themes, doctor, upgrade, layout tools | [README](README.md#toolkit-cli), [TUTORIAL](TUTORIAL.md) §15 |
 | `gpui-layout-expr` | Layout-expression AST, parser, validation, custom aliases (no GPUI deps) | [layout spec](docs/superpowers/2026-10-07-layout-expressions.md) |
+| `gpui-android` | Android platform backend for GPUI | [lib.rs](crates/gpui-android/src/lib.rs) |
+| `gpui-audio-kit` | Audio-focused GPUI components for plugin and playback interfaces | [README](crates/gpui-audio-kit/README.md) |
+| `gpui-component-lab` | Prop-driven component lab and responsive preview matrix (story registry behind `gpui-toolkit doctor`) | [README](crates/gpui-component-lab/README.md) |
+| `gpui-design-tools` | Design token and conformance tooling | [lib.rs](crates/gpui-design-tools/src/lib.rs) |
+| `gpui-keybinding` | Reusable keybinding framework with Vim/Emacs/VSCode presets | [README](crates/gpui-keybinding/README.md) |
+| `gpui-miniapp` | Minimal application shell bundling platform-backend selection for examples and showcases | [lib.rs](crates/gpui-miniapp/src/lib.rs) |
+| `gpui-python-runtime` | Retained scene specifications and runtime for the GPUI Python wrapper | [README](crates/gpui-python-runtime/README.md) |
+| `gpui-python-mobile-ios` | iOS static library and Swift host for Python-authored GPUI apps (embedded CPython) | [Cargo.toml](crates/gpui-python-runtime/mobile/ios/Cargo.toml) |
+| `gpui-python-mobile-android` | Android native library and Gradle host for Python-authored GPUI apps (embedded CPython) | [Cargo.toml](crates/gpui-python-runtime/mobile/android/Cargo.toml) |
+| `gpui-release-gates` | Release-QA metadata: stability tiers, gates, publish plan | [lib.rs](crates/gpui-release-gates/src/lib.rs) |
+| `gpui-scaffolder` | Generates standalone GPUI mini-app projects (native and `python-mobile` templates) | [lib.rs](crates/gpui-scaffolder/src/lib.rs), [TUTORIAL](TUTORIAL.md) |
+| `gpui-showcase-android` | Android native library and Gradle host for the GPUI showcase | [Cargo.toml](crates/gpui-showcase/android/Cargo.toml) |
+| `gpui-showcase-ios` | iOS/tvOS static library and Swift host for the GPUI showcase | [Cargo.toml](crates/gpui-showcase/ios/Cargo.toml) |
+| `gpui-showcase-tvos` | tvOS static library and Swift host for the GPUI showcase | [Cargo.toml](crates/gpui-showcase/tvos/Cargo.toml) |
+| `gpui-toolkit` | Convenience aggregate crate re-exporting the toolkit libraries | [lib.rs](crates/gpui-toolkit/src/lib.rs) |
 | `figma/` | Figma-to-GPUI design system rules and Code Connect mappings | [DESIGN_SYSTEM_RULES.md](figma/DESIGN_SYSTEM_RULES.md), [CODE_CONNECT_MAPPINGS.md](figma/CODE_CONNECT_MAPPINGS.md) |
 
 **Key Principle**: All crates use GPUI's native `div()`-based rendering, not HTML/SVG. Components return `impl IntoElement`.
