@@ -1055,8 +1055,8 @@ mod tests {
         ));
         // Duplicate section ids are ambiguous for patch targeting.
         let dup = br#"{"type":"snapshot","app_ir":{"title":"x","sections":[
-            {"id":"main","label":"A","content":{"type":"text","id":"t1","text":"hi"}},
-            {"id":"main","label":"B","content":{"type":"text","id":"t2","text":"hi"}}
+            {"id":"main","label":"A","content":{"kind":"text","id":"t1","text":"hi"}},
+            {"id":"main","label":"B","content":{"kind":"text","id":"t2","text":"hi"}}
         ]}}"#;
         assert!(matches!(
             parse_python_message(dup, DEFAULT_MAX_SESSION_MESSAGE_BYTES),

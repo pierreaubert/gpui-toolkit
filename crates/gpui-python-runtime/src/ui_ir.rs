@@ -5098,11 +5098,11 @@ mod tests {
     #[test]
     fn duplicate_component_ids_are_rejected() {
         assert_invalid_content(serde_json::json!({
-            "type": "vstack",
+            "kind": "vstack",
             "id": "root",
             "children": [
-                {"type": "text", "id": "dup", "text": "a"},
-                {"type": "text", "id": "dup", "text": "b"}
+                {"kind": "text", "id": "dup", "text": "a"},
+                {"kind": "text", "id": "dup", "text": "b"}
             ]
         }));
     }
