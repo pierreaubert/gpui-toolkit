@@ -9,8 +9,11 @@
 
 // Rust guideline compliant 2026-02-21
 
+// Keep `keyring` linked in native `cfg(test)` builds (where runtime calls
+// route to `TEST_STORE` so tests never touch the OS keychain), avoiding
+// Cargo's `unused_dependencies` warning on binary-only test builds.
 #[cfg(not(target_family = "wasm"))]
-use keyring::Entry as _;
+const _: Option<keyring::Entry> = None;
 
 /// Credential-store service name for the Spinorama API key.
 #[cfg_attr(any(target_family = "wasm", test), allow(dead_code, reason = "wasm/test builds do not use the OS store"))]
