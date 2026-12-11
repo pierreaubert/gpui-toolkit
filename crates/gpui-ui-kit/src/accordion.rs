@@ -119,6 +119,31 @@ impl Accordion {
         self
     }
 
+    /// Number of configured accordion items.
+    pub fn item_count(&self) -> usize {
+        self.items.len()
+    }
+
+    /// Currently expanded item IDs.
+    pub fn expanded_ids(&self) -> &[SharedString] {
+        &self.expanded
+    }
+
+    /// Current expansion mode (`Single` or `Multiple`).
+    pub fn current_mode(&self) -> AccordionMode {
+        self.mode
+    }
+
+    /// Current layout orientation.
+    pub fn current_orientation(&self) -> AccordionOrientation {
+        self.orientation
+    }
+
+    /// Whether an `on_change` callback has been attached.
+    pub fn has_on_change(&self) -> bool {
+        self.on_change.is_some()
+    }
+
     /// Set theme
     pub fn theme(mut self, theme: AccordionTheme) -> Self {
         self.theme = Some(theme);
@@ -369,8 +394,10 @@ impl Accordion {
         focus_handle: Option<FocusHandle>,
     ) -> Stateful<Div> {
         let header_label = title.clone();
+        let debug_item_id = item_id.clone();
         let mut header = div()
             .id(SharedString::from(format!("accordion-header-{item_id}")))
+            .debug_selector(move || format!("accordion-header-{debug_item_id}"))
             .flex()
             .gap_2()
             .w_full()

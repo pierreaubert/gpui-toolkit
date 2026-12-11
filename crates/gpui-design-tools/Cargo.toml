@@ -1,6 +1,6 @@
 [package]
 name = "gpui-design-tools"
-version = "0.11.0"
+version = "0.11.8"
 authors.workspace = true
 edition.workspace = true
 rust-version.workspace = true

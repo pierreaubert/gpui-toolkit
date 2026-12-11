@@ -179,6 +179,7 @@ pub struct SphereGalleryElement {
     images_uploaded: Rc<RefCell<bool>>,
     gpu_draw: Rc<GalleryWgpuRegistration>,
     paint_cache: Rc<RefCell<Option<CachedGalleryImage>>>,
+    stale_images: Rc<RefCell<Vec<Arc<RenderImage>>>>,
     items: Vec<SphereGalleryItem>,
 }
 
@@ -204,6 +205,7 @@ impl SphereGalleryElement {
             images_uploaded,
             gpu_draw,
             paint_cache: Rc::new(RefCell::new(None)),
+            stale_images: Rc::new(RefCell::new(Vec::new())),
             items,
         }
     }
@@ -229,6 +231,22 @@ impl SphereGalleryElement {
         self.images_uploaded = flag;
         self.rebuild_gpu_draw();
         self
+    }
+
+    pub(crate) fn with_paint_cache(
+        mut self,
+        cache: Rc<RefCell<Option<CachedGalleryImage>>>,
+        stale_images: Rc<RefCell<Vec<Arc<RenderImage>>>>,
+    ) -> Self {
+        self.paint_cache = cache;
+        self.stale_images = stale_images;
+        self
+    }
+
+    fn drain_stale_images(&self, window: &mut Window) {
+        for image in self.stale_images.borrow_mut().drain(..) {
+            let _ = window.drop_image(image);
+        }
     }
 
     fn ensure_renderer(&self) -> bool {
@@ -257,7 +275,9 @@ impl SphereGalleryElement {
                 .collect();
             renderer.upload_images(&image_refs);
             *self.images_uploaded.borrow_mut() = true;
-            self.paint_cache.borrow_mut().take();
+            if let Some(old) = self.paint_cache.borrow_mut().take() {
+                self.stale_images.borrow_mut().push(old.image);
+            }
         }
     }
 
@@ -266,6 +286,7 @@ impl SphereGalleryElement {
     /// A cache miss blocks on a full GPU render and readback; static scenes
     /// blit for free.
     fn paint_blit(&self, bounds: Bounds<Pixels>, window: &mut Window) {
+        self.drain_stale_images(window);
         let width: f32 = bounds.size.width.into();
         let height: f32 = bounds.size.height.into();
         let width_u32 = width as u32;
@@ -310,7 +331,14 @@ impl SphereGalleryElement {
                         0,
                         false,
                     );
-                    *self.paint_cache.borrow_mut() = Some(CachedGalleryImage { key, image });
+                    if let Some(old) = self
+                        .paint_cache
+                        .borrow_mut()
+                        .replace(CachedGalleryImage { key, image })
+                    {
+                        let _ = window.drop_image(old.image);
+                    }
+                    self.drain_stale_images(window);
                 }
             }
         }
@@ -383,6 +411,7 @@ impl Element for SphereGalleryElement {
         window: &mut Window,
         _cx: &mut App,
     ) {
+        self.drain_stale_images(window);
         let width: f32 = bounds.size.width.into();
         let height: f32 = bounds.size.height.into();
         if width <= 0.0 || height <= 0.0 {
@@ -417,6 +446,7 @@ impl Element for SphereGalleryElement {
         window: &mut Window,
         _cx: &mut App,
     ) {
+        self.drain_stale_images(window);
         self.paint_blit(bounds, window);
     }
 }
@@ -437,6 +467,8 @@ pub struct SphereGalleryView {
     pub items: Vec<SphereGalleryItem>,
     renderer: Rc<RefCell<Option<SphereGalleryRenderer>>>,
     images_uploaded: Rc<RefCell<bool>>,
+    paint_cache: Rc<RefCell<Option<CachedGalleryImage>>>,
+    stale_images: Rc<RefCell<Vec<Arc<RenderImage>>>>,
     on_select: Option<OnSelectCallback>,
     on_hover: Option<OnHoverCallback>,
 }
@@ -457,6 +489,8 @@ impl SphereGalleryView {
             items,
             renderer: Rc::new(RefCell::new(None)),
             images_uploaded: Rc::new(RefCell::new(false)),
+            paint_cache: Rc::new(RefCell::new(None)),
+            stale_images: Rc::new(RefCell::new(Vec::new())),
             on_select: None,
             on_hover: None,
         }
@@ -488,7 +522,8 @@ impl Render for SphereGalleryView {
         let element =
             SphereGalleryElement::new(self.items.clone(), self.config.clone(), self.state.clone())
                 .with_renderer(self.renderer.clone())
-                .with_upload_flag(self.images_uploaded.clone());
+                .with_upload_flag(self.images_uploaded.clone())
+                .with_paint_cache(self.paint_cache.clone(), self.stale_images.clone());
 
         div()
             .id("sphere-gallery")

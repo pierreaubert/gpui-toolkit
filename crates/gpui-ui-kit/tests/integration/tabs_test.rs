@@ -178,7 +178,8 @@ async fn test_tabs_selection_callback(cx: &mut TestAppContext) {
     cx.run_until_parked();
 
     // Click on second tab
-    if let Some(bounds) = cx.debug_bounds("tab-tab2") {
+    {
+        let bounds = cx.debug_bounds("tab-tab2").expect("missing debug_bounds for tab-tab2");
         let center = bounds.center();
         cx.simulate_mouse_down(center, MouseButton::Left, Modifiers::default());
         cx.run_until_parked();
@@ -262,7 +263,8 @@ async fn test_tabs_closeable(cx: &mut TestAppContext) {
     cx.run_until_parked();
 
     // Click on close button of first tab
-    if let Some(bounds) = cx.debug_bounds("tab-close-tab1") {
+    {
+        let bounds = cx.debug_bounds("tab-close-tab1").expect("missing debug_bounds for tab-close-tab1");
         let center = bounds.center();
         cx.simulate_mouse_down(center, MouseButton::Left, Modifiers::default());
         cx.run_until_parked();

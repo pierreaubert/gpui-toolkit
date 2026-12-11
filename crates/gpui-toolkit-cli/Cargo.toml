@@ -16,9 +16,9 @@ workspace = true
 
 [dependencies]
 clap = { workspace = true }
-gpui-component-lab = { workspace = true }
+gpui-component-lab = { workspace = true, default-features = false }
 gpui-layout-expr = { workspace = true }
-gpui-themes = { workspace = true }
+gpui-themes = { workspace = true, default-features = false }
 serde = { workspace = true }
 serde_json = { workspace = true }
 toml = { workspace = true }

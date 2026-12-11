@@ -96,14 +96,14 @@ class ReleaseCandidateTests(unittest.TestCase):
         root = self.make_repo()
         metadata = {
             "packages": [
-                {"name": "gpui-design", "version": "1.2.3", "license": "MIT", "source": None},
+                {"name": "gpui-layout-expr", "version": "1.2.3", "license": "MIT", "source": None},
                 {"name": "dependency", "version": "2.0.0", "license": "Apache-2.0", "source": "registry+https://example.invalid/index"},
             ]
         }
 
         def fake_packages(_root, staging, _metadata):
             names = []
-            for name in ("gpui-design", "gpui-profiler", "gpui-ui-kit-macros"):
+            for name in ("gpui-layout-expr", "gpui-profiler"):
                 artifact = staging / f"{name}-1.2.3.crate"
                 artifact.write_bytes(f"{name}-1.2.3\n".encode())
                 names.append(artifact.name)
@@ -123,11 +123,10 @@ class ReleaseCandidateTests(unittest.TestCase):
 
         expected = {
             "SHA256SUMS",
-            "gpui-design-1.2.3.crate",
+            "gpui-layout-expr-1.2.3.crate",
             "gpui-profiler-1.2.3.crate",
             "gpui-toolkit-1.2.3-source.tar.gz",
             "gpui-toolkit-1.2.3-visual-gallery.tar.gz",
-            "gpui-ui-kit-macros-1.2.3.crate",
             "licenses.json",
             "licenses.md",
             "provenance.json",

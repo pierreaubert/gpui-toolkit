@@ -183,7 +183,8 @@ async fn test_slider_scroll_wheel_up_increases_value(cx: &mut TestAppContext) {
         "Initial value should be 50"
     );
 
-    if let Some(bounds) = cx.debug_bounds("scroll-wheel-slider") {
+    {
+        let bounds = cx.debug_bounds("scroll-wheel-slider").expect("missing debug_bounds for scroll-wheel-slider");
         let center = bounds.center();
 
         cx.simulate_event(ScrollWheelEvent {
@@ -224,7 +225,8 @@ async fn test_slider_scroll_wheel_down_decreases_value(cx: &mut TestAppContext) 
     let mut cx = VisualTestContext::from_window(window.into(), cx);
     cx.run_until_parked();
 
-    if let Some(bounds) = cx.debug_bounds("scroll-wheel-slider") {
+    {
+        let bounds = cx.debug_bounds("scroll-wheel-slider").expect("missing debug_bounds for scroll-wheel-slider");
         let center = bounds.center();
 
         cx.simulate_event(ScrollWheelEvent {
@@ -260,7 +262,8 @@ async fn test_slider_scroll_wheel_shift_fine_control(cx: &mut TestAppContext) {
     let mut cx = VisualTestContext::from_window(window.into(), cx);
     cx.run_until_parked();
 
-    if let Some(bounds) = cx.debug_bounds("scroll-wheel-slider") {
+    {
+        let bounds = cx.debug_bounds("scroll-wheel-slider").expect("missing debug_bounds for scroll-wheel-slider");
         let center = bounds.center();
 
         cx.simulate_event(ScrollWheelEvent {
@@ -299,7 +302,8 @@ async fn test_slider_scroll_wheel_respects_max_bound(cx: &mut TestAppContext) {
     let mut cx = VisualTestContext::from_window(window.into(), cx);
     cx.run_until_parked();
 
-    if let Some(bounds) = cx.debug_bounds("scroll-wheel-slider") {
+    {
+        let bounds = cx.debug_bounds("scroll-wheel-slider").expect("missing debug_bounds for scroll-wheel-slider");
         let center = bounds.center();
 
         for _ in 0..10 {
@@ -337,7 +341,8 @@ async fn test_slider_scroll_wheel_respects_min_bound(cx: &mut TestAppContext) {
     let mut cx = VisualTestContext::from_window(window.into(), cx);
     cx.run_until_parked();
 
-    if let Some(bounds) = cx.debug_bounds("scroll-wheel-slider") {
+    {
+        let bounds = cx.debug_bounds("scroll-wheel-slider").expect("missing debug_bounds for scroll-wheel-slider");
         let center = bounds.center();
 
         for _ in 0..10 {
@@ -371,7 +376,8 @@ async fn test_slider_disabled_ignores_scroll_wheel(cx: &mut TestAppContext) {
     let mut cx = VisualTestContext::from_window(window.into(), cx);
     cx.run_until_parked();
 
-    if let Some(bounds) = cx.debug_bounds("disabled-slider") {
+    {
+        let bounds = cx.debug_bounds("disabled-slider").expect("missing debug_bounds for disabled-slider");
         let center = bounds.center();
 
         cx.simulate_event(ScrollWheelEvent {
@@ -403,7 +409,8 @@ async fn test_slider_disabled_ignores_clicks(cx: &mut TestAppContext) {
     let mut cx = VisualTestContext::from_window(window.into(), cx);
     cx.run_until_parked();
 
-    if let Some(bounds) = cx.debug_bounds("disabled-slider") {
+    {
+        let bounds = cx.debug_bounds("disabled-slider").expect("missing debug_bounds for disabled-slider");
         let center = bounds.center();
         cx.simulate_mouse_down(center, MouseButton::Left, Modifiers::default());
         cx.simulate_mouse_up(center, MouseButton::Left, Modifiers::default());
@@ -434,7 +441,8 @@ async fn test_slider_click_changes_value(cx: &mut TestAppContext) {
     let mut cx = VisualTestContext::from_window(window.into(), cx);
     cx.run_until_parked();
 
-    if let Some(bounds) = cx.debug_bounds("change-test-slider") {
+    {
+        let bounds = cx.debug_bounds("change-test-slider").expect("missing debug_bounds for change-test-slider");
         // Click near the right side of the track
         let right_side = gpui::point(bounds.right() - gpui::px(10.0), bounds.center().y);
         cx.simulate_mouse_down(right_side, MouseButton::Left, Modifiers::default());
@@ -508,7 +516,8 @@ async fn test_slider_percentage_clamped_at_max(cx: &mut TestAppContext) {
     let mut cx = VisualTestContext::from_window(window.into(), cx);
     cx.run_until_parked();
 
-    if let Some(bounds) = cx.debug_bounds("percentage-slider") {
+    {
+        let bounds = cx.debug_bounds("percentage-slider").expect("missing debug_bounds for percentage-slider");
         let center = bounds.center();
 
         for _ in 0..5 {
@@ -546,7 +555,8 @@ async fn test_slider_percentage_clamped_at_min(cx: &mut TestAppContext) {
     let mut cx = VisualTestContext::from_window(window.into(), cx);
     cx.run_until_parked();
 
-    if let Some(bounds) = cx.debug_bounds("percentage-slider") {
+    {
+        let bounds = cx.debug_bounds("percentage-slider").expect("missing debug_bounds for percentage-slider");
         let center = bounds.center();
 
         for _ in 0..5 {
@@ -584,7 +594,8 @@ async fn test_slider_multiple_scroll_events(cx: &mut TestAppContext) {
     let mut cx = VisualTestContext::from_window(window.into(), cx);
     cx.run_until_parked();
 
-    if let Some(bounds) = cx.debug_bounds("scroll-wheel-slider") {
+    {
+        let bounds = cx.debug_bounds("scroll-wheel-slider").expect("missing debug_bounds for scroll-wheel-slider");
         let center = bounds.center();
 
         // Scroll up 3 times

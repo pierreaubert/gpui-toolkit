@@ -401,28 +401,23 @@ impl SankeyLayout {
         }
 
         // Sort nodes within each layer by their incoming link position for less crossing
+        let target_avg: Vec<f64> = (0..n)
+            .map(|node_idx| {
+                if target_links[node_idx].is_empty() {
+                    0.0
+                } else {
+                    let sum: f64 = target_links[node_idx]
+                        .iter()
+                        .map(|&li| resolved_links[li].0 as f64)
+                        .sum();
+                    sum / target_links[node_idx].len() as f64
+                }
+            })
+            .collect();
         for layer_nodes in &mut layers {
             layer_nodes.sort_by(|&a, &b| {
-                let a_target_avg = if target_links[a].is_empty() {
-                    0.0
-                } else {
-                    let sum: f64 = target_links[a]
-                        .iter()
-                        .map(|&li| resolved_links[li].0 as f64)
-                        .sum();
-                    sum / target_links[a].len() as f64
-                };
-                let b_target_avg = if target_links[b].is_empty() {
-                    0.0
-                } else {
-                    let sum: f64 = target_links[b]
-                        .iter()
-                        .map(|&li| resolved_links[li].0 as f64)
-                        .sum();
-                    sum / target_links[b].len() as f64
-                };
-                a_target_avg
-                    .partial_cmp(&b_target_avg)
+                target_avg[a]
+                    .partial_cmp(&target_avg[b])
                     .unwrap_or(std::cmp::Ordering::Equal)
             });
         }
@@ -780,36 +775,49 @@ fn detect_cycle_back_edges(
     let mut roots: Vec<usize> = (0..n).filter(|&i| !has_incoming[i]).collect();
     roots.extend((0..n).filter(|&i| has_incoming[i]));
 
-    fn dfs(
-        u: usize,
-        resolved_links: &[(usize, usize, f64)],
-        source_links: &[Vec<usize>],
-        state: &mut [u8],
-        is_back: &mut [bool],
-    ) {
+    // Iterative DFS over a single LIFO edge buffer so arbitrarily deep chains
+    // cannot overflow the call stack and avoid per-node Vec allocations.
+    let mut edge_buf: Vec<usize> = Vec::with_capacity(resolved_links.len());
+    let mut stack: Vec<(usize, usize, usize, usize)> = Vec::new();
+
+    let push_node = |u: usize,
+                     state: &mut [u8],
+                     edge_buf: &mut Vec<usize>,
+                     stack: &mut Vec<(usize, usize, usize, usize)>| {
         state[u] = 1;
-        let mut out_edges = source_links[u].clone();
+        let start_idx = edge_buf.len();
+        edge_buf.extend_from_slice(&source_links[u]);
+        let end_idx = edge_buf.len();
         // Prioritize heavier forward flows before lighter feedback edges.
-        out_edges.sort_by(|&a, &b| {
+        edge_buf[start_idx..end_idx].sort_by(|&a, &b| {
             resolved_links[b]
                 .2
                 .partial_cmp(&resolved_links[a].2)
                 .unwrap_or(Ordering::Equal)
         });
-        for li in out_edges {
-            let v = resolved_links[li].1;
-            if u == v || state[v] == 1 {
-                is_back[li] = true;
-            } else if state[v] == 0 {
-                dfs(v, resolved_links, source_links, state, is_back);
-            }
-        }
-        state[u] = 2;
-    }
+        stack.push((u, start_idx, start_idx, end_idx));
+    };
 
     for start in roots {
-        if state[start] == 0 {
-            dfs(start, resolved_links, source_links, &mut state, &mut is_back);
+        if state[start] != 0 {
+            continue;
+        }
+        push_node(start, &mut state, &mut edge_buf, &mut stack);
+        while let Some(&mut (u, start_idx, ref mut cursor, end_idx)) = stack.last_mut() {
+            if *cursor < end_idx {
+                let li = edge_buf[*cursor];
+                *cursor += 1;
+                let v = resolved_links[li].1;
+                if u == v || state[v] == 1 {
+                    is_back[li] = true;
+                } else if state[v] == 0 {
+                    push_node(v, &mut state, &mut edge_buf, &mut stack);
+                }
+            } else {
+                stack.pop();
+                edge_buf.truncate(start_idx);
+                state[u] = 2;
+            }
         }
     }
     is_back
@@ -1129,5 +1137,27 @@ mod tests {
                 value: -1.0
             }
         );
+    }
+
+    #[test]
+    fn deep_chain_40k_nodes_does_not_overflow_2mib_stack() {
+        let handle = std::thread::Builder::new()
+            .stack_size(2 * 1024 * 1024)
+            .spawn(|| {
+                let n = 40_000;
+                let node_names: Vec<String> = (0..n).map(|i| format!("n{i}")).collect();
+                let links: Vec<SankeyLinkInput> = (0..n - 1)
+                    .map(|i| SankeyLinkInput {
+                        source: format!("n{i}"),
+                        target: format!("n{}", i + 1),
+                        value: 1.0,
+                    })
+                    .collect();
+                let layout = SankeyLayout::new().iterations(1).compute(&node_names, &links);
+                assert_eq!(layout.nodes.len(), n);
+                assert_eq!(layout.links.len(), n - 1);
+            })
+            .expect("spawn 2 MiB sankey test thread");
+        handle.join().expect("40k sankey chain should not overflow stack");
     }
 }

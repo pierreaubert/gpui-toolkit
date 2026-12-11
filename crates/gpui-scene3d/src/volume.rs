@@ -68,6 +68,66 @@ fn barycentric_with_inverse(a: [f64; 3], inverse: TetInverse, p: [f64; 3]) -> [f
     [1.0 - w[0] - w[1] - w[2], w[0], w[1], w[2]]
 }
 
+/// Conservative check for whether tetrahedron `(corners, inverse)` can contain
+/// any point inside axis-aligned box `[box_min, box_max]`.
+///
+/// Evaluates the exact maximum of each of the 4 linear barycentric functionals
+/// over `[box_min, box_max]` plus the tetrahedron's tight AABB. If any
+/// barycentric weight has maximum `< -1e-6` across the entire box, no point in
+/// the box can satisfy `eval_tet`'s `w >= -1e-9` containment test.
+fn tet_overlaps_box(
+    corners: [[f64; 3]; 4],
+    inverse: TetInverse,
+    box_min: [f64; 3],
+    box_max: [f64; 3],
+) -> bool {
+    for axis in 0..3 {
+        let mut lo = corners[0][axis];
+        let mut hi = lo;
+        for c in &corners[1..] {
+            lo = lo.min(c[axis]);
+            hi = hi.max(c[axis]);
+        }
+        let pad = (box_max[axis] - box_min[axis]) * 1e-6 + 1e-9;
+        if box_max[axis] + pad < lo || box_min[axis] - pad > hi {
+            return false;
+        }
+    }
+    let a = corners[0];
+    let r0 = [
+        box_min[0] - a[0] - (box_max[0] - box_min[0]) * 1e-6,
+        box_min[1] - a[1] - (box_max[1] - box_min[1]) * 1e-6,
+        box_min[2] - a[2] - (box_max[2] - box_min[2]) * 1e-6,
+    ];
+    let r1 = [
+        box_max[0] - a[0] + (box_max[0] - box_min[0]) * 1e-6,
+        box_max[1] - a[1] + (box_max[1] - box_min[1]) * 1e-6,
+        box_max[2] - a[2] + (box_max[2] - box_min[2]) * 1e-6,
+    ];
+    for row in &inverse {
+        let mut max_w = 0.0;
+        for axis in 0..3 {
+            max_w += row[axis] * if row[axis] >= 0.0 { r1[axis] } else { r0[axis] };
+        }
+        if max_w < -1e-6 {
+            return false;
+        }
+    }
+    let g0 = [
+        -(inverse[0][0] + inverse[1][0] + inverse[2][0]),
+        -(inverse[0][1] + inverse[1][1] + inverse[2][1]),
+        -(inverse[0][2] + inverse[1][2] + inverse[2][2]),
+    ];
+    let mut max_w0 = 1.0;
+    for axis in 0..3 {
+        max_w0 += g0[axis] * if g0[axis] >= 0.0 { r1[axis] } else { r0[axis] };
+    }
+    max_w0 >= -1e-6
+}
+
+const MACRO_GRID_DIM: usize = 8;
+const MACRO_BUCKET_COUNT: usize = MACRO_GRID_DIM * MACRO_GRID_DIM * MACRO_GRID_DIM;
+
 /// Uniform grid indexing tetrahedra by their bounds, for fast sampling.
 ///
 /// Buckets are packed CSR-style (`offsets` + flat `entries`) instead of
@@ -83,11 +143,14 @@ struct TetGrid {
     offsets: Vec<u32>,
     entries: Vec<u32>,
     /// Tetrahedra whose bounds cover more than `MAX_BUCKETS_PER_TET`
-    /// buckets. They are tested at every sample instead of being
-    /// replicated into every bucket they span (one domain-spanning tet
-    /// would otherwise occupy all 64^3 buckets, and a mesh of them
-    /// would need `tets * 64^3` entries).
+    /// fine buckets. Indexed into an `8x8x8` (`512`-bucket) coarse macro-grid
+    /// culled against each tetrahedron's 4 half-spaces so diagonal slivers
+    /// and regional background elements neither blow up fine-grid memory nor
+    /// disable empty-space skipping globally.
     oversized: Vec<u32>,
+    macro_cell: [f64; 3],
+    oversized_offsets: Vec<u32>,
+    oversized_entries: Vec<u32>,
 }
 
 /// Bucket-replication cap per tetrahedron; wider tetrahedra go to
@@ -213,6 +276,82 @@ impl TetGrid {
                 }
             }
         }
+
+        let mut macro_cell = [0.0; 3];
+        for axis in 0..3 {
+            let extent = bounds.max[axis] - bounds.min[axis];
+            macro_cell[axis] = if extent > 0.0 {
+                extent / MACRO_GRID_DIM as f64
+            } else {
+                1.0
+            };
+        }
+
+        let mut oversized_offsets = vec![0u32; MACRO_BUCKET_COUNT + 1];
+        let mut oversized_entries = Vec::new();
+        if !oversized.is_empty() {
+            let mut macro_counts = vec![0u64; MACRO_BUCKET_COUNT + 1];
+            let mut per_tet_macros: Vec<Vec<u16>> = Vec::with_capacity(oversized.len());
+            for &tet_index in &oversized {
+                let tet = tets[tet_index as usize];
+                let corners = tet.map(|node| dataset.positions[node as usize]);
+                let inverse = inverses[tet_index as usize];
+                let mut mlo = [MACRO_GRID_DIM - 1; 3];
+                let mut mhi = [0usize; 3];
+                for c in &corners {
+                    for axis in 0..3 {
+                        let idx = (((c[axis] - bounds.min[axis]) / macro_cell[axis]) as usize)
+                            .min(MACRO_GRID_DIM - 1);
+                        mlo[axis] = mlo[axis].min(idx);
+                        mhi[axis] = mhi[axis].max(idx);
+                    }
+                }
+                let mut touched = Vec::new();
+                for mk in mlo[2]..=mhi[2] {
+                    let z0 = bounds.min[2] + mk as f64 * macro_cell[2];
+                    let z1 = z0 + macro_cell[2];
+                    for mj in mlo[1]..=mhi[1] {
+                        let y0 = bounds.min[1] + mj as f64 * macro_cell[1];
+                        let y1 = y0 + macro_cell[1];
+                        for mi in mlo[0]..=mhi[0] {
+                            let x0 = bounds.min[0] + mi as f64 * macro_cell[0];
+                            let x1 = x0 + macro_cell[0];
+                            if tet_overlaps_box(corners, inverse, [x0, y0, z0], [x1, y1, z1]) {
+                                let mb = (mk * MACRO_GRID_DIM + mj) * MACRO_GRID_DIM + mi;
+                                macro_counts[mb + 1] += 1;
+                                touched.push(mb as u16);
+                            }
+                        }
+                    }
+                }
+                per_tet_macros.push(touched);
+            }
+            for mb in 0..MACRO_BUCKET_COUNT {
+                macro_counts[mb + 1] += macro_counts[mb];
+            }
+            let total_macro_entries = macro_counts[MACRO_BUCKET_COUNT];
+            if total_macro_entries > u64::from(u32::MAX) {
+                return Err(SceneError::ResourceLimit {
+                    resource: "volume macro-grid bucket entries",
+                    requested: total_macro_entries,
+                    limit: u64::from(u32::MAX),
+                });
+            }
+            oversized_offsets = macro_counts
+                .iter()
+                .map(|&c| u32::try_from(c).expect("macro total checked against u32::MAX"))
+                .collect();
+            oversized_entries = vec![0u32; oversized_offsets[MACRO_BUCKET_COUNT] as usize];
+            let mut macro_cursors = oversized_offsets[..MACRO_BUCKET_COUNT].to_vec();
+            for (&tet_index, touched) in oversized.iter().zip(per_tet_macros.iter()) {
+                for &mb in touched {
+                    let mb = mb as usize;
+                    oversized_entries[macro_cursors[mb] as usize] = tet_index;
+                    macro_cursors[mb] += 1;
+                }
+            }
+        }
+
         Ok(Self {
             tets,
             inverses,
@@ -222,6 +361,9 @@ impl TetGrid {
             offsets,
             entries,
             oversized,
+            macro_cell,
+            oversized_offsets,
+            oversized_entries,
         })
     }
 
@@ -244,16 +386,42 @@ impl TetGrid {
         &self.entries[self.offsets[index] as usize..self.offsets[index + 1] as usize]
     }
 
-    /// Distance along `dir` to exit the current grid cell, when that
-    /// cell's bucket is empty (empty-space skipping); `None` when the
-    /// point is outside the grid or the cell has candidates.
+    fn macro_bucket_index(&self, point: [f64; 3]) -> Option<([usize; 3], usize)> {
+        let mut idx = [0usize; 3];
+        for axis in 0..3 {
+            let c = ((point[axis] - self.origin[axis]) / self.macro_cell[axis]).floor();
+            if c < 0.0 || c >= MACRO_GRID_DIM as f64 {
+                return None;
+            }
+            idx[axis] = c as usize;
+        }
+        let mb = (idx[2] * MACRO_GRID_DIM + idx[1]) * MACRO_GRID_DIM + idx[0];
+        Some((idx, mb))
+    }
+
+    fn oversized_bucket(&self, macro_index: usize) -> &[u32] {
+        &self.oversized_entries
+            [self.oversized_offsets[macro_index] as usize..self.oversized_offsets[macro_index + 1] as usize]
+    }
+
+    /// Distance along `dir` to exit the current empty region, when both
+    /// the fine grid cell and (if oversized tets exist) the coarse macro-cell
+    /// have zero candidates; `None` when the point is outside the grid or
+    /// candidates exist.
     fn empty_exit(&self, point: [f64; 3], dir: [f64; 3]) -> Option<f64> {
         let (grid_index, bucket) = self.bucket_index(point)?;
-        // Oversized tetrahedra are in no bucket, so no cell is
-        // skippable while any exist.
-        if !self.bucket(bucket).is_empty() || !self.oversized.is_empty() {
+        if !self.bucket(bucket).is_empty() {
             return None;
         }
+        let macro_info = if self.oversized.is_empty() {
+            None
+        } else {
+            let (macro_index, mb) = self.macro_bucket_index(point)?;
+            if !self.oversized_bucket(mb).is_empty() {
+                return None;
+            }
+            Some(macro_index)
+        };
         let mut exit = f64::INFINITY;
         for axis in 0..3 {
             if dir[axis].abs() < 1e-300 {
@@ -265,6 +433,14 @@ impl TetGrid {
                 self.origin[axis] + grid_index[axis] as f64 * self.cell[axis]
             };
             exit = exit.min((boundary - point[axis]) / dir[axis]);
+            if let Some(macro_index) = macro_info {
+                let macro_boundary = if dir[axis] > 0.0 {
+                    self.origin[axis] + (macro_index[axis] + 1) as f64 * self.macro_cell[axis]
+                } else {
+                    self.origin[axis] + macro_index[axis] as f64 * self.macro_cell[axis]
+                };
+                exit = exit.min((macro_boundary - point[axis]) / dir[axis]);
+            }
         }
         exit.is_finite().then_some(exit.max(0.0))
     }
@@ -306,7 +482,14 @@ impl TetGrid {
             return Some(val);
         }
         let (_, bucket) = self.bucket_index(point)?;
-        for &tet_index in self.bucket(bucket).iter().chain(&self.oversized) {
+        let oversized_candidates = if self.oversized.is_empty() {
+            &[][..]
+        } else if let Some((_, mb)) = self.macro_bucket_index(point) {
+            self.oversized_bucket(mb)
+        } else {
+            &[][..]
+        };
+        for &tet_index in self.bucket(bucket).iter().chain(oversized_candidates) {
             if Some(tet_index) == *last_tet {
                 continue;
             }

@@ -184,9 +184,11 @@ impl Toast {
         let icon = self.variant.icon();
         // Clone ID for use in close button (self.id is moved to toast container)
         let close_btn_id = self.id.clone();
+        let toast_debug_id = self.id.clone();
 
         let mut toast = div()
             .id(self.id)
+            .debug_selector(move || toast_debug_id.to_string())
             .w(px(320.0))
             .flex()
             .items_start()
@@ -240,9 +242,12 @@ impl Toast {
             let text_primary = theme.text_primary;
             if let Some(handler) = self.on_close {
                 let handler_rc = std::rc::Rc::new(handler);
+                let close_el_id = ElementId::from((close_btn_id, "close"));
+                let close_debug_id = close_el_id.clone();
                 toast = toast.child(
                     div()
-                        .id((close_btn_id, "close"))
+                        .id(close_el_id)
+                        .debug_selector(move || close_debug_id.to_string())
                         .text_size(px(design.typography.base_size))
                         .text_color(text_muted)
                         .cursor_pointer()

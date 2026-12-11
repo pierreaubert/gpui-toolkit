@@ -398,8 +398,10 @@ impl IconButton {
         let size = self.size.size_with_design(design);
         let (bg, bg_hover, text_color, border) = self.compute_colors(icon_theme);
 
+        let debug_id = self.id.clone();
         let mut el = div()
             .id(self.id)
+            .debug_selector(move || debug_id.to_string())
             .font_family(global_theme.font_family.clone())
             .flex()
             .items_center()

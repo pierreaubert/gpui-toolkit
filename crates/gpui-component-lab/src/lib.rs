@@ -1,6 +1,7 @@
 #![allow(clippy::duplicate_mod)]
 //! Prop-driven component lab data model for gpui-toolkit.
 
+#[cfg(feature = "app")]
 pub mod lab_ui;
 
 #[path = "lib/builtin.rs"]

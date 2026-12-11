@@ -1,6 +1,6 @@
 [package]
 name = "gpui-python-mobile-android"
-version = "0.11.1"
+version = "0.11.8"
 authors.workspace = true
 edition.workspace = true
 rust-version.workspace = true

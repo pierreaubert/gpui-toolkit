@@ -36,9 +36,9 @@ impl Aggregate {
 pub enum QuadNode<T> {
     /// Leaf node containing a point (and potentially coincident points via linked list)
     Leaf(QuadPoint<T>),
-    /// Internal node with four children: \[NE, NW, SE, SW\]
-    /// Children are stored as: `[0]`=NE (x>=mid, y<mid), `[1]`=NW (x<mid, y<mid),
-    ///                        `[2]`=SE (x>=mid, y>=mid), `[3]`=SW (x<mid, y>=mid)
+    /// Internal node with four children: `[NW, NE, SW, SE]`
+    /// Children are stored as: `[0]`=NW (x<mid, y<mid), `[1]`=NE (x>=mid, y<mid),
+    ///                        `[2]`=SW (x<mid, y>=mid), `[3]`=SE (x>=mid, y>=mid)
     /// The optional aggregate stores the total mass and center of mass of the subtree.
     Internal(Box<[Option<QuadNode<T>>; 4]>, Option<Aggregate>),
 }

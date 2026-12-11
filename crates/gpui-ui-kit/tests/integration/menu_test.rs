@@ -208,7 +208,8 @@ async fn test_menu_selection_callback(cx: &mut TestAppContext) {
     cx.run_until_parked();
 
     // Click on menu-item-action1
-    if let Some(bounds) = cx.debug_bounds("menu-item-action1") {
+    {
+        let bounds = cx.debug_bounds("menu-item-action1").expect("missing debug_bounds for menu-item-action1");
         let center = bounds.center();
         cx.simulate_mouse_down(center, MouseButton::Left, Modifiers::default());
         cx.simulate_mouse_up(center, MouseButton::Left, Modifiers::default());

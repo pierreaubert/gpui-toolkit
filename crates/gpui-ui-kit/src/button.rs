@@ -327,8 +327,10 @@ impl Button {
         let (px_val, py_val) = Self::padding_for_size(self.size, design);
         let text_size = Self::text_size_for_size(self.size, design);
 
+        let debug_id = self.id.clone();
         let mut el = div()
             .id(self.id)
+            .debug_selector(move || debug_id.to_string())
             .flex()
             .items_center()
             .justify_center()
@@ -412,8 +414,10 @@ impl RenderOnce for Button {
         // BUTTON_FOCUS_HANDLES comment for the registry pattern.
         let focus_ring_color = theme.focus_ring;
 
+        let debug_id = self.id.clone();
         let mut el = div()
             .id(self.id.clone())
+            .debug_selector(move || debug_id.to_string())
             // Let host apps scope Enter/Space shortcuts away from a focused
             // button so its own keyboard activation handler can run.
             .key_context("ToolkitButton")

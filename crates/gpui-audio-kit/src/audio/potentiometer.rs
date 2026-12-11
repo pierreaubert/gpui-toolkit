@@ -29,7 +29,16 @@ use crate::theme::ThemeExt;
 use d3rs::render2d::{Renderer2D, VelloBackend};
 use gpui::prelude::*;
 use gpui::*;
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::sync::Arc;
+
+thread_local! {
+    static POTENTIOMETER_FOCUS_HANDLES: RefCell<HashMap<ElementId, FocusHandle>> =
+        RefCell::new(HashMap::new());
+}
+
+const POTENTIOMETER_FOCUS_HANDLE_CAPACITY: usize = 256;
 
 mod knob_arc_element;
 mod potentiometer_size;
@@ -518,6 +527,7 @@ struct PotHandlers {
     min: f64,
     max: f64,
     scale: PotentiometerScale,
+    selected: bool,
     disabled: bool,
     scroll_requires_alt: bool,
 }
@@ -649,6 +659,32 @@ impl Potentiometer {
     }
 }
 
+/// Resolve the focus handle: prefer an externally-provided one, else reuse
+/// the thread-local registry entry for this element id so keyboard navigation
+/// works out of the box after clicking any potentiometer.
+fn resolve_pot_focus(
+    element_id: &ElementId,
+    external: Option<FocusHandle>,
+    cx: &mut App,
+) -> FocusHandle {
+    external.unwrap_or_else(|| {
+        POTENTIOMETER_FOCUS_HANDLES.with(|handles| {
+            let mut handles = handles.borrow_mut();
+            if let Some(handle) = handles.get(element_id) {
+                return handle.clone();
+            }
+            let handle = cx.focus_handle();
+            if handles.len() >= POTENTIOMETER_FOCUS_HANDLE_CAPACITY
+                && let Some(evicted_id) = handles.keys().next().cloned()
+            {
+                handles.remove(&evicted_id);
+            }
+            handles.insert(element_id.clone(), handle.clone());
+            handle
+        })
+    })
+}
+
 struct ChassisSpec {
     id: ElementId,
     min_width: f32,
@@ -680,8 +716,10 @@ impl ChassisSpec {
 
 /// Boxed/underlined chassis plus focus, shadow, hover, and cursor styling.
 fn build_pot_chassis(spec: ChassisSpec, palette: &KnobPalette) -> Stateful<Div> {
+    let debug_id = spec.id.clone();
     let mut container = div()
         .id(spec.id)
+        .debug_selector(move || debug_id.to_string())
         .flex()
         .flex_col()
         .items_center()
@@ -1110,20 +1148,32 @@ fn wire_pot_gesture(mut container: Stateful<Div>, h: &PotHandlers) -> Stateful<D
         });
         let release_change = handler.clone();
         let release_commit = h.on_commit.clone();
+        let release_reset = h.on_reset.clone();
+        let allow_click_step = !h.selected && h.on_select.is_none() && h.on_drag_start.is_none();
         let drag_key_up = h.drag_key.clone();
         let current_value_up = h.current_value.clone();
         let min = h.min;
         let max = h.max;
         let scale = h.scale;
-        container = container.on_mouse_up(MouseButton::Left, move |_event, window, cx| {
+        container = container.on_mouse_up(MouseButton::Left, move |event, window, cx| {
+            if event.click_count >= 2
+                && let Some(ref reset_handler) = release_reset
+            {
+                clear_drag_state(drag_key_up.clone());
+                reset_handler(window, cx);
+                return;
+            }
             if get_drag_state(&drag_key_up).is_some() {
                 let mut final_value = current_value_up.get();
-                if !drag_has_moved(&drag_key_up) {
+                let moved = drag_has_moved(&drag_key_up);
+                if !moved && allow_click_step {
                     final_value = scale.step_value(final_value, min, max, 1.0, 0.1);
                     current_value_up.set(final_value);
                     release_change(final_value, window, cx);
                 }
-                if let Some(ref commit) = release_commit {
+                if (moved || allow_click_step)
+                    && let Some(ref commit) = release_commit
+                {
                     commit(final_value, window, cx);
                 }
             }
@@ -1169,11 +1219,14 @@ fn wire_pot_discrete(mut container: Stateful<Div>, h: &PotHandlers) -> Stateful<
     if h.disabled {
         return container;
     }
-    // Double-click - reset
-    if let Some(ref reset_rc) = h.on_reset {
+    // Double-click - reset when on_change is absent (when on_change is present,
+    // wire_pot_gesture's on_mouse_up already handles click_count >= 2).
+    if h.on_change.is_none()
+        && let Some(ref reset_rc) = h.on_reset
+    {
         let reset_handler = reset_rc.clone();
-        container = container.on_click(move |event, window, cx| {
-            if event.click_count() == 2 {
+        container = container.on_mouse_up(MouseButton::Left, move |event, window, cx| {
+            if event.click_count >= 2 {
                 reset_handler(window, cx);
             }
         });
@@ -1366,6 +1419,7 @@ impl RenderOnce for Potentiometer {
             == crate::audio_design_tokens::AudioDesignTokens::LABEL_UNDERLINED;
 
         let enabled = !disabled;
+        let focus_handle = resolve_pot_focus(&self.id, self.focus_handle.clone(), cx);
         let handlers = PotHandlers {
             on_change: take_if_enabled(enabled, self.on_change.take()).map(std::rc::Rc::new),
             on_commit: take_if_enabled(enabled, self.on_commit.take()).map(std::rc::Rc::new),
@@ -1375,12 +1429,13 @@ impl RenderOnce for Potentiometer {
                 .map(std::rc::Rc::new),
             current_value,
             config: interaction_config,
-            focus_handle: self.focus_handle.clone(),
+            focus_handle: Some(focus_handle.clone()),
             drag_key,
             value,
             min,
             max,
             scale,
+            selected,
             disabled,
             scroll_requires_alt: self.scroll_requires_alt,
         };
@@ -1391,7 +1446,7 @@ impl RenderOnce for Potentiometer {
             underlined,
             selected,
             disabled,
-            self.focus_handle.clone(),
+            Some(focus_handle),
         );
         let mut container = build_pot_chassis(chassis, &palette);
         container = wire_pot_gesture(container, &handlers);

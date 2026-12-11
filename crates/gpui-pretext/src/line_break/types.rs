@@ -751,6 +751,16 @@ pub(super) fn knuth_plass_chunk(
                     });
                     active.push(0);
 
+                    // When cumulative width and stretch are non-decreasing across
+                    // items, keeping `active` sorted by ascending `break_index`
+                    // makes positive adjustment ratios monotonically non-decreasing
+                    // across `active`, allowing an exact early exit once `ratio > tolerance`.
+                    let can_prune_short_tail = tolerance >= 0.0
+                        && items.windows(2).all(|w| {
+                            w[1].total_width >= w[0].total_width
+                                && w[1].total_stretch >= w[0].total_stretch
+                        });
+
                     // Process each candidate breakpoint.
                     for b in 1..items.len() {
                         let item = &items[b];
@@ -764,6 +774,7 @@ pub(super) fn knuth_plass_chunk(
                         let mut best: [Option<(f64, usize)>; 4] = [None; 4]; // (demerits, node_index)
 
                         to_deactivate.clear();
+                        let is_forced = item.penalty == f64::NEG_INFINITY;
 
                         for (ai, &node_idx) in active.iter().enumerate() {
                             let node = &nodes[node_idx];
@@ -779,17 +790,19 @@ pub(super) fn knuth_plass_chunk(
                             // If the line is too long even with maximum shrink, deactivate.
                             if ratio < -1.0 {
                                 to_deactivate.push(ai);
+                                continue;
                             }
 
                             // Check feasibility.
-                            if ratio < -1.0 || ratio > tolerance {
+                            if ratio > tolerance {
                                 // For forced breaks (neg infinity penalty), we must still
                                 // consider even if ratio exceeds tolerance — the line might
                                 // just be short (positive ratio), which is acceptable for
                                 // paragraph-ending lines.
-                                if item.penalty == f64::NEG_INFINITY && ratio >= -1.0 {
-                                    // Allow forced breaks with short lines.
-                                } else {
+                                if !is_forced {
+                                    if can_prune_short_tail {
+                                        break;
+                                    }
                                     continue;
                                 }
                             }
@@ -817,9 +830,21 @@ pub(super) fn knuth_plass_chunk(
                             }
                         }
 
-                        // Remove deactivated nodes (iterate in reverse to preserve indices).
-                        for &ai in to_deactivate.iter().rev() {
-                            active.swap_remove(ai);
+                        // Remove deactivated nodes while preserving ascending `break_index` order.
+                        if !to_deactivate.is_empty() {
+                            let mut write = 0usize;
+                            let mut deact_cursor = 0usize;
+                            for read in 0..active.len() {
+                                if deact_cursor < to_deactivate.len()
+                                    && to_deactivate[deact_cursor] == read
+                                {
+                                    deact_cursor += 1;
+                                } else {
+                                    active[write] = active[read];
+                                    write += 1;
+                                }
+                            }
+                            active.truncate(write);
                         }
 
                         // Add new active nodes for the best candidates.

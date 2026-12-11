@@ -9,6 +9,9 @@
 
 // Rust guideline compliant 2026-02-21
 
+#[cfg(not(target_family = "wasm"))]
+use keyring::Entry as _;
+
 /// Credential-store service name for the Spinorama API key.
 #[cfg_attr(any(target_family = "wasm", test), allow(dead_code, reason = "wasm/test builds do not use the OS store"))]
 pub const KEY_SERVICE: &str = "gpui-spinorama";

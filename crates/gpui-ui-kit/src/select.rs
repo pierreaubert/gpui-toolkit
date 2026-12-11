@@ -622,11 +622,16 @@ impl Select {
                 .child("▼"),
         );
 
-        container = container.child(apply_native_accessibility(
-            trigger,
-            native_label,
-            &native_props,
-        ));
+        let trigger_debug_id = dropdown_id.clone();
+        container = container.child(
+            div()
+                .debug_selector(move || trigger_debug_id.to_string())
+                .child(apply_native_accessibility(
+                    trigger,
+                    native_label,
+                    &native_props,
+                )),
+        );
 
         // Dropdown menu (only shown when open)
         // Use deferred() to ensure the dropdown renders on top of other content
@@ -643,8 +648,10 @@ impl Select {
                 // Option IDs are precomputed when options change, so render no
                 // longer performs a per-option to_string allocation.
                 let option_id = self.option_ids[idx].clone();
+                let option_debug_id = option_id.clone();
                 let mut option_el = div()
                     .id(option_id)
+                    .debug_selector(move || option_debug_id.to_string())
                     .role(gpui::Role::ListBoxOption)
                     .aria_label(option.label.clone())
                     .aria_selected(is_selected)

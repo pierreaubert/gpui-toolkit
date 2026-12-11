@@ -164,7 +164,8 @@ async fn test_pane_divider_double_click_to_collapse(cx: &mut TestAppContext) {
     );
 
     // Double-click to collapse
-    if let Some(bounds) = cx.debug_bounds("toggle-test-divider") {
+    {
+        let bounds = cx.debug_bounds("toggle-test-divider").expect("missing debug_bounds for toggle-test-divider");
         let center = bounds.center();
 
         // Simulate double-click (click_count = 2)
@@ -243,7 +244,8 @@ async fn test_pane_divider_click_collapsed_to_expand(cx: &mut TestAppContext) {
     assert!(*collapsed.borrow(), "Should start collapsed");
 
     // Click to expand
-    if let Some(bounds) = cx.debug_bounds("collapsed-click-divider") {
+    {
+        let bounds = cx.debug_bounds("collapsed-click-divider").expect("missing debug_bounds for collapsed-click-divider");
         let center = bounds.center();
         cx.simulate_mouse_down(center, MouseButton::Left, Modifiers::default());
         cx.run_until_parked();
@@ -299,7 +301,8 @@ async fn test_pane_divider_drag_start(cx: &mut TestAppContext) {
     cx.run_until_parked();
 
     // Single click should trigger drag start (not double-click for collapse)
-    if let Some(bounds) = cx.debug_bounds("drag-test-divider") {
+    {
+        let bounds = cx.debug_bounds("drag-test-divider").expect("missing debug_bounds for drag-test-divider");
         let center = bounds.center();
         cx.simulate_mouse_down(center, MouseButton::Left, Modifiers::default());
         cx.run_until_parked();

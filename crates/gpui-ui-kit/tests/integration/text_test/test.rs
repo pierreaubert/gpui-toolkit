@@ -426,7 +426,8 @@ async fn test_link_click_callback(cx: &mut TestAppContext) {
     let mut cx = VisualTestContext::from_window(window.into(), cx);
     cx.run_until_parked();
 
-    if let Some(bounds) = cx.debug_bounds("clickable-link") {
+    {
+        let bounds = cx.debug_bounds("clickable-link").expect("missing debug_bounds for clickable-link");
         let center = bounds.center();
         cx.simulate_mouse_down(center, MouseButton::Left, Modifiers::default());
         cx.simulate_mouse_up(center, MouseButton::Left, Modifiers::default());

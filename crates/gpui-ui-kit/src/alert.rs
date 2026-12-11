@@ -145,9 +145,11 @@ impl Alert {
         let default_icon = self.variant.icon();
         // Clone ID for use in close button (self.id is moved to alert container)
         let close_btn_id = self.id.clone();
+        let alert_debug_id = self.id.clone();
 
         let mut alert = div()
             .id(self.id)
+            .debug_selector(move || alert_debug_id.to_string())
             .font_family(theme.font_family.clone())
             .flex()
             .items_start()
@@ -198,8 +200,11 @@ impl Alert {
         if self.closeable {
             let text_muted = theme.text_muted;
             let text_primary = theme.text_primary;
+            let close_el_id = ElementId::from((close_btn_id, "close"));
+            let close_debug_id = close_el_id.clone();
             let mut close_btn = div()
-                .id((close_btn_id, "close"))
+                .id(close_el_id)
+                .debug_selector(move || close_debug_id.to_string())
                 .text_size(px(design.typography.base_size))
                 .text_color(text_muted)
                 .cursor_pointer()

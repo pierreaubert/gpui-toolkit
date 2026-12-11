@@ -225,8 +225,6 @@ fn emit_polygon(builder: &mut Builder, poly: &[V]) {
 }
 
 /// Faces of a tetrahedron as oriented triples of local indices.
-const TET_FACES: [[usize; 3]; 4] = [[0, 2, 1], [0, 1, 3], [1, 2, 3], [2, 0, 3]];
-
 const TET_FACE_SLICE: &[&[usize]] = &[&[0, 2, 1], &[0, 1, 3], &[1, 2, 3], &[2, 0, 3]];
 const HEX_FACE_SLICE: &[&[usize]] = &[
     &[0, 3, 2, 1],
@@ -253,11 +251,11 @@ const PYRAMID_FACE_SLICE: &[&[usize]] = &[
 
 /// Clips a dataset to one side of a plane.
 ///
-/// Surface triangles and quads are polygon-clipped. Tetrahedra are clipped
-/// as polyhedra and re-triangulated on their boundary. Point fields are
-/// interpolated onto created points; cell fields do not survive. Other
-/// volume kinds are reported as [`TransformError::UnsupportedCell`];
-/// tetrahedralize or extract the surface first for those.
+/// Surface triangles, quads, and polygons are polygon-clipped. Volume cells
+/// (`Tetra`, `Hexahedron`, `Wedge`, `Pyramid`) are clipped as polyhedra with
+/// shared interior faces cancelled so the output forms the exterior boundary
+/// plus planar cut cap. Point fields are interpolated onto created points;
+/// cell fields do not survive.
 ///
 /// Validity: geometry is position-only — masked field values never move
 /// or drop vertices. An output point's field value is valid only when
@@ -267,88 +265,193 @@ const PYRAMID_FACE_SLICE: &[&[usize]] = &[
 ///
 /// # Errors
 ///
-/// Returns an error when the input is invalid or holds unsupported cells.
+/// Returns an error when the input is invalid or exceeds output index bounds.
 pub fn clip_halfspace(
     dataset: &DataSet,
     plane: &Plane,
     keep_positive: bool,
 ) -> Result<DataSet, TransformError> {
+    #[derive(Clone, Copy)]
+    struct ClipFaceRecord {
+        key: [u32; 5],
+        cell: usize,
+        face: u8,
+    }
+
+    fn canonical_face_key(nodes: &[u32], local_face: &[usize]) -> Option<[u32; 5]> {
+        let len = local_face.len();
+        if !(3..=4).contains(&len) {
+            return None;
+        }
+        let mut key = [0u32; 5];
+        key[0] = len as u32;
+        for (slot, &local_idx) in key[1..=len].iter_mut().zip(local_face.iter()) {
+            *slot = *nodes.get(local_idx)?;
+        }
+        key[1..=len].sort_unstable();
+        for w in key[1..=len].windows(2) {
+            if w[0] == w[1] {
+                return None;
+            }
+        }
+        Some(key)
+    }
+
     dataset.validate()?;
     check_point_bound(dataset)?;
     let mut builder = Builder::new();
+    let mut face_records: Vec<ClipFaceRecord> = Vec::new();
+    let mut straddling_volume_cells: Vec<usize> = Vec::new();
+
     for cell in 0..dataset.cell_count() {
         let kind = dataset.cells.types[cell];
         match kind {
-            CellType::Vertex | CellType::Line => continue,
-            CellType::Triangle | CellType::Quad | CellType::Polygon | CellType::Tetra => {}
-            other => return Err(TransformError::UnsupportedCell(other)),
-        }
-        let nodes = dataset.cells.cell(cell).unwrap_or(&[]);
-        let dists: SmallVec<[f64; 8]> = nodes
-            .iter()
-            .map(|&n| plane.distance(dataset.positions[n as usize]))
-            .collect();
-        let all_pos = dists.iter().all(|&d| d > 0.0);
-        let all_neg = dists.iter().all(|&d| d < 0.0);
-        if (keep_positive && all_neg) || (!keep_positive && all_pos) {
-            continue;
-        }
-        if (keep_positive && all_pos) || (!keep_positive && all_neg) {
-            match kind {
-                CellType::Triangle | CellType::Quad | CellType::Polygon => {
+            CellType::Vertex | CellType::Line => {}
+            CellType::Triangle | CellType::Quad | CellType::Polygon => {
+                let nodes = dataset.cells.cell(cell).unwrap_or(&[]);
+                let dists: SmallVec<[f64; 8]> = nodes
+                    .iter()
+                    .map(|&n| plane.distance(dataset.positions[n as usize]))
+                    .collect();
+                let all_pos = dists.iter().all(|&d| d > 0.0);
+                let all_neg = dists.iter().all(|&d| d < 0.0);
+                if (keep_positive && all_neg) || (!keep_positive && all_pos) {
+                    continue;
+                }
+                if (keep_positive && all_pos) || (!keep_positive && all_neg) {
                     if nodes.len() >= 3 {
                         for i in 1..nodes.len() - 1 {
                             builder.node_triangle(dataset, [nodes[0], nodes[i], nodes[i + 1]]);
                         }
                     }
+                    continue;
                 }
-                CellType::Tetra => {
-                    for [a, b, c] in TET_FACES {
-                        builder.node_triangle(dataset, [nodes[a], nodes[b], nodes[c]]);
-                    }
-                }
-                _ => {}
-            }
-            continue;
-        }
-        let pts: SmallVec<[V; 8]> = nodes.iter().map(|&n| V::from_node(dataset, n)).collect();
-        match kind {
-            CellType::Triangle | CellType::Quad | CellType::Polygon => {
+                let pts: SmallVec<[V; 8]> =
+                    nodes.iter().map(|&n| V::from_node(dataset, n)).collect();
                 emit_polygon(&mut builder, &clip_polygon(&pts, &dists, keep_positive));
             }
-            CellType::Tetra => {
-                clip_tetra(&mut builder, &pts, &dists, plane, keep_positive);
+            CellType::Tetra | CellType::Hexahedron | CellType::Wedge | CellType::Pyramid => {
+                let nodes = dataset.cells.cell(cell).unwrap_or(&[]);
+                let dists: SmallVec<[f64; 8]> = nodes
+                    .iter()
+                    .map(|&n| plane.distance(dataset.positions[n as usize]))
+                    .collect();
+                let all_pos = dists.iter().all(|&d| d > 0.0);
+                let all_neg = dists.iter().all(|&d| d < 0.0);
+                if (keep_positive && all_neg) || (!keep_positive && all_pos) {
+                    continue;
+                }
+                for (face_idx, face) in volume_face_list(kind).iter().enumerate() {
+                    let face_all_pos = face.iter().all(|&li| dists[li] > 0.0);
+                    let face_all_neg = face.iter().all(|&li| dists[li] < 0.0);
+                    if (keep_positive && face_all_neg) || (!keep_positive && face_all_pos) {
+                        continue;
+                    }
+                    if let Some(key) = canonical_face_key(nodes, face) {
+                        face_records.push(ClipFaceRecord {
+                            key,
+                            cell,
+                            face: face_idx as u8,
+                        });
+                    }
+                }
+                if !(all_pos || all_neg) {
+                    straddling_volume_cells.push(cell);
+                }
             }
-            _ => {}
         }
     }
+
+    if !face_records.is_empty() {
+        face_records.sort_unstable_by_key(|r| r.key);
+        let mut cursor = 0usize;
+        while cursor < face_records.len() {
+            let key = face_records[cursor].key;
+            let mut end = cursor + 1;
+            while end < face_records.len() && face_records[end].key == key {
+                end += 1;
+            }
+            if end - cursor == 1 {
+                let rec = face_records[cursor];
+                let kind = dataset.cells.types[rec.cell];
+                let nodes = dataset.cells.cell(rec.cell).unwrap_or(&[]);
+                let local_face = volume_face_list(kind)[rec.face as usize];
+                let face_dists: SmallVec<[f64; 4]> = local_face
+                    .iter()
+                    .map(|&li| plane.distance(dataset.positions[nodes[li] as usize]))
+                    .collect();
+                let face_all_pos = face_dists.iter().all(|&d| d > 0.0);
+                let face_all_neg = face_dists.iter().all(|&d| d < 0.0);
+                if (keep_positive && face_all_pos) || (!keep_positive && face_all_neg) {
+                    let n0 = nodes[local_face[0]];
+                    for i in 1..local_face.len() - 1 {
+                        builder.node_triangle(
+                            dataset,
+                            [n0, nodes[local_face[i]], nodes[local_face[i + 1]]],
+                        );
+                    }
+                } else {
+                    let poly: SmallVec<[V; 4]> = local_face
+                        .iter()
+                        .map(|&li| V::from_node(dataset, nodes[li]))
+                        .collect();
+                    let clipped = clip_polygon(&poly, &face_dists, keep_positive);
+                    emit_polygon(&mut builder, &clipped);
+                }
+            }
+            cursor = end;
+        }
+    }
+
+    for cell in straddling_volume_cells {
+        let kind = dataset.cells.types[cell];
+        let nodes = dataset.cells.cell(cell).unwrap_or(&[]);
+        let dists: SmallVec<[f64; 8]> = nodes
+            .iter()
+            .map(|&n| plane.distance(dataset.positions[n as usize]))
+            .collect();
+        let pts: SmallVec<[V; 8]> = nodes.iter().map(|&n| V::from_node(dataset, n)).collect();
+        emit_volume_cap(&mut builder, &pts, &dists, kind, plane, keep_positive);
+    }
+
     Ok(builder.finish(dataset, &format!("{}-clipped", dataset.id)))
 }
 
-fn clip_tetra(
+fn emit_volume_cap(
     builder: &mut Builder,
-    tet: &[V],
+    pts: &[V],
     dists: &[f64],
+    kind: CellType,
     plane: &Plane,
     keep_positive: bool,
 ) {
-    let mut cap: SmallVec<[V; 4]> = SmallVec::new();
-    for face in TET_FACES {
-        let poly = [tet[face[0]].clone(), tet[face[1]].clone(), tet[face[2]].clone()];
-        let face_dists = [dists[face[0]], dists[face[1]], dists[face[2]]];
-        let clipped = clip_polygon(&poly, &face_dists, keep_positive);
-        emit_polygon(builder, &clipped);
-    }
-    const EDGES: [[usize; 2]; 6] = [[0, 1], [1, 2], [2, 0], [0, 3], [1, 3], [2, 3]];
-    for [a, b] in EDGES {
-        let da = dists[a];
-        let db = dists[b];
-        if (da >= 0.0) != (db >= 0.0) {
-            cap.push(cross_edge(&tet[a], da, &tet[b], db));
+    let faces = volume_face_list(kind);
+    let sign = if keep_positive { 1.0 } else { -1.0 };
+    let mut cap: SmallVec<[V; 6]> = SmallVec::new();
+    let mut seen: SmallVec<[(usize, usize); 12]> = SmallVec::new();
+    for face in faces {
+        for i in 0..face.len() {
+            let ia = face[i];
+            let ib = face[(i + 1) % face.len()];
+            let edge_key = (ia.min(ib), ia.max(ib));
+            if seen.contains(&edge_key) {
+                continue;
+            }
+            seen.push(edge_key);
+            let da_raw = dists[ia];
+            let db_raw = dists[ib];
+            let da = sign * da_raw;
+            let db = sign * db_raw;
+            if (da >= 0.0) != (db >= 0.0) {
+                let v = cross_edge(&pts[ia], da_raw, &pts[ib], db_raw);
+                if !cap.iter().any(|existing| existing.key == v.key) {
+                    cap.push(v);
+                }
+            }
         }
     }
     if cap.len() >= 3 {
-        let positions: SmallVec<[[f64; 3]; 4]> = cap.iter().map(|v| v.pos).collect();
+        let positions: SmallVec<[[f64; 3]; 6]> = cap.iter().map(|v| v.pos).collect();
         let centre = centroid(&positions);
         let u = plane_basis(plane.normal);
         let v = cross(plane.normal, u);
@@ -717,5 +820,43 @@ mod tests {
         // A bound past u32 ids is rejected by the shared output_base gate.
         let huge = point_bound(u32::MAX as usize, 1).expect("fits usize");
         crate::geometry::output_base(0, huge).expect_err("bound past u32 ids must be rejected");
+    }
+
+    #[test]
+    fn clip_multi_hex_grid_cancels_interior_faces_and_forms_watertight_manifold() {
+        use std::collections::HashSet;
+
+        let grid = DataSet::structured_grid("hex_block", [3, 3, 4], [0.0; 3], [1.0; 3])
+            .unwrap()
+            .with_field(Field::scalar(
+                "z_field",
+                (0..36).map(|i| i as f64).collect::<Vec<_>>(),
+            ));
+        let plane = Plane::new([1.0, 1.0, 1.4], [0.3, 0.2, 1.0]).unwrap();
+
+        for keep_positive in [true, false] {
+            let out = clip_halfspace(&grid, &plane, keep_positive).unwrap();
+            assert_eq!(out.validate(), Ok(()));
+            assert!(out.cell_count() >= 12);
+
+            let mut half_edges = HashSet::new();
+            for cell in 0..out.cell_count() {
+                let tri = out.cells.cell(cell).unwrap();
+                for i in 0..3 {
+                    let a = tri[i];
+                    let b = tri[(i + 1) % 3];
+                    assert!(
+                        half_edges.insert((a, b)),
+                        "duplicate half-edge ({a}, {b}) indicates uncancelled interior face!"
+                    );
+                }
+            }
+            for &(a, b) in &half_edges {
+                assert!(
+                    half_edges.contains(&(b, a)),
+                    "unpaired half-edge ({a}, {b}) in clipped hex mesh for keep_positive={keep_positive}"
+                );
+            }
+        }
     }
 }

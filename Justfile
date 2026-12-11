@@ -170,7 +170,7 @@ qa-release-evidence: qa
 
 [group('qa')]
 qa-scripts:
-	GIT_CONFIG_GLOBAL=/dev/null PYTHONPATH=scripts python3 -m unittest discover -s scripts/tests -p 'test_*.py'
+	@PY=python3; if [ -x .venv/bin/python3 ]; then PY=.venv/bin/python3; fi; GIT_CONFIG_GLOBAL=/dev/null PYTHONPATH=scripts "$PY" -m unittest discover -s scripts/tests -p 'test_*.py'
 	python3 scripts/qa_unsafe_policy.py
 	python3 scripts/qa_wasm_clock.py
 	python3 scripts/qa_embedded_assets.py
@@ -238,8 +238,8 @@ qa-python-rustdoc-inventory:
 # two GPUI-free packages, which pass package verification.
 [group('qa')]
 qa-release-contract: qa-api
+	{{cargo}} package -p gpui-layout-expr
 	{{cargo}} package -p gpui-profiler
-	{{cargo}} package -p gpui-ui-kit-macros
 
 # Build release assets locally. This never tags, pushes, publishes,
 # signs, or uploads; those remain explicit maintainer actions.

@@ -67,6 +67,9 @@ pub struct Surface3DElement {
     pub(super) renderer: Rc<RefCell<Option<Surface3DRenderer>>>,
     pub(super) mesh: Rc<RefCell<Option<SurfaceMesh>>>,
     pub(super) surface_cache: Rc<RefCell<Option<SurfaceTextureCache>>>,
+    /// Retired `RenderImage` textures queued when `set_data` / `set_config`
+    /// invalidate `surface_cache` outside `paint`, drained via `window.drop_image`.
+    pub(super) stale_images: Rc<RefCell<Vec<Arc<RenderImage>>>>,
     gpu_draw: Rc<SurfaceWgpuRegistration>,
     pub(super) geometry_cache: Rc<RefCell<Option<SurfaceGeometryCache>>>,
     /// World-anchored labels collected by the stage-4 axes painters and read
@@ -103,6 +106,7 @@ impl Surface3DElement {
             renderer,
             mesh,
             surface_cache: Rc::new(RefCell::new(None)),
+            stale_images: Rc::new(RefCell::new(Vec::new())),
             gpu_draw,
             geometry_cache: Rc::new(RefCell::new(None)),
             labels_cell,
@@ -121,8 +125,20 @@ impl Surface3DElement {
         self.mesh_revision = self.mesh_revision.wrapping_add(1);
         // Clear cached mesh, surface render, and paint geometry to force regeneration
         *self.mesh.borrow_mut() = None;
-        *self.surface_cache.borrow_mut() = None;
+        self.retire_cached_surface_image();
         *self.geometry_cache.borrow_mut() = None;
+    }
+
+    fn retire_cached_surface_image(&self) {
+        if let Some(old) = self.surface_cache.borrow_mut().take() {
+            self.stale_images.borrow_mut().push(old.render_image);
+        }
+    }
+
+    fn drain_stale_surface_images(&self, window: &mut Window) {
+        for img in self.stale_images.borrow_mut().drain(..) {
+            let _ = window.drop_image(img);
+        }
     }
 
     /// Update configuration
@@ -134,13 +150,13 @@ impl Surface3DElement {
         }
         // If any render-relevant setting changes, invalidate the cached surface texture.
         if surface_render_config_changed(&self.config, &config) {
-            *self.surface_cache.borrow_mut() = None;
+            self.retire_cached_surface_image();
             self.config_revision = self.config_revision.wrapping_add(1);
         } else if self.config.colormap != config.colormap
             || self.config.color_bands != config.color_bands
         {
             // The GPU reads these from uniforms, so it can keep the mesh and pipeline.
-            *self.surface_cache.borrow_mut() = None;
+            self.retire_cached_surface_image();
         }
         // Isoline / label settings may change independently; invalidate geometry cache.
         *self.geometry_cache.borrow_mut() = None;
@@ -686,12 +702,14 @@ impl Surface3DElement {
             return false;
         };
         let render_image = Arc::new(RenderImage::new(vec![frame]));
-        *self.surface_cache.borrow_mut() = Some(SurfaceTextureCache {
+        if let Some(old) = self.surface_cache.borrow_mut().replace(SurfaceTextureCache {
             key,
             width: width_u32,
             height: height_u32,
             render_image: render_image.clone(),
-        });
+        }) {
+            let _ = window.drop_image(old.render_image);
+        }
         window
             .paint_image(bounds, bounds, Corners::default(), render_image, 0, false)
             .is_ok()
@@ -747,14 +765,15 @@ pub fn clamp_render_dimensions(width: f32, height: f32, scale_factor: f32) -> (u
 
 /// Normalize a billboard label angle to the readable `[-90 degrees, 90 degrees]` range.
 /// Pure helper extracted from `paint`.
-pub fn upright_rotation_angle(mut angle: f32) -> f32 {
-    while angle > std::f32::consts::FRAC_PI_2 {
-        angle -= std::f32::consts::PI;
+pub fn upright_rotation_angle(angle: f32) -> f32 {
+    if !angle.is_finite() {
+        return 0.0;
     }
-    while angle < -std::f32::consts::FRAC_PI_2 {
-        angle += std::f32::consts::PI;
+    if (-std::f32::consts::FRAC_PI_2..=std::f32::consts::FRAC_PI_2).contains(&angle) {
+        return angle;
     }
-    angle
+    (angle + std::f32::consts::FRAC_PI_2).rem_euclid(std::f32::consts::PI)
+        - std::f32::consts::FRAC_PI_2
 }
 
 impl Surface3DElement {
@@ -1541,6 +1560,9 @@ impl Element for Surface3DElement {
         let _state = self.state.clone();
 
         // Mouse event handlers are now handled by the parent view
+
+        // Release any invalidated offscreen surface textures from GPUI's atlas.
+        self.drain_stale_surface_images(window);
 
         let width: f32 = bounds.size.width.into();
         let height: f32 = bounds.size.height.into();

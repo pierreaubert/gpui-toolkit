@@ -222,8 +222,10 @@ impl Checkbox {
             (theme.unchecked_bg, theme.unchecked_border)
         };
 
+        let debug_id = self.id.clone();
         let mut container = div()
             .id(self.id)
+            .debug_selector(move || debug_id.to_string())
             .flex()
             .flex_none()
             .items_center()

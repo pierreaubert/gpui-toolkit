@@ -143,8 +143,10 @@ impl Breadcrumbs {
             }
 
             // Breadcrumb item
+            let crumb_debug_id = item_id.clone();
             let mut crumb = div()
                 .id(SharedString::from(format!("breadcrumb-{item_id}")))
+                .debug_selector(move || format!("breadcrumb-{crumb_debug_id}"))
                 .flex()
                 .items_center()
                 .gap_1();

@@ -1,21 +1,42 @@
 # What is new in 0.11
 
-## 0.11.2
+## 0.11.8
 
 ### Hardening release (no new features)
 
-A crate-by-crate audit (see `docs/release-hardening-review.md`) drove
-this release: FFI surfaces moved from raw pointers to registry
-tokens with panic containment, untrusted-input parsers gained
-depth/size budgets, the wasm sync-GPU trap paths now fail loudly,
-packaging was made truthful (wave 1 is `gpui-layout-expr` +
-`gpui-profiler`; everything else is `publish = false` until the
-GPUI fork publishes), and the quadratic hot spots (convex hull,
-sankey relaxation, pack pair selection, layout-solver rescans,
-volume-grid replication) were bounded or removed. Test signal
-improved in parallel: rope/density/oracle property and parity
-tests, layout-expr and markdown fuzz targets, one fewer duplicate
-CI suite, and the MSRV gate now tests the declared Rust 1.100.
+Crate-by-crate audits (`docs/release-hardening-review.md` and the 0.11.8
+release-hardening sweep) aligned all 39 workspace crates and Python
+metadata in lockstep at `0.11.8` without adding product features:
+
+- **Soundness, FFI, and real-time safety**: FFI surfaces use registry
+  tokens and `catch_unwind` boundaries across macOS, iOS, Android JNI,
+  Windows, Linux, and wasm; `gpui-au` replaces the audio-thread parameter
+  `Mutex<HashMap>` with a wait-free 256-slot atomic hazard table;
+  `gpui-ios` snapshots display geometry on the main thread instead of
+  sharing raw `UIScreen` pointers; `gpui-android` enforces creator-thread
+  access on `!Send` `GpuContext` state and validates asset manifest paths.
+- **GPU resource lifecycle**: `Surface3DElement`, `SphereGalleryView`,
+  QR raster caches, and `ComponentLab` backend comparison views now
+  retire replaced `RenderImage` handles through `window.drop_image`
+  instead of leaking GPUI sprite-atlas textures across interactive frames.
+- **Algorithmic and geometric hardening**: iterative Sankey cycle
+  detection and iterative `QuadPoint` drop prevent 2 MiB worker-thread
+  stack overflows on deep chains and coincident points; Barnes-Hut
+  many-body force deterministically separates exact duplicate positions;
+  `TetGrid` indexes oversized tetrahedra in an 8x8x8 macro-grid with an
+  exact barycentric box overlap test so empty-space ray skipping stays
+  active; `clip_halfspace` directly clips `Hexahedron`, `Wedge`, and
+  `Pyramid` meshes with interior-face cancellation; `convex_hull` hoists
+  per-iteration buffers; `gpui-pretext` preserves ascending active break
+  order so short-tail pruning breaks early.
+- **Packaging, CLI decoupling, and test signal**: wave 1 is aligned
+  everywhere (`gpui-layout-expr` + `gpui-profiler`, MSRV 1.100);
+  `gpui-toolkit-cli` builds and runs `doctor` without native windowing or
+  GPU shader toolchains (`default-features = false` on `gpui-themes` and
+  `gpui-component-lab`); interactive components attach `.debug_selector`
+  in test/debug builds and all 150 `cx.debug_bounds(...)` UI/audio
+  interaction checks now fail loudly instead of silently skipping when
+  bounds are missing.
 
 # What is new in 0.10
 

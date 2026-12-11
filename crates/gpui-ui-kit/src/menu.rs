@@ -291,8 +291,10 @@ impl Menu {
                 let is_focused = focused_index == Some(index);
                 let (accessible_label, accessible_props) = menu_item_accessibility(&item);
 
+                let item_debug_id = item.element_id.clone();
                 let mut row = div()
                     .id(ElementId::from((self.id.clone(), item.element_id.clone())))
+                    .debug_selector(move || item_debug_id.to_string())
                     .px_3()
                     .py(px(6.0))
                     .mx_1()

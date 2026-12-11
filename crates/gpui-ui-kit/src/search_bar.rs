@@ -171,7 +171,7 @@ impl SearchBar {
     /// to the Input component — callers should compose `SearchBar` with Input
     /// or handle text input in their own way.
     pub fn build_with_theme(self, theme: &SearchBarTheme) -> Stateful<Div> {
-        let clear_id = (self.id.clone(), "search-clear");
+        let clear_id = ElementId::from((self.id.clone(), "search-clear"));
         let input_size = match self.size {
             SearchBarSize::Sm => InputSize::Sm,
             SearchBarSize::Md => InputSize::Md,
@@ -234,8 +234,10 @@ impl SearchBar {
             let clear_color = theme.clear_button;
             let clear_hover = theme.clear_button_hover;
 
+            let clear_debug_id = clear_id.clone();
             let mut clear_btn = div()
                 .id(clear_id)
+                .debug_selector(move || clear_debug_id.to_string())
                 .cursor_pointer()
                 .text_xs()
                 .text_color(clear_color)

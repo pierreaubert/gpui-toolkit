@@ -220,14 +220,34 @@ impl ReleaseNotesReport {
 
 const RELEASE_NOTES_ENTRIES: &[ReleaseNotesEntry] = &[
     ReleaseNotesEntry {
-        crate_name: "gpui-design",
+        crate_name: "gpui-layout-expr",
         lane: "public-core",
         status: ReleaseNotesStatus::Ready,
         stability: "release-candidate",
+        platform_support: "all Rust targets; zero GPUI dependencies",
+        required_sections: "stability, grammar/depth-cap guarantees, MSRV 1.100, publish dry-run",
+        evidence: "Parser depth-cap, fuzz-target, and offline 0.11.8 `.crate` package verification pass cleanly.",
+        release_requirement: "Re-run locked publish dry-run at the signed 0.11.8 tag before uploading wave 1.",
+    },
+    ReleaseNotesEntry {
+        crate_name: "gpui-profiler",
+        lane: "public-core",
+        status: ReleaseNotesStatus::Ready,
+        stability: "release-candidate",
+        platform_support: "all Rust targets; opt-in global-allocator tracking",
+        required_sections: "stability, allocator opt-in caveat, MSRV 1.100, publish dry-run",
+        evidence: "Bounded thread-registry, allocation-budget, and offline 0.11.8 `.crate` package verification pass cleanly.",
+        release_requirement: "Re-run locked publish dry-run at the signed 0.11.8 tag before uploading wave 1.",
+    },
+    ReleaseNotesEntry {
+        crate_name: "gpui-design",
+        lane: "deferred-registry",
+        status: ReleaseNotesStatus::BlockedByReleaseGate,
+        stability: "release-candidate",
         platform_support: "all Rust targets; optional GPUI integration behind the gpui feature",
-        required_sections: "stability, generated conformance artifact, known limitations, publish dry-run",
-        evidence: "Design documentation report exists and crates.io publish dry-run passed cleanly.",
-        release_requirement: "Attach generated conformance Markdown/screenshots to the final release notes.",
+        required_sections: "stability, generated conformance artifact, deferred-registry rationale",
+        evidence: "Design documentation report exists, while crates.io publication is deferred (`publish = false`) until the optional `sotf-gpui-toolkit-gpui` git dependency is published or split out.",
+        release_requirement: "Keep source-beta distribution explicit in 0.11.8 notes and attach generated conformance Markdown.",
     },
     ReleaseNotesEntry {
         crate_name: "gpui-builder",
@@ -438,7 +458,7 @@ pub const fn release_notes_report() -> ReleaseNotesReport {
     ReleaseNotesReport {
         schema_version: RELEASE_NOTES_SCHEMA_VERSION,
         report_type: RELEASE_NOTES_REPORT_TYPE,
-        reviewed_on: "2026-08-07",
+        reviewed_on: "2026-12-10",
         entries: RELEASE_NOTES_ENTRIES,
     }
 }
@@ -453,7 +473,7 @@ pub const fn release_notes_artifact_report() -> ReleaseNotesArtifactReport {
     ReleaseNotesArtifactReport {
         schema_version: RELEASE_NOTES_SCHEMA_VERSION,
         report_type: RELEASE_NOTES_ARTIFACT_REPORT_TYPE,
-        reviewed_on: "2026-08-07",
+        reviewed_on: "2026-12-10",
         artifacts: RELEASE_NOTES_ARTIFACTS,
     }
 }
@@ -473,7 +493,7 @@ mod tests {
 
         assert_eq!(report.schema_version, RELEASE_NOTES_SCHEMA_VERSION);
         assert_eq!(report.report_type, RELEASE_NOTES_REPORT_TYPE);
-        assert_eq!(report.reviewed_on, "2026-08-07");
+        assert_eq!(report.reviewed_on, "2026-12-10");
         assert!(!report.entries.is_empty());
         assert!(!report.all_release_ready());
     }
@@ -506,6 +526,8 @@ mod tests {
             .collect::<Vec<_>>();
 
         for expected in [
+            "gpui-layout-expr",
+            "gpui-profiler",
             "gpui-design",
             "gpui-builder",
             "gpui-ui-kit",
@@ -543,7 +565,7 @@ mod tests {
 
         assert_eq!(report.schema_version, RELEASE_NOTES_SCHEMA_VERSION);
         assert_eq!(report.report_type, RELEASE_NOTES_ARTIFACT_REPORT_TYPE);
-        assert_eq!(report.reviewed_on, "2026-08-07");
+        assert_eq!(report.reviewed_on, "2026-12-10");
         assert!(!report.artifacts.is_empty());
     }
 

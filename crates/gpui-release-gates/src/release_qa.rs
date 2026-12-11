@@ -315,8 +315,8 @@ const RELEASE_QA_GATES: &[ReleaseQaGate] = &[
         area: "Crate publishing",
         command: "gpui_release_gates::publish_plan() and cargo publish --dry-run per selected public crate",
         status: ReleaseQaStatus::Passed,
-        evidence: "Locked package verification passes for wave-1 gpui-design, gpui-profiler, and gpui-ui-kit-macros. gpui-pretext is deliberately deferred until gpui-profiler exists on crates.io, and GPUI-dependent crates remain source-tag beta.",
-        release_requirement: "Publish only the reviewed wave-1 crates, then rerun deferred packages in dependency order; do not imply a registry path for GPUI-dependent crates.",
+        evidence: "Wave-1 crates `gpui-layout-expr` and `gpui-profiler` package cleanly at 0.11.8 with zero GPUI or git dependencies; `gpui-ui-kit-macros`, `gpui-pretext`, `gpui-design`, and `gpui-builder` are explicitly sequenced into deferred waves, and GPUI-dependent crates remain source-tag beta.",
+        release_requirement: "Publish only the reviewed wave-1 crates (`gpui-layout-expr`, `gpui-profiler`), then rerun deferred packages in dependency order; do not imply a registry path for GPUI-dependent crates.",
     },
     ReleaseQaGate {
         id: "release-notes",
@@ -476,6 +476,44 @@ const PLATFORM_CAPABILITIES: &[PlatformCapability] = &[
             "No recorded DAW host attach/detach/resize, accessibility, visual, or frame-allocation matrix.",
         ),
     },
+    PlatformCapability {
+        id: "wasm-browser",
+        platform: "WebAssembly / WebGPU browser",
+        tier: "B",
+        pointer: PlatformCapabilityStatus::Supported,
+        touch: PlatformCapabilityStatus::Partial,
+        text_input: PlatformCapabilityStatus::Partial,
+        accessibility: PlatformCapabilityStatus::Partial,
+        evidence: PlatformEvidence {
+            ci_compile: true,
+            runtime_smoke: true,
+            visual_diff: true,
+            native_accessibility: false,
+            performance: false,
+        },
+        blocker: Some(
+            "WebGPU-only browser target; gpu3d/sphere_gallery/gpu-compute blocking poll paths, browser DOM accessibility tree parity, and frame-time budgets remain external.",
+        ),
+    },
+    PlatformCapability {
+        id: "foreign-parent-hosts",
+        platform: "Foreign-parent hosts (Win HWND / Linux X11+Wayland / Web canvas)",
+        tier: "B",
+        pointer: PlatformCapabilityStatus::Supported,
+        touch: PlatformCapabilityStatus::NotApplicable,
+        text_input: PlatformCapabilityStatus::Partial,
+        accessibility: PlatformCapabilityStatus::Unverified,
+        evidence: PlatformEvidence {
+            ci_compile: true,
+            runtime_smoke: false,
+            visual_diff: false,
+            native_accessibility: false,
+            performance: false,
+        },
+        blocker: Some(
+            "Unit and contract suites cover registry, throttle, debounce, and input tables; live VST3/CLAP/foreign-canvas host integration and accessibility remain external.",
+        ),
+    },
 ];
 
 /// Return the versioned platform capability and evidence matrix.
@@ -483,7 +521,7 @@ pub const fn platform_capability_matrix() -> PlatformCapabilityMatrix {
     PlatformCapabilityMatrix {
         schema_version: PLATFORM_CAPABILITY_MATRIX_SCHEMA_VERSION,
         report_type: PLATFORM_CAPABILITY_MATRIX_REPORT_TYPE,
-        reviewed_on: "2026-08-07",
+        reviewed_on: "2026-12-10",
         platforms: PLATFORM_CAPABILITIES,
     }
 }
@@ -498,7 +536,7 @@ pub const fn release_qa_matrix() -> ReleaseQaMatrix {
     ReleaseQaMatrix {
         schema_version: RELEASE_QA_MATRIX_SCHEMA_VERSION,
         report_type: RELEASE_QA_MATRIX_REPORT_TYPE,
-        reviewed_on: "2026-08-07",
+        reviewed_on: "2026-12-10",
         gates: RELEASE_QA_GATES,
     }
 }
@@ -518,7 +556,7 @@ mod tests {
 
         assert_eq!(matrix.schema_version, RELEASE_QA_MATRIX_SCHEMA_VERSION);
         assert_eq!(matrix.report_type, RELEASE_QA_MATRIX_REPORT_TYPE);
-        assert_eq!(matrix.reviewed_on, "2026-08-07");
+        assert_eq!(matrix.reviewed_on, "2026-12-10");
         assert!(!matrix.gates.is_empty());
 
         for gate in matrix.gates {
@@ -539,7 +577,7 @@ mod tests {
             PLATFORM_CAPABILITY_MATRIX_SCHEMA_VERSION
         );
         assert_eq!(matrix.report_type, PLATFORM_CAPABILITY_MATRIX_REPORT_TYPE);
-        assert_eq!(matrix.reviewed_on, "2026-08-07");
+        assert_eq!(matrix.reviewed_on, "2026-12-10");
 
         for (index, platform) in matrix.platforms.iter().enumerate() {
             assert!(!platform.id.is_empty());
@@ -567,6 +605,8 @@ mod tests {
             "android",
             "tvos",
             "auv3-host",
+            "wasm-browser",
+            "foreign-parent-hosts",
         ] {
             assert!(ids.contains(&expected), "missing platform {expected}");
         }

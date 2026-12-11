@@ -149,7 +149,8 @@ async fn test_toast_closeable_click(cx: &mut TestAppContext) {
     cx.run_until_parked();
 
     // Toast close button uses (id, "close") tuple as ElementId
-    if let Some(bounds) = cx.debug_bounds("closeable-toast-close") {
+    {
+        let bounds = cx.debug_bounds("closeable-toast-close").expect("missing debug_bounds for closeable-toast-close");
         let center = bounds.center();
         cx.simulate_mouse_down(center, MouseButton::Left, Modifiers::default());
         cx.simulate_mouse_up(center, MouseButton::Left, Modifiers::default());

@@ -183,8 +183,10 @@ impl Toggle {
             knob_offset
         };
 
+        let debug_id = self.id.clone();
         let mut container = div()
             .id(self.id)
+            .debug_selector(move || debug_id.to_string())
             .flex()
             .items_center()
             .gap_2()
@@ -319,7 +321,13 @@ impl Toggle {
             a: 0.0,
         };
 
-        let mut container = div().id(self.id).flex().items_center().cursor_pointer();
+        let debug_id = self.id.clone();
+        let mut container = div()
+            .id(self.id)
+            .debug_selector(move || debug_id.to_string())
+            .flex()
+            .items_center()
+            .cursor_pointer();
 
         // Apply selection styling
         if selected {

@@ -24,18 +24,49 @@ WORKSPACE_VERSION = re.compile(
     r"(?ms)(^\[workspace\.package\].*?^version\s*=\s*\")([^\"]+)(\")"
 )
 WORKSPACE_MEMBERS = re.compile(r"(?ms)^\[workspace\]\s*\nmembers\s*=\s*\[(.*?)\]")
+PACKAGE_NAME = re.compile(r'(?ms)^\[package\](?:(?!^\[).)*?^name\s*=\s*"([^"]+)"')
 PACKAGE_VERSION = re.compile(
-    r"(?ms)(^\[package\].*?^version\s*=\s*\")([^\"]+)(\")"
+    r'(?ms)(^\[package\](?:(?!^\[).)*?^version\s*=\s*")([^"]+)(")'
 )
-PACKAGE_VERSION_INHERITED = re.compile(r"(?ms)^\[package\].*?^version\.workspace\s*=\s*true")
+PACKAGE_VERSION_INHERITED = re.compile(
+    r"(?ms)^\[package\](?:(?!^\[).)*?^version\.workspace\s*=\s*true"
+)
 PROJECT_VERSION = re.compile(
-    r"(?ms)(^\[project\].*?^version\s*=\s*\")([^\"]+)(\")"
+    r'(?ms)(^\[project\](?:(?!^\[).)*?^version\s*=\s*")([^"]+)(")'
 )
 PYTHON_VERSION = re.compile(r'(?m)^(__version__\s*=\s*")([^"]+)(")')
 METADATA_VERSION = re.compile(r"(?m)^(Version:\s*)([^\r\n]+)(\r?$)")
-LOCKFILE_VERSION = re.compile(
-    r'(?ms)(^\[\[package\]\]\nname = "(?:gpui-python-runtime|gpui-toolkit)"\nversion = ")([^"]+)(")'
-)
+DEFAULT_LOCKFILE_PACKAGES = ("gpui-python-runtime", "gpui-toolkit")
+
+
+def workspace_member_manifests() -> list[Path]:
+    """Return every workspace member Cargo.toml declared in the root manifest."""
+    root_manifest = FILES[0]
+    match = WORKSPACE_MEMBERS.search(root_manifest.read_text(encoding="utf-8"))
+    if match is None:
+        return []
+    return [
+        root_manifest.parent / relative / "Cargo.toml"
+        for relative in re.findall(r'"([^"]+)"', match.group(1))
+    ]
+
+
+def lockfile_package_names() -> tuple[str, ...]:
+    """Return all workspace package names that should stay synchronized in Cargo.lock."""
+    names = set(DEFAULT_LOCKFILE_PACKAGES)
+    for manifest in workspace_member_manifests():
+        found = PACKAGE_NAME.search(manifest.read_text(encoding="utf-8"))
+        if found is not None:
+            names.add(found.group(1))
+    return tuple(sorted(names))
+
+
+def lockfile_version_pattern() -> re.Pattern[str]:
+    names_alt = "|".join(re.escape(name) for name in lockfile_package_names())
+    return re.compile(
+        rf'(?ms)(^\[\[package\]\]\nname = "(?:{names_alt})"\nversion = ")([^"]+)(")(?!\nsource = )'
+    )
+
 
 FILES = (
     ROOT / "Cargo.toml",
@@ -58,7 +89,7 @@ def version_files() -> tuple[tuple[Path, re.Pattern[str]], ...]:
     )
     lockfile = FILES[0].parent / "Cargo.lock"
     if lockfile.is_file():
-        entries += ((lockfile, LOCKFILE_VERSION),)
+        entries += ((lockfile, lockfile_version_pattern()),)
     if GENERATED_METADATA.is_file():
         entries += ((GENERATED_METADATA, METADATA_VERSION),)
     return entries
@@ -89,18 +120,12 @@ def versions() -> dict[Path, str]:
 def member_versions(workspace_version: str) -> dict[Path, str]:
     """Return every workspace member's package version.
 
-    Members version independently by patch, but a member left on another
-    major.minor line makes "the X.Y release" ambiguous, so check()
-    rejects that drift. Members inheriting the workspace version count
-    as the workspace version itself.
+    All workspace crates are versioned in lockstep with `[workspace.package]`
+    and the Python distribution manifests. Members inheriting
+    `version.workspace = true` resolve to `workspace_version`.
     """
-    root_manifest = FILES[0]
-    match = WORKSPACE_MEMBERS.search(root_manifest.read_text(encoding="utf-8"))
-    if match is None:
-        return {}
     members: dict[Path, str] = {}
-    for relative in re.findall(r'"([^"]+)"', match.group(1)):
-        manifest = root_manifest.parent / relative / "Cargo.toml"
+    for manifest in workspace_member_manifests():
         text = manifest.read_text(encoding="utf-8")
         if PACKAGE_VERSION_INHERITED.search(text):
             members[manifest] = workspace_version
@@ -126,23 +151,18 @@ def check(expected: str | None = None, tag: str | None = None) -> str:
 
     version = next(iter(unique))
     validate_version(version)
-    if expected is None:
-        # Plain --check (not the mid-bump verification inside
-        # synchronize(), where members may not have been bumped yet):
-        # every member must sit on the workspace major.minor line.
-        line = tuple(version.split(".")[:2])
-        offenders = {
-            path: value
-            for path, value in member_versions(version).items()
-            if tuple(value.split(".")[:2]) != line
-        }
-        if offenders:
-            details = ", ".join(
-                f"{path.relative_to(ROOT)}={value}" for path, value in offenders.items()
-            )
-            raise ValueError(
-                f"member versions off the {'.'.join(line)}.x line: {details}"
-            )
+    offenders = {
+        path: value
+        for path, value in member_versions(version).items()
+        if value != version
+    }
+    if offenders:
+        details = ", ".join(
+            f"{path.relative_to(ROOT)}={value}" for path, value in offenders.items()
+        )
+        raise ValueError(
+            f"member versions out of lockstep with {version}: {details}"
+        )
     if expected is not None and version != expected:
         raise ValueError(f"expected version {expected}, found {version}")
     if tag is not None and tag.removeprefix("v") != version:
@@ -152,6 +172,14 @@ def check(expected: str | None = None, tag: str | None = None) -> str:
 
 def synchronize(version: str) -> None:
     validate_version(version)
+    for manifest in workspace_member_manifests():
+        text = manifest.read_text(encoding="utf-8")
+        if PACKAGE_VERSION_INHERITED.search(text):
+            continue
+        manifest.write_text(
+            _replace_version(manifest, PACKAGE_VERSION, version),
+            encoding="utf-8",
+        )
     for path, pattern in version_files():
         path.write_text(_replace_version(path, pattern, version), encoding="utf-8")
     check(expected=version)

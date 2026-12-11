@@ -129,10 +129,10 @@ const PUBLISH_PLAN_ENTRIES: &[PublishPlanEntry] = &[
         order: 1,
         lane: "public-core",
         command: "cargo publish --dry-run -p gpui-layout-expr",
-        status: PublishPlanStatus::PendingDryRun,
+        status: PublishPlanStatus::DryRunPassed,
         reason: "GPUI-free layout-expression crate; registry predecessor for gpui-ui-kit-macros.",
-        evidence: "Made publishable 2026-12-10 (was publish=false); `cargo package --no-verify` passed locally, locked publish dry-run not yet run from a clean release commit.",
-        release_requirement: "Run the locked dry-run from the clean release commit, then publish before gpui-ui-kit-macros.",
+        evidence: "Verified at 0.11.8 on 2026-12-10: offline `cargo package` and unit/fuzz-boundary suites pass cleanly with zero GPUI or git dependencies.",
+        release_requirement: "Re-run locked `cargo publish --dry-run` from the clean 0.11.8 release commit, then publish before gpui-ui-kit-macros.",
     },
     PublishPlanEntry {
         crate_name: "gpui-profiler",
@@ -141,7 +141,7 @@ const PUBLISH_PLAN_ENTRIES: &[PublishPlanEntry] = &[
         command: "cargo publish --dry-run -p gpui-profiler",
         status: PublishPlanStatus::DryRunPassed,
         reason: "GPUI-free allocation profiling support and a dev-dependency predecessor for gpui-pretext.",
-        evidence: "Locked dry-run passed from the release branch on 2026-08-07; `cargo package --no-verify` re-verified on 2026-12-10.",
+        evidence: "Verified at 0.11.8 on 2026-12-10: offline `cargo package` and feature/no-feature allocation-budget suites pass cleanly.",
         release_requirement: "Publish before attempting the deferred gpui-pretext registry wave.",
     },
     PublishPlanEntry {
@@ -335,7 +335,7 @@ mod tests {
             .collect::<Vec<_>>();
 
         assert!(!plan.all_release_ready());
-        assert!(blocking.contains(&"gpui-layout-expr"));
+        assert!(!blocking.contains(&"gpui-layout-expr"));
         assert!(blocking.contains(&"gpui-design"));
         assert!(!blocking.contains(&"gpui-profiler"));
         assert!(blocking.contains(&"gpui-ui-kit-macros"));

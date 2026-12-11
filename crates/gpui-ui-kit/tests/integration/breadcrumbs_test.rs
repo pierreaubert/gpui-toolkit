@@ -84,7 +84,8 @@ async fn test_breadcrumbs_click_item_callback(cx: &mut TestAppContext) {
     cx.run_until_parked();
 
     // Click on the "home" breadcrumb (non-last item should fire callback)
-    if let Some(bounds) = cx.debug_bounds("breadcrumb-home") {
+    {
+        let bounds = cx.debug_bounds("breadcrumb-home").expect("missing debug_bounds for breadcrumb-home");
         let center = bounds.center();
         cx.simulate_mouse_down(center, MouseButton::Left, Modifiers::default());
         cx.simulate_mouse_up(center, MouseButton::Left, Modifiers::default());

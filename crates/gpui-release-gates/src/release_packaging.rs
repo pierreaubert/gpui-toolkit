@@ -123,13 +123,13 @@ impl ReleasePackagingReport {
 
 const RELEASE_PACKAGING_ENTRIES: &[ReleasePackagingEntry] = &[
     ReleasePackagingEntry {
-        id: "gpui-design-dry-run",
-        crate_or_lane: "gpui-design",
+        id: "gpui-layout-expr-dry-run",
+        crate_or_lane: "gpui-layout-expr",
         lane: "public-core",
-        command_or_action: "cargo publish --dry-run -p gpui-design",
+        command_or_action: "cargo publish --dry-run -p gpui-layout-expr",
         status: ReleasePackagingStatus::Passed,
-        evidence: "Locked dry-run passed from the release branch on 2026-08-07.",
-        release_requirement: "Re-run from the clean release commit immediately before publishing.",
+        evidence: "Verified at 0.11.8 on 2026-12-10: clean GPUI-free `.crate` archive builds and verifies offline.",
+        release_requirement: "Re-run from the clean 0.11.8 release commit immediately before publishing wave 1.",
     },
     ReleasePackagingEntry {
         id: "gpui-profiler-dry-run",
@@ -137,8 +137,26 @@ const RELEASE_PACKAGING_ENTRIES: &[ReleasePackagingEntry] = &[
         lane: "public-core",
         command_or_action: "cargo publish --dry-run -p gpui-profiler",
         status: ReleasePackagingStatus::Passed,
-        evidence: "Locked dry-run passed from the release branch on 2026-08-07.",
-        release_requirement: "Re-run from the clean release commit and publish before any later gpui-pretext registry wave.",
+        evidence: "Verified at 0.11.8 on 2026-12-10: clean GPUI-free `.crate` archive builds and verifies offline.",
+        release_requirement: "Re-run from the clean 0.11.8 release commit and publish before any later gpui-pretext registry wave.",
+    },
+    ReleasePackagingEntry {
+        id: "gpui-ui-kit-macros-dry-run",
+        crate_or_lane: "gpui-ui-kit-macros",
+        lane: "deferred-registry",
+        command_or_action: "cargo publish --dry-run -p gpui-ui-kit-macros",
+        status: ReleasePackagingStatus::Blocked,
+        evidence: "Blocked on 2026-12-10 until wave-1 predecessor `gpui-layout-expr` is published on crates.io; crate carries `publish = false` until wave 2.",
+        release_requirement: "Publish gpui-layout-expr, remove publish=false, and require a clean locked dry-run before wave 2.",
+    },
+    ReleasePackagingEntry {
+        id: "gpui-design-dry-run",
+        crate_or_lane: "gpui-design",
+        lane: "deferred-registry",
+        command_or_action: "cargo publish --dry-run -p gpui-design",
+        status: ReleasePackagingStatus::Deferred,
+        evidence: "Deferred on 2026-12-10 because optional `gpui` feature references the unpublished `sotf-gpui-toolkit-gpui` git dependency; crate carries `publish = false`.",
+        release_requirement: "Publish the GPUI fork or split the `gpui` feature out, remove publish=false, then require a clean locked dry-run.",
     },
     ReleasePackagingEntry {
         id: "gpui-pretext-dry-run",
@@ -146,7 +164,7 @@ const RELEASE_PACKAGING_ENTRIES: &[ReleasePackagingEntry] = &[
         lane: "deferred-registry",
         command_or_action: "cargo publish --dry-run -p gpui-pretext",
         status: ReleasePackagingStatus::Deferred,
-        evidence: "Locked dry-run on 2026-08-07 could not resolve the unpublished gpui-profiler dev-dependency from crates.io; gpui-pretext is deferred from registry wave 1.",
+        evidence: "Deferred from registry wave 1 until `gpui-profiler` is available on crates.io to satisfy package verification dev-dependencies.",
         release_requirement: "Publish gpui-profiler, then require a clean locked dry-run before a later registry wave.",
     },
     ReleasePackagingEntry {
@@ -157,15 +175,6 @@ const RELEASE_PACKAGING_ENTRIES: &[ReleasePackagingEntry] = &[
         status: ReleasePackagingStatus::Deferred,
         evidence: "Deferred from registry wave 1 because compatible gpui-design and gpui-pretext predecessors are not both published.",
         release_requirement: "Publish predecessors, then require a clean locked dry-run before a later registry wave.",
-    },
-    ReleasePackagingEntry {
-        id: "gpui-ui-kit-macros-dry-run",
-        crate_or_lane: "gpui-ui-kit-macros",
-        lane: "public-core",
-        command_or_action: "cargo publish --dry-run -p gpui-ui-kit-macros",
-        status: ReleasePackagingStatus::Passed,
-        evidence: "Locked dry-run passed from the release branch on 2026-08-07.",
-        release_requirement: "Re-run from the clean release commit immediately before publishing.",
     },
     ReleasePackagingEntry {
         id: "gpui-dependent-source-beta",
@@ -228,7 +237,7 @@ pub const fn release_packaging_report() -> ReleasePackagingReport {
     ReleasePackagingReport {
         schema_version: RELEASE_PACKAGING_SCHEMA_VERSION,
         report_type: RELEASE_PACKAGING_REPORT_TYPE,
-        reviewed_on: "2026-08-07",
+        reviewed_on: "2026-12-10",
         entries: RELEASE_PACKAGING_ENTRIES,
     }
 }
@@ -248,7 +257,7 @@ mod tests {
 
         assert_eq!(report.schema_version, RELEASE_PACKAGING_SCHEMA_VERSION);
         assert_eq!(report.report_type, RELEASE_PACKAGING_REPORT_TYPE);
-        assert_eq!(report.reviewed_on, "2026-08-07");
+        assert_eq!(report.reviewed_on, "2026-12-10");
         assert!(!report.entries.is_empty());
         assert!(!report.all_release_ready());
 
@@ -277,10 +286,17 @@ mod tests {
         let entries = release_packaging_entries();
 
         assert!(entries.iter().any(|entry| {
-            entry.id == "gpui-design-dry-run" && entry.status == ReleasePackagingStatus::Passed
+            entry.id == "gpui-layout-expr-dry-run" && entry.status == ReleasePackagingStatus::Passed
         }));
         assert!(entries.iter().any(|entry| {
             entry.id == "gpui-profiler-dry-run" && entry.status == ReleasePackagingStatus::Passed
+        }));
+        assert!(entries.iter().any(|entry| {
+            entry.id == "gpui-design-dry-run" && entry.status == ReleasePackagingStatus::Deferred
+        }));
+        assert!(entries.iter().any(|entry| {
+            entry.id == "gpui-ui-kit-macros-dry-run"
+                && entry.status == ReleasePackagingStatus::Blocked
         }));
         assert!(entries.iter().any(|entry| {
             entry.id == "gpui-pretext-dry-run" && entry.status == ReleasePackagingStatus::Deferred
@@ -302,9 +318,12 @@ mod tests {
             .map(|entry| entry.id)
             .collect::<Vec<_>>();
 
-        assert!(!blocking.contains(&"gpui-design-dry-run"));
+        assert!(!blocking.contains(&"gpui-layout-expr-dry-run"));
+        assert!(!blocking.contains(&"gpui-profiler-dry-run"));
         assert!(!blocking.contains(&"internal-aggregate-and-apps"));
         assert!(!blocking.contains(&"vendored-patches"));
+        assert!(blocking.contains(&"gpui-design-dry-run"));
+        assert!(blocking.contains(&"gpui-ui-kit-macros-dry-run"));
         assert!(blocking.contains(&"gpui-pretext-dry-run"));
         assert!(blocking.contains(&"gpui-builder-dry-run"));
         assert!(blocking.contains(&"platform-installers"));

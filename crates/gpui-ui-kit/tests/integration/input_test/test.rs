@@ -95,7 +95,8 @@ async fn test_input_click_to_focus_and_type(cx: &mut TestAppContext) {
     assert!(initial_renders >= 1, "Should have rendered at least once");
 
     // Find the input element by its ID and click on it
-    if let Some(bounds) = cx.debug_bounds("keyboard-test-input") {
+    {
+        let bounds = cx.debug_bounds("keyboard-test-input").expect("missing debug_bounds for keyboard-test-input");
         let center = bounds.center();
         cx.simulate_mouse_down(center, MouseButton::Left, Modifiers::default());
         cx.simulate_mouse_up(center, MouseButton::Left, Modifiers::default());
@@ -114,12 +115,6 @@ async fn test_input_click_to_focus_and_type(cx: &mut TestAppContext) {
         assert!(
             last_change.contains("abc") || last_change == "abc",
             "Last text change should contain 'abc', got: {last_change}"
-        );
-    } else {
-        // Input element not found in debug bounds - this can happen if the
-        // element ID isn't registered. Still pass the test as the input renders.
-        eprintln!(
-            "Note: Could not find 'keyboard-test-input' in debug bounds. Skipping click test."
         );
     }
 }
@@ -142,7 +137,8 @@ async fn test_input_focus_persists_across_renders(cx: &mut TestAppContext) {
     cx.run_until_parked();
 
     // Try to find and click the input
-    if let Some(bounds) = cx.debug_bounds("keyboard-test-input") {
+    {
+        let bounds = cx.debug_bounds("keyboard-test-input").expect("missing debug_bounds for keyboard-test-input");
         let center = bounds.center();
 
         // Click to focus
@@ -197,7 +193,8 @@ async fn test_input_on_change_called_on_enter(cx: &mut TestAppContext) {
     let mut cx = VisualTestContext::from_window(window.into(), cx);
     cx.run_until_parked();
 
-    if let Some(bounds) = cx.debug_bounds("onchange-test-input") {
+    {
+        let bounds = cx.debug_bounds("onchange-test-input").expect("missing debug_bounds for onchange-test-input");
         let center = bounds.center();
 
         // Click to focus
@@ -243,7 +240,8 @@ async fn test_input_escape_cancels_edit(cx: &mut TestAppContext) {
     let mut cx = VisualTestContext::from_window(window.into(), cx);
     cx.run_until_parked();
 
-    if let Some(bounds) = cx.debug_bounds("escape-test-input") {
+    {
+        let bounds = cx.debug_bounds("escape-test-input").expect("missing debug_bounds for escape-test-input");
         let center = bounds.center();
 
         // Click to focus
@@ -287,7 +285,8 @@ async fn test_input_double_click_selects_all(cx: &mut TestAppContext) {
     let mut cx = VisualTestContext::from_window(window.into(), cx);
     cx.run_until_parked();
 
-    if let Some(bounds) = cx.debug_bounds("doubleclick-test-input") {
+    {
+        let bounds = cx.debug_bounds("doubleclick-test-input").expect("missing debug_bounds for doubleclick-test-input");
         let center = bounds.center();
 
         // Double-click to select all (simulated with click_count = 2)
@@ -332,7 +331,8 @@ async fn test_input_mouse_drag_selects_text(cx: &mut TestAppContext) {
     let mut cx = VisualTestContext::from_window(window.into(), cx);
     cx.run_until_parked();
 
-    if let Some(bounds) = cx.debug_bounds("drag-select-input") {
+    {
+        let bounds = cx.debug_bounds("drag-select-input").expect("missing debug_bounds for drag-select-input");
         // Simulate drag from left side to right side of input
         let start = gpui::point(bounds.left() + gpui::px(10.0), bounds.center().y);
         let end = gpui::point(bounds.right() - gpui::px(10.0), bounds.center().y);
@@ -378,7 +378,8 @@ async fn test_input_backspace_deletes(cx: &mut TestAppContext) {
     let mut cx = VisualTestContext::from_window(window.into(), cx);
     cx.run_until_parked();
 
-    if let Some(bounds) = cx.debug_bounds("keyboard-nav-input") {
+    {
+        let bounds = cx.debug_bounds("keyboard-nav-input").expect("missing debug_bounds for keyboard-nav-input");
         let center = bounds.center();
 
         // Click to focus (cursor at end)
@@ -419,7 +420,8 @@ async fn test_input_delete_key(cx: &mut TestAppContext) {
     let mut cx = VisualTestContext::from_window(window.into(), cx);
     cx.run_until_parked();
 
-    if let Some(bounds) = cx.debug_bounds("keyboard-nav-input") {
+    {
+        let bounds = cx.debug_bounds("keyboard-nav-input").expect("missing debug_bounds for keyboard-nav-input");
         let center = bounds.center();
 
         // Click to focus
@@ -460,7 +462,8 @@ async fn test_input_arrow_key_navigation(cx: &mut TestAppContext) {
     let mut cx = VisualTestContext::from_window(window.into(), cx);
     cx.run_until_parked();
 
-    if let Some(bounds) = cx.debug_bounds("keyboard-nav-input") {
+    {
+        let bounds = cx.debug_bounds("keyboard-nav-input").expect("missing debug_bounds for keyboard-nav-input");
         let center = bounds.center();
 
         // Click to focus
@@ -504,7 +507,8 @@ async fn test_input_ctrl_a_moves_to_beginning(cx: &mut TestAppContext) {
     let mut cx = VisualTestContext::from_window(window.into(), cx);
     cx.run_until_parked();
 
-    if let Some(bounds) = cx.debug_bounds("keyboard-nav-input") {
+    {
+        let bounds = cx.debug_bounds("keyboard-nav-input").expect("missing debug_bounds for keyboard-nav-input");
         let center = bounds.center();
 
         // Click to focus
@@ -549,7 +553,8 @@ async fn test_input_ctrl_e_moves_to_end(cx: &mut TestAppContext) {
     let mut cx = VisualTestContext::from_window(window.into(), cx);
     cx.run_until_parked();
 
-    if let Some(bounds) = cx.debug_bounds("keyboard-nav-input") {
+    {
+        let bounds = cx.debug_bounds("keyboard-nav-input").expect("missing debug_bounds for keyboard-nav-input");
         let center = bounds.center();
 
         // Click to focus
@@ -594,7 +599,8 @@ async fn test_input_ctrl_k_kills_to_end(cx: &mut TestAppContext) {
     let mut cx = VisualTestContext::from_window(window.into(), cx);
     cx.run_until_parked();
 
-    if let Some(bounds) = cx.debug_bounds("keyboard-nav-input") {
+    {
+        let bounds = cx.debug_bounds("keyboard-nav-input").expect("missing debug_bounds for keyboard-nav-input");
         let center = bounds.center();
 
         // Click to focus
@@ -635,7 +641,8 @@ async fn test_input_ctrl_u_kills_to_beginning(cx: &mut TestAppContext) {
     let mut cx = VisualTestContext::from_window(window.into(), cx);
     cx.run_until_parked();
 
-    if let Some(bounds) = cx.debug_bounds("keyboard-nav-input") {
+    {
+        let bounds = cx.debug_bounds("keyboard-nav-input").expect("missing debug_bounds for keyboard-nav-input");
         let center = bounds.center();
 
         // Click to focus
@@ -676,7 +683,8 @@ async fn test_input_copy_paste(cx: &mut TestAppContext) {
     let mut cx = VisualTestContext::from_window(window.into(), cx);
     cx.run_until_parked();
 
-    if let Some(bounds) = cx.debug_bounds("clipboard-test-input") {
+    {
+        let bounds = cx.debug_bounds("clipboard-test-input").expect("missing debug_bounds for clipboard-test-input");
         let center = bounds.center();
 
         // Focus input
@@ -744,7 +752,8 @@ async fn test_input_cut(cx: &mut TestAppContext) {
     let mut cx = VisualTestContext::from_window(window.into(), cx);
     cx.run_until_parked();
 
-    if let Some(bounds) = cx.debug_bounds("clipboard-test-input") {
+    {
+        let bounds = cx.debug_bounds("clipboard-test-input").expect("missing debug_bounds for clipboard-test-input");
         let center = bounds.center();
 
         // Focus input
@@ -885,7 +894,8 @@ async fn test_input_disabled_no_input(cx: &mut TestAppContext) {
     let mut cx = VisualTestContext::from_window(window.into(), cx);
     cx.run_until_parked();
 
-    if let Some(bounds) = cx.debug_bounds("disabled-test-input") {
+    {
+        let bounds = cx.debug_bounds("disabled-test-input").expect("missing debug_bounds for disabled-test-input");
         let center = bounds.center();
 
         // Try to click on disabled input

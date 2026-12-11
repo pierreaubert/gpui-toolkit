@@ -400,7 +400,7 @@ struct AndroidPlatformState {
 
     // ── rendering ─────────────────────────────────────────────────────────────
     /// Shared wgpu device + queue.  `None` until the first window is opened.
-    gpu_context: GpuContext,
+    gpu_context: super::window::ThreadBound<GpuContext>,
 
     // ── windows / displays ────────────────────────────────────────────────────
     windows: WindowList,
@@ -700,7 +700,7 @@ impl AndroidPlatform {
         Self {
             state: Mutex::new(AndroidPlatformState {
                 dispatcher,
-                gpu_context: Rc::new(RefCell::new(None)),
+                gpu_context: super::window::ThreadBound::new(Rc::new(RefCell::new(None))),
                 windows: WindowList::default(),
                 displays,
                 text_system,
@@ -956,7 +956,7 @@ impl AndroidPlatform {
         let mut state = self.state.lock();
         let window = AndroidWindow::new(
             native_window,
-            Rc::clone(&state.gpu_context),
+            Rc::clone(state.gpu_context.get_expect("AndroidPlatform::open_window")),
             scale_factor,
             transparent,
         )?;
@@ -986,7 +986,12 @@ impl AndroidPlatform {
 
     /// Get a clone of the shared GPU context handle.
     pub fn gpu_context(&self) -> GpuContext {
-        Rc::clone(&self.state.lock().gpu_context)
+        Rc::clone(
+            self.state
+                .lock()
+                .gpu_context
+                .get_expect("AndroidPlatform::gpu_context"),
+        )
     }
 
     // ── display management ────────────────────────────────────────────────────

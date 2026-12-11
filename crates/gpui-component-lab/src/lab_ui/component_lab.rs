@@ -606,6 +606,7 @@ fn backend_caption(choice: &str) -> String {
 pub(super) struct BackendCompareCache {
     key: Option<(String, u32)>,
     result: Option<BackendCompareResult>,
+    stale_images: Vec<Arc<RenderImage>>,
 }
 
 impl ComponentLab {
@@ -3711,6 +3712,15 @@ impl ComponentLab {
         let mut cache = self.backend_compare.borrow_mut();
         if cache.key != Some(key.clone()) {
             cache.key = Some(key);
+            if let Some(old) = cache.result.take() {
+                cache.stale_images.push(old.cpu);
+                if let Some(gpu) = old.gpu {
+                    cache.stale_images.push(gpu);
+                }
+                if let Some(diff) = old.diff {
+                    cache.stale_images.push(diff);
+                }
+            }
             cache.result = Some(run_backend_compare(&preset, scale));
         }
         let cached = cache.result.clone();
@@ -4638,6 +4648,9 @@ impl ComponentLab {
 
 impl Render for ComponentLab {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        for stale in self.backend_compare.borrow_mut().stale_images.drain(..) {
+            let _ = window.drop_image(stale);
+        }
         let theme = cx.theme();
 
         // Detect window resize and sample allocations triggered by it.

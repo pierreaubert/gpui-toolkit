@@ -139,6 +139,7 @@ mod tests {
     #[test]
     fn dry_run_rows_parse_to_cargo_argv() {
         for id in [
+            "gpui-layout-expr-dry-run",
             "gpui-design-dry-run",
             "gpui-profiler-dry-run",
             "gpui-pretext-dry-run",

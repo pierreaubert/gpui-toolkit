@@ -27,6 +27,7 @@ impl Render for WizardTestView {
     fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
         div().child(
             Wizard::new()
+                .id("wizard")
                 .steps(vec![
                     WizardStep::new("step1", "Step 1"),
                     WizardStep::new("step2", "Step 2"),
@@ -173,6 +174,7 @@ impl Render for WizardNavTestView {
 
         div().child(
             Wizard::new()
+                .id("wizard")
                 .steps(vec![
                     WizardStep::new("step1", "Step 1"),
                     WizardStep::new("step2", "Step 2"),
@@ -232,7 +234,8 @@ async fn test_wizard_navigation_callbacks(cx: &mut TestAppContext) {
     cx.run_until_parked();
 
     // Try clicking the Next button
-    if let Some(bounds) = cx.debug_bounds("wizard-next") {
+    {
+        let bounds = cx.debug_bounds("wizard-next").expect("missing debug_bounds for wizard-next");
         let center = bounds.center();
         cx.simulate_mouse_down(center, MouseButton::Left, Modifiers::default());
         cx.simulate_mouse_up(center, MouseButton::Left, Modifiers::default());
@@ -322,7 +325,8 @@ async fn test_wizard_navigation_buttons(cx: &mut TestAppContext) {
     cx.run_until_parked();
 
     // Try clicking the back button
-    if let Some(bounds) = cx.debug_bounds("wizard-nav-back") {
+    {
+        let bounds = cx.debug_bounds("wizard-nav-back").expect("missing debug_bounds for wizard-nav-back");
         let center = bounds.center();
         cx.simulate_mouse_down(center, MouseButton::Left, Modifiers::default());
         cx.simulate_mouse_up(center, MouseButton::Left, Modifiers::default());
@@ -335,7 +339,8 @@ async fn test_wizard_navigation_buttons(cx: &mut TestAppContext) {
     }
 
     // Try clicking the next button
-    if let Some(bounds) = cx.debug_bounds("wizard-nav-next") {
+    {
+        let bounds = cx.debug_bounds("wizard-nav-next").expect("missing debug_bounds for wizard-nav-next");
         let center = bounds.center();
         cx.simulate_mouse_down(center, MouseButton::Left, Modifiers::default());
         cx.simulate_mouse_up(center, MouseButton::Left, Modifiers::default());
@@ -393,7 +398,8 @@ async fn test_wizard_navigation_last_step_finish(cx: &mut TestAppContext) {
     cx.run_until_parked();
 
     // Click the finish button (which shows as "wizard-nav-next" with "Finish" label)
-    if let Some(bounds) = cx.debug_bounds("wizard-nav-next") {
+    {
+        let bounds = cx.debug_bounds("wizard-nav-next").expect("missing debug_bounds for wizard-nav-next");
         let center = bounds.center();
         cx.simulate_mouse_down(center, MouseButton::Left, Modifiers::default());
         cx.simulate_mouse_up(center, MouseButton::Left, Modifiers::default());

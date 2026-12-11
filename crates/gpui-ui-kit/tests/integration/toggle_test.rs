@@ -311,7 +311,8 @@ async fn test_toggle_click_callback(cx: &mut TestAppContext) {
 
     assert!(!*checked.borrow(), "Initial state should be unchecked");
 
-    if let Some(bounds) = cx.debug_bounds("clickable-toggle") {
+    {
+        let bounds = cx.debug_bounds("clickable-toggle").expect("missing debug_bounds for clickable-toggle");
         let center = bounds.center();
         cx.simulate_mouse_down(center, MouseButton::Left, Modifiers::default());
         cx.simulate_mouse_up(center, MouseButton::Left, Modifiers::default());
@@ -365,7 +366,8 @@ async fn test_toggle_disabled_ignores_click(cx: &mut TestAppContext) {
     let mut cx = VisualTestContext::from_window(window.into(), cx);
     cx.run_until_parked();
 
-    if let Some(bounds) = cx.debug_bounds("disabled-toggle") {
+    {
+        let bounds = cx.debug_bounds("disabled-toggle").expect("missing debug_bounds for disabled-toggle");
         let center = bounds.center();
         cx.simulate_mouse_down(center, MouseButton::Left, Modifiers::default());
         cx.simulate_mouse_up(center, MouseButton::Left, Modifiers::default());

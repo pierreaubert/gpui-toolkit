@@ -576,7 +576,8 @@ async fn test_vertical_slider_click_to_select(cx: &mut TestAppContext) {
     assert!(!*selected.borrow(), "Should not be selected initially");
 
     // Click the slider to select
-    if let Some(bounds) = cx.debug_bounds("select-interaction-slider") {
+    {
+        let bounds = cx.debug_bounds("select-interaction-slider").expect("missing debug_bounds for select-interaction-slider");
         let center = bounds.center();
         cx.simulate_mouse_down(center, gpui::MouseButton::Left, gpui::Modifiers::default());
         cx.run_until_parked();
@@ -614,9 +615,10 @@ async fn test_vertical_slider_click_to_step_value(cx: &mut TestAppContext) {
     );
 
     // Click the slider - should step value by 10% (10 units)
-    if let Some(bounds) = cx.debug_bounds("click-step-slider") {
-        let center = bounds.center();
-        cx.simulate_mouse_down(center, gpui::MouseButton::Left, gpui::Modifiers::default());
+    {
+        let bounds = cx.debug_bounds("click-step-slider").expect("missing debug_bounds for click-step-slider");
+        let header_point = point(bounds.center().x, bounds.origin.y + px(10.0));
+        cx.simulate_mouse_down(header_point, gpui::MouseButton::Left, gpui::Modifiers::default());
         cx.run_until_parked();
 
         assert_eq!(
@@ -654,7 +656,8 @@ async fn test_vertical_slider_drag_start_callback(cx: &mut TestAppContext) {
     cx.run_until_parked();
 
     // Mouse down should trigger drag start
-    if let Some(bounds) = cx.debug_bounds("drag-start-slider") {
+    {
+        let bounds = cx.debug_bounds("drag-start-slider").expect("missing debug_bounds for drag-start-slider");
         let center = bounds.center();
         cx.simulate_mouse_down(center, gpui::MouseButton::Left, gpui::Modifiers::default());
         cx.run_until_parked();
@@ -689,7 +692,8 @@ async fn test_vertical_slider_select_and_drag_start_combined(cx: &mut TestAppCon
     let mut cx = VisualTestContext::from_window(window.into(), cx);
     cx.run_until_parked();
 
-    if let Some(bounds) = cx.debug_bounds("select-drag-slider") {
+    {
+        let bounds = cx.debug_bounds("select-drag-slider").expect("missing debug_bounds for select-drag-slider");
         let center = bounds.center();
         cx.simulate_mouse_down(center, gpui::MouseButton::Left, gpui::Modifiers::default());
         cx.run_until_parked();
@@ -730,7 +734,8 @@ async fn test_vertical_slider_double_click_reset(cx: &mut TestAppContext) {
     );
 
     // Double-click to reset
-    if let Some(bounds) = cx.debug_bounds("reset-slider") {
+    {
+        let bounds = cx.debug_bounds("reset-slider").expect("missing debug_bounds for reset-slider");
         let center = bounds.center();
 
         // First click
@@ -738,9 +743,20 @@ async fn test_vertical_slider_double_click_reset(cx: &mut TestAppContext) {
         cx.simulate_mouse_up(center, gpui::MouseButton::Left, gpui::Modifiers::default());
         cx.run_until_parked();
 
-        // Second click (double-click)
-        cx.simulate_mouse_down(center, gpui::MouseButton::Left, gpui::Modifiers::default());
-        cx.simulate_mouse_up(center, gpui::MouseButton::Left, gpui::Modifiers::default());
+        // Second click (double-click: click_count = 2)
+        cx.simulate_event(gpui::MouseDownEvent {
+            position: center,
+            modifiers: gpui::Modifiers::default(),
+            button: gpui::MouseButton::Left,
+            click_count: 2,
+            first_mouse: false,
+        });
+        cx.simulate_event(gpui::MouseUpEvent {
+            position: center,
+            modifiers: gpui::Modifiers::default(),
+            button: gpui::MouseButton::Left,
+            click_count: 2,
+        });
         cx.run_until_parked();
 
         assert_eq!(
@@ -776,7 +792,8 @@ async fn test_vertical_slider_arrow_up_increases_value(cx: &mut TestAppContext) 
     cx.run_until_parked();
 
     // Focus the slider first by clicking
-    if let Some(bounds) = cx.debug_bounds("keyboard-slider") {
+    {
+        let bounds = cx.debug_bounds("keyboard-slider").expect("missing debug_bounds for keyboard-slider");
         let center = bounds.center();
         cx.simulate_mouse_down(center, gpui::MouseButton::Left, gpui::Modifiers::default());
         cx.simulate_mouse_up(center, gpui::MouseButton::Left, gpui::Modifiers::default());
@@ -814,7 +831,8 @@ async fn test_vertical_slider_arrow_down_decreases_value(cx: &mut TestAppContext
     let mut cx = VisualTestContext::from_window(window.into(), cx);
     cx.run_until_parked();
 
-    if let Some(bounds) = cx.debug_bounds("keyboard-slider") {
+    {
+        let bounds = cx.debug_bounds("keyboard-slider").expect("missing debug_bounds for keyboard-slider");
         let center = bounds.center();
         cx.simulate_mouse_down(center, gpui::MouseButton::Left, gpui::Modifiers::default());
         cx.simulate_mouse_up(center, gpui::MouseButton::Left, gpui::Modifiers::default());
@@ -852,7 +870,8 @@ async fn test_vertical_slider_home_sets_minimum(cx: &mut TestAppContext) {
     let mut cx = VisualTestContext::from_window(window.into(), cx);
     cx.run_until_parked();
 
-    if let Some(bounds) = cx.debug_bounds("keyboard-slider") {
+    {
+        let bounds = cx.debug_bounds("keyboard-slider").expect("missing debug_bounds for keyboard-slider");
         let center = bounds.center();
         cx.simulate_mouse_down(center, gpui::MouseButton::Left, gpui::Modifiers::default());
         cx.simulate_mouse_up(center, gpui::MouseButton::Left, gpui::Modifiers::default());
@@ -890,7 +909,8 @@ async fn test_vertical_slider_end_sets_maximum(cx: &mut TestAppContext) {
     let mut cx = VisualTestContext::from_window(window.into(), cx);
     cx.run_until_parked();
 
-    if let Some(bounds) = cx.debug_bounds("keyboard-slider") {
+    {
+        let bounds = cx.debug_bounds("keyboard-slider").expect("missing debug_bounds for keyboard-slider");
         let center = bounds.center();
         cx.simulate_mouse_down(center, gpui::MouseButton::Left, gpui::Modifiers::default());
         cx.simulate_mouse_up(center, gpui::MouseButton::Left, gpui::Modifiers::default());
@@ -934,7 +954,8 @@ async fn test_vertical_slider_escape_resets_value(cx: &mut TestAppContext) {
         "Initial value should be 75"
     );
 
-    if let Some(bounds) = cx.debug_bounds("keyboard-slider") {
+    {
+        let bounds = cx.debug_bounds("keyboard-slider").expect("missing debug_bounds for keyboard-slider");
         let center = bounds.center();
         cx.simulate_mouse_down(center, gpui::MouseButton::Left, gpui::Modifiers::default());
         cx.simulate_mouse_up(center, gpui::MouseButton::Left, gpui::Modifiers::default());
@@ -978,7 +999,8 @@ async fn test_vertical_slider_arrow_right_increases_value(cx: &mut TestAppContex
     let mut cx = VisualTestContext::from_window(window.into(), cx);
     cx.run_until_parked();
 
-    if let Some(bounds) = cx.debug_bounds("keyboard-slider") {
+    {
+        let bounds = cx.debug_bounds("keyboard-slider").expect("missing debug_bounds for keyboard-slider");
         let center = bounds.center();
         cx.simulate_mouse_down(center, gpui::MouseButton::Left, gpui::Modifiers::default());
         cx.simulate_mouse_up(center, gpui::MouseButton::Left, gpui::Modifiers::default());
@@ -1015,7 +1037,8 @@ async fn test_vertical_slider_arrow_left_decreases_value(cx: &mut TestAppContext
     let mut cx = VisualTestContext::from_window(window.into(), cx);
     cx.run_until_parked();
 
-    if let Some(bounds) = cx.debug_bounds("keyboard-slider") {
+    {
+        let bounds = cx.debug_bounds("keyboard-slider").expect("missing debug_bounds for keyboard-slider");
         let center = bounds.center();
         cx.simulate_mouse_down(center, gpui::MouseButton::Left, gpui::Modifiers::default());
         cx.simulate_mouse_up(center, gpui::MouseButton::Left, gpui::Modifiers::default());
@@ -1050,7 +1073,8 @@ async fn test_vertical_slider_disabled_ignores_clicks(cx: &mut TestAppContext) {
     cx.run_until_parked();
 
     // Try clicking the disabled slider
-    if let Some(bounds) = cx.debug_bounds("disabled-interaction-slider") {
+    {
+        let bounds = cx.debug_bounds("disabled-interaction-slider").expect("missing debug_bounds for disabled-interaction-slider");
         let center = bounds.center();
         cx.simulate_mouse_down(center, gpui::MouseButton::Left, gpui::Modifiers::default());
         cx.simulate_mouse_up(center, gpui::MouseButton::Left, gpui::Modifiers::default());
@@ -1087,7 +1111,8 @@ async fn test_vertical_slider_log_scale_keyboard_step(cx: &mut TestAppContext) {
     let mut cx = VisualTestContext::from_window(window.into(), cx);
     cx.run_until_parked();
 
-    if let Some(bounds) = cx.debug_bounds("log-scale-slider") {
+    {
+        let bounds = cx.debug_bounds("log-scale-slider").expect("missing debug_bounds for log-scale-slider");
         let center = bounds.center();
         cx.simulate_mouse_down(center, gpui::MouseButton::Left, gpui::Modifiers::default());
         cx.simulate_mouse_up(center, gpui::MouseButton::Left, gpui::Modifiers::default());
@@ -1125,7 +1150,8 @@ async fn test_vertical_slider_log_scale_home_sets_min(cx: &mut TestAppContext) {
     let mut cx = VisualTestContext::from_window(window.into(), cx);
     cx.run_until_parked();
 
-    if let Some(bounds) = cx.debug_bounds("log-scale-slider") {
+    {
+        let bounds = cx.debug_bounds("log-scale-slider").expect("missing debug_bounds for log-scale-slider");
         let center = bounds.center();
         cx.simulate_mouse_down(center, gpui::MouseButton::Left, gpui::Modifiers::default());
         cx.simulate_mouse_up(center, gpui::MouseButton::Left, gpui::Modifiers::default());
@@ -1159,7 +1185,8 @@ async fn test_vertical_slider_log_scale_end_sets_max(cx: &mut TestAppContext) {
     let mut cx = VisualTestContext::from_window(window.into(), cx);
     cx.run_until_parked();
 
-    if let Some(bounds) = cx.debug_bounds("log-scale-slider") {
+    {
+        let bounds = cx.debug_bounds("log-scale-slider").expect("missing debug_bounds for log-scale-slider");
         let center = bounds.center();
         cx.simulate_mouse_down(center, gpui::MouseButton::Left, gpui::Modifiers::default());
         cx.simulate_mouse_up(center, gpui::MouseButton::Left, gpui::Modifiers::default());
@@ -1196,7 +1223,8 @@ async fn test_vertical_slider_multiple_arrow_key_presses(cx: &mut TestAppContext
     let mut cx = VisualTestContext::from_window(window.into(), cx);
     cx.run_until_parked();
 
-    if let Some(bounds) = cx.debug_bounds("keyboard-slider") {
+    {
+        let bounds = cx.debug_bounds("keyboard-slider").expect("missing debug_bounds for keyboard-slider");
         let center = bounds.center();
         cx.simulate_mouse_down(center, gpui::MouseButton::Left, gpui::Modifiers::default());
         cx.simulate_mouse_up(center, gpui::MouseButton::Left, gpui::Modifiers::default());
@@ -1240,7 +1268,8 @@ async fn test_vertical_slider_keyboard_respects_bounds(cx: &mut TestAppContext) 
     let mut cx = VisualTestContext::from_window(window.into(), cx);
     cx.run_until_parked();
 
-    if let Some(bounds) = cx.debug_bounds("keyboard-slider") {
+    {
+        let bounds = cx.debug_bounds("keyboard-slider").expect("missing debug_bounds for keyboard-slider");
         let center = bounds.center();
         cx.simulate_mouse_down(center, gpui::MouseButton::Left, gpui::Modifiers::default());
         cx.simulate_mouse_up(center, gpui::MouseButton::Left, gpui::Modifiers::default());
@@ -1284,7 +1313,8 @@ async fn test_vertical_slider_scroll_wheel_up_increases_value(cx: &mut TestAppCo
     );
 
     // Scroll wheel up (negative Y delta) should increase value
-    if let Some(bounds) = cx.debug_bounds("scroll-wheel-slider") {
+    {
+        let bounds = cx.debug_bounds("scroll-wheel-slider").expect("missing debug_bounds for scroll-wheel-slider");
         let center = bounds.center();
 
         // Simulate scroll wheel up (negative delta = increase value)
@@ -1327,7 +1357,8 @@ async fn test_vertical_slider_scroll_wheel_down_decreases_value(cx: &mut TestApp
     cx.run_until_parked();
 
     // Scroll wheel down (positive Y delta) should decrease value
-    if let Some(bounds) = cx.debug_bounds("scroll-wheel-slider") {
+    {
+        let bounds = cx.debug_bounds("scroll-wheel-slider").expect("missing debug_bounds for scroll-wheel-slider");
         let center = bounds.center();
 
         cx.simulate_event(ScrollWheelEvent {
@@ -1363,7 +1394,8 @@ async fn test_vertical_slider_scroll_wheel_shift_fine_control(cx: &mut TestAppCo
     let mut cx = VisualTestContext::from_window(window.into(), cx);
     cx.run_until_parked();
 
-    if let Some(bounds) = cx.debug_bounds("scroll-wheel-slider") {
+    {
+        let bounds = cx.debug_bounds("scroll-wheel-slider").expect("missing debug_bounds for scroll-wheel-slider");
         let center = bounds.center();
 
         // Scroll with Shift held - should use smaller step (0.5% instead of 5%)
@@ -1405,7 +1437,8 @@ async fn test_vertical_slider_scroll_wheel_multiple_events(cx: &mut TestAppConte
     let mut cx = VisualTestContext::from_window(window.into(), cx);
     cx.run_until_parked();
 
-    if let Some(bounds) = cx.debug_bounds("scroll-wheel-slider") {
+    {
+        let bounds = cx.debug_bounds("scroll-wheel-slider").expect("missing debug_bounds for scroll-wheel-slider");
         let center = bounds.center();
 
         // Scroll up 3 times
@@ -1449,7 +1482,8 @@ async fn test_vertical_slider_scroll_wheel_respects_bounds(cx: &mut TestAppConte
     let mut cx = VisualTestContext::from_window(window.into(), cx);
     cx.run_until_parked();
 
-    if let Some(bounds) = cx.debug_bounds("scroll-wheel-slider") {
+    {
+        let bounds = cx.debug_bounds("scroll-wheel-slider").expect("missing debug_bounds for scroll-wheel-slider");
         let center = bounds.center();
 
         // Scroll up many times - should clamp at max (100)
@@ -1488,7 +1522,8 @@ async fn test_vertical_slider_scroll_wheel_pixel_delta(cx: &mut TestAppContext) 
     let mut cx = VisualTestContext::from_window(window.into(), cx);
     cx.run_until_parked();
 
-    if let Some(bounds) = cx.debug_bounds("scroll-wheel-slider") {
+    {
+        let bounds = cx.debug_bounds("scroll-wheel-slider").expect("missing debug_bounds for scroll-wheel-slider");
         let center = bounds.center();
 
         // Simulate trackpad scroll (pixel delta)
@@ -1521,7 +1556,8 @@ async fn test_vertical_slider_scroll_wheel_disabled_ignored(cx: &mut TestAppCont
     let mut cx = VisualTestContext::from_window(window.into(), cx);
     cx.run_until_parked();
 
-    if let Some(bounds) = cx.debug_bounds("scroll-wheel-disabled-slider") {
+    {
+        let bounds = cx.debug_bounds("scroll-wheel-disabled-slider").expect("missing debug_bounds for scroll-wheel-disabled-slider");
         let center = bounds.center();
 
         cx.simulate_event(ScrollWheelEvent {
@@ -1557,7 +1593,8 @@ async fn test_vertical_slider_scroll_wheel_log_scale(cx: &mut TestAppContext) {
     let mut cx = VisualTestContext::from_window(window.into(), cx);
     cx.run_until_parked();
 
-    if let Some(bounds) = cx.debug_bounds("scroll-wheel-log-slider") {
+    {
+        let bounds = cx.debug_bounds("scroll-wheel-log-slider").expect("missing debug_bounds for scroll-wheel-log-slider");
         let center = bounds.center();
         let initial_value = *value.borrow();
 
@@ -1595,7 +1632,8 @@ async fn test_vertical_slider_percentage_clamped_at_max(cx: &mut TestAppContext)
     let mut cx = VisualTestContext::from_window(window.into(), cx);
     cx.run_until_parked();
 
-    if let Some(bounds) = cx.debug_bounds("percentage-slider") {
+    {
+        let bounds = cx.debug_bounds("percentage-slider").expect("missing debug_bounds for percentage-slider");
         let center = bounds.center();
 
         // Try to scroll up past 100%
@@ -1638,7 +1676,8 @@ async fn test_vertical_slider_percentage_clamped_at_min(cx: &mut TestAppContext)
     let mut cx = VisualTestContext::from_window(window.into(), cx);
     cx.run_until_parked();
 
-    if let Some(bounds) = cx.debug_bounds("percentage-slider") {
+    {
+        let bounds = cx.debug_bounds("percentage-slider").expect("missing debug_bounds for percentage-slider");
         let center = bounds.center();
 
         // Try to scroll down past 0%
@@ -1681,7 +1720,8 @@ async fn test_vertical_slider_percentage_end_key_at_100(cx: &mut TestAppContext)
     let mut cx = VisualTestContext::from_window(window.into(), cx);
     cx.run_until_parked();
 
-    if let Some(bounds) = cx.debug_bounds("percentage-slider") {
+    {
+        let bounds = cx.debug_bounds("percentage-slider").expect("missing debug_bounds for percentage-slider");
         let center = bounds.center();
         cx.simulate_mouse_down(center, gpui::MouseButton::Left, gpui::Modifiers::default());
         cx.simulate_mouse_up(center, gpui::MouseButton::Left, gpui::Modifiers::default());
@@ -1716,7 +1756,8 @@ async fn test_vertical_slider_percentage_home_key_at_0(cx: &mut TestAppContext) 
     let mut cx = VisualTestContext::from_window(window.into(), cx);
     cx.run_until_parked();
 
-    if let Some(bounds) = cx.debug_bounds("percentage-slider") {
+    {
+        let bounds = cx.debug_bounds("percentage-slider").expect("missing debug_bounds for percentage-slider");
         let center = bounds.center();
         cx.simulate_mouse_down(center, gpui::MouseButton::Left, gpui::Modifiers::default());
         cx.simulate_mouse_up(center, gpui::MouseButton::Left, gpui::Modifiers::default());
@@ -1751,7 +1792,8 @@ async fn test_vertical_slider_percentage_arrow_keys_respect_bounds(cx: &mut Test
     let mut cx = VisualTestContext::from_window(window.into(), cx);
     cx.run_until_parked();
 
-    if let Some(bounds) = cx.debug_bounds("percentage-slider") {
+    {
+        let bounds = cx.debug_bounds("percentage-slider").expect("missing debug_bounds for percentage-slider");
         let center = bounds.center();
         cx.simulate_mouse_down(center, gpui::MouseButton::Left, gpui::Modifiers::default());
         cx.simulate_mouse_up(center, gpui::MouseButton::Left, gpui::Modifiers::default());
@@ -1792,7 +1834,8 @@ async fn test_vertical_slider_scroll_wheel_horizontal_fallback(cx: &mut TestAppC
     let mut cx = VisualTestContext::from_window(window.into(), cx);
     cx.run_until_parked();
 
-    if let Some(bounds) = cx.debug_bounds("scroll-wheel-slider") {
+    {
+        let bounds = cx.debug_bounds("scroll-wheel-slider").expect("missing debug_bounds for scroll-wheel-slider");
         let center = bounds.center();
 
         // On macOS, Shift+scroll converts vertical to horizontal
@@ -1832,10 +1875,16 @@ async fn test_vertical_slider_track_click_sets_position(cx: &mut TestAppContext)
     cx.run_until_parked();
 
     // Click on the track element specifically
-    if let Some(track_bounds) = cx.debug_bounds("track-click-slider-track") {
+    {
+        let track_bounds = cx.debug_bounds("track-click-slider-track").expect("missing debug_bounds for track-click-slider-track");
         // Click near the top of the track (should give high value)
         let top_point = point(track_bounds.center().x, track_bounds.origin.y + px(5.0));
         cx.simulate_mouse_down(
+            top_point,
+            gpui::MouseButton::Left,
+            gpui::Modifiers::default(),
+        );
+        cx.simulate_mouse_up(
             top_point,
             gpui::MouseButton::Left,
             gpui::Modifiers::default(),
@@ -1854,6 +1903,11 @@ async fn test_vertical_slider_track_click_sets_position(cx: &mut TestAppContext)
             track_bounds.origin.y + track_bounds.size.height - px(5.0),
         );
         cx.simulate_mouse_down(
+            bottom_point,
+            gpui::MouseButton::Left,
+            gpui::Modifiers::default(),
+        );
+        cx.simulate_mouse_up(
             bottom_point,
             gpui::MouseButton::Left,
             gpui::Modifiers::default(),
@@ -1890,7 +1944,8 @@ async fn test_vertical_slider_track_drag(cx: &mut TestAppContext) {
     let mut cx = VisualTestContext::from_window(window.into(), cx);
     cx.run_until_parked();
 
-    if let Some(track_bounds) = cx.debug_bounds("track-click-slider-track") {
+    {
+        let track_bounds = cx.debug_bounds("track-click-slider-track").expect("missing debug_bounds for track-click-slider-track");
         // Start drag at center
         let start_point = track_bounds.center();
         cx.simulate_mouse_down(
@@ -1936,7 +1991,8 @@ async fn test_vertical_slider_track_scroll_wheel(cx: &mut TestAppContext) {
     let mut cx = VisualTestContext::from_window(window.into(), cx);
     cx.run_until_parked();
 
-    if let Some(track_bounds) = cx.debug_bounds("track-click-slider-track") {
+    {
+        let track_bounds = cx.debug_bounds("track-click-slider-track").expect("missing debug_bounds for track-click-slider-track");
         let center = track_bounds.center();
 
         // Scroll wheel up on track (negative Y = increase value)

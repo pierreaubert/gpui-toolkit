@@ -130,3 +130,25 @@ fn horizontal_scroll_right_increases_value() {
 
     assert!(new_value > 50.0);
 }
+
+#[test]
+fn horizontal_vertical_wheel_up_increases_and_down_decreases_value() {
+    let config = InteractionConfig::horizontal(0.0, 100.0, Scale::Linear, 200.0);
+    let up = handle_scroll(
+        &ScrollDelta::Lines(point(0.0, -1.0)),
+        &Modifiers::default(),
+        50.0,
+        &config,
+    )
+    .unwrap();
+    let down = handle_scroll(
+        &ScrollDelta::Lines(point(0.0, 1.0)),
+        &Modifiers::default(),
+        50.0,
+        &config,
+    )
+    .unwrap();
+
+    assert!(up > 50.0, "wheel up should increase horizontal slider, got {up}");
+    assert!(down < 50.0, "wheel down should decrease horizontal slider, got {down}");
+}

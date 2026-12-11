@@ -15,31 +15,35 @@ use std::panic::{self, AssertUnwindSafe};
 
 #[unsafe(no_mangle)]
 pub extern "C" fn gpui_ios_initialize() -> *mut c_void {
-    install_ios_panic_hook();
-    log::info!("GPUI iOS: Initializing");
-    if IOS_APP_STATE.set(IosAppState).is_err() {
-        log::error!("GPUI iOS: Already initialized");
-        return std::ptr::null_mut();
-    }
-    let _ = ensure_window_list();
-    std::ptr::dangling_mut::<c_void>()
+    gpui_foreign_parent::ffi_boundary(std::ptr::null_mut(), || {
+        install_ios_panic_hook();
+        log::info!("GPUI iOS: Initializing");
+        if IOS_APP_STATE.set(IosAppState).is_err() {
+            log::error!("GPUI iOS: Already initialized");
+            return std::ptr::null_mut();
+        }
+        let _ = ensure_window_list();
+        std::ptr::dangling_mut::<c_void>()
+    })
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn gpui_ios_get_window() -> *mut c_void {
-    current_window() as *mut c_void
+    gpui_foreign_parent::ffi_boundary(std::ptr::null_mut(), || current_window() as *mut c_void)
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn gpui_ios_attach_to_view(parent: *mut c_void) -> *mut c_void {
-    if parent.is_null() {
-        return std::ptr::null_mut();
-    }
-    if let Some(window) = registered_window(current_window()) {
-        window.attach_to_parent_view(parent);
-        return (window as *const super::super::window::IosWindow) as *mut c_void;
-    }
-    std::ptr::null_mut()
+    gpui_foreign_parent::ffi_boundary(std::ptr::null_mut(), || {
+        if parent.is_null() {
+            return std::ptr::null_mut();
+        }
+        if let Some(window) = registered_window(current_window()) {
+            window.attach_to_parent_view(parent);
+            return (window as *const super::super::window::IosWindow) as *mut c_void;
+        }
+        std::ptr::null_mut()
+    })
 }
 
 /// Validate a host-supplied window pointer against the registry.
@@ -68,39 +72,51 @@ pub extern "C" fn gpui_ios_detach_view(window_ptr: *mut c_void) {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn gpui_ios_did_finish_launching(_app_ptr: *mut c_void) {
-    log::info!("GPUI iOS: Did finish launching");
-    if let Some(callback) = super::ios_app_state::take_finish_launching_callback() {
-        callback();
-    }
+    gpui_foreign_parent::ffi_boundary((), || {
+        log::info!("GPUI iOS: Did finish launching");
+        if let Some(callback) = super::ios_app_state::take_finish_launching_callback() {
+            callback();
+        }
+    });
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn gpui_ios_will_enter_foreground(_app_ptr: *mut c_void) {
-    log::info!("GPUI iOS: Will enter foreground");
-    for_each_registered_window(|window| window.notify_active_status_change(true));
+    gpui_foreign_parent::ffi_boundary((), || {
+        log::info!("GPUI iOS: Will enter foreground");
+        for_each_registered_window(|window| window.notify_active_status_change(true));
+    });
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn gpui_ios_did_become_active(_app_ptr: *mut c_void) {
-    log::info!("GPUI iOS: Did become active");
-    for_each_registered_window(|window| window.notify_active_status_change(true));
+    gpui_foreign_parent::ffi_boundary((), || {
+        log::info!("GPUI iOS: Did become active");
+        for_each_registered_window(|window| window.notify_active_status_change(true));
+    });
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn gpui_ios_will_resign_active(_app_ptr: *mut c_void) {
-    log::info!("GPUI iOS: Will resign active");
-    for_each_registered_window(|window| window.notify_active_status_change(false));
+    gpui_foreign_parent::ffi_boundary((), || {
+        log::info!("GPUI iOS: Will resign active");
+        for_each_registered_window(|window| window.notify_active_status_change(false));
+    });
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn gpui_ios_did_enter_background(_app_ptr: *mut c_void) {
-    log::info!("GPUI iOS: Did enter background");
-    for_each_registered_window(|window| window.notify_active_status_change(false));
+    gpui_foreign_parent::ffi_boundary((), || {
+        log::info!("GPUI iOS: Did enter background");
+        for_each_registered_window(|window| window.notify_active_status_change(false));
+    });
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn gpui_ios_will_terminate(_app_ptr: *mut c_void) {
-    log::info!("GPUI iOS: Will terminate");
+    gpui_foreign_parent::ffi_boundary((), || {
+        log::info!("GPUI iOS: Will terminate");
+    });
 }
 
 /// Scene-based launch entry point for hosts using `UIScene` life cycle
@@ -110,8 +126,10 @@ pub extern "C" fn gpui_ios_will_terminate(_app_ptr: *mut c_void) {
 /// been delivered by `run_app`; later calls are no-ops.
 #[unsafe(no_mangle)]
 pub extern "C" fn gpui_ios_finish_launching() {
-    super::consts::ensure_window_list();
-    gpui_ios_did_finish_launching(std::ptr::null_mut());
+    gpui_foreign_parent::ffi_boundary((), || {
+        super::consts::ensure_window_list();
+        gpui_ios_did_finish_launching(std::ptr::null_mut());
+    });
 }
 
 /// A `UIWindowScene` connected (scene-delegate `willConnectTo`).
@@ -123,30 +141,32 @@ pub extern "C" fn gpui_ios_finish_launching() {
 /// the scene delegate before any other scene setup; null is a no-op.
 #[unsafe(no_mangle)]
 pub extern "C" fn gpui_ios_scene_will_connect(scene_ptr: *mut c_void) {
-    install_ios_panic_hook();
-    if scene_ptr.is_null() {
-        return;
-    }
-    let claim = super::consts::primary_scene_state()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .claim(scene_ptr as usize);
-    match claim {
-        crate::scene_state::SceneClaim::Primary => {
-            log::info!("GPUI iOS: primary scene connected {scene_ptr:p}");
-            for_each_registered_window(|window| window.attach_to_scene(scene_ptr));
-            gpui_ios_finish_launching();
+    gpui_foreign_parent::ffi_boundary((), || {
+        install_ios_panic_hook();
+        if scene_ptr.is_null() {
+            return;
         }
-        crate::scene_state::SceneClaim::AlreadyPrimary => {
-            log::info!("GPUI iOS: primary scene reconnected {scene_ptr:p}");
+        let claim = super::consts::primary_scene_state()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .claim(scene_ptr as usize);
+        match claim {
+            crate::scene_state::SceneClaim::Primary => {
+                log::info!("GPUI iOS: primary scene connected {scene_ptr:p}");
+                for_each_registered_window(|window| window.attach_to_scene(scene_ptr));
+                gpui_ios_finish_launching();
+            }
+            crate::scene_state::SceneClaim::AlreadyPrimary => {
+                log::info!("GPUI iOS: primary scene reconnected {scene_ptr:p}");
+            }
+            crate::scene_state::SceneClaim::Ignored => {
+                log::warn!(
+                    "GPUI iOS: ignoring non-primary scene {scene_ptr:p}; \
+                     only the first connected scene owns the GPUI window"
+                );
+            }
         }
-        crate::scene_state::SceneClaim::Ignored => {
-            log::warn!(
-                "GPUI iOS: ignoring non-primary scene {scene_ptr:p}; \
-                 only the first connected scene owns the GPUI window"
-            );
-        }
-    }
+    });
 }
 
 /// A `UIWindowScene` disconnected (scene-delegate
@@ -155,16 +175,18 @@ pub extern "C" fn gpui_ios_scene_will_connect(scene_ptr: *mut c_void) {
 /// ignored. Null is a no-op.
 #[unsafe(no_mangle)]
 pub extern "C" fn gpui_ios_scene_did_disconnect(scene_ptr: *mut c_void) {
-    if scene_ptr.is_null() {
-        return;
-    }
-    let released = super::consts::primary_scene_state()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .release(scene_ptr as usize);
-    if released {
-        log::info!("GPUI iOS: primary scene disconnected {scene_ptr:p}");
-    }
+    gpui_foreign_parent::ffi_boundary((), || {
+        if scene_ptr.is_null() {
+            return;
+        }
+        let released = super::consts::primary_scene_state()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .release(scene_ptr as usize);
+        if released {
+            log::info!("GPUI iOS: primary scene disconnected {scene_ptr:p}");
+        }
+    });
 }
 
 /// Resolve a scene lifecycle target: the given window when non-null
@@ -183,45 +205,55 @@ fn lifecycle_window(window_ptr: *mut c_void) -> Option<&'static super::super::wi
 /// the current window.
 #[unsafe(no_mangle)]
 pub extern "C" fn gpui_ios_lifecycle_forwarding_will_enter_foreground(window_ptr: *mut c_void) {
-    if let Some(window) = lifecycle_window(window_ptr) {
-        window.notify_active_status_change(true);
-    }
+    gpui_foreign_parent::ffi_boundary((), || {
+        if let Some(window) = lifecycle_window(window_ptr) {
+            window.notify_active_status_change(true);
+        }
+    });
 }
 
 /// Scene lifecycle forwarding for one window; see
 /// `gpui_ios_lifecycle_forwarding_will_enter_foreground`.
 #[unsafe(no_mangle)]
 pub extern "C" fn gpui_ios_lifecycle_forwarding_did_become_active(window_ptr: *mut c_void) {
-    if let Some(window) = lifecycle_window(window_ptr) {
-        window.notify_active_status_change(true);
-    }
+    gpui_foreign_parent::ffi_boundary((), || {
+        if let Some(window) = lifecycle_window(window_ptr) {
+            window.notify_active_status_change(true);
+        }
+    });
 }
 
 /// Scene lifecycle forwarding for one window; see
 /// `gpui_ios_lifecycle_forwarding_will_enter_foreground`.
 #[unsafe(no_mangle)]
 pub extern "C" fn gpui_ios_lifecycle_forwarding_will_resign_active(window_ptr: *mut c_void) {
-    if let Some(window) = lifecycle_window(window_ptr) {
-        window.notify_active_status_change(false);
-    }
+    gpui_foreign_parent::ffi_boundary((), || {
+        if let Some(window) = lifecycle_window(window_ptr) {
+            window.notify_active_status_change(false);
+        }
+    });
 }
 
 /// Scene lifecycle forwarding for one window; see
 /// `gpui_ios_lifecycle_forwarding_will_enter_foreground`.
 #[unsafe(no_mangle)]
 pub extern "C" fn gpui_ios_lifecycle_forwarding_did_enter_background(window_ptr: *mut c_void) {
-    if let Some(window) = lifecycle_window(window_ptr) {
-        window.notify_active_status_change(false);
-    }
+    gpui_foreign_parent::ffi_boundary((), || {
+        if let Some(window) = lifecycle_window(window_ptr) {
+            window.notify_active_status_change(false);
+        }
+    });
 }
 
 /// Scene lifecycle forwarding for one window; see
 /// `gpui_ios_lifecycle_forwarding_will_enter_foreground`.
 #[unsafe(no_mangle)]
 pub extern "C" fn gpui_ios_lifecycle_forwarding_will_terminate(window_ptr: *mut c_void) {
-    if let Some(window) = lifecycle_window(window_ptr) {
-        window.notify_active_status_change(false);
-    }
+    gpui_foreign_parent::ffi_boundary((), || {
+        if let Some(window) = lifecycle_window(window_ptr) {
+            window.notify_active_status_change(false);
+        }
+    });
 }
 
 #[unsafe(no_mangle)]
@@ -277,10 +309,12 @@ pub extern "C" fn gpui_ios_request_frame(window_ptr: *mut c_void) {
 #[inline(never)]
 #[unsafe(no_mangle)]
 pub extern "C" fn gpui_ios_request_current_frame() {
-    let window = gpui_ios_get_window();
-    if !window.is_null() {
-        gpui_ios_request_frame(window);
-    }
+    gpui_foreign_parent::ffi_boundary((), || {
+        let window = gpui_ios_get_window();
+        if !window.is_null() {
+            gpui_ios_request_frame(window);
+        }
+    });
 }
 
 /// Register a Swift `UIView` factory callable from GPUI platform views.
@@ -301,48 +335,52 @@ pub unsafe extern "C" fn gpui_ios_register_platform_view_factory(
     set_z_index: Option<crate::platform_view::SwiftPlatformViewSetZIndexCallback>,
     dispose: Option<crate::platform_view::SwiftPlatformViewDisposeCallback>,
 ) -> bool {
-    // SAFETY: Swift passes a valid NUL-terminated view type string during this
-    // registration call.
-    let Some(view_type) = (unsafe { crate::platform_view::c_str_to_string(view_type) }) else {
-        return false;
-    };
-    let Some(create) = create else {
-        return false;
-    };
-    let kind = match kind {
-        0 => crate::platform_view::PlatformViewKind::SwiftUi,
-        1 => crate::platform_view::PlatformViewKind::UiKit,
-        2 => crate::platform_view::PlatformViewKind::WebView,
-        3 => crate::platform_view::PlatformViewKind::Map,
-        4 => crate::platform_view::PlatformViewKind::Camera,
-        _ => crate::platform_view::PlatformViewKind::Custom,
-    };
+    gpui_foreign_parent::ffi_boundary(false, || {
+        // SAFETY: Swift passes a valid NUL-terminated view type string during this
+        // registration call.
+        let Some(view_type) = (unsafe { crate::platform_view::c_str_to_string(view_type) }) else {
+            return false;
+        };
+        let Some(create) = create else {
+            return false;
+        };
+        let kind = match kind {
+            0 => crate::platform_view::PlatformViewKind::SwiftUi,
+            1 => crate::platform_view::PlatformViewKind::UiKit,
+            2 => crate::platform_view::PlatformViewKind::WebView,
+            3 => crate::platform_view::PlatformViewKind::Map,
+            4 => crate::platform_view::PlatformViewKind::Camera,
+            _ => crate::platform_view::PlatformViewKind::Custom,
+        };
 
-    crate::platform_view::PlatformViewRegistry::global().register_swift_factory(
-        view_type,
-        kind,
-        crate::platform_view::SwiftPlatformViewCallbacks {
-            create,
-            update_bounds,
-            set_visible,
-            set_z_index,
-            dispose,
-        },
-    );
-    crate::instrumentation::emit_signpost(
-        crate::instrumentation::IosSignpostCategory::PlatformView,
-        "register_factory",
-    );
-    true
+        crate::platform_view::PlatformViewRegistry::global().register_swift_factory(
+            view_type,
+            kind,
+            crate::platform_view::SwiftPlatformViewCallbacks {
+                create,
+                update_bounds,
+                set_visible,
+                set_z_index,
+                dispose,
+            },
+        );
+        crate::instrumentation::emit_signpost(
+            crate::instrumentation::IosSignpostCategory::PlatformView,
+            "register_factory",
+        );
+        true
+    })
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn gpui_ios_refresh_accessibility() {
-    crate::instrumentation::emit_signpost(
-        crate::instrumentation::IosSignpostCategory::Accessibility,
-        "refresh_snapshot",
-    );
-    for_each_registered_window(|window| window.refresh_accessibility());
+    gpui_foreign_parent::ffi_boundary((), || {
+        crate::instrumentation::emit_signpost(
+            crate::instrumentation::IosSignpostCategory::Accessibility,
+            "refresh_snapshot",
+        );
+        for_each_registered_window(|window| window.refresh_accessibility());
+    });
 }
 
 /// Begin an Xcode Metal frame capture scoped to `label`.
@@ -353,30 +391,34 @@ pub extern "C" fn gpui_ios_refresh_accessibility() {
 /// duration of this call.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn gpui_ios_begin_metal_capture(label: *const c_char) -> bool {
-    let label = if label.is_null() {
-        "gpui-ios".to_string()
-    } else {
-        // SAFETY: Swift passes a NUL-terminated UTF-8 C string for the duration
-        // of this call; invalid UTF-8 falls back to a stable label.
-        unsafe { CStr::from_ptr(label) }
-            .to_str()
-            .unwrap_or("gpui-ios")
-            .to_string()
-    };
-    if !crate::instrumentation::begin_metal_capture(label.clone()) {
-        return false;
-    }
-    if !begin_platform_metal_capture() {
-        crate::instrumentation::end_metal_capture();
-        return false;
-    }
-    true
+    gpui_foreign_parent::ffi_boundary(false, || {
+        let label = if label.is_null() {
+            "gpui-ios".to_string()
+        } else {
+            // SAFETY: Swift passes a NUL-terminated UTF-8 C string for the duration
+            // of this call; invalid UTF-8 falls back to a stable label.
+            unsafe { CStr::from_ptr(label) }
+                .to_str()
+                .unwrap_or("gpui-ios")
+                .to_string()
+        };
+        if !crate::instrumentation::begin_metal_capture(label) {
+            return false;
+        }
+        if !begin_platform_metal_capture() {
+            crate::instrumentation::end_metal_capture();
+            return false;
+        }
+        true
+    })
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn gpui_ios_end_metal_capture() {
-    end_platform_metal_capture();
-    crate::instrumentation::end_metal_capture();
+    gpui_foreign_parent::ffi_boundary((), || {
+        end_platform_metal_capture();
+        crate::instrumentation::end_metal_capture();
+    });
 }
 
 #[unsafe(no_mangle)]
@@ -388,14 +430,16 @@ pub extern "C" fn gpui_ios_handle_pencil_hover(
     distance: f32,
     timestamp_seconds: f64,
 ) -> bool {
-    crate::pencil::dispatch_hover_sample(crate::pencil::IosHoverSample {
-        x,
-        y,
-        altitude_angle,
-        azimuth_angle,
-        distance,
-        timestamp_seconds,
-        device: crate::pencil::IosPointerDevice::Pencil,
+    gpui_foreign_parent::ffi_boundary(false, || {
+        crate::pencil::dispatch_hover_sample(crate::pencil::IosHoverSample {
+            x,
+            y,
+            altitude_angle,
+            azimuth_angle,
+            distance,
+            timestamp_seconds,
+            device: crate::pencil::IosPointerDevice::Pencil,
+        })
     })
 }
 
@@ -427,7 +471,9 @@ pub extern "C" fn gpui_ios_handle_key_event(
 
 #[unsafe(no_mangle)]
 pub extern "C" fn gpui_ios_run_demo() {
-    run_app();
+    gpui_foreign_parent::ffi_boundary((), || {
+        run_app();
+    });
 }
 
 /// Notify Rust that the system thermal state changed.

@@ -124,25 +124,29 @@ pub fn convex_hull(points: &[[f64; 3]]) -> Result<DataSet, TransformError> {
         }
         marks
     };
+    let mut visible: Vec<bool> = Vec::with_capacity(points.len() * 2);
+    let mut visible_edges: HashSet<(usize, usize)> = HashSet::new();
+    let mut horizon: Vec<(usize, usize)> = Vec::new();
     for (index, point) in points.iter().enumerate() {
         if inside[index] {
             continue;
         }
         // Visible faces: point strictly outside their plane.
-        let visible: Vec<bool> = faces
-            .iter()
-            .map(|f| orient(points[f[0]], points[f[1]], points[f[2]], *point) > 1e-12)
-            .collect();
-        if visible.iter().all(|v| !v) {
+        visible.clear();
+        let mut any_visible = false;
+        for f in &faces {
+            let is_vis = orient(points[f[0]], points[f[1]], points[f[2]], *point) > 1e-12;
+            any_visible |= is_vis;
+            visible.push(is_vis);
+        }
+        if !any_visible {
             continue; // interior point
         }
         // Horizon edges: directed edges of visible faces whose reverse
         // edge belongs to no visible face (the neighbour across them is
-        // hidden). The edge set keeps this O(visible) per point instead
-        // of rescanning every face per edge, which made sphere-like
-        // inputs cubic. Iteration stays in face order so the emitted
-        // face order is deterministic.
-        let mut visible_edges: HashSet<(usize, usize)> = HashSet::new();
+        // hidden).Scratch buffers are reused across iterations so sphere-like
+        // inputs do not churn O(N^2) heap allocations.
+        visible_edges.clear();
         for (fi, f) in faces.iter().enumerate() {
             if visible[fi] {
                 for e in 0..3 {
@@ -150,7 +154,7 @@ pub fn convex_hull(points: &[[f64; 3]]) -> Result<DataSet, TransformError> {
                 }
             }
         }
-        let mut horizon: Vec<(usize, usize)> = Vec::new();
+        horizon.clear();
         for (fi, f) in faces.iter().enumerate() {
             if !visible[fi] {
                 continue;
@@ -162,30 +166,35 @@ pub fn convex_hull(points: &[[f64; 3]]) -> Result<DataSet, TransformError> {
                 }
             }
         }
-        faces = faces
-            .iter()
-            .zip(visible.iter())
-            .filter(|(_, v)| !**v)
-            .map(|(f, _)| *f)
-            .collect();
-        for (x, y) in horizon {
+        let mut write = 0usize;
+        for fi in 0..faces.len() {
+            if !visible[fi] {
+                faces[write] = faces[fi];
+                write += 1;
+            }
+        }
+        faces.truncate(write);
+        for &(x, y) in &horizon {
             faces.push([x, y, index]);
         }
     }
-    let cells: Vec<(CellType, Vec<u32>)> = faces
-        .iter()
-        .map(|f| {
-            (
-                CellType::Triangle,
-                vec![f[0] as u32, f[1] as u32, f[2] as u32],
-            )
-        })
-        .collect();
-    let refs: Vec<(CellType, &[u32])> = cells.iter().map(|(t, n)| (*t, n.as_slice())).collect();
+    let face_count = faces.len();
+    let types = vec![CellType::Triangle; face_count];
+    let offsets: Vec<u64> = (0..=face_count).map(|i| (i * 3) as u64).collect();
+    let mut connectivity = Vec::with_capacity(face_count * 3);
+    for f in &faces {
+        connectivity.push(f[0] as u32);
+        connectivity.push(f[1] as u32);
+        connectivity.push(f[2] as u32);
+    }
     Ok(DataSet::new(
         "convex-hull",
         points.to_vec(),
-        Cells::from_cells(&refs),
+        Cells {
+            types: types.into(),
+            offsets: offsets.into(),
+            connectivity: connectivity.into(),
+        },
     ))
 }
 

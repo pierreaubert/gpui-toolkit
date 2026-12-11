@@ -240,10 +240,12 @@ impl PaneDivider {
         // Arrow indicator
         let arrow = self.collapse_direction.single_arrow();
 
+        let debug_id = id.clone();
         let mut base = if is_vertical {
             // Vertical divider (between left/right panels)
             div()
                 .id(id)
+                .debug_selector(move || debug_id.to_string())
                 .w(self.thickness)
                 .h_full()
                 .flex()
@@ -262,6 +264,7 @@ impl PaneDivider {
             // Horizontal divider (between top/bottom panels)
             div()
                 .id(id)
+                .debug_selector(move || debug_id.to_string())
                 .h(self.thickness)
                 .w_full()
                 .flex()
@@ -330,6 +333,7 @@ impl PaneDivider {
         // When collapsed, show arrows pointing to expand
         let arrows = expand_dir.arrows();
 
+        let collapsed_debug_id = id.clone();
         let mut base = if is_vertical {
             // Collapsed vertical divider - becomes a narrow vertical bar with rotated text
             let label_text = label.to_string();
@@ -340,6 +344,7 @@ impl PaneDivider {
 
             div()
                 .id(id)
+                .debug_selector(move || collapsed_debug_id.to_string())
                 .w(self.collapsed_size)
                 .h_full()
                 .flex()
@@ -387,6 +392,7 @@ impl PaneDivider {
             // Collapsed horizontal divider - becomes a narrow horizontal bar
             div()
                 .id(id)
+                .debug_selector(move || collapsed_debug_id.to_string())
                 .h(self.collapsed_size)
                 .w_full()
                 .flex()

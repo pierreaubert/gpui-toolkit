@@ -31,6 +31,7 @@ use std::collections::HashMap;
 use std::ffi::CStr;
 use std::os::raw::c_char;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicPtr, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Once};
 
 static INIT_LOGGER: Once = Once::new();
@@ -117,18 +118,156 @@ thread_local! {
     static AU_CONTEXTS: OwnedEditorRegistry<AuContext> = OwnedEditorRegistry::new();
 }
 
-/// Parameter trees by context token, for real-time audio/automation
-/// threads that cannot touch the main-thread registry. Destroy removes
-/// the entry first, so a racing audio call either holds its own `Arc`
-/// clone (tree stays alive for that call) or resolves to "no context".
-static PARAM_TREES: std::sync::LazyLock<Mutex<HashMap<usize, Arc<AuParameterTree>>>> =
-    std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
+/// Wait-free parameter-tree table for CoreAudio real-time render/automation
+/// threads that must never block on a UI-thread `Mutex` or heap allocation.
+///
+/// The first `PARAM_TREE_SLOTS` concurrent AU instances live in a fixed atomic
+/// slot table: UI-thread `insert`/`remove` serialize on `writer_lock` (never
+/// touched by real-time readers), while `get` clones the `Arc<AuParameterTree>`
+/// inside a bounded `SeqCst` active-reader hazard guard. An overflow map is
+/// consulted only when `overflow_count > 0` (> 256 simultaneous live instances).
+const PARAM_TREE_SLOTS: usize = 256;
 
-fn param_trees() -> std::sync::MutexGuard<'static, HashMap<usize, Arc<AuParameterTree>>> {
-    PARAM_TREES
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
+struct ParamTreeSlot {
+    token: AtomicUsize,
+    readers: AtomicUsize,
+    ptr: AtomicPtr<AuParameterTree>,
 }
+
+impl ParamTreeSlot {
+    const fn new() -> Self {
+        Self {
+            token: AtomicUsize::new(0),
+            readers: AtomicUsize::new(0),
+            ptr: AtomicPtr::new(std::ptr::null_mut()),
+        }
+    }
+}
+
+struct ParamTreeTable {
+    slots: [ParamTreeSlot; PARAM_TREE_SLOTS],
+    writer_lock: Mutex<()>,
+    overflow_count: AtomicUsize,
+    overflow: Mutex<HashMap<usize, Arc<AuParameterTree>>>,
+}
+
+impl ParamTreeTable {
+    fn new() -> Self {
+        Self {
+            slots: std::array::from_fn(|_| ParamTreeSlot::new()),
+            writer_lock: Mutex::new(()),
+            overflow_count: AtomicUsize::new(0),
+            overflow: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn insert(&self, tok: usize, tree: Arc<AuParameterTree>) {
+        debug_assert_ne!(tok, 0);
+        let _writer = self
+            .writer_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let start = tok % PARAM_TREE_SLOTS;
+        for step in 0..PARAM_TREE_SLOTS {
+            let slot = &self.slots[(start + step) % PARAM_TREE_SLOTS];
+            if slot.token.load(Ordering::Acquire) == 0
+                && slot.ptr.load(Ordering::Acquire).is_null()
+                && slot.readers.load(Ordering::Acquire) == 0
+            {
+                let raw = Arc::into_raw(tree).cast_mut();
+                slot.ptr.store(raw, Ordering::Release);
+                slot.token.store(tok, Ordering::SeqCst);
+                return;
+            }
+        }
+        let mut overflow = self
+            .overflow
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if overflow.insert(tok, tree).is_none() {
+            self.overflow_count.fetch_add(1, Ordering::Release);
+        }
+    }
+
+    #[inline]
+    fn get(&self, tok: usize) -> Option<Arc<AuParameterTree>> {
+        let start = tok % PARAM_TREE_SLOTS;
+        for step in 0..PARAM_TREE_SLOTS {
+            let slot = &self.slots[(start + step) % PARAM_TREE_SLOTS];
+            if slot.token.load(Ordering::Acquire) != tok {
+                continue;
+            }
+            slot.readers.fetch_add(1, Ordering::SeqCst);
+            let cloned = if slot.token.load(Ordering::SeqCst) == tok {
+                let raw = slot.ptr.load(Ordering::Acquire);
+                if !raw.is_null() {
+                    // SAFETY: `remove()` stores `token = 0` with `SeqCst` BEFORE
+                    // waiting for `readers == 0` (`SeqCst`) to drop `raw`, so by
+                    // Dekker's ordering `raw` remains live with strong count >= 1
+                    // for the entire duration `readers > 0` after `token == tok`.
+                    unsafe {
+                        Arc::increment_strong_count(raw);
+                        Some(Arc::from_raw(raw))
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            slot.readers.fetch_sub(1, Ordering::Release);
+            if cloned.is_some() {
+                return cloned;
+            }
+        }
+        if self.overflow_count.load(Ordering::Acquire) == 0 {
+            return None;
+        }
+        self.overflow
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&tok)
+            .cloned()
+    }
+
+    fn remove(&self, tok: usize) {
+        let _writer = self
+            .writer_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let start = tok % PARAM_TREE_SLOTS;
+        for step in 0..PARAM_TREE_SLOTS {
+            let slot = &self.slots[(start + step) % PARAM_TREE_SLOTS];
+            if slot.token.load(Ordering::Acquire) == tok {
+                slot.token.store(0, Ordering::SeqCst);
+                while slot.readers.load(Ordering::SeqCst) != 0 {
+                    std::hint::spin_loop();
+                }
+                let raw = slot.ptr.swap(std::ptr::null_mut(), Ordering::AcqRel);
+                if !raw.is_null() {
+                    // SAFETY: `raw` came from `Arc::into_raw` in `insert` and all
+                    // active readers observed before `token = 0` have exited.
+                    unsafe {
+                        drop(Arc::from_raw(raw));
+                    }
+                }
+                return;
+            }
+        }
+        if self.overflow_count.load(Ordering::Acquire) > 0 {
+            let mut overflow = self
+                .overflow
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if overflow.remove(&tok).is_some() {
+                self.overflow_count.fetch_sub(1, Ordering::Release);
+            }
+        }
+    }
+}
+
+static PARAM_TREES: std::sync::LazyLock<ParamTreeTable> =
+    std::sync::LazyLock::new(ParamTreeTable::new);
 
 /// Decode the opaque token crossing the C ABI; null means no context.
 fn context_token(context: *mut AuContext) -> Option<EditorHandle> {
@@ -141,7 +280,7 @@ fn register_au_context(context: AuContext) -> *mut AuContext {
     let window_handle = context.window_handle;
     let token = AU_CONTEXTS.with(|registry| registry.insert(context));
     if let Ok(token) = token {
-        param_trees().insert(token.as_usize(), parameters);
+        PARAM_TREES.insert(token.as_usize(), parameters);
         token.as_usize() as *mut AuContext
     } else {
         if let Some(handle) = window_handle {
@@ -164,7 +303,7 @@ fn with_context_window<R>(
 #[inline]
 fn context_parameters(context: *mut AuContext) -> Option<Arc<AuParameterTree>> {
     let token = context_token(context)?;
-    param_trees().get(&token.as_usize()).cloned()
+    PARAM_TREES.get(token.as_usize())
 }
 
 fn clone_application_cell(app: &gpui::Application) -> Rc<AppCell> {
@@ -348,7 +487,7 @@ pub unsafe extern "C" fn gpui_au_destroy(context: *mut AuContext) {
         };
         // Stop real-time parameter access first; calls already holding
         // an `Arc` clone finish against the still-live tree.
-        param_trees().remove(&token.as_usize());
+        PARAM_TREES.remove(token.as_usize());
         let Some(window_handle) =
             AU_CONTEXTS.with(|registry| registry.with(token, |ctx| ctx.window_handle))
         else {
@@ -1152,6 +1291,49 @@ mod tests {
             assert_eq!(bounds_b_after.size.width, px(1024.0));
 
             gpui_au_destroy(ctx_b);
+        }
+    }
+
+    #[test]
+    fn param_tree_table_is_wait_free_under_concurrent_insert_lookup_remove() {
+        let table = Arc::new(ParamTreeTable::new());
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+
+        // Spawn two simulated real-time audio reader threads hammering `get`.
+        let mut readers = Vec::new();
+        for offset in [0usize, 17] {
+            let table_r = Arc::clone(&table);
+            let stop_r = Arc::clone(&stop);
+            readers.push(std::thread::spawn(move || {
+                let mut iter = 0usize;
+                while !stop_r.load(Ordering::Relaxed) {
+                    let tok = 10_000 + ((iter + offset) % 64) + 1;
+                    if let Some(tree) = table_r.get(tok) {
+                        let _ = tree.get_value(0);
+                    }
+                    iter = iter.wrapping_add(1);
+                }
+            }));
+        }
+
+        // UI writer inserts, updates, and removes 400 tokens (exercising slot reuse).
+        for round in 0..8usize {
+            let base = 10_000 + (round % 2) * 32;
+            for i in 1..=32 {
+                let tree = Arc::new(AuParameterTree::with_default_plugin_params());
+                let _ = tree.set_value(0, 0.5);
+                table.insert(base + i, tree);
+            }
+            for i in 1..=32 {
+                assert!(table.get(base + i).is_some());
+                table.remove(base + i);
+                assert!(table.get(base + i).is_none());
+            }
+        }
+
+        stop.store(true, Ordering::Relaxed);
+        for reader in readers {
+            reader.join().expect("reader thread must not panic");
         }
     }
 }

@@ -166,7 +166,9 @@ struct FrameRecord {
 static FRAMES: Mutex<BTreeMap<String, FrameRecord>> = Mutex::new(BTreeMap::new());
 
 fn frames() -> std::sync::MutexGuard<'static, BTreeMap<String, FrameRecord>> {
-    FRAMES.lock().expect("frame store lock poisoned")
+    FRAMES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 thread_local! {

@@ -244,7 +244,7 @@ const DEPENDENCY_HYGIENE_CHECKS: &[DependencyHygieneCheck] = &[
         command: "gpui_release_gates::vendored_patch_manifest()",
         status: DependencyHygieneStatus::Configured,
         purpose: "Keep active and inactive vendored patch reasons, upstream bases, and verification gates visible.",
-        evidence: "The vendored patch manifest records active patches for block, objc, zed-font-kit, the hand-maintained gpui_wgpu/gpui_windows backends, and the 16-crate script-vendored Zed v1.9.0 GPUI closure.",
+        evidence: "The vendored patch manifest records active patches for block, objc, zed-font-kit, the hand-maintained gpui_wgpu/gpui_windows/gpui_linux/gpui_web backends, and the pinned sotf-3rdparties Zed v1.25.2 GPUI closure.",
         release_requirement: "Re-run active patch verification and update retained-change notes before upgrading vendored crates.",
     },
 ];
@@ -320,7 +320,7 @@ pub const fn dependency_hygiene_report() -> DependencyHygieneReport {
     DependencyHygieneReport {
         schema_version: DEPENDENCY_HYGIENE_SCHEMA_VERSION,
         report_type: DEPENDENCY_HYGIENE_REPORT_TYPE,
-        reviewed_on: "2026-08-07",
+        reviewed_on: "2026-12-10",
         cargo_deny_policy_path: "deny.toml",
         checks: DEPENDENCY_HYGIENE_CHECKS,
         advisory_triage: DEPENDENCY_ADVISORY_TRIAGE,
@@ -347,7 +347,7 @@ mod tests {
 
         assert_eq!(report.schema_version, DEPENDENCY_HYGIENE_SCHEMA_VERSION);
         assert_eq!(report.report_type, DEPENDENCY_HYGIENE_REPORT_TYPE);
-        assert_eq!(report.reviewed_on, "2026-08-07");
+        assert_eq!(report.reviewed_on, "2026-12-10");
         assert_eq!(report.cargo_deny_policy_path, "deny.toml");
         assert!(!report.checks.is_empty());
         assert!(!report.advisory_triage.is_empty());

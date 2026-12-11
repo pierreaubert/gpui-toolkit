@@ -1373,4 +1373,20 @@ mod tests {
         huge.add(1e308, 1e308, "max");
         assert_eq!(huge.size(), 2);
     }
+
+    #[test]
+    fn test_drop_200k_coincident_points_on_2mib_stack() {
+        let handle = std::thread::Builder::new()
+            .stack_size(2 * 1024 * 1024)
+            .spawn(|| {
+                let pts: Vec<(usize, f64, f64)> = (0..200_000).map(|i| (i, 0.0, 0.0)).collect();
+                let tree = QuadTree::from_data(&pts, |p| p.1, |p| p.2);
+                assert_eq!(tree.size(), 200_000);
+                drop(tree);
+            })
+            .expect("spawn 2 MiB quadtree drop thread");
+        handle
+            .join()
+            .expect("dropping 200k coincident quadtree points must not overflow stack");
+    }
 }

@@ -22,3 +22,14 @@ impl<T> QuadPoint<T> {
         }
     }
 }
+
+impl<T> Drop for QuadPoint<T> {
+    fn drop(&mut self) {
+        // Iteratively unlink coincident-point chains so dropping hundreds of
+        // thousands of coincident points runs in O(1) stack space.
+        let mut current = self.next.take();
+        while let Some(mut boxed) = current {
+            current = boxed.next.take();
+        }
+    }
+}

@@ -124,7 +124,8 @@ async fn test_select_click_to_open(cx: &mut TestAppContext) {
     assert!(!*is_open.borrow(), "Select should be initially closed");
 
     // Click to open
-    if let Some(bounds) = cx.debug_bounds("toggle-test-select") {
+    {
+        let bounds = cx.debug_bounds("toggle-test-select").expect("missing debug_bounds for toggle-test-select");
         let center = bounds.center();
         cx.simulate_mouse_down(center, MouseButton::Left, Modifiers::default());
         cx.run_until_parked();
@@ -206,7 +207,8 @@ async fn test_select_option_selection(cx: &mut TestAppContext) {
     );
 
     // Open the dropdown
-    if let Some(bounds) = cx.debug_bounds("selection-test-select") {
+    {
+        let bounds = cx.debug_bounds("selection-test-select").expect("missing debug_bounds for selection-test-select");
         let center = bounds.center();
         cx.simulate_mouse_down(center, MouseButton::Left, Modifiers::default());
         cx.run_until_parked();
@@ -321,7 +323,8 @@ async fn test_select_keyboard_navigation(cx: &mut TestAppContext) {
     cx.run_until_parked();
 
     // Find and focus the select
-    if let Some(bounds) = cx.debug_bounds("keyboard-test-select") {
+    {
+        let bounds = cx.debug_bounds("keyboard-test-select").expect("missing debug_bounds for keyboard-test-select");
         let center = bounds.center();
         cx.simulate_mouse_down(center, MouseButton::Left, Modifiers::default());
         cx.simulate_mouse_up(center, MouseButton::Left, Modifiers::default());
@@ -395,7 +398,8 @@ async fn test_select_disabled_state(cx: &mut TestAppContext) {
     cx.run_until_parked();
 
     // Try clicking the disabled select
-    if let Some(bounds) = cx.debug_bounds("disabled-select") {
+    {
+        let bounds = cx.debug_bounds("disabled-select").expect("missing debug_bounds for disabled-select");
         let center = bounds.center();
         cx.simulate_mouse_down(center, MouseButton::Left, Modifiers::default());
         cx.simulate_mouse_up(center, MouseButton::Left, Modifiers::default());

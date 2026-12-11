@@ -157,7 +157,8 @@ async fn test_checkbox_click_toggles_on(cx: &mut TestAppContext) {
 
     assert!(!*checked.borrow(), "Should start unchecked");
 
-    if let Some(bounds) = cx.debug_bounds("test-checkbox") {
+    {
+        let bounds = cx.debug_bounds("test-checkbox").expect("missing debug_bounds for test-checkbox");
         let center = bounds.center();
         cx.simulate_mouse_down(center, MouseButton::Left, Modifiers::default());
         cx.simulate_mouse_up(center, MouseButton::Left, Modifiers::default());
@@ -191,7 +192,8 @@ async fn test_checkbox_click_toggles_off(cx: &mut TestAppContext) {
 
     assert!(*checked.borrow(), "Should start checked");
 
-    if let Some(bounds) = cx.debug_bounds("test-checkbox") {
+    {
+        let bounds = cx.debug_bounds("test-checkbox").expect("missing debug_bounds for test-checkbox");
         let center = bounds.center();
         cx.simulate_mouse_down(center, MouseButton::Left, Modifiers::default());
         cx.simulate_mouse_up(center, MouseButton::Left, Modifiers::default());
@@ -223,7 +225,8 @@ async fn test_checkbox_disabled_ignores_click(cx: &mut TestAppContext) {
     let mut cx = VisualTestContext::from_window(window.into(), cx);
     cx.run_until_parked();
 
-    if let Some(bounds) = cx.debug_bounds("test-checkbox") {
+    {
+        let bounds = cx.debug_bounds("test-checkbox").expect("missing debug_bounds for test-checkbox");
         let center = bounds.center();
         cx.simulate_mouse_down(center, MouseButton::Left, Modifiers::default());
         cx.simulate_mouse_up(center, MouseButton::Left, Modifiers::default());
@@ -332,7 +335,8 @@ async fn test_checkbox_multiple_toggles(cx: &mut TestAppContext) {
     let mut cx = VisualTestContext::from_window(window.into(), cx);
     cx.run_until_parked();
 
-    if let Some(bounds) = cx.debug_bounds("test-checkbox") {
+    {
+        let bounds = cx.debug_bounds("test-checkbox").expect("missing debug_bounds for test-checkbox");
         let center = bounds.center();
 
         // Toggle on

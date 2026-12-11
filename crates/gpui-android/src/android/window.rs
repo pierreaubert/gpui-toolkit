@@ -415,15 +415,81 @@ impl SafeAreaInsets {
     }
 }
 
+/// Thread-confined wrapper that makes storing `!Send` handles (such as
+/// `gpui_wgpu::GpuContext = Rc<RefCell<Option<WgpuContext>>>`) inside a
+/// `Mutex`-protected state struct sound across threads.
+///
+/// Every access asserts the caller is on the creator thread, and `Drop` only
+/// runs the inner destructor on that thread (forgetting the value if the last
+/// `Arc` happens to drop off-thread rather than racing non-atomic `Rc` counts).
+pub(crate) struct ThreadBound<T> {
+    owner: std::thread::ThreadId,
+    value: std::mem::ManuallyDrop<T>,
+}
+
+impl<T> ThreadBound<T> {
+    pub(crate) fn new(value: T) -> Self {
+        Self {
+            owner: std::thread::current().id(),
+            value: std::mem::ManuallyDrop::new(value),
+        }
+    }
+
+    pub(crate) fn get_expect(&self, context: &'static str) -> &T {
+        assert_eq!(
+            std::thread::current().id(),
+            self.owner,
+            "{context}: ThreadBound value accessed from non-owner thread"
+        );
+        &self.value
+    }
+
+    pub(crate) fn set(&mut self, value: T, context: &'static str) {
+        assert_eq!(
+            std::thread::current().id(),
+            self.owner,
+            "{context}: ThreadBound value replaced from non-owner thread"
+        );
+        // SAFETY: Verified we are on `self.owner`, and `self.value` is immediately
+        // re-initialized with `ManuallyDrop::new(value)`.
+        unsafe {
+            std::mem::ManuallyDrop::drop(&mut self.value);
+        }
+        self.value = std::mem::ManuallyDrop::new(value);
+    }
+}
+
+impl<T> Drop for ThreadBound<T> {
+    fn drop(&mut self) {
+        if std::thread::current().id() == self.owner {
+            // SAFETY: Running on the creator thread; dropped at most once in `Drop`.
+            unsafe {
+                std::mem::ManuallyDrop::drop(&mut self.value);
+            }
+        } else {
+            log::warn!(
+                "ThreadBound dropped off owner thread ({:?} != {:?}); leaking handle to prevent `!Send` UB",
+                std::thread::current().id(),
+                self.owner
+            );
+        }
+    }
+}
+
+// SAFETY: `ThreadBound<T>` never exposes `&T`, `&mut T`, or `T::drop` to any
+// thread other than `self.owner`.
+unsafe impl<T> Send for ThreadBound<T> {}
+unsafe impl<T> Sync for ThreadBound<T> {}
+
 struct WindowState {
     /// The `NativeWindow` handle.  Reference-counted via `ndk::NativeWindow`
     /// (Clone acquires, Drop releases).  `None` while the surface is
     /// unavailable (between `term_window` and the next `init_window`).
     native_window: Option<NativeWindow>,
 
-    /// Shared GPU context (instance + adapter + device + queue).
-    /// Created once and reused across window re-creations.
-    gpu_context: GpuContext,
+    /// Shared GPU context (instance + adapter + device + queue), confined to
+    /// the creator thread via `ThreadBound`.
+    gpu_context: ThreadBound<GpuContext>,
 
     /// The wgpu renderer from `gpui_wgpu`.  `None` while the surface is unavailable.
     renderer: Option<WgpuRenderer>,
@@ -570,7 +636,7 @@ impl AndroidWindow {
 
         let state = Arc::new(Mutex::new(WindowState {
             native_window: Some(native_window),
-            gpu_context,
+            gpu_context: ThreadBound::new(gpu_context),
             renderer: Some(renderer),
             width,
             height,
@@ -606,7 +672,7 @@ impl AndroidWindow {
     pub fn headless(width: i32, height: i32, scale_factor: f32) -> Arc<Self> {
         let state = Arc::new(Mutex::new(WindowState {
             native_window: None,
-            gpu_context: Rc::new(RefCell::new(None)),
+            gpu_context: ThreadBound::new(Rc::new(RefCell::new(None))),
             renderer: None,
             width,
             height,
@@ -681,11 +747,14 @@ impl AndroidWindow {
             }
         }
         if state.renderer.is_none() {
-            let ctx = if state.gpu_context.borrow().is_some() {
-                Rc::clone(&state.gpu_context)
+            let existing = state.gpu_context.get_expect("AndroidWindow::init_window");
+            let ctx = if existing.borrow().is_some() {
+                Rc::clone(existing)
             } else {
                 // Use the context from the platform; store it in our state too.
-                state.gpu_context = Rc::clone(&gpu_context);
+                state
+                    .gpu_context
+                    .set(Rc::clone(&gpu_context), "AndroidWindow::init_window");
                 gpu_context
             };
             let renderer = Self::create_renderer(&native_window, ctx, width, height, transparent)?;

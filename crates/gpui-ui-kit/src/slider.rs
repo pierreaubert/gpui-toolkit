@@ -450,8 +450,10 @@ impl RenderOnce for Slider {
             container = container.child(label_row);
         }
 
+        let debug_id = self.id.clone();
         let mut track = div()
             .id(self.id.clone())
+            .debug_selector(move || debug_id.to_string())
             .key_context("SliderControl")
             .track_focus(&focus_handle)
             .focusable()

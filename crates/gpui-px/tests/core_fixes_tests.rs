@@ -628,10 +628,12 @@ fn contour_isoline_heatmap_and_surface3d_share_arc_and_memoize_geometry() {
     let hm_svg = hm.to_svg().expect("heatmap svg");
     assert!(hm_svg.contains("gpui-px-colorbar"));
 
-    // Surface3DChart reuses prepared Surface3DElement across repeated cloned builds.
+    // Surface3DChart reuses prepared Surface3DElement across repeated cloned builds,
+    // even when intervening heap allocations occur between builds.
     let surf = surface3d(&[], 4, 4).with_shared_z(Arc::clone(&shared_z));
     assert_eq!(surf.prepared_build_count(), 0);
     surf.clone().build().expect("surface3d build 1");
+    let _intervening_design = Arc::new(gpui_design::DesignSystem::neutral());
     surf.clone().build().expect("surface3d build 2");
     surf.clone().build().expect("surface3d build 3");
     assert_eq!(

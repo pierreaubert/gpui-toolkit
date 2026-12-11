@@ -150,9 +150,11 @@ async fn test_potentiometer_click_to_increment(cx: &mut TestAppContext) {
     );
 
     // Click the potentiometer to increment (10% step = +10 on 0-100 range)
-    if let Some(bounds) = cx.debug_bounds("change-test-pot") {
+    {
+        let bounds = cx.debug_bounds("change-test-pot").expect("missing debug_bounds for change-test-pot");
         let center = bounds.center();
         cx.simulate_mouse_down(center, MouseButton::Left, Modifiers::default());
+        cx.simulate_mouse_up(center, MouseButton::Left, Modifiers::default());
         cx.run_until_parked();
 
         assert_eq!(
@@ -184,7 +186,8 @@ async fn test_potentiometer_on_select(cx: &mut TestAppContext) {
     assert!(!*selected.borrow(), "Should not be selected initially");
 
     // Click to select
-    if let Some(bounds) = cx.debug_bounds("select-test-pot") {
+    {
+        let bounds = cx.debug_bounds("select-test-pot").expect("missing debug_bounds for select-test-pot");
         let center = bounds.center();
         cx.simulate_mouse_down(center, MouseButton::Left, Modifiers::default());
         cx.run_until_parked();
@@ -222,14 +225,36 @@ async fn test_potentiometer_double_click_reset(cx: &mut TestAppContext) {
 
     // Double-click to reset (simulated via click with count=2 handled by component)
     // Note: Testing double-click requires the component's on_click handler to check click_count
-    if let Some(bounds) = cx.debug_bounds("reset-test-pot") {
+    {
+        let bounds = cx.debug_bounds("reset-test-pot").expect("missing debug_bounds for reset-test-pot");
         let center = bounds.center();
-        // Simulate two quick clicks
+        // Simulate first click, then second click with click_count = 2
         cx.simulate_mouse_down(center, MouseButton::Left, Modifiers::default());
         cx.simulate_mouse_up(center, MouseButton::Left, Modifiers::default());
-        cx.simulate_mouse_down(center, MouseButton::Left, Modifiers::default());
-        cx.simulate_mouse_up(center, MouseButton::Left, Modifiers::default());
+        cx.simulate_event(gpui::MouseDownEvent {
+            position: center,
+            modifiers: Modifiers::default(),
+            button: MouseButton::Left,
+            click_count: 2,
+            first_mouse: false,
+        });
+        cx.simulate_event(gpui::MouseUpEvent {
+            position: center,
+            modifiers: Modifiers::default(),
+            button: MouseButton::Left,
+            click_count: 2,
+        });
         cx.run_until_parked();
+        assert_eq!(
+            reset_count.load(Ordering::SeqCst),
+            1,
+            "double-clicking the potentiometer should reset once"
+        );
+        assert!(
+            (*value.borrow() - 50.0).abs() < 0.01,
+            "double-click reset should restore default value 50.0, got {}",
+            *value.borrow()
+        );
     }
 }
 
@@ -314,7 +339,8 @@ async fn test_potentiometer_disabled_state(cx: &mut TestAppContext) {
     cx.run_until_parked();
 
     // Try clicking the disabled potentiometer
-    if let Some(bounds) = cx.debug_bounds("disabled-pot") {
+    {
+        let bounds = cx.debug_bounds("disabled-pot").expect("missing debug_bounds for disabled-pot");
         let center = bounds.center();
         cx.simulate_mouse_down(center, MouseButton::Left, Modifiers::default());
         cx.simulate_mouse_up(center, MouseButton::Left, Modifiers::default());
@@ -421,7 +447,8 @@ async fn test_potentiometer_drag_start(cx: &mut TestAppContext) {
     cx.run_until_parked();
 
     // Mouse down should trigger drag start
-    if let Some(bounds) = cx.debug_bounds("drag-test-pot") {
+    {
+        let bounds = cx.debug_bounds("drag-test-pot").expect("missing debug_bounds for drag-test-pot");
         let center = bounds.center();
         cx.simulate_mouse_down(center, MouseButton::Left, Modifiers::default());
         cx.run_until_parked();
@@ -539,7 +566,8 @@ async fn test_potentiometer_scroll_wheel_up_increases_value(cx: &mut TestAppCont
         "Initial value should be 50"
     );
 
-    if let Some(bounds) = cx.debug_bounds("scroll-wheel-pot") {
+    {
+        let bounds = cx.debug_bounds("scroll-wheel-pot").expect("missing debug_bounds for scroll-wheel-pot");
         let center = bounds.center();
 
         cx.simulate_event(ScrollWheelEvent {
@@ -580,7 +608,8 @@ async fn test_potentiometer_scroll_wheel_down_decreases_value(cx: &mut TestAppCo
     let mut cx = VisualTestContext::from_window(window.into(), cx);
     cx.run_until_parked();
 
-    if let Some(bounds) = cx.debug_bounds("scroll-wheel-pot") {
+    {
+        let bounds = cx.debug_bounds("scroll-wheel-pot").expect("missing debug_bounds for scroll-wheel-pot");
         let center = bounds.center();
 
         cx.simulate_event(ScrollWheelEvent {
@@ -616,7 +645,8 @@ async fn test_potentiometer_scroll_wheel_shift_fine_control(cx: &mut TestAppCont
     let mut cx = VisualTestContext::from_window(window.into(), cx);
     cx.run_until_parked();
 
-    if let Some(bounds) = cx.debug_bounds("scroll-wheel-pot") {
+    {
+        let bounds = cx.debug_bounds("scroll-wheel-pot").expect("missing debug_bounds for scroll-wheel-pot");
         let center = bounds.center();
 
         cx.simulate_event(ScrollWheelEvent {
@@ -655,7 +685,8 @@ async fn test_potentiometer_scroll_wheel_respects_bounds(cx: &mut TestAppContext
     let mut cx = VisualTestContext::from_window(window.into(), cx);
     cx.run_until_parked();
 
-    if let Some(bounds) = cx.debug_bounds("scroll-wheel-pot") {
+    {
+        let bounds = cx.debug_bounds("scroll-wheel-pot").expect("missing debug_bounds for scroll-wheel-pot");
         let center = bounds.center();
 
         for _ in 0..10 {
@@ -711,7 +742,8 @@ async fn test_potentiometer_scroll_wheel_disabled_ignored(cx: &mut TestAppContex
     let mut cx = VisualTestContext::from_window(window.into(), cx);
     cx.run_until_parked();
 
-    if let Some(bounds) = cx.debug_bounds("scroll-disabled-pot") {
+    {
+        let bounds = cx.debug_bounds("scroll-disabled-pot").expect("missing debug_bounds for scroll-disabled-pot");
         let center = bounds.center();
 
         cx.simulate_event(ScrollWheelEvent {
@@ -750,7 +782,8 @@ async fn test_potentiometer_arrow_up_increases_value(cx: &mut TestAppContext) {
     let mut cx = VisualTestContext::from_window(window.into(), cx);
     cx.run_until_parked();
 
-    if let Some(bounds) = cx.debug_bounds("keyboard-pot") {
+    {
+        let bounds = cx.debug_bounds("keyboard-pot").expect("missing debug_bounds for keyboard-pot");
         let center = bounds.center();
         cx.simulate_mouse_down(center, MouseButton::Left, Modifiers::default());
         cx.simulate_mouse_up(center, MouseButton::Left, Modifiers::default());
@@ -787,7 +820,8 @@ async fn test_potentiometer_arrow_down_decreases_value(cx: &mut TestAppContext) 
     let mut cx = VisualTestContext::from_window(window.into(), cx);
     cx.run_until_parked();
 
-    if let Some(bounds) = cx.debug_bounds("keyboard-pot") {
+    {
+        let bounds = cx.debug_bounds("keyboard-pot").expect("missing debug_bounds for keyboard-pot");
         let center = bounds.center();
         cx.simulate_mouse_down(center, MouseButton::Left, Modifiers::default());
         cx.simulate_mouse_up(center, MouseButton::Left, Modifiers::default());
@@ -824,7 +858,8 @@ async fn test_potentiometer_home_sets_minimum(cx: &mut TestAppContext) {
     let mut cx = VisualTestContext::from_window(window.into(), cx);
     cx.run_until_parked();
 
-    if let Some(bounds) = cx.debug_bounds("keyboard-pot") {
+    {
+        let bounds = cx.debug_bounds("keyboard-pot").expect("missing debug_bounds for keyboard-pot");
         let center = bounds.center();
         cx.simulate_mouse_down(center, MouseButton::Left, Modifiers::default());
         cx.simulate_mouse_up(center, MouseButton::Left, Modifiers::default());
@@ -861,7 +896,8 @@ async fn test_potentiometer_end_sets_maximum(cx: &mut TestAppContext) {
     let mut cx = VisualTestContext::from_window(window.into(), cx);
     cx.run_until_parked();
 
-    if let Some(bounds) = cx.debug_bounds("keyboard-pot") {
+    {
+        let bounds = cx.debug_bounds("keyboard-pot").expect("missing debug_bounds for keyboard-pot");
         let center = bounds.center();
         cx.simulate_mouse_down(center, MouseButton::Left, Modifiers::default());
         cx.simulate_mouse_up(center, MouseButton::Left, Modifiers::default());
@@ -903,7 +939,8 @@ async fn test_potentiometer_escape_resets_value(cx: &mut TestAppContext) {
         "Initial value should be 75"
     );
 
-    if let Some(bounds) = cx.debug_bounds("keyboard-pot") {
+    {
+        let bounds = cx.debug_bounds("keyboard-pot").expect("missing debug_bounds for keyboard-pot");
         let center = bounds.center();
         cx.simulate_mouse_down(center, MouseButton::Left, Modifiers::default());
         cx.simulate_mouse_up(center, MouseButton::Left, Modifiers::default());
@@ -942,7 +979,8 @@ async fn test_potentiometer_percentage_clamped_at_max(cx: &mut TestAppContext) {
     let mut cx = VisualTestContext::from_window(window.into(), cx);
     cx.run_until_parked();
 
-    if let Some(bounds) = cx.debug_bounds("percentage-pot") {
+    {
+        let bounds = cx.debug_bounds("percentage-pot").expect("missing debug_bounds for percentage-pot");
         let center = bounds.center();
 
         for _ in 0..5 {
@@ -980,7 +1018,8 @@ async fn test_potentiometer_percentage_clamped_at_min(cx: &mut TestAppContext) {
     let mut cx = VisualTestContext::from_window(window.into(), cx);
     cx.run_until_parked();
 
-    if let Some(bounds) = cx.debug_bounds("percentage-pot") {
+    {
+        let bounds = cx.debug_bounds("percentage-pot").expect("missing debug_bounds for percentage-pot");
         let center = bounds.center();
 
         for _ in 0..5 {
@@ -1023,9 +1062,11 @@ async fn test_potentiometer_click_increments_by_10_percent(cx: &mut TestAppConte
         "Initial value should be 50"
     );
 
-    if let Some(bounds) = cx.debug_bounds("change-test-pot") {
+    {
+        let bounds = cx.debug_bounds("change-test-pot").expect("missing debug_bounds for change-test-pot");
         let center = bounds.center();
         cx.simulate_mouse_down(center, MouseButton::Left, Modifiers::default());
+        cx.simulate_mouse_up(center, MouseButton::Left, Modifiers::default());
         cx.run_until_parked();
 
         let new_val = *value.borrow();
@@ -1053,7 +1094,8 @@ async fn test_potentiometer_pointer_movement_does_not_click_step(cx: &mut TestAp
     let mut cx = VisualTestContext::from_window(window.into(), cx);
     cx.run_until_parked();
 
-    if let Some(bounds) = cx.debug_bounds("change-test-pot") {
+    {
+        let bounds = cx.debug_bounds("change-test-pot").expect("missing debug_bounds for change-test-pot");
         let start = bounds.center();
         let moved_down = point(start.x, start.y + gpui::px(1.0));
         cx.simulate_mouse_down(start, MouseButton::Left, Modifiers::default());
@@ -1088,7 +1130,8 @@ async fn test_potentiometer_log_scale_scroll(cx: &mut TestAppContext) {
     let mut cx = VisualTestContext::from_window(window.into(), cx);
     cx.run_until_parked();
 
-    if let Some(bounds) = cx.debug_bounds("log-scale-pot") {
+    {
+        let bounds = cx.debug_bounds("log-scale-pot").expect("missing debug_bounds for log-scale-pot");
         let center = bounds.center();
         let initial_value = *value.borrow();
 
@@ -1125,7 +1168,8 @@ async fn test_potentiometer_log_scale_home_sets_min(cx: &mut TestAppContext) {
     let mut cx = VisualTestContext::from_window(window.into(), cx);
     cx.run_until_parked();
 
-    if let Some(bounds) = cx.debug_bounds("log-scale-pot") {
+    {
+        let bounds = cx.debug_bounds("log-scale-pot").expect("missing debug_bounds for log-scale-pot");
         let center = bounds.center();
         cx.simulate_mouse_down(center, MouseButton::Left, Modifiers::default());
         cx.simulate_mouse_up(center, MouseButton::Left, Modifiers::default());
@@ -1159,7 +1203,8 @@ async fn test_potentiometer_log_scale_end_sets_max(cx: &mut TestAppContext) {
     let mut cx = VisualTestContext::from_window(window.into(), cx);
     cx.run_until_parked();
 
-    if let Some(bounds) = cx.debug_bounds("log-scale-pot") {
+    {
+        let bounds = cx.debug_bounds("log-scale-pot").expect("missing debug_bounds for log-scale-pot");
         let center = bounds.center();
         cx.simulate_mouse_down(center, MouseButton::Left, Modifiers::default());
         cx.simulate_mouse_up(center, MouseButton::Left, Modifiers::default());

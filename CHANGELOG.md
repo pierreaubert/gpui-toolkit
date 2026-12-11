@@ -2,43 +2,63 @@
 
 ## Unreleased
 
+## 0.11.8 (2026-12-10)
+
 ### Release hardening (no new features)
 
-Crate-by-crate hardening pass from `docs/release-hardening-review.md`;
-one commit per bug. Highlights by theme:
+Crate-by-crate hardening passes (`docs/release-hardening-review.md` and
+the 0.11.8 release-readiness sweep), with all 39 workspace crates and
+Python package metadata synchronized in lockstep at `0.11.8`:
 
-- Packaging: `publish = false` outside the publishable wave
-  (`gpui-layout-expr`, `gpui-profiler` remain publishable); every
-  `sotf-3rdparties` git dependency pinned to a revision; MSRV declared
-  and CI-tested at 1.100; version-sync, `cargo deny`, and toolkit
-  `doctor` gates wired into CI; scaffolder emits the workspace GPUI
-  spec and generated projects pass an unpatched `cargo check`.
-- Correctness: mesh compute WGSL that failed to parse (adapter init
-  now degrades to the CPU reference instead of panicking); isosurface
-  and clip point ids can no longer wrap past `u32`; mesh caches key on
-  retained `Arc` identity; FFI and foreign-parent boundary fixes
-  across macOS, iOS, Windows, Linux, and wasm.
-- Complexity: Barnes-Hut is the default many-body force (exact mode
-  stays available); Kahn topological order in sankey; horizon edge-set
-  in convex hull; heap-based pack closest-pair; oversized-tet list in
-  the volume grid with a bounded ray march; single-sort builder axis
-  allocation; size-aware probe indexing.
+- Packaging and release contract: `publish = false` outside the
+  publishable wave (`gpui-layout-expr`, `gpui-profiler` remain wave-1
+  publishable across `RELEASE.md`, `README.md`, `release_rc.py`, and
+  `gpui-release-gates`); every `sotf-3rdparties` git dependency pinned to
+  a revision (`Zed v1.25.2` snapshot); MSRV declared and CI-tested at
+  1.100; exact 39-crate + `Cargo.lock` + Python lockstep version sync in
+  `scripts/sync_versions.py`; `gpui-toolkit-cli` decoupled from native
+  windowing/GPU shader toolchains via optional `app` features on
+  `gpui-themes` and `gpui-component-lab`; `cargo deny` and toolkit
+  `doctor` gates wired into CI; scaffolder emits the workspace GPUI spec.
+- Correctness, FFI, and GPU lifecycle: wait-free 256-slot atomic hazard
+  table for `gpui-au` audio-thread parameter lookups; main-thread
+  value-snapshot `IosDisplay` and `ffi_boundary` guards across
+  `gpui-ios`; `ThreadBound<GpuContext>`, `jni_boundary` panic guards, and
+  Android bundle manifest path validation; `PoisonError::into_inner`
+  recovery on `gpui-macos-platform-view` and Android URL queues;
+  `window.drop_image` retirement queues for `Surface3DElement`,
+  `SphereGalleryView`, QR raster cache eviction, and `ComponentLab`
+  backend compare views; direct polyhedral `clip_halfspace` support for
+  `Hexahedron`, `Wedge`, and `Pyramid` cells with interior-face
+  cancellation; mesh compute WGSL graceful CPU fallback; `u32`-checked
+  isosurface/clip point IDs; `Arc`-identity mesh caches.
+- Complexity and stack safety: iterative arena-backed Sankey cycle
+  detection and precomputed layer-sort keys; iterative `Drop` for
+  `QuadPoint<T>`; deterministic golden-angle separation and soft-core
+  clamping for coincident Barnes-Hut force nodes; `O(1)` `rem_euclid`
+  label angle normalization; 8x8x8 macro-grid culling with exact
+  4-plane barycentric box overlap tests for oversized volume tetrahedra;
+  hoisted scratch buffers in `convex_hull`; ascending active-break
+  compaction and short-tail early exit in `gpui-pretext`; heap-based
+  pack closest-pair; single-sort builder axis allocation; size-aware
+  probe indexing.
 - Robustness: untrusted-input caps (density grid, scanline spans,
   contour grids, file parsers) with checked arithmetic; symlink-safe,
   atomic toolkit-cli file writes; bounded profiler thread registry
   and pretext measure cache.
-- Testing and CI: oracle comparison is a real gate again; rope
-  proptests against a `String` oracle; fuzz targets for layout-expr
-  and markdown parsers; exact boundary tests for parser depth caps;
-  native Rust tests for the Python extension's validation paths;
-  force-tick allocation contract running in CI; timer tests wait on
-  conditions instead of sleeps and CI no longer retries failures;
-  per-crate coverage floors for all portable crates; duplicated CI
-  test passes removed.
+- Testing and CI: `.debug_selector` instrumentation on interactive UI and
+  audio components with all 150 `cx.debug_bounds(...)` checks converted
+  from silent `if let Some` skips to hard `.expect(...)` assertions and
+  stateful `Accordion` assertions; oracle comparison gate restored; rope
+  proptests against a `String` oracle; fuzz targets for layout-expr and
+  markdown parsers; native Rust tests for the Python extension's
+  validation paths and Android bundle path sanitizer; force-tick
+  allocation contract running in CI; deterministic condition-based timer
+  tests; per-crate coverage floors across portable and foreign-parent
+  crates (`gpui-px` calibrated cross-platform at `80.5%`).
 
 Known limits: Windows and Linux native code paths are not yet
-typechecked on-target (needs CI runners); the `gpui-px` coverage
-floor is calibrated on the ubuntu coverage lane.
+typechecked on-target locally (needs CI runners).
 
 ## 2026-12-06
 

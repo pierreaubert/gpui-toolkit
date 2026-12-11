@@ -219,7 +219,10 @@ async fn test_alert_close_callback(cx: &mut TestAppContext) {
     cx.run_until_parked();
 
     // Click on the close button
-    if let Some(bounds) = cx.debug_bounds("alert-close") {
+    {
+        let bounds = cx
+            .debug_bounds("closeable-alert-close")
+            .expect("missing debug_bounds for closeable-alert-close");
         let center = bounds.center();
         cx.simulate_mouse_down(center, MouseButton::Left, Modifiers::default());
         cx.simulate_mouse_up(center, MouseButton::Left, Modifiers::default());

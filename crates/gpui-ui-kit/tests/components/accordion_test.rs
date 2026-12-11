@@ -6,22 +6,26 @@ use gpui_ui_kit::accordion::{Accordion, AccordionItem, AccordionMode, AccordionO
 #[test]
 fn test_accordion_modes() {
     let single = Accordion::new().mode(AccordionMode::Single);
-    drop(single);
+    assert_eq!(single.current_mode(), AccordionMode::Single);
+    assert_eq!(single.item_count(), 0);
 
     let multiple = Accordion::new().mode(AccordionMode::Multiple);
-    drop(multiple);
+    assert_eq!(multiple.current_mode(), AccordionMode::Multiple);
 }
 
 #[test]
 fn test_accordion_orientations() {
     let vertical = Accordion::new().orientation(AccordionOrientation::Vertical);
-    drop(vertical);
+    assert_eq!(vertical.current_orientation(), AccordionOrientation::Vertical);
 
     let horizontal = Accordion::new().orientation(AccordionOrientation::Horizontal);
-    drop(horizontal);
+    assert_eq!(
+        horizontal.current_orientation(),
+        AccordionOrientation::Horizontal
+    );
 
     let side = Accordion::new().orientation(AccordionOrientation::Side);
-    drop(side);
+    assert_eq!(side.current_orientation(), AccordionOrientation::Side);
 }
 
 #[test]
@@ -40,7 +44,14 @@ fn test_accordion_configuration() {
         .orientation(AccordionOrientation::Vertical)
         .expanded(vec!["item-1".into(), "item-2".into()]);
 
-    drop(accordion);
+    assert_eq!(accordion.item_count(), 3);
+    assert_eq!(accordion.current_mode(), AccordionMode::Multiple);
+    assert_eq!(accordion.current_orientation(), AccordionOrientation::Vertical);
+    assert_eq!(
+        accordion.expanded_ids(),
+        &[SharedString::from("item-1"), SharedString::from("item-2")]
+    );
+    assert!(!accordion.has_on_change());
 }
 
 #[test]
@@ -85,7 +96,9 @@ fn test_accordion_supports_mouse_click() {
         .mode(AccordionMode::Single)
         .on_change(|_id, _is_expanded, _window, _cx| {});
 
-    drop(accordion);
+    assert_eq!(accordion.item_count(), 2);
+    assert_eq!(accordion.current_mode(), AccordionMode::Single);
+    assert!(accordion.has_on_change());
 }
 
 #[test]
@@ -100,7 +113,9 @@ fn test_accordion_headers_clickable() {
         .expanded(vec!["item-1".into()])
         .on_change(|_id, _is_expanded, _window, _cx| {});
 
-    drop(accordion);
+    assert_eq!(accordion.item_count(), 2);
+    assert_eq!(accordion.expanded_ids(), &[SharedString::from("item-1")]);
+    assert!(accordion.has_on_change());
 }
 
 #[test]
@@ -116,5 +131,7 @@ fn test_disabled_accordion_item_no_events() {
         .items(items)
         .on_change(|_id, _is_expanded, _window, _cx| {});
 
-    drop(accordion);
+    assert_eq!(accordion.item_count(), 2);
+    assert!(accordion.expanded_ids().is_empty());
+    assert!(accordion.has_on_change());
 }

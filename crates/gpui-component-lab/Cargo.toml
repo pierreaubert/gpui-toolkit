@@ -1,6 +1,6 @@
 [package]
 name = "gpui-component-lab"
-version = "0.11.0"
+version = "0.11.8"
 authors.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -14,17 +14,28 @@ publish = false
 workspace = true
 
 [features]
-default = []
+default = ["app"]
+app = [
+    "dep:clap",
+    "dep:gpui-audio-kit",
+    "dep:gpui-d3rs",
+    "dep:gpui-miniapp",
+    "dep:gpui-profiler",
+    "dep:gpui-px",
+    "dep:gpui-showcase",
+    "dep:shlex",
+]
 autoeq = []
-gpu-2d = ["gpui-px/gpu-2d", "gpui-d3rs/gpu-2d"]
-gpu-3d = ["gpui-px/gpu-3d", "gpui-d3rs/gpu-3d"]
-profiler = ["gpui-profiler/global-allocator"]
+gpu-2d = ["app", "gpui-px/gpu-2d", "gpui-d3rs/gpu-2d"]
+gpu-3d = ["app", "gpui-px/gpu-3d", "gpui-d3rs/gpu-3d"]
+profiler = ["app", "gpui-profiler/global-allocator"]
 reqwest = []
 showcase = []
 spinorama = []
 tokio = []
 urlencoding = []
 visual-capture = [
+    "app",
     "gpui/test-support",
     "dep:gpui_macos",
     "gpui_macos/test-support",
@@ -33,21 +44,21 @@ visual-capture = [
 
 [dependencies]
 anyhow = { workspace = true }
-clap = { workspace = true }
+clap = { workspace = true, optional = true }
 gpui = { workspace = true }
-gpui-audio-kit = { workspace = true }
+gpui-audio-kit = { workspace = true, optional = true }
 gpui-design-tools = { workspace = true }
 gpui-design = { workspace = true }
-gpui-miniapp = { workspace = true }
-gpui-profiler = { workspace = true }
-gpui-px = { workspace = true, features = ["gpui", "gpu-3d", "gpu-metal"] }
-gpui-d3rs = { workspace = true }
-gpui-showcase = { workspace = true }
+gpui-miniapp = { workspace = true, optional = true }
+gpui-profiler = { workspace = true, optional = true }
+gpui-px = { workspace = true, features = ["gpui", "gpu-3d", "gpu-metal"], optional = true }
+gpui-d3rs = { workspace = true, optional = true }
+gpui-showcase = { workspace = true, optional = true }
 gpui-ui-kit = { workspace = true }
 image = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
-shlex = "2.0.1"
+shlex = { version = "2.0.1", optional = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 gpui_macos = { workspace = true, optional = true }
@@ -62,3 +73,4 @@ path = "src/lib.rs"
 [[bin]]
 name = "gpui-component-lab"
 path = "src/bin/gpui_component_lab.rs"
+required-features = ["app"]

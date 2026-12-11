@@ -105,7 +105,8 @@ async fn test_drag_start_sets_drag_state(cx: &mut TestAppContext) {
     let mut cx = VisualTestContext::from_window(window.into(), cx);
     cx.run_until_parked();
 
-    if let Some(bounds) = cx.debug_bounds("resize-divider") {
+    {
+        let bounds = cx.debug_bounds("resize-divider").expect("missing debug_bounds for resize-divider");
         let center = bounds.center();
         cx.simulate_mouse_down(center, MouseButton::Left, Modifiers::default());
         cx.run_until_parked();
@@ -128,7 +129,8 @@ async fn test_drag_right_increases_left_panel_width(cx: &mut TestAppContext) {
 
     assert!((*state_check.left_width.borrow() - INITIAL_WIDTH).abs() < 0.01);
 
-    if let Some(bounds) = cx.debug_bounds("resize-divider") {
+    {
+        let bounds = cx.debug_bounds("resize-divider").expect("missing debug_bounds for resize-divider");
         let center = bounds.center();
 
         // Mouse down on divider
@@ -161,7 +163,8 @@ async fn test_drag_left_decreases_left_panel_width(cx: &mut TestAppContext) {
     let mut cx = VisualTestContext::from_window(window.into(), cx);
     cx.run_until_parked();
 
-    if let Some(bounds) = cx.debug_bounds("resize-divider") {
+    {
+        let bounds = cx.debug_bounds("resize-divider").expect("missing debug_bounds for resize-divider");
         let center = bounds.center();
 
         cx.simulate_mouse_down(center, MouseButton::Left, Modifiers::default());
@@ -191,14 +194,15 @@ async fn test_drag_clamps_at_min_size(cx: &mut TestAppContext) {
     let mut cx = VisualTestContext::from_window(window.into(), cx);
     cx.run_until_parked();
 
-    if let Some(bounds) = cx.debug_bounds("resize-divider") {
+    {
+        let bounds = cx.debug_bounds("resize-divider").expect("missing debug_bounds for resize-divider");
         let center = bounds.center();
 
         cx.simulate_mouse_down(center, MouseButton::Left, Modifiers::default());
         cx.run_until_parked();
 
-        // Drag way past min
-        let new_pos = point(center.x - px(500.0), center.y);
+        // Drag past min while remaining within the 600px root container hitbox
+        let new_pos = point(px(10.0), center.y);
         cx.simulate_mouse_move(new_pos, Some(MouseButton::Left), Modifiers::default());
         cx.run_until_parked();
 
@@ -219,14 +223,15 @@ async fn test_drag_clamps_at_max_size(cx: &mut TestAppContext) {
     let mut cx = VisualTestContext::from_window(window.into(), cx);
     cx.run_until_parked();
 
-    if let Some(bounds) = cx.debug_bounds("resize-divider") {
+    {
+        let bounds = cx.debug_bounds("resize-divider").expect("missing debug_bounds for resize-divider");
         let center = bounds.center();
 
         cx.simulate_mouse_down(center, MouseButton::Left, Modifiers::default());
         cx.run_until_parked();
 
-        // Drag way past max
-        let new_pos = point(center.x + px(500.0), center.y);
+        // Drag past max while remaining within the 600px root container hitbox
+        let new_pos = point(px(590.0), center.y);
         cx.simulate_mouse_move(new_pos, Some(MouseButton::Left), Modifiers::default());
         cx.run_until_parked();
 
@@ -247,7 +252,8 @@ async fn test_mouse_up_ends_drag(cx: &mut TestAppContext) {
     let mut cx = VisualTestContext::from_window(window.into(), cx);
     cx.run_until_parked();
 
-    if let Some(bounds) = cx.debug_bounds("resize-divider") {
+    {
+        let bounds = cx.debug_bounds("resize-divider").expect("missing debug_bounds for resize-divider");
         let center = bounds.center();
 
         cx.simulate_mouse_down(center, MouseButton::Left, Modifiers::default());

@@ -55,8 +55,10 @@ impl Link {
         let accent = theme.accent;
         let accent_hover = theme.accent_hover;
 
+        let debug_id = self.id.clone();
         let mut link = div()
             .id(self.id)
+            .debug_selector(move || debug_id.to_string())
             .font_family(theme.font_family.clone())
             .text_color(accent)
             .cursor_pointer()

@@ -461,8 +461,10 @@ impl RenderOnce for FocusGroup {
                 .clone(),
         };
 
+        let debug_id = self.id.clone();
         let mut container = div()
             .id(self.id)
+            .debug_selector(move || debug_id.to_string())
             .track_focus(&focus_handle)
             .flex()
             .gap(gap)
@@ -626,7 +628,12 @@ impl RenderOnce for FocusTrap {
                 .clone(),
         };
 
-        let mut container = div().id(self.id).track_focus(&focus_handle).focusable();
+        let debug_id = self.id.clone();
+        let mut container = div()
+            .id(self.id)
+            .debug_selector(move || debug_id.to_string())
+            .track_focus(&focus_handle)
+            .focusable();
 
         if !focus_targets.is_empty() {
             // Capture phase: the trap must see Tab before a focused descendant

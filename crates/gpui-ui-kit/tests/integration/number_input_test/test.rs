@@ -88,7 +88,8 @@ async fn test_number_input_increment_button_click(cx: &mut TestAppContext) {
     cx.run_until_parked();
 
     // Find the increment button (right side of the input)
-    if let Some(bounds) = cx.debug_bounds("button-test-input") {
+    {
+        let bounds = cx.debug_bounds("button-test-input").expect("missing debug_bounds for button-test-input");
         // The + button is on the right side
         let button_x = bounds.right() - gpui::px(14.0); // Approximate center of + button
         let button_y = bounds.center().y;
@@ -131,7 +132,8 @@ async fn test_number_input_decrement_button_click(cx: &mut TestAppContext) {
     cx.run_until_parked();
 
     // Find the decrement button (left side of the input)
-    if let Some(bounds) = cx.debug_bounds("button-test-input") {
+    {
+        let bounds = cx.debug_bounds("button-test-input").expect("missing debug_bounds for button-test-input");
         // The - button is on the left side
         let button_x = bounds.left() + gpui::px(14.0); // Approximate center of - button
         let button_y = bounds.center().y;
@@ -173,7 +175,8 @@ async fn test_number_input_multiple_button_clicks(cx: &mut TestAppContext) {
     let mut cx = VisualTestContext::from_window(window.into(), cx);
     cx.run_until_parked();
 
-    if let Some(bounds) = cx.debug_bounds("button-test-input") {
+    {
+        let bounds = cx.debug_bounds("button-test-input").expect("missing debug_bounds for button-test-input");
         let inc_button_pos = gpui::point(bounds.right() - gpui::px(14.0), bounds.center().y);
 
         // Click + button 3 times
@@ -258,7 +261,8 @@ async fn test_number_input_respects_min_bound(cx: &mut TestAppContext) {
     let mut cx = VisualTestContext::from_window(window.into(), cx);
     cx.run_until_parked();
 
-    if let Some(bounds) = cx.debug_bounds("min-bound-input") {
+    {
+        let bounds = cx.debug_bounds("min-bound-input").expect("missing debug_bounds for min-bound-input");
         let dec_button_pos = gpui::point(bounds.left() + gpui::px(14.0), bounds.center().y);
 
         // Click - button - should clamp to 0
@@ -317,7 +321,8 @@ async fn test_number_input_respects_max_bound(cx: &mut TestAppContext) {
     let mut cx = VisualTestContext::from_window(window.into(), cx);
     cx.run_until_parked();
 
-    if let Some(bounds) = cx.debug_bounds("max-bound-input") {
+    {
+        let bounds = cx.debug_bounds("max-bound-input").expect("missing debug_bounds for max-bound-input");
         let inc_button_pos = gpui::point(bounds.right() - gpui::px(14.0), bounds.center().y);
 
         // Click + button - should clamp to 100
@@ -521,7 +526,8 @@ async fn test_number_input_disabled_no_callback(cx: &mut TestAppContext) {
     let mut cx = VisualTestContext::from_window(window.into(), cx);
     cx.run_until_parked();
 
-    if let Some(bounds) = cx.debug_bounds("disabled-callback-input") {
+    {
+        let bounds = cx.debug_bounds("disabled-callback-input").expect("missing debug_bounds for disabled-callback-input");
         // Try clicking + button on disabled input
         let inc_button_pos = gpui::point(bounds.right() - gpui::px(14.0), bounds.center().y);
         cx.simulate_mouse_down(inc_button_pos, MouseButton::Left, Modifiers::default());
@@ -560,7 +566,8 @@ async fn test_number_input_click_to_edit(cx: &mut TestAppContext) {
     let mut cx = VisualTestContext::from_window(window.into(), cx);
     cx.run_until_parked();
 
-    if let Some(bounds) = cx.debug_bounds("edit-test-input") {
+    {
+        let bounds = cx.debug_bounds("edit-test-input").expect("missing debug_bounds for edit-test-input");
         // Click on the value field (center of the input)
         let center = bounds.center();
         cx.simulate_mouse_down(center, MouseButton::Left, Modifiers::default());
@@ -601,7 +608,8 @@ async fn test_number_input_double_click_selects_all(cx: &mut TestAppContext) {
     let mut cx = VisualTestContext::from_window(window.into(), cx);
     cx.run_until_parked();
 
-    if let Some(bounds) = cx.debug_bounds("edit-test-input") {
+    {
+        let bounds = cx.debug_bounds("edit-test-input").expect("missing debug_bounds for edit-test-input");
         let center = bounds.center();
 
         // Double-click to select all. The GPUI mouse helpers emit click_count = 1,
@@ -649,7 +657,8 @@ async fn test_number_input_escape_cancels_edit(cx: &mut TestAppContext) {
     let mut cx = VisualTestContext::from_window(window.into(), cx);
     cx.run_until_parked();
 
-    if let Some(bounds) = cx.debug_bounds("edit-test-input") {
+    {
+        let bounds = cx.debug_bounds("edit-test-input").expect("missing debug_bounds for edit-test-input");
         let center = bounds.center();
 
         // Click to edit
@@ -696,7 +705,8 @@ async fn test_number_input_arrow_keys_adjust_value(cx: &mut TestAppContext) {
     let mut cx = VisualTestContext::from_window(window.into(), cx);
     cx.run_until_parked();
 
-    if let Some(bounds) = cx.debug_bounds("change-test-input") {
+    {
+        let bounds = cx.debug_bounds("change-test-input").expect("missing debug_bounds for change-test-input");
         let center = bounds.center();
 
         // Click to focus
@@ -746,7 +756,8 @@ async fn test_number_input_scroll_wheel(cx: &mut TestAppContext) {
     let mut cx = VisualTestContext::from_window(window.into(), cx);
     cx.run_until_parked();
 
-    if let Some(bounds) = cx.debug_bounds("change-test-input") {
+    {
+        let bounds = cx.debug_bounds("change-test-input").expect("missing debug_bounds for change-test-input");
         let center = bounds.center();
 
         // Plain wheel without focus must propagate to the page scrollport:
@@ -814,7 +825,8 @@ async fn test_number_input_invalid_text_reverts(cx: &mut TestAppContext) {
     let mut cx = VisualTestContext::from_window(window.into(), cx);
     cx.run_until_parked();
 
-    if let Some(bounds) = cx.debug_bounds("change-test-input") {
+    {
+        let bounds = cx.debug_bounds("change-test-input").expect("missing debug_bounds for change-test-input");
         let center = bounds.center();
 
         // Click to focus and edit
@@ -969,7 +981,8 @@ async fn test_number_input_blocks_parent_shortcuts(cx: &mut TestAppContext) {
     cx.run_until_parked();
 
     // 1. Click to enter edit mode
-    if let Some(bounds) = cx.debug_bounds("test-input") {
+    {
+        let bounds = cx.debug_bounds("test-input").expect("missing debug_bounds for test-input");
         cx.simulate_mouse_down(bounds.center(), MouseButton::Left, Modifiers::default());
         cx.simulate_mouse_up(bounds.center(), MouseButton::Left, Modifiers::default());
         cx.run_until_parked();

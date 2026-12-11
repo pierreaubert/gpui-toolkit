@@ -253,7 +253,9 @@ pub fn handle_scroll(
             if delta_x.abs() > 0.0001 {
                 delta_x
             } else if delta_y.abs() > 0.0001 {
-                delta_y
+                // Vertical wheel over a horizontal slider: wheel up (negative Y)
+                // increases the value just like vertical/rotational controls.
+                -delta_y
             } else {
                 return None;
             }

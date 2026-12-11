@@ -115,8 +115,10 @@ pub(super) fn render_close_button(
     design: &DesignSystem,
     cx: &mut Context<TabsEntity>,
 ) -> Stateful<Div> {
+    let close_debug_id = close_element_id.clone();
     let mut close_btn = div()
         .id(close_element_id)
+        .debug_selector(move || close_debug_id.to_string())
         .text_size(px(design.typography.small_size))
         .text_color(colors.close_color)
         .when(close_hovered, |s| s.text_color(colors.close_hover_color));
@@ -182,8 +184,10 @@ pub(super) fn render_underline_tab(
         ..
     } = tab;
 
+    let tab_debug_id = tab_element_id.clone();
     let mut tab_content = div()
         .id(tab_element_id)
+        .debug_selector(move || tab_debug_id.to_string())
         .flex()
         .items_center()
         .gap(px(design.spacing.control_gap))
@@ -287,8 +291,10 @@ pub(super) fn render_card_tab(
         ..
     } = tab;
 
+    let tab_debug_id = tab_element_id.clone();
     let mut tab_el = div()
         .id(tab_element_id)
+        .debug_selector(move || tab_debug_id.to_string())
         .flex()
         .items_center()
         .gap(px(design.spacing.control_gap))
@@ -410,8 +416,10 @@ pub(super) fn render_regular_tab(
         ..
     } = tab;
 
+    let tab_debug_id = tab_element_id.clone();
     let mut tab_el = div()
         .id(tab_element_id)
+        .debug_selector(move || tab_debug_id.to_string())
         .flex()
         .items_center()
         .gap(px(design.spacing.control_gap))

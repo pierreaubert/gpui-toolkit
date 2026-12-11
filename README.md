@@ -123,9 +123,10 @@ The gallery is built with `just demo-site`; `just wasm-gallery` additionally
 captures every query-addressable section in the showcase applications.
 
 This is pre-1.0 software with a deliberately narrow crates.io surface. The
-first registry wave is `gpui-design`, `gpui-profiler`, and
-`gpui-ui-kit-macros`; GPUI-dependent crates are distributed as source beta.
-See [RELEASE.md](./RELEASE.md) for exact lanes and guarantees.
+first registry wave is `gpui-layout-expr` and `gpui-profiler` (with
+`gpui-ui-kit-macros` and `gpui-pretext` queued for wave 2 once wave-1
+predecessors land on crates.io); GPUI-dependent crates are distributed as
+source beta. See [RELEASE.md](./RELEASE.md) for exact lanes and guarantees.
 
 ## Examples
 

@@ -106,7 +106,8 @@ async fn test_accordion_click_to_expand(cx: &mut TestAppContext) {
     );
 
     // Click on first section header to expand
-    if let Some(bounds) = cx.debug_bounds("accordion-header-section-a") {
+    {
+        let bounds = cx.debug_bounds("accordion-header-section-a").expect("missing debug_bounds for accordion-header-section-a");
         let center = bounds.center();
         cx.simulate_mouse_down(center, MouseButton::Left, Modifiers::default());
         cx.simulate_mouse_up(center, MouseButton::Left, Modifiers::default());
@@ -365,7 +366,8 @@ async fn test_accordion_disabled_item(cx: &mut TestAppContext) {
     cx.run_until_parked();
 
     // Try clicking the disabled item
-    if let Some(bounds) = cx.debug_bounds("accordion-header-disabled-item") {
+    {
+        let bounds = cx.debug_bounds("accordion-header-disabled-item").expect("missing debug_bounds for accordion-header-disabled-item");
         let center = bounds.center();
         cx.simulate_mouse_down(center, MouseButton::Left, Modifiers::default());
         cx.simulate_mouse_up(center, MouseButton::Left, Modifiers::default());
@@ -550,7 +552,8 @@ async fn test_accordion_collapse_expanded_item(cx: &mut TestAppContext) {
     );
 
     // Click to collapse
-    if let Some(bounds) = cx.debug_bounds("accordion-header-collapse-test") {
+    {
+        let bounds = cx.debug_bounds("accordion-header-collapse-test").expect("missing debug_bounds for accordion-header-collapse-test");
         let center = bounds.center();
         cx.simulate_mouse_down(center, MouseButton::Left, Modifiers::default());
         cx.simulate_mouse_up(center, MouseButton::Left, Modifiers::default());

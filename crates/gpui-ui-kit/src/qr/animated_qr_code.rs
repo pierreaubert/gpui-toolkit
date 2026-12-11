@@ -2,7 +2,7 @@ use super::misc::MIN_MODULE_PX;
 use super::misc::QUIET_ZONE;
 use super::misc::clamped_scroll_range;
 use super::misc::ease_in_out_cubic;
-use super::paint::cached_rasterize_qr_image;
+use super::paint::{cached_rasterize_qr_image, drain_evicted_qr_images};
 use super::{QrCodeError, QrCodeLimits};
 use crate::theme::ThemeExt;
 use gpui::prelude::{Context, IntoElement, Render, Styled};
@@ -196,6 +196,7 @@ impl Render for AnimatedQrCode {
             return canvas(
                 move |_bounds, _window, _cx| image,
                 move |bounds, image, window, _cx| {
+                    drain_evicted_qr_images(window);
                     if let Some(image) = image {
                         let _ =
                             window.paint_image(bounds, bounds, Corners::default(), image, 0, false);
@@ -236,6 +237,7 @@ impl Render for AnimatedQrCode {
         canvas(
             move |_bounds, _window, _cx| image,
             move |bounds, image, window, _cx| {
+                drain_evicted_qr_images(window);
                 let Some(image) = image else { return };
 
                 // Paint the complete raster at the zoomed size, then shift it

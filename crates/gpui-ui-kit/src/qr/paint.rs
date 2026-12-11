@@ -1,14 +1,14 @@
 use super::misc::QUIET_ZONE;
-use gpui::{RenderImage, Rgba};
+use gpui::{RenderImage, Rgba, Window};
 use image::{Frame, RgbaImage};
 use qrcode::types::Color as QrColor;
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 
 /// Bound for the shared QR raster cache: one entry per distinct
-/// (matrix content, colors) combination, evicted wholesale when full,
-/// mirroring the workflow canvas connection-path cache.
+/// (matrix content, colors) combination, evicted FIFO when full and queued
+/// for `window.drop_image` so GPUI sprite-atlas textures never leak.
 const QR_RASTER_CACHE_CAPACITY: usize = 32;
 
 /// Cache key for a rasterized QR bitmap. Matrix content is hashed so any
@@ -50,9 +50,33 @@ fn qr_cache_key(
     }
 }
 
+struct QrRasterCache {
+    entries: HashMap<QrRasterCacheKey, Arc<RenderImage>>,
+    order: VecDeque<QrRasterCacheKey>,
+    evicted: Vec<Arc<RenderImage>>,
+}
+
+impl QrRasterCache {
+    fn new() -> Self {
+        Self {
+            entries: HashMap::new(),
+            order: VecDeque::new(),
+            evicted: Vec::new(),
+        }
+    }
+}
+
 thread_local! {
-    static QR_RASTER_CACHE: RefCell<HashMap<QrRasterCacheKey, Arc<RenderImage>>> =
-        RefCell::new(HashMap::new());
+    static QR_RASTER_CACHE: RefCell<QrRasterCache> = RefCell::new(QrRasterCache::new());
+}
+
+/// Release any evicted QR `RenderImage`s from GPUI's sprite atlas.
+pub(super) fn drain_evicted_qr_images(window: &mut Window) {
+    QR_RASTER_CACHE.with(|cache| {
+        for evicted in cache.borrow_mut().evicted.drain(..) {
+            let _ = window.drop_image(evicted);
+        }
+    });
 }
 
 /// Rasterize the QR matrix through a bounded shared cache.
@@ -68,15 +92,25 @@ pub(super) fn cached_rasterize_qr_image(
 ) -> Option<Arc<RenderImage>> {
     let key = qr_cache_key(colors, modules, fg_color, bg_color);
     QR_RASTER_CACHE.with(|cache| {
-        if let Some(image) = cache.borrow().get(&key) {
+        if let Some(image) = cache.borrow().entries.get(&key) {
             return Some(Arc::clone(image));
         }
         let image = rasterize_qr_image(colors, modules, fg_color, bg_color)?;
         let mut cache = cache.borrow_mut();
-        if cache.len() >= QR_RASTER_CACHE_CAPACITY {
-            cache.clear();
+        while cache.entries.len() >= QR_RASTER_CACHE_CAPACITY {
+            let Some(oldest_key) = cache.order.pop_front() else {
+                break;
+            };
+            if let Some(evicted) = cache.entries.remove(&oldest_key) {
+                // Bound pending evicted queue even in headless tests that never paint.
+                if cache.evicted.len() >= QR_RASTER_CACHE_CAPACITY * 4 {
+                    cache.evicted.drain(..QR_RASTER_CACHE_CAPACITY);
+                }
+                cache.evicted.push(evicted);
+            }
         }
-        cache.insert(key, Arc::clone(&image));
+        cache.order.push_back(key);
+        cache.entries.insert(key, Arc::clone(&image));
         Some(image)
     })
 }

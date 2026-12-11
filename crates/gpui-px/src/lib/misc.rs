@@ -16,7 +16,9 @@ use std::sync::Arc;
 
 #[cfg(feature = "gpui")]
 pub(crate) fn default_design() -> Arc<gpui_design::DesignSystem> {
-    Arc::new(gpui_design::DesignSystem::neutral())
+    static DEFAULT_DESIGN: std::sync::OnceLock<Arc<gpui_design::DesignSystem>> =
+        std::sync::OnceLock::new();
+    Arc::clone(DEFAULT_DESIGN.get_or_init(|| Arc::new(gpui_design::DesignSystem::neutral())))
 }
 
 /// Calculate extent (min, max) with padding from an iterator.

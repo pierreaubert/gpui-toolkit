@@ -1,6 +1,6 @@
 [package]
 name = "gpui-scene3d"
-version = "0.11.3"
+version = "0.11.8"
 edition.workspace = true
 rust-version.workspace = true
 repository.workspace = true
@@ -33,7 +33,7 @@ mp4 = ["png"]
 # GPU-resident surface rendering through wgpu (Metal on Apple Silicon,
 # Vulkan/DX12 adapters elsewhere, WebGPU in the browser). This is the
 # wgpu path only; no CUDA or MLX backend is included.
-gpu = ["dep:wgpu", "dep:bytemuck", "dep:pollster"]
+gpu = ["dep:wgpu", "dep:bytemuck", "dep:pollster", "dep:web-time"]
 
 [dev-dependencies]
 gpui-dataset-transformation = { workspace = true }
@@ -55,7 +55,7 @@ smallvec = { workspace = true }
 wgpu = { workspace = true, optional = true }
 bytemuck = { workspace = true, optional = true }
 pollster = { workspace = true, optional = true }
-web-time = "1.1"
+web-time = { version = "1.1", optional = true }
 
 [target.'cfg(not(target_family = "wasm"))'.dev-dependencies]
 criterion = { workspace = true }

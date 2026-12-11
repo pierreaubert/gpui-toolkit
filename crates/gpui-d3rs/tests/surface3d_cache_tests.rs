@@ -148,11 +148,16 @@ fn paint_upright_rotation_keeps_labels_readable() {
     use std::f32::consts::FRAC_PI_2;
     assert!(upright_rotation_angle(0.0).abs() < 1e-6);
     assert!(upright_rotation_angle(std::f32::consts::PI).abs() < 1e-6);
-    for angle in [-3.0_f32, -2.0, -1.0, 1.0, 2.0, 3.0] {
+    for angle in [-3.0_f32, -2.0, -1.0, 1.0, 2.0, 3.0, 1.0e20, -1.0e20] {
         let upright = upright_rotation_angle(angle);
         assert!(
             (-FRAC_PI_2..=FRAC_PI_2).contains(&upright),
             "angle {angle} produced {upright}"
         );
     }
+    assert_eq!(upright_rotation_angle(FRAC_PI_2), FRAC_PI_2);
+    assert_eq!(upright_rotation_angle(-FRAC_PI_2), -FRAC_PI_2);
+    assert_eq!(upright_rotation_angle(f32::INFINITY), 0.0);
+    assert_eq!(upright_rotation_angle(f32::NEG_INFINITY), 0.0);
+    assert_eq!(upright_rotation_angle(f32::NAN), 0.0);
 }

@@ -49,7 +49,8 @@ async fn test_button_click_triggers_callback(cx: &mut TestAppContext) {
     let mut cx = VisualTestContext::from_window(window.into(), cx);
     cx.run_until_parked();
 
-    if let Some(bounds) = cx.debug_bounds("test-button") {
+    {
+        let bounds = cx.debug_bounds("test-button").expect("missing debug_bounds for test-button");
         let center = bounds.center();
         cx.simulate_mouse_down(center, MouseButton::Left, Modifiers::default());
         cx.simulate_mouse_up(center, MouseButton::Left, Modifiers::default());
@@ -76,7 +77,8 @@ async fn test_button_disabled_ignores_click(cx: &mut TestAppContext) {
     let mut cx = VisualTestContext::from_window(window.into(), cx);
     cx.run_until_parked();
 
-    if let Some(bounds) = cx.debug_bounds("test-button") {
+    {
+        let bounds = cx.debug_bounds("test-button").expect("missing debug_bounds for test-button");
         let center = bounds.center();
         cx.simulate_mouse_down(center, MouseButton::Left, Modifiers::default());
         cx.simulate_mouse_up(center, MouseButton::Left, Modifiers::default());
@@ -103,7 +105,8 @@ async fn test_button_multiple_clicks(cx: &mut TestAppContext) {
     let mut cx = VisualTestContext::from_window(window.into(), cx);
     cx.run_until_parked();
 
-    if let Some(bounds) = cx.debug_bounds("test-button") {
+    {
+        let bounds = cx.debug_bounds("test-button").expect("missing debug_bounds for test-button");
         let center = bounds.center();
         for _ in 0..3 {
             cx.simulate_mouse_down(center, MouseButton::Left, Modifiers::default());
@@ -215,7 +218,8 @@ async fn test_button_selected_state(cx: &mut TestAppContext) {
 
     assert!(!*selected.borrow(), "Should start unselected");
 
-    if let Some(bounds) = cx.debug_bounds("selected-btn") {
+    {
+        let bounds = cx.debug_bounds("selected-btn").expect("missing debug_bounds for selected-btn");
         let center = bounds.center();
         cx.simulate_mouse_down(center, MouseButton::Left, Modifiers::default());
         cx.simulate_mouse_up(center, MouseButton::Left, Modifiers::default());

@@ -79,7 +79,9 @@ fn warmed_knob_drag_math_is_allocation_free() {
 #[test]
 fn allocation_contracts_run_serially() {
     // Allocation counters are process-wide, so these measurements must not
-    // execute concurrently in the same integration-test binary.
+    // execute concurrently in the same integration-test binary. Let `libtest`'s
+    // coordinator thread finish post-spawn registration before sampling.
+    std::thread::sleep(std::time::Duration::from_millis(5));
     cached_meter_formatting_is_allocation_free();
     warmed_spectrum_meter_updates_are_allocation_free();
     warmed_knob_drag_math_is_allocation_free();

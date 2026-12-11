@@ -1775,6 +1775,17 @@ pub fn reset_ime_shadow() {
 
 // ── JNI export for GpuiActivity splash screen ────────────────────────────────
 
+#[inline]
+fn jni_boundary<T>(fallback: T, entry: &'static str, f: impl FnOnce() -> T) -> T {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
+        Ok(value) => value,
+        Err(_) => {
+            log::error!("JNI boundary caught panic in {entry}");
+            fallback
+        }
+    }
+}
+
 /// Called from `GpuiActivity.nativeIsInitialized()` to check whether the
 /// native library has finished initializing (first frame rendered).
 ///
@@ -1788,11 +1799,9 @@ pub unsafe extern "C" fn Java_dev_gpui_mobile_GpuiActivity_nativeIsInitialized(
     _env: *mut std::ffi::c_void,
     _class: *mut std::ffi::c_void,
 ) -> u8 {
-    if NATIVE_INITIALIZED.load(Ordering::Acquire) {
-        1 // JNI_TRUE
-    } else {
-        0 // JNI_FALSE
-    }
+    jni_boundary(0, "nativeIsInitialized", || {
+        u8::from(NATIVE_INITIALIZED.load(Ordering::Acquire))
+    })
 }
 
 /// JNI bridge: receive a deeplink URL from `GpuiActivity.onNewIntent()`.
@@ -1809,26 +1818,34 @@ pub unsafe extern "C" fn Java_dev_gpui_mobile_GpuiActivity_nativeOnDeepLink(
     _class: *mut std::ffi::c_void,
     url: *mut std::ffi::c_void,
 ) {
-    let url_raw = url as jni::sys::jobject;
-    let mut env = unsafe { jni::EnvUnowned::from_raw(env.cast()) };
-    env.with_env(|env| -> jni::errors::Result<()> {
-        let url_obj = unsafe { JObject::from_raw(env, url_raw) };
-        let url_string = get_string(env, &url_obj);
-        if url_string.is_empty() {
-            return Ok(());
+    jni_boundary((), "nativeOnDeepLink", || {
+        if env.is_null() || url.is_null() {
+            return;
         }
+        let url_raw = url as jni::sys::jobject;
+        let mut env = unsafe { jni::EnvUnowned::from_raw(env.cast()) };
+        env.with_env(|env| -> jni::errors::Result<()> {
+            let url_obj = unsafe { JObject::from_raw(env, url_raw) };
+            let url_string = get_string(env, &url_obj);
+            if url_string.is_empty() {
+                return Ok(());
+            }
 
-        #[cfg(feature = "deeplink")]
-        {
-            crate::packages::deeplink::notify_deep_link(&url_string);
-        }
-        PENDING_OPEN_URLS.lock().unwrap().push(url_string);
-        if let Some(app) = current_android_app() {
-            app.create_waker().wake();
-        }
-        Ok(())
-    })
-    .resolve::<jni::errors::ThrowRuntimeExAndDefault>();
+            #[cfg(feature = "deeplink")]
+            {
+                crate::packages::deeplink::notify_deep_link(&url_string);
+            }
+            PENDING_OPEN_URLS
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(url_string);
+            if let Some(app) = current_android_app() {
+                app.create_waker().wake();
+            }
+            Ok(())
+        })
+        .resolve::<jni::errors::ThrowRuntimeExAndDefault>();
+    });
 }
 
 /// Wake the Android native event loop when an asynchronous JNI/IME callback
@@ -1862,7 +1879,9 @@ pub unsafe extern "C" fn Java_dev_gpui_mobile_GpuiActivity_nativeCommitText(
     _class: *mut std::ffi::c_void,
     text: *mut std::ffi::c_void,
 ) {
-    enqueue_string_ime_event(text, crate::ImeEvent::Commit);
+    jni_boundary((), "nativeCommitText", || {
+        enqueue_string_ime_event(text, crate::ImeEvent::Commit);
+    });
 }
 
 /// Update the active marked/composing text.
@@ -1872,7 +1891,9 @@ pub unsafe extern "C" fn Java_dev_gpui_mobile_GpuiActivity_nativeSetComposingTex
     _class: *mut std::ffi::c_void,
     text: *mut std::ffi::c_void,
 ) {
-    enqueue_string_ime_event(text, crate::ImeEvent::SetComposing);
+    jni_boundary((), "nativeSetComposingText", || {
+        enqueue_string_ime_event(text, crate::ImeEvent::SetComposing);
+    });
 }
 
 /// Finish the active marked-text session.
@@ -1881,7 +1902,9 @@ pub unsafe extern "C" fn Java_dev_gpui_mobile_GpuiActivity_nativeFinishComposing
     _env: *mut std::ffi::c_void,
     _class: *mut std::ffi::c_void,
 ) {
-    crate::enqueue_ime_event(crate::ImeEvent::FinishComposing);
+    jni_boundary((), "nativeFinishComposingText", || {
+        crate::enqueue_ime_event(crate::ImeEvent::FinishComposing);
+    });
 }
 
 /// Delete UTF-16 code units around the current selection.
@@ -1892,9 +1915,11 @@ pub unsafe extern "C" fn Java_dev_gpui_mobile_GpuiActivity_nativeDeleteSurroundi
     before: i32,
     after: i32,
 ) {
-    crate::enqueue_ime_event(crate::ImeEvent::DeleteSurrounding {
-        before: before.max(0) as usize,
-        after: after.max(0) as usize,
+    jni_boundary((), "nativeDeleteSurroundingText", || {
+        crate::enqueue_ime_event(crate::ImeEvent::DeleteSurrounding {
+            before: before.max(0) as usize,
+            after: after.max(0) as usize,
+        });
     });
 }
 
@@ -1903,13 +1928,15 @@ pub unsafe extern "C" fn Java_dev_gpui_mobile_GpuiActivity_nativeAccessibilitySn
     _env: *mut std::ffi::c_void,
     _class: *mut std::ffi::c_void,
 ) -> *mut std::ffi::c_void {
-    let snapshot = crate::accessibility::snapshot();
-    let mut result = std::ptr::null_mut();
-    let _ = with_env(|env| {
-        result = env.new_string(snapshot).e()?.into_raw().cast();
-        Ok(())
-    });
-    result
+    jni_boundary(std::ptr::null_mut(), "nativeAccessibilitySnapshot", || {
+        let snapshot = crate::accessibility::snapshot();
+        let mut result = std::ptr::null_mut();
+        let _ = with_env(|env| {
+            result = env.new_string(snapshot).e()?.into_raw().cast();
+            Ok(())
+        });
+        result
+    })
 }
 
 #[unsafe(no_mangle)]
@@ -1919,9 +1946,11 @@ pub unsafe extern "C" fn Java_dev_gpui_mobile_GpuiActivity_nativeAccessibilityAc
     node_id: i64,
     action: i32,
 ) -> u8 {
-    // Java forwards the AccessKit ID as a jlong bit pattern so the full u64
-    // range survives JNI even when its signed representation is negative.
-    u8::from(crate::accessibility::perform_action(node_id as u64, action))
+    jni_boundary(0, "nativeAccessibilityAction", || {
+        // Java forwards the AccessKit ID as a jlong bit pattern so the full u64
+        // range survives JNI even when its signed representation is negative.
+        u8::from(crate::accessibility::perform_action(node_id as u64, action))
+    })
 }
 
 /// JNI bridge: receive a media action from `GpuiMediaSession` system controls.
@@ -1937,20 +1966,22 @@ pub unsafe extern "C" fn Java_dev_gpui_mobile_GpuiMediaSession_nativeMediaAction
     _class: *mut std::ffi::c_void,
     action: *mut std::ffi::c_void,
 ) {
-    let action_raw = action as jni::sys::jobject;
-    let _ = with_env(|env| {
-        let action_obj = unsafe { JObject::from_raw(env, action_raw) };
-        let action_str = get_string(env, &action_obj);
+    jni_boundary((), "nativeMediaAction", || {
+        let action_raw = action as jni::sys::jobject;
+        let _ = with_env(|env| {
+            let action_obj = unsafe { JObject::from_raw(env, action_raw) };
+            let action_str = get_string(env, &action_obj);
 
-        let Some(media_action) = crate::packages::media_session::parse_media_action(&action_str)
-        else {
-            log::warn!("nativeMediaAction: unknown action '{action_str}'");
-            return Ok(());
-        };
+            let Some(media_action) = crate::packages::media_session::parse_media_action(&action_str)
+            else {
+                log::warn!("nativeMediaAction: unknown action '{action_str}'");
+                return Ok(());
+            };
 
-        log::info!("nativeMediaAction: {:?}", media_action);
-        crate::packages::media_session::notify_action(media_action);
-        Ok(())
+            log::info!("nativeMediaAction: {:?}", media_action);
+            crate::packages::media_session::notify_action(media_action);
+            Ok(())
+        });
     });
 }
 
@@ -1965,8 +1996,10 @@ pub unsafe extern "C" fn Java_dev_gpui_mobile_GpuiMediaSession_nativeMediaSeek(
     _class: *mut std::ffi::c_void,
     position_ms: i64,
 ) {
-    log::info!("nativeMediaSeek: {}ms", position_ms);
-    crate::packages::media_session::notify_seek(position_ms as u64);
+    jni_boundary((), "nativeMediaSeek", || {
+        log::info!("nativeMediaSeek: {}ms", position_ms);
+        crate::packages::media_session::notify_seek(position_ms as u64);
+    });
 }
 
 #[cfg(test)]

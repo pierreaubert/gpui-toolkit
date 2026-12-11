@@ -483,7 +483,8 @@ async fn test_volume_knob_scroll_wheel_up_increases_value(cx: &mut TestAppContex
         "Initial value should be 0.5"
     );
 
-    if let Some(bounds) = cx.debug_bounds("scroll-wheel-knob") {
+    {
+        let bounds = cx.debug_bounds("scroll-wheel-knob").expect("missing debug_bounds for scroll-wheel-knob");
         let center = bounds.center();
 
         cx.simulate_event(ScrollWheelEvent {
@@ -524,7 +525,8 @@ async fn test_volume_knob_scroll_wheel_down_decreases_value(cx: &mut TestAppCont
     let mut cx = VisualTestContext::from_window(window.into(), cx);
     cx.run_until_parked();
 
-    if let Some(bounds) = cx.debug_bounds("scroll-wheel-knob") {
+    {
+        let bounds = cx.debug_bounds("scroll-wheel-knob").expect("missing debug_bounds for scroll-wheel-knob");
         let center = bounds.center();
 
         cx.simulate_event(ScrollWheelEvent {
@@ -560,7 +562,8 @@ async fn test_volume_knob_scroll_wheel_respects_max_bound(cx: &mut TestAppContex
     let mut cx = VisualTestContext::from_window(window.into(), cx);
     cx.run_until_parked();
 
-    if let Some(bounds) = cx.debug_bounds("scroll-wheel-knob") {
+    {
+        let bounds = cx.debug_bounds("scroll-wheel-knob").expect("missing debug_bounds for scroll-wheel-knob");
         let center = bounds.center();
 
         // Scroll up multiple times
@@ -603,7 +606,8 @@ async fn test_volume_knob_scroll_wheel_respects_min_bound(cx: &mut TestAppContex
     let mut cx = VisualTestContext::from_window(window.into(), cx);
     cx.run_until_parked();
 
-    if let Some(bounds) = cx.debug_bounds("scroll-wheel-knob") {
+    {
+        let bounds = cx.debug_bounds("scroll-wheel-knob").expect("missing debug_bounds for scroll-wheel-knob");
         let center = bounds.center();
 
         // Scroll down multiple times
@@ -646,7 +650,8 @@ async fn test_volume_knob_multiple_scroll_events(cx: &mut TestAppContext) {
     let mut cx = VisualTestContext::from_window(window.into(), cx);
     cx.run_until_parked();
 
-    if let Some(bounds) = cx.debug_bounds("scroll-wheel-knob") {
+    {
+        let bounds = cx.debug_bounds("scroll-wheel-knob").expect("missing debug_bounds for scroll-wheel-knob");
         let center = bounds.center();
 
         // Scroll up 3 times (each step is 0.05)
@@ -698,7 +703,8 @@ async fn test_volume_knob_keyboard_up_increases_value(cx: &mut TestAppContext) {
     cx.run_until_parked();
 
     // Click to focus the knob
-    if let Some(bounds) = cx.debug_bounds("keyboard-knob") {
+    {
+        let bounds = cx.debug_bounds("keyboard-knob").expect("missing debug_bounds for keyboard-knob");
         let center = bounds.center();
         cx.simulate_mouse_down(center, MouseButton::Left, Modifiers::default());
         cx.simulate_mouse_up(center, MouseButton::Left, Modifiers::default());
@@ -740,7 +746,8 @@ async fn test_volume_knob_keyboard_down_decreases_value(cx: &mut TestAppContext)
     let mut cx = VisualTestContext::from_window(window.into(), cx);
     cx.run_until_parked();
 
-    if let Some(bounds) = cx.debug_bounds("keyboard-knob") {
+    {
+        let bounds = cx.debug_bounds("keyboard-knob").expect("missing debug_bounds for keyboard-knob");
         let center = bounds.center();
         cx.simulate_mouse_down(center, MouseButton::Left, Modifiers::default());
         cx.simulate_mouse_up(center, MouseButton::Left, Modifiers::default());
@@ -781,7 +788,8 @@ async fn test_volume_knob_keyboard_right_increases_value(cx: &mut TestAppContext
     let mut cx = VisualTestContext::from_window(window.into(), cx);
     cx.run_until_parked();
 
-    if let Some(bounds) = cx.debug_bounds("keyboard-knob") {
+    {
+        let bounds = cx.debug_bounds("keyboard-knob").expect("missing debug_bounds for keyboard-knob");
         let center = bounds.center();
         cx.simulate_mouse_down(center, MouseButton::Left, Modifiers::default());
         cx.simulate_mouse_up(center, MouseButton::Left, Modifiers::default());
@@ -822,7 +830,8 @@ async fn test_volume_knob_keyboard_left_decreases_value(cx: &mut TestAppContext)
     let mut cx = VisualTestContext::from_window(window.into(), cx);
     cx.run_until_parked();
 
-    if let Some(bounds) = cx.debug_bounds("keyboard-knob") {
+    {
+        let bounds = cx.debug_bounds("keyboard-knob").expect("missing debug_bounds for keyboard-knob");
         let center = bounds.center();
         cx.simulate_mouse_down(center, MouseButton::Left, Modifiers::default());
         cx.simulate_mouse_up(center, MouseButton::Left, Modifiers::default());
@@ -865,7 +874,8 @@ async fn test_volume_knob_keyboard_m_toggles_mute(cx: &mut TestAppContext) {
 
     assert!(!*muted.borrow(), "Initial state should not be muted");
 
-    if let Some(bounds) = cx.debug_bounds("keyboard-knob") {
+    {
+        let bounds = cx.debug_bounds("keyboard-knob").expect("missing debug_bounds for keyboard-knob");
         let center = bounds.center();
         cx.simulate_mouse_down(center, MouseButton::Left, Modifiers::default());
         cx.simulate_mouse_up(center, MouseButton::Left, Modifiers::default());
@@ -907,7 +917,8 @@ async fn test_volume_knob_keyboard_respects_max_bound(cx: &mut TestAppContext) {
     let mut cx = VisualTestContext::from_window(window.into(), cx);
     cx.run_until_parked();
 
-    if let Some(bounds) = cx.debug_bounds("keyboard-knob") {
+    {
+        let bounds = cx.debug_bounds("keyboard-knob").expect("missing debug_bounds for keyboard-knob");
         let center = bounds.center();
         cx.simulate_mouse_down(center, MouseButton::Left, Modifiers::default());
         cx.simulate_mouse_up(center, MouseButton::Left, Modifiers::default());
@@ -951,7 +962,8 @@ async fn test_volume_knob_keyboard_respects_min_bound(cx: &mut TestAppContext) {
     let mut cx = VisualTestContext::from_window(window.into(), cx);
     cx.run_until_parked();
 
-    if let Some(bounds) = cx.debug_bounds("keyboard-knob") {
+    {
+        let bounds = cx.debug_bounds("keyboard-knob").expect("missing debug_bounds for keyboard-knob");
         let center = bounds.center();
         cx.simulate_mouse_down(center, MouseButton::Left, Modifiers::default());
         cx.simulate_mouse_up(center, MouseButton::Left, Modifiers::default());
@@ -995,7 +1007,8 @@ async fn test_volume_knob_step_size(cx: &mut TestAppContext) {
     let mut cx = VisualTestContext::from_window(window.into(), cx);
     cx.run_until_parked();
 
-    if let Some(bounds) = cx.debug_bounds("keyboard-knob") {
+    {
+        let bounds = cx.debug_bounds("keyboard-knob").expect("missing debug_bounds for keyboard-knob");
         let center = bounds.center();
         cx.simulate_mouse_down(center, MouseButton::Left, Modifiers::default());
         cx.simulate_mouse_up(center, MouseButton::Left, Modifiers::default());

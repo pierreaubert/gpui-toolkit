@@ -1,6 +1,6 @@
 [package]
 name = "gpui-themes"
-version = "0.11.1"
+version = "0.11.8"
 authors.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -15,7 +15,8 @@ publish = false
 workspace = true
 
 [features]
-default = []
+default = ["app"]
+app = ["dep:gpui-miniapp"]
 autoeq = []
 gpu-2d = []
 gpu-3d = []
@@ -33,7 +34,7 @@ gpui = { workspace = true }
 gpui-ui-kit = { workspace = true }
 gpui-design = { workspace = true, features = ["gpui"] }
 # Application shell — bundles platform-backend selection for the binaries.
-gpui-miniapp = { workspace = true }
+gpui-miniapp = { workspace = true, optional = true }
 
 # Serialization for JSON export/import
 serde = { workspace = true }
@@ -49,7 +50,9 @@ path = "src/lib.rs"
 [[bin]]
 name = "theme-editor"
 path = "src/bin/theme_editor.rs"
+required-features = ["app"]
 
 [[bin]]
 name = "theme-showcase"
 path = "src/bin/theme_showcase.rs"
+required-features = ["app"]

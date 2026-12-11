@@ -13,7 +13,12 @@ fn decomposition_and_sampling_respect_allocation_contracts() {
     if std::env::var_os("CARGO_LLVM_COV").is_some() {
         return;
     }
+    // `AllocProbe` counts process-wide allocations. Wait for `libtest`'s main
+    // coordinator thread to finish registering `RunningTest` and park on its
+    // result channel before taking a zero-allocation baseline.
+    std::thread::sleep(std::time::Duration::from_millis(5));
     let nodes = [0, 1, 2, 3, 4, 5, 6, 7];
+    black_box(tetrahedra(black_box(CellType::Hexahedron), black_box(&nodes)).count());
     let mut probe = AllocProbe::new();
     probe.reset();
     let mut count = 0usize;

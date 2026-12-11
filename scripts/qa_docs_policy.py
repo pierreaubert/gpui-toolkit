@@ -116,6 +116,7 @@ def check() -> list[str]:
 
     public_msrv_crates = (
         "gpui-design",
+        "gpui-layout-expr",
         "gpui-pretext",
         "gpui-profiler",
         "gpui-ui-kit-macros",

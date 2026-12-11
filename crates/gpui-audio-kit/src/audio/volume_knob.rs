@@ -631,8 +631,10 @@ impl RenderOnce for VolumeKnob {
             disabled,
         };
 
+        let debug_id = self.id.clone();
         let mut container = div()
             .id(self.id.clone())
+            .debug_selector(move || debug_id.to_string())
             .relative()
             .w(resolved_size)
             .h(resolved_size)

@@ -1,4 +1,4 @@
-use super::paint::cached_rasterize_qr_image;
+use super::paint::{cached_rasterize_qr_image, drain_evicted_qr_images};
 use super::{QrCodeError, QrCodeLimits};
 use crate::theme::ThemeExt;
 use gpui::prelude::{IntoElement, RenderOnce, Styled};
@@ -115,6 +115,7 @@ impl QrCode {
         canvas(
             move |_bounds, _window, _cx| image,
             move |bounds, image, window, _cx| {
+                drain_evicted_qr_images(window);
                 if let Some(image) = image {
                     let _ = window.paint_image(bounds, bounds, Corners::default(), image, 0, false);
                 }
