@@ -526,20 +526,20 @@ async fn test_number_input_disabled_no_callback(cx: &mut TestAppContext) {
     let mut cx = VisualTestContext::from_window(window.into(), cx);
     cx.run_until_parked();
 
-    {
-        let bounds = cx.debug_bounds("disabled-callback-input").expect("missing debug_bounds for disabled-callback-input");
-        // Try clicking + button on disabled input
-        let inc_button_pos = gpui::point(bounds.right() - gpui::px(14.0), bounds.center().y);
-        cx.simulate_mouse_down(inc_button_pos, MouseButton::Left, Modifiers::default());
-        cx.simulate_mouse_up(inc_button_pos, MouseButton::Left, Modifiers::default());
-        cx.run_until_parked();
+    let bounds = cx
+        .debug_bounds("disabled-callback-input")
+        .expect("missing debug_bounds for disabled-callback-input");
+    // Try clicking + button on disabled input
+    let inc_button_pos = gpui::point(bounds.right() - gpui::px(14.0), bounds.center().y);
+    cx.simulate_mouse_down(inc_button_pos, MouseButton::Left, Modifiers::default());
+    cx.simulate_mouse_up(inc_button_pos, MouseButton::Left, Modifiers::default());
+    cx.run_until_parked();
 
-        // Try clicking - button on disabled input
-        let dec_button_pos = gpui::point(bounds.left() + gpui::px(14.0), bounds.center().y);
-        cx.simulate_mouse_down(dec_button_pos, MouseButton::Left, Modifiers::default());
-        cx.simulate_mouse_up(dec_button_pos, MouseButton::Left, Modifiers::default());
-        cx.run_until_parked();
-    }
+    // Try clicking - button on disabled input
+    let dec_button_pos = gpui::point(bounds.left() + gpui::px(14.0), bounds.center().y);
+    cx.simulate_mouse_down(dec_button_pos, MouseButton::Left, Modifiers::default());
+    cx.simulate_mouse_up(dec_button_pos, MouseButton::Left, Modifiers::default());
+    cx.run_until_parked();
 
     // Change count should remain 0 since input is disabled
     assert_eq!(

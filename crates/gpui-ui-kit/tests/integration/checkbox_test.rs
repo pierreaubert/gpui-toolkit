@@ -225,13 +225,13 @@ async fn test_checkbox_disabled_ignores_click(cx: &mut TestAppContext) {
     let mut cx = VisualTestContext::from_window(window.into(), cx);
     cx.run_until_parked();
 
-    {
-        let bounds = cx.debug_bounds("test-checkbox").expect("missing debug_bounds for test-checkbox");
-        let center = bounds.center();
-        cx.simulate_mouse_down(center, MouseButton::Left, Modifiers::default());
-        cx.simulate_mouse_up(center, MouseButton::Left, Modifiers::default());
-        cx.run_until_parked();
-    }
+    let bounds = cx
+        .debug_bounds("test-checkbox")
+        .expect("missing debug_bounds for test-checkbox");
+    let center = bounds.center();
+    cx.simulate_mouse_down(center, MouseButton::Left, Modifiers::default());
+    cx.simulate_mouse_up(center, MouseButton::Left, Modifiers::default());
+    cx.run_until_parked();
 
     assert!(
         !*checked.borrow(),

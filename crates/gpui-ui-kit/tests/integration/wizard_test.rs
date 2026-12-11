@@ -325,18 +325,18 @@ async fn test_wizard_navigation_buttons(cx: &mut TestAppContext) {
     cx.run_until_parked();
 
     // Try clicking the back button
-    {
-        let bounds = cx.debug_bounds("wizard-nav-back").expect("missing debug_bounds for wizard-nav-back");
-        let center = bounds.center();
-        cx.simulate_mouse_down(center, MouseButton::Left, Modifiers::default());
-        cx.simulate_mouse_up(center, MouseButton::Left, Modifiers::default());
-        cx.run_until_parked();
+    let back_bounds = cx
+        .debug_bounds("wizard-nav-back")
+        .expect("missing debug_bounds for wizard-nav-back");
+    let back_center = back_bounds.center();
+    cx.simulate_mouse_down(back_center, MouseButton::Left, Modifiers::default());
+    cx.simulate_mouse_up(back_center, MouseButton::Left, Modifiers::default());
+    cx.run_until_parked();
 
-        assert!(
-            back_clicked.load(Ordering::SeqCst),
-            "on_back should have been called"
-        );
-    }
+    assert!(
+        back_clicked.load(Ordering::SeqCst),
+        "on_back should have been called"
+    );
 
     // Try clicking the next button
     {

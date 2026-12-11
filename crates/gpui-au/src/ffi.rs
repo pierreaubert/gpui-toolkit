@@ -118,7 +118,7 @@ thread_local! {
     static AU_CONTEXTS: OwnedEditorRegistry<AuContext> = OwnedEditorRegistry::new();
 }
 
-/// Wait-free parameter-tree table for CoreAudio real-time render/automation
+/// Wait-free parameter-tree table for `CoreAudio` real-time render/automation
 /// threads that must never block on a UI-thread `Mutex` or heap allocation.
 ///
 /// The first `PARAM_TREE_SLOTS` concurrent AU instances live in a fixed atomic
@@ -200,7 +200,9 @@ impl ParamTreeTable {
             slot.readers.fetch_add(1, Ordering::SeqCst);
             let cloned = if slot.token.load(Ordering::SeqCst) == tok {
                 let raw = slot.ptr.load(Ordering::Acquire);
-                if !raw.is_null() {
+                if raw.is_null() {
+                    None
+                } else {
                     // SAFETY: `remove()` stores `token = 0` with `SeqCst` BEFORE
                     // waiting for `readers == 0` (`SeqCst`) to drop `raw`, so by
                     // Dekker's ordering `raw` remains live with strong count >= 1
@@ -209,8 +211,6 @@ impl ParamTreeTable {
                         Arc::increment_strong_count(raw);
                         Some(Arc::from_raw(raw))
                     }
-                } else {
-                    None
                 }
             } else {
                 None

@@ -830,7 +830,7 @@ mod tests {
             .unwrap()
             .with_field(Field::scalar(
                 "z_field",
-                (0..36).map(|i| i as f64).collect::<Vec<_>>(),
+                (0..36).map(f64::from).collect::<Vec<_>>(),
             ));
         let plane = Plane::new([1.0, 1.0, 1.4], [0.3, 0.2, 1.0]).unwrap();
 

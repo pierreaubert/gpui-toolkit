@@ -21,7 +21,7 @@ name = "d3rs"
 default = ["gpui", "gpu-2d", "gpu-3d", "vello-gpui", "vello-metal"]
 autoeq = []
 gpui = ["dep:gpui", "dep:gpui-design", "gpui-design/gpui", "dep:smol", "dep:fontdue", "dep:image"]
-profiler = ["gpui-profiler/global-allocator"]
+profiler = ["dep:gpui-profiler", "gpui-profiler/global-allocator"]
 reqwest = ["dep:reqwest"]
 showcase = []
 spinorama = ["dep:tokio", "dep:ndarray", "dep:reqwest", "dep:urlencoding", "gpui"]
@@ -44,7 +44,7 @@ urlencoding = ["dep:urlencoding"]
 [dependencies]
 web-time = "1.1"
 gpui = { workspace = true, optional = true }
-gpui-profiler = { workspace = true }
+gpui-profiler = { workspace = true, optional = true }
 gpui-design = { workspace = true, optional = true }
 regex = { workspace = true }
 delaunator = { workspace = true }
@@ -110,6 +110,7 @@ wasm-bindgen-futures = { workspace = true }
 gpui-ui-kit = { path = "../gpui-ui-kit", version = "0.11", default-features = false }
 gpui-miniapp = { workspace = true }
 gpui-builder = { workspace = true }
+gpui-profiler = { workspace = true }
 approx = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

@@ -93,3 +93,8 @@ pub mod timer;
 pub mod transition;
 #[cfg(feature = "vello")]
 pub mod vello2d;
+
+// Keep `gpui-profiler` linked when the `profiler` feature activates its
+// global counting allocator for allocation-contract tests and showcases.
+#[cfg(feature = "profiler")]
+const _: Option<gpui_profiler::AllocSnapshot> = None;

@@ -1094,17 +1094,17 @@ async fn test_potentiometer_pointer_movement_does_not_click_step(cx: &mut TestAp
     let mut cx = VisualTestContext::from_window(window.into(), cx);
     cx.run_until_parked();
 
-    {
-        let bounds = cx.debug_bounds("change-test-pot").expect("missing debug_bounds for change-test-pot");
-        let start = bounds.center();
-        let moved_down = point(start.x, start.y + gpui::px(1.0));
-        cx.simulate_mouse_down(start, MouseButton::Left, Modifiers::default());
-        cx.run_until_parked();
-        cx.simulate_mouse_move(moved_down, Some(MouseButton::Left), Modifiers::default());
-        cx.run_until_parked();
-        cx.simulate_mouse_up(start, MouseButton::Left, Modifiers::default());
-        cx.run_until_parked();
-    }
+    let bounds = cx
+        .debug_bounds("change-test-pot")
+        .expect("missing debug_bounds for change-test-pot");
+    let start = bounds.center();
+    let moved_down = point(start.x, start.y + gpui::px(1.0));
+    cx.simulate_mouse_down(start, MouseButton::Left, Modifiers::default());
+    cx.run_until_parked();
+    cx.simulate_mouse_move(moved_down, Some(MouseButton::Left), Modifiers::default());
+    cx.run_until_parked();
+    cx.simulate_mouse_up(start, MouseButton::Left, Modifiers::default());
+    cx.run_until_parked();
 
     assert!(
         value.borrow().abs() < 0.01,
