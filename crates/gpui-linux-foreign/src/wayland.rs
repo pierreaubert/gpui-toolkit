@@ -126,7 +126,7 @@ pub unsafe fn linux_wayland_create_with<V: Render + 'static>(
                     .detach();
                     let dirty_appearance = Rc::clone(&guest_dirty_capture);
                     window
-                        .observe_window_appearance(cx, move |_, _| {
+                        .observe_window_appearance(move |_, _| {
                             dirty_appearance.set(true);
                         })
                         .detach();

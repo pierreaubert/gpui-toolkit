@@ -186,6 +186,7 @@ pub(crate) fn invalidate_applied_state(view: ViewHandle) {
 
 /// Record `(appkit_frame, hidden)` for `view` and report which properties
 /// actually changed (`(frame_changed, hidden_changed)`).
+#[cfg(any(target_os = "macos", test))]
 pub(crate) fn claim_applied_state(
     view: ViewHandle,
     appkit_frame: MacRect,
