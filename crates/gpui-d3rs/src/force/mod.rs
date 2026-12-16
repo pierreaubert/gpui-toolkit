@@ -814,7 +814,7 @@ impl ForceCollide {
 impl Force for ForceCollide {
     fn initialize(&mut self, _nodes: &[Rc<RefCell<SimulationNode>>]) {}
 
-    fn force(&mut self, alpha: f64, nodes: &[Rc<RefCell<SimulationNode>>]) {
+    fn force(&mut self, _alpha: f64, nodes: &[Rc<RefCell<SimulationNode>>]) {
         let n = nodes.len();
         let has_positive_radius = self.radius > 0.0
             || self
@@ -873,10 +873,9 @@ impl Force for ForceCollide {
                                                 distance = 1e-6;
                                             }
 
-                                            let impulse = (min_distance - distance)
-                                                * self.strength
-                                                * alpha
-                                                / distance;
+                                            // d3-force collide.js: `l = (r - dist) / dist * strength` —
+                                            // the impulse is NOT scaled by alpha (bugs-20251215.md D5).
+                                            let impulse = (min_distance - distance) * self.strength / distance;
                                             let radius_i2 = radius_i * radius_i;
                                             let radius_j2 = radius_j * radius_j;
                                             let bias = if radius_i2 + radius_j2 > 0.0 {
@@ -1268,6 +1267,8 @@ pub struct ForceLink {
     // Computed during initialize()
     per_link_strength: Vec<f64>,
     bias: Vec<f64>,
+    // Deterministic LCG state matching d3-force 3.0.0 lcg.js (seed = 1)
+    lcg_state: u32,
 }
 
 impl ForceLink {
@@ -1280,7 +1281,15 @@ impl ForceLink {
             iterations: 1,
             per_link_strength: vec![1.0; n],
             bias: vec![0.5; n],
+            lcg_state: 1,
         }
+    }
+
+    /// Deterministic jiggle matching d3-force 3.0.0 `jiggle(lcg)` (`(random() - 0.5) * 1e-6`).
+    fn next_jiggle(state: &mut u32) -> f64 {
+        // Numerical Recipes / d3-force LCG: a = 1664525, c = 1013904223, m = 2^32.
+        *state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        (f64::from(*state) / 4_294_967_296.0 - 0.5) * 1e-6
     }
 
     pub fn try_new_for_nodes(
@@ -1357,14 +1366,27 @@ impl Force for ForceLink {
                 if source_idx >= n || target_idx >= n {
                     continue;
                 }
-                let (dx, dy, l) = {
+                let (mut dx, mut dy) = {
                     let source = nodes[source_idx].borrow();
                     let target = nodes[target_idx].borrow();
-                    let dx = target.x - source.x;
-                    let dy = target.y - source.y;
-                    let l = (dx * dx + dy * dy).sqrt().max(1e-6);
-                    (dx, dy, l)
+                    // d3-force link.js evaluates the spring on predicted
+                    // positions: x = target.x + target.vx - source.x - source.vx
+                    // (bugs-20251215.md D6).
+                    (
+                        target.x + target.vx - source.x - source.vx,
+                        target.y + target.vy - source.y - source.vy,
+                    )
                 };
+                // d3 breaks falsy components with `|| jiggle(random)`;
+                // using d3's deterministic LCG ensures 3+ coincident nodes
+                // scatter in distinct directions instead of staying collinear.
+                if dx == 0.0 || dx.is_nan() {
+                    dx = Self::next_jiggle(&mut self.lcg_state);
+                }
+                if dy == 0.0 || dy.is_nan() {
+                    dy = Self::next_jiggle(&mut self.lcg_state);
+                }
+                let l = (dx * dx + dy * dy).sqrt();
 
                 let strength = self.per_link_strength[link_idx];
                 let bias = self.bias[link_idx];
@@ -1860,7 +1882,9 @@ mod tests {
     }
 
     #[test]
-    fn force_collide_respects_alpha_strength_and_iterations() {
+    fn force_collide_respects_strength_and_iterations() {
+        // d3-force collide.js ignores alpha entirely (bugs-20251215.md D5),
+        // so strength/iterations drive the impulse and alpha does not.
         let n0 = SimulationNode::new(0, 0.0, 0.0);
         let n1 = SimulationNode::new(1, 5.0, 0.0);
         let nodes = vec![n0.clone(), n1.clone()];
@@ -1870,8 +1894,8 @@ mod tests {
             .iterations(2)
             .force(0.5, &nodes);
 
-        assert!((n0.borrow().vx + 0.65625).abs() < 1e-12);
-        assert!((n1.borrow().vx - 0.65625).abs() < 1e-12);
+        assert!((n0.borrow().vx + 1.125).abs() < 1e-12);
+        assert!((n1.borrow().vx - 1.125).abs() < 1e-12);
     }
 
     #[test]
@@ -1896,6 +1920,42 @@ mod tests {
 
         assert!((n0.borrow().vx + 0.2).abs() < 1e-12);
         assert!((n1.borrow().vx - 0.8).abs() < 1e-12);
+    }
+
+    /// d3-force 3.0.0 collide.js applies the impulse without any alpha
+    /// factor: `l = (r - dist) / dist * strength` (bugs-20251215.md D5).
+    #[test]
+    fn force_collide_impulse_matches_d3_unscaled_by_alpha() {
+        let n0 = SimulationNode::new(0, 0.0, 0.0);
+        let n1 = SimulationNode::new(1, 5.0, 0.0);
+        let nodes = vec![n0.clone(), n1.clone()];
+
+        ForceCollide::with_radius(4.0)
+            .strength(0.5)
+            .iterations(2)
+            .force(0.5, &nodes);
+
+        // Iteration 1: impulse (8-5)*0.5/5 = 0.3 -> vx -/+ 0.75.
+        // Iteration 2: predicted distance 6.5, impulse (8-6.5)*0.5/6.5
+        //   -> additional 0.375 -> vx -/+ 1.125 (independent of alpha).
+        assert!((n0.borrow().vx + 1.125).abs() < 1e-12);
+        assert!((n1.borrow().vx - 1.125).abs() < 1e-12);
+    }
+
+    #[test]
+    fn force_collide_result_is_independent_of_alpha() {
+        let run = |alpha: f64| {
+            let n0 = SimulationNode::new(0, 0.0, 0.0);
+            let n1 = SimulationNode::new(1, 5.0, 0.0);
+            let nodes = vec![n0.clone(), n1.clone()];
+            ForceCollide::with_radius(4.0)
+                .strength(0.5)
+                .iterations(2)
+                .force(alpha, &nodes);
+            (n0.borrow().vx, n1.borrow().vx)
+        };
+        assert_eq!(run(1.0), run(0.5));
+        assert_eq!(run(1.0), run(0.001));
     }
 
     #[test]
@@ -2054,9 +2114,11 @@ mod tests {
             (node0.vx + node1.vx).abs() < 1e-12,
             "forces should be symmetric for equal-degree nodes"
         );
-        // No vertical force for horizontal link
-        assert_eq!(node0.vy, 0.0);
-        assert_eq!(node1.vy, 0.0);
+        // No vertical force for a horizontal link — d3 jiggles the zero
+        // y-component per `|| jiggle` (|jiggle| <= 5e-7), so vy is tiny
+        // but never exactly zero (bugs-20251215.md D6).
+        assert!(node0.vy.abs() < 1e-5);
+        assert!(node1.vy.abs() < 1e-5);
     }
 
     #[test]
@@ -2098,6 +2160,10 @@ mod tests {
 
     #[test]
     fn test_force_link_multiple_iterations() {
+        // d3 re-evaluates every iteration against updated predicted positions
+        // (x + vx), so for a 2-node link the first impulse already brings the
+        // predicted separation to the rest distance and later iterations add
+        // only floating-point dust (bugs-20251215.md D6).
         let n0 = SimulationNode::new(0, 0.0, 0.0);
         let n1 = SimulationNode::new(1, 100.0, 0.0);
         let nodes = vec![n0.clone(), n1.clone()];
@@ -2112,17 +2178,18 @@ mod tests {
         n0.borrow_mut().vx = 0.0;
         n1.borrow_mut().vx = 0.0;
 
-        // Three iterations
+        // Three iterations saturate at the same rest-distance impulse
         let mut link_3iter = ForceLink::new(vec![(0, 1)]).iterations(3);
         link_3iter.initialize(&nodes);
         link_3iter.force(1.0, &nodes);
         let vx_3iter = n0.borrow().vx;
 
-        // More iterations should produce larger velocity change
         assert!(
-            vx_3iter.abs() > vx_1iter.abs(),
-            "3 iterations ({vx_3iter}) should produce more force than 1 ({vx_1iter})"
+            (vx_3iter - vx_1iter).abs() < 1e-9,
+            "iterations re-evaluate predicted velocity and saturate: 1iter={vx_1iter}, 3iter={vx_3iter}"
         );
+        // Impulse = (100 - 30) / 100 * 100 * 0.5 = 35 (rest reached in one pass)
+        assert!((vx_1iter - 35.0).abs() < 1e-9);
     }
 
     #[test]
@@ -2192,6 +2259,78 @@ mod tests {
         assert!(
             (final_dist - 30.0).abs() < (initial_dist - 30.0).abs(),
             "nodes should converge toward target distance: initial={initial_dist}, final={final_dist}"
+        );
+    }
+
+    /// d3-force link.js evaluates the spring on predicted positions
+    /// `target.x + target.vx - source.x - source.vx` (bugs-20251215.md D6).
+    /// Audit scenario: a linked pair at rest distance 30 after one tick —
+    /// A(6,0) vx=+6, B(44,0) vx=-6 — the predicted separation is 26
+    /// (compressed -> pushes apart); raw positions would give 38
+    /// (stretched -> wrongly pulls together).
+    #[test]
+    fn force_link_uses_predictive_velocity_like_d3() {
+        let n0 = SimulationNode::new(0, 6.0, 0.0);
+        let n1 = SimulationNode::new(1, 44.0, 0.0);
+        n0.borrow_mut().vx = 6.0;
+        n1.borrow_mut().vx = -6.0;
+        let nodes = vec![n0.clone(), n1.clone()];
+
+        let mut link_force = ForceLink::new(vec![(0, 1)]);
+        link_force.initialize(&nodes);
+        link_force.force(1.0, &nodes);
+
+        // d3: x = 26, l = (26 - 30) / 26, fx = -4 -> each node gets -/+2.
+        assert!((n0.borrow().vx - 4.0).abs() < 1e-12);
+        assert!((n1.borrow().vx + 4.0).abs() < 1e-12);
+    }
+
+    /// d3 breaks coincident linked-node ties with `|| jiggle(random)` per
+    /// component (jiggle = (`random()` - 0.5) * 1e-6); the deterministic
+    /// stand-in uses the same magnitude. The impulse magnitude cancels the
+    /// jiggle value, so each node's velocity ~= distance / (2 * sqrt(2))
+    /// ~= 10.6066 at alpha = strength = 1 (bugs-20251215.md D6).
+    #[test]
+    fn force_link_jiggles_coincident_nodes_like_d3() {
+        let n0 = SimulationNode::new(0, 0.0, 0.0);
+        let n1 = SimulationNode::new(1, 0.0, 0.0);
+        let nodes = vec![n0.clone(), n1.clone()];
+
+        let mut link_force = ForceLink::new(vec![(0, 1)]);
+        link_force.initialize(&nodes);
+        link_force.force(1.0, &nodes);
+
+        // The pair must separate to the target distance (~30 / 2 = 15 per node).
+        let speed0 = n0.borrow().vx.hypot(n0.borrow().vy);
+        let speed1 = n1.borrow().vx.hypot(n1.borrow().vy);
+        assert!(
+            (speed0 - 15.0).abs() < 1e-4,
+            "source speed should be ~15.0, got {speed0}"
+        );
+        assert!(
+            (speed1 - 15.0).abs() < 1e-4,
+            "target speed should be ~15.0, got {speed1}"
+        );
+        // Opposite velocities (conservation of momentum for equal bias).
+        assert!((n0.borrow().vx + n1.borrow().vx).abs() < 1e-9);
+        assert!((n0.borrow().vy + n1.borrow().vy).abs() < 1e-9);
+    }
+
+    #[test]
+    fn force_link_scatters_coincident_pairs_non_collinearly() {
+        // Two disjoint coincident pairs at (0, 0) both trigger the jiggle
+        // tie-break; with d3's LCG they must scatter along distinct angles
+        // rather than all collapsing onto the same diagonal.
+        let nodes: Vec<_> = (0..4).map(|i| SimulationNode::new(i, 0.0, 0.0)).collect();
+        let mut link_force = ForceLink::new(vec![(0, 1), (2, 3)]);
+        link_force.initialize(&nodes);
+        link_force.force(1.0, &nodes);
+
+        let angle0 = nodes[0].borrow().vy.atan2(nodes[0].borrow().vx);
+        let angle2 = nodes[2].borrow().vy.atan2(nodes[2].borrow().vx);
+        assert!(
+            (angle0 - angle2).abs() > 1e-3,
+            "coincident pairs should scatter in distinct directions, got angles {angle0} vs {angle2}"
         );
     }
 
