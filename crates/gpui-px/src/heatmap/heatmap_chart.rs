@@ -369,8 +369,10 @@ impl HeatmapChart {
         };
         let (z_min, z_max) = extent_padded(&self.z, 0.0);
 
-        // Create HeatmapData
-        let heatmap_data = HeatmapData::new(x_values, y_values, self.z.to_vec());
+        // Create HeatmapData. Share the grid buffer instead of copying
+        // it (A1): HeatmapData.values is Arc<[f64]>, so the clone is a
+        // refcount bump and build() no longer duplicates the z buffer.
+        let heatmap_data = HeatmapData::new(x_values, y_values, self.z.clone());
 
         // Build config with color scale
         let color_fn = self.color_scale.to_fn();

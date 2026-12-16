@@ -160,7 +160,7 @@ where
         } else {
             0u8.hash(&mut hasher);
         }
-        for v in &self.data.values {
+        for v in self.data.values.iter() {
             v.to_bits().hash(&mut hasher);
         }
         for v in &self.data.x_values {
