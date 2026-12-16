@@ -126,14 +126,42 @@ fn clamp_size(
 fn remember_size(id: &ElementId, size: (Option<f32>, Option<f32>)) {
     RESIZABLE_SIZES.with(|sizes| {
         let mut sizes = sizes.borrow_mut();
-        while sizes.len() >= MAX_RESIZABLE_SIZES {
-            if let Some(key) = sizes.keys().next().cloned() {
-                sizes.remove(&key);
-            } else {
-                break;
+        // Bound per-id growth when IDs are not recycled (e.g. dynamically
+        // created panels): evict an arbitrary entry when inserting a new key
+        // at capacity.
+        if !sizes.contains_key(id) {
+            while sizes.len() >= MAX_RESIZABLE_SIZES {
+                if let Some(key) = sizes.keys().next().cloned() {
+                    sizes.remove(&key);
+                } else {
+                    break;
+                }
             }
         }
         sizes.insert(id.clone(), size);
+    });
+}
+
+/// Upper bound for retained drag states; mirrors [`MAX_RESIZABLE_SIZES`].
+/// Guards against unbounded per-id growth: a window destroyed mid-drag
+/// never delivers its mouse-up, so its drag entry would otherwise persist.
+const MAX_RESIZABLE_DRAG_STATES: usize = MAX_RESIZABLE_SIZES;
+
+/// Records a drag state, evicting an arbitrary entry when inserting a new key
+/// at capacity (mirrors [`remember_size`]).
+fn remember_drag_state(id: &ElementId, state: ResizableDragState) {
+    RESIZABLE_DRAG_STATES.with(|states| {
+        let mut states = states.borrow_mut();
+        if !states.contains_key(id) {
+            while states.len() >= MAX_RESIZABLE_DRAG_STATES {
+                if let Some(key) = states.keys().next().cloned() {
+                    states.remove(&key);
+                } else {
+                    break;
+                }
+            }
+        }
+        states.insert(id.clone(), state);
     });
 }
 
@@ -381,19 +409,17 @@ impl Resizable {
             if !horizontal && !vertical {
                 return;
             }
-            RESIZABLE_DRAG_STATES.with(|states| {
-                states.borrow_mut().insert(
-                    id_down.clone(),
-                    ResizableDragState {
-                        start_x: event.position.x.into(),
-                        start_y: event.position.y.into(),
-                        start_width: anchor_w.unwrap_or(0.0),
-                        start_height: anchor_h.unwrap_or(0.0),
-                        horizontal,
-                        vertical,
-                    },
-                );
-            });
+            remember_drag_state(
+                &id_down,
+                ResizableDragState {
+                    start_x: event.position.x.into(),
+                    start_y: event.position.y.into(),
+                    start_width: anchor_w.unwrap_or(0.0),
+                    start_height: anchor_h.unwrap_or(0.0),
+                    horizontal,
+                    vertical,
+                },
+            );
         });
 
         let mut container = div()
@@ -412,6 +438,13 @@ impl Resizable {
         let move_anchor_w = anchor_w;
         let move_anchor_h = anchor_h;
         container = container.on_mouse_move(move |event, window, cx| {
+            // Mirror ScrollArea: only resize while the primary button is
+            // actually held. A release outside the container never reaches
+            // on_mouse_up, so without this guard a stale drag state would
+            // keep resizing the panel on plain hover.
+            if event.pressed_button != Some(MouseButton::Left) {
+                return;
+            }
             RESIZABLE_DRAG_STATES.with(|states| {
                 if let Some(state) = states.borrow().get(&id_move).copied() {
                     let pos_x: f32 = event.position.x.into();
@@ -444,11 +477,22 @@ impl Resizable {
         });
 
         let id_up = id.clone();
-        container.on_mouse_up(MouseButton::Left, move |_event, _window, _cx| {
-            RESIZABLE_DRAG_STATES.with(|states| {
-                states.borrow_mut().remove(&id_up);
-            });
-        })
+        let id_up_out = id.clone();
+        container
+            .on_mouse_up(MouseButton::Left, move |_event, _window, _cx| {
+                RESIZABLE_DRAG_STATES.with(|states| {
+                    states.borrow_mut().remove(&id_up);
+                });
+            })
+            .on_mouse_up_out(MouseButton::Left, move |_event, _window, _cx| {
+                // GPUI only delivers mouse-up to the element under the
+                // cursor; this capture-phase listener clears drags released
+                // outside the container, otherwise the panel keeps a stale
+                // drag state and resizes on plain hover.
+                RESIZABLE_DRAG_STATES.with(|states| {
+                    states.borrow_mut().remove(&id_up_out);
+                });
+            })
     }
 }
 
@@ -473,6 +517,8 @@ impl RenderOnce for Resizable {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use gpui::{Context, Modifiers, Render, TestAppContext, VisualTestContext, point};
+    use std::cell::Cell;
 
     #[test]
     fn defaults_use_corner_handle_without_constraints() {
@@ -552,5 +598,183 @@ mod tests {
                 .child(div())
                 .build();
         }
+    }
+
+    // --- U3 regression (bugs-20251215.md): stuck drag after release
+    // outside the panel, and unbounded RESIZABLE_DRAG_STATES growth. ---
+
+    /// Host view rendering a 200x120 panel at the window origin whose
+    /// corner grip spans (188,108)-(200,120); counts `on_resize` calls.
+    /// The explicit host box pins the panel geometry deterministically
+    /// regardless of the window's default size.
+    struct PanelHost {
+        resize_calls: Rc<Cell<usize>>,
+    }
+
+    impl Render for PanelHost {
+        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            let counter = self.resize_calls.clone();
+            let panel = Resizable::new("u3-panel-host")
+                .width(px(200.0))
+                .height(px(120.0))
+                .on_resize(move |_w, _h, _window, _cx| counter.set(counter.get() + 1))
+                .child(div());
+            div().w(px(200.0)).h(px(120.0)).child(panel)
+        }
+    }
+
+    fn clear_drag_state() {
+        RESIZABLE_DRAG_STATES.with(|states| states.borrow_mut().clear());
+        RESIZABLE_SIZES.with(|sizes| sizes.borrow_mut().clear());
+    }
+
+    /// A stale drag state (exactly what a release-outside leaves behind)
+    /// must not cause resizing or `on_resize` calls on plain hover.
+    /// Pins the `pressed_button` guard on the move path.
+    #[gpui::test]
+    fn hover_without_pressed_button_does_not_resize_after_stuck_drag(
+        cx: &mut TestAppContext,
+    ) {
+        clear_drag_state();
+        let id: ElementId = "u3-panel-host".into();
+        RESIZABLE_DRAG_STATES.with(|states| {
+            states.borrow_mut().insert(
+                id,
+                ResizableDragState {
+                    start_x: 195.0,
+                    start_y: 115.0,
+                    start_width: 200.0,
+                    start_height: 120.0,
+                    horizontal: true,
+                    vertical: true,
+                },
+            );
+        });
+
+        let resize_calls = Rc::new(Cell::new(0usize));
+        let counter = resize_calls.clone();
+        let window = cx.add_window(move |_, _| PanelHost { resize_calls: counter });
+        let mut vcx = VisualTestContext::from_window(window.into(), cx);
+        vcx.run_until_parked();
+
+        // Hover across the panel with NO button held.
+        vcx.simulate_mouse_move(
+            point(px(100.0), px(60.0)),
+            None::<MouseButton>,
+            Modifiers::default(),
+        );
+        vcx.run_until_parked();
+
+        assert_eq!(
+            resize_calls.get(),
+            0,
+            "hover without a held button must not resize a stale drag"
+        );
+    }
+
+    /// End-to-end: press the corner grip, drag inside the panel, release
+    /// outside. The drag state must be cleared and a later hover must not
+    /// resize. Pins `on_mouse_up_out` and the user-visible symptom.
+    #[gpui::test]
+    fn release_outside_panel_clears_drag_state_and_stops_hover_resize(
+        cx: &mut TestAppContext,
+    ) {
+        clear_drag_state();
+        let resize_calls = Rc::new(Cell::new(0usize));
+        let counter = resize_calls.clone();
+        let window = cx.add_window(move |_, _| PanelHost { resize_calls: counter });
+        let mut vcx = VisualTestContext::from_window(window.into(), cx);
+        vcx.run_until_parked();
+
+        // Press the corner grip and drag inside the panel.
+        vcx.simulate_mouse_down(
+            point(px(195.0), px(115.0)),
+            MouseButton::Left,
+            Modifiers::default(),
+        );
+        vcx.run_until_parked();
+        vcx.simulate_mouse_move(
+            point(px(199.0), px(119.0)),
+            MouseButton::Left,
+            Modifiers::default(),
+        );
+        vcx.run_until_parked();
+
+        let id: ElementId = "u3-panel-host".into();
+        let dragging =
+            RESIZABLE_DRAG_STATES.with(|states| states.borrow().contains_key(&id));
+        assert!(dragging, "press on the grip must start a drag");
+        let calls_after_drag = resize_calls.get();
+        assert!(
+            calls_after_drag >= 1,
+            "held drag must report at least one resize"
+        );
+
+        // Release OUTSIDE the panel (the panel is 200x120 at the origin).
+        vcx.simulate_mouse_up(
+            point(px(500.0), px(400.0)),
+            MouseButton::Left,
+            Modifiers::default(),
+        );
+        vcx.run_until_parked();
+
+        let dragging =
+            RESIZABLE_DRAG_STATES.with(|states| states.borrow().contains_key(&id));
+        assert!(
+            !dragging,
+            "releasing outside the panel must clear the drag state"
+        );
+
+        // Hover with no button held: no further resize.
+        vcx.simulate_mouse_move(
+            point(px(100.0), px(60.0)),
+            None::<MouseButton>,
+            Modifiers::default(),
+        );
+        vcx.run_until_parked();
+        assert_eq!(
+            resize_calls.get(),
+            calls_after_drag,
+            "hover after release must not resize"
+        );
+    }
+
+    /// Drag-state entries must stay bounded, mirroring the `RESIZABLE_SIZES`
+    /// cap: a window destroyed mid-drag never delivers its mouse-up, so
+    /// without eviction the map grows without bound (bugs-20251215.md U3).
+    #[test]
+    fn drag_state_entries_are_bounded() {
+        clear_drag_state();
+        let total = MAX_RESIZABLE_DRAG_STATES + 10;
+        for i in 0..total {
+            let id: ElementId = format!("u3-cap-{i}").into();
+            remember_drag_state(
+                &id,
+                ResizableDragState {
+                    start_x: 0.0,
+                    start_y: 0.0,
+                    start_width: 100.0,
+                    start_height: 100.0,
+                    horizontal: true,
+                    vertical: true,
+                },
+            );
+        }
+        RESIZABLE_DRAG_STATES.with(|states| {
+            let states = states.borrow();
+            assert!(
+                states.len() <= MAX_RESIZABLE_DRAG_STATES,
+                "drag state map must stay bounded, got {}",
+                states.len()
+            );
+        });
+        // The newest entry must survive eviction.
+        let newest: ElementId = format!("u3-cap-{}", total - 1).into();
+        RESIZABLE_DRAG_STATES.with(|states| {
+            assert!(
+                states.borrow().contains_key(&newest),
+                "newest drag state must survive eviction"
+            );
+        });
     }
 }
