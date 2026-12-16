@@ -859,4 +859,59 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn clip_with_overflowing_distances_emits_finite_geometry() {
+        // Finite positions near +-1e308 pass DataSet::validate (finiteness
+        // only), but the dot product in `distance` overflows to +-inf. The
+        // bare `crossing` then returned NaN for the straddling edge, `lerp`
+        // smeared NaN into vertex positions, and the `signed_area2 <=
+        // 1e-30` guard is false for NaN, so NaN triangles reached the output.
+        let scale = 1.6e308_f64;
+        let ds = DataSet::surface(
+            "extreme",
+            vec![
+                [scale, scale, 0.0], // distance overflows to +inf
+                [-1.0, 0.0, 0.0],    // finite negative distance
+                [1.0, -0.5, 0.0],    // finite positive distance
+            ],
+            &[[0, 1, 2]],
+        );
+        let plane = Plane::new([0.0; 3], [1.0, 1.0, 1.0]).unwrap();
+        let out = clip_halfspace(&ds, &plane, true).unwrap();
+        // Positive control: the clip must still emit the kept geometry.
+        assert!(!out.positions.is_empty(), "clip emitted no geometry");
+        assert_eq!(out.cell_count(), 2);
+        assert!(
+            out.positions.iter().flatten().all(|c| c.is_finite()),
+            "no NaN/inf coordinate may reach the output: {:?}",
+            out.positions
+        );
+        assert_eq!(out.validate(), Ok(()));
+    }
+
+    #[test]
+    fn clip_with_opposite_sign_extreme_vertices_lerps_finitely() {
+        // Opposite-sign finite coordinates near ±1e308 overflow `(b - a)` in a
+        // naive `a + (b - a) * t` lerp even when `Plane::crossing` returns 0.5.
+        let scale = 1.6e308_f64;
+        let ds = DataSet::surface(
+            "opposite-extreme",
+            vec![
+                [scale, 0.0, 0.0],
+                [-scale, 0.0, 0.0],
+                [0.0, 1.0, 0.0],
+            ],
+            &[[0, 1, 2]],
+        );
+        let plane = Plane::axis(0, 0.0).unwrap();
+        let out = clip_halfspace(&ds, &plane, true).unwrap();
+        assert!(!out.positions.is_empty(), "clip emitted no geometry");
+        assert!(
+            out.positions.iter().flatten().all(|c| c.is_finite()),
+            "lerp overflow emitted non-finite position: {:?}",
+            out.positions
+        );
+        assert_eq!(out.validate(), Ok(()));
+    }
 }
