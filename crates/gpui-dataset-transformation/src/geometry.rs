@@ -5,8 +5,48 @@
 
 use crate::TransformError;
 use crate::threshold::ThresholdMode;
-use gpui_mesh::DataSet;
+use gpui_mesh::{CellType, DataSet};
 use std::collections::BTreeSet;
+
+/// Canonical 1-skeleton edge tables for VTK volume cells, as local node-index
+/// pairs. Node rings are complete edge sets only for ring-ordered surface
+/// polygons; volume cells need their full edge list (bugs-20251215.md T1).
+const TET_EDGES: &[(usize, usize)] = &[(0, 1), (0, 2), (0, 3), (1, 2), (1, 3), (2, 3)];
+const HEX_EDGES: &[(usize, usize)] = &[
+    (0, 1),
+    (1, 2),
+    (2, 3),
+    (3, 0),
+    (4, 5),
+    (5, 6),
+    (6, 7),
+    (7, 4),
+    (0, 4),
+    (1, 5),
+    (2, 6),
+    (3, 7),
+];
+const WEDGE_EDGES: &[(usize, usize)] = &[
+    (0, 1),
+    (1, 2),
+    (2, 0),
+    (3, 4),
+    (4, 5),
+    (5, 3),
+    (0, 3),
+    (1, 4),
+    (2, 5),
+];
+const PYRAMID_EDGES: &[(usize, usize)] = &[
+    (0, 1),
+    (1, 2),
+    (2, 3),
+    (3, 0),
+    (0, 4),
+    (1, 4),
+    (2, 4),
+    (3, 4),
+];
 
 pub(crate) fn output_base(points: usize, count: usize) -> Result<u32, TransformError> {
     let error = || TransformError::Degenerate("output exceeds u32 point indices".into());
@@ -35,15 +75,35 @@ pub fn smooth(
     let mut adjacency: Vec<BTreeSet<u32>> = vec![BTreeSet::new(); dataset.point_count()];
     for cell in 0..dataset.cell_count() {
         let nodes = dataset.cells.cell(cell).unwrap_or(&[]);
-        for w in nodes.windows(2) {
-            adjacency[w[0] as usize].insert(w[1]);
-            adjacency[w[1] as usize].insert(w[0]);
-        }
-        if nodes.len() > 2
-            && let (Some(&first), Some(&last)) = (nodes.first(), nodes.last())
-        {
-            adjacency[first as usize].insert(last);
-            adjacency[last as usize].insert(first);
+        match dataset.cells.types[cell] {
+            CellType::Tetra | CellType::Hexahedron | CellType::Wedge | CellType::Pyramid => {
+                let edges = match dataset.cells.types[cell] {
+                    CellType::Tetra => TET_EDGES,
+                    CellType::Hexahedron => HEX_EDGES,
+                    CellType::Wedge => WEDGE_EDGES,
+                    _ => PYRAMID_EDGES,
+                };
+                for &(a, b) in edges {
+                    if let (Some(&x), Some(&y)) = (nodes.get(a), nodes.get(b)) {
+                        adjacency[x as usize].insert(y);
+                        adjacency[y as usize].insert(x);
+                    }
+                }
+            }
+            // Surface polygons and lines are ring-ordered: consecutive pairs
+            // plus the first-last wrap form their complete edge set.
+            _ => {
+                for w in nodes.windows(2) {
+                    adjacency[w[0] as usize].insert(w[1]);
+                    adjacency[w[1] as usize].insert(w[0]);
+                }
+                if nodes.len() > 2
+                    && let (Some(&first), Some(&last)) = (nodes.first(), nodes.last())
+                {
+                    adjacency[first as usize].insert(last);
+                    adjacency[last as usize].insert(first);
+                }
+            }
         }
     }
     let mut positions: Vec<[f64; 3]> = dataset.positions.as_ref().to_vec();
@@ -169,6 +229,7 @@ pub fn transform_dataset(
 mod tests {
     use super::*;
     use crate::{append_datasets, decimate};
+    use gpui_mesh::{CellType, Cells};
 
     #[test]
     fn decimate_merges_clustered_points() {
@@ -195,6 +256,45 @@ mod tests {
         let out = smooth(&ds, 0.5, 3).unwrap();
         assert!(out.positions[4][2] < 1.0);
         assert!(out.positions[4][2] > 0.0);
+    }
+
+    /// `structured_grid` emits VTK-ordered hexahedra [0,1,3,2, 4,5,7,6]; point 0's
+    /// true edge-neighbours are 1, 2 (bottom face) and 4 (vertical). The
+    /// node-ring path pairs 0 with 6 via the wrap instead
+    /// (bugs-20251215.md T1).
+    #[test]
+    fn smooth_uses_volume_cell_edges_not_node_rings() {
+        let mut ds = DataSet::structured_grid("g", [2, 2, 2], [0.0; 3], [1.0; 3]).unwrap();
+        let mut points = ds.positions.as_ref().to_vec();
+        points[0] = [0.0, 0.0, 2.0];
+        ds.positions = points.into();
+        let out = smooth(&ds, 1.0, 1).unwrap();
+        // lambda 1.0 lands point 0 on the mean of 1:(1,0,0), 2:(0,1,0), 4:(0,0,1).
+        for (axis, value) in out.positions[0].iter().enumerate() {
+            assert!((*value - 1.0 / 3.0).abs() < 1e-12, "axis {axis}: {value}");
+        }
+    }
+
+    /// A tetrahedron has six edges; the node ring [0,1,2,3] connects only
+    /// 0-1, 1-2, 2-3, 3-0 (bugs-20251215.md T1). Point 0's neighbours must
+    /// be 1, 2 and 3.
+    #[test]
+    fn smooth_tetrahedron_connects_all_six_edges() {
+        let ds = DataSet::new(
+            "t",
+            vec![
+                [0.0, 0.0, 3.0],
+                [1.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0],
+                [0.0, 0.0, 1.0],
+            ],
+            Cells::from_cells(&[(CellType::Tetra, &[0, 1, 2, 3])]),
+        );
+        let out = smooth(&ds, 1.0, 1).unwrap();
+        // Mean of 1:(1,0,0), 2:(0,1,0), 3:(0,0,1).
+        for (axis, value) in out.positions[0].iter().enumerate() {
+            assert!((*value - 1.0 / 3.0).abs() < 1e-12, "axis {axis}: {value}");
+        }
     }
 
     #[test]
