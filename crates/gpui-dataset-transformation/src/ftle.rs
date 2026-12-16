@@ -45,6 +45,14 @@ pub fn ftle(
     }
     let sampler = TimeSampler::new(series, field_name)?;
     let (lo, _, _) = series.locate(t0)?;
+    // The doc contract promises an error when t0 has no matching step;
+    // locate() both interpolates between steps and clamps out-of-range
+    // times with fraction == 0.0 (bugs-20251215.md T2).
+    if series.times[lo] != t0 {
+        return Err(TransformError::Degenerate(
+            "t0 must match a time step exactly".into(),
+        ));
+    }
     let base = &series.steps[lo];
     let source = base
         .field(Association::Point, field_name)
@@ -169,5 +177,25 @@ mod tests {
             "ftle {}",
             values[centre]
         );
+    }
+
+    /// The doc contract promises an error when `t0` has no matching step
+    /// (bugs-20251215.md T2); `locate()` instead interpolates or clamps silently.
+    #[test]
+    fn ftle_errors_when_t0_is_between_steps() {
+        let series = series_with_velocity(|_| [1.0, 0.0, 0.0]); // steps at [0.0, 10.0]
+        let err = ftle(&series, "v", 5.0, 0.5, 0.05, 4).unwrap_err();
+        assert!(matches!(err, TransformError::Degenerate(_)), "{err:?}");
+    }
+
+    #[test]
+    fn ftle_errors_when_t0_is_out_of_range() {
+        let series = series_with_velocity(|_| [1.0, 0.0, 0.0]); // steps at [0.0, 10.0]
+        let before = ftle(&series, "v", -1.0, 0.5, 0.05, 4).unwrap_err();
+        assert!(matches!(before, TransformError::Degenerate(_)), "{before:?}");
+        let after = ftle(&series, "v", 15.0, 0.5, 0.05, 4).unwrap_err();
+        assert!(matches!(after, TransformError::Degenerate(_)), "{after:?}");
+        // Positive control: exact final step is accepted.
+        let _ = ftle(&series, "v", 10.0, -0.5, 0.05, 4).expect("exact final step should succeed");
     }
 }
