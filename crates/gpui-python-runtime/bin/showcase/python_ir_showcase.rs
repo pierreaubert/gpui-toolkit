@@ -9069,7 +9069,7 @@ impl PythonIrShowcase {
             UiNode::PxChartV2(node) => self.render_resource_chart(node, theme, ds, cx),
             UiNode::Scene2D(node) => self.render_scene2d(node, theme, ds),
             UiNode::Scene3d(node) => self.render_scene3d(node, theme, ds, cx),
-            UiNode::MeshPlot(node) => self.render_meshplot(node, theme, ds, cx),
+            UiNode::MeshPlot(node) => self.render_meshplot(node, theme, ds, cx, true),
             UiNode::TextInput(node) if !node.presentation.visible => div().into_any_element(),
             UiNode::TextInput(node) => self.render_text_input(node, theme, ds, cx),
             UiNode::NumberInput(node) if !node.presentation.visible => div().into_any_element(),
@@ -16485,7 +16485,10 @@ impl PythonIrShowcase {
         {
             let mut fallback = node.clone();
             fallback.spec = spec;
-            return self.render_meshplot(&fallback, theme, ds, cx);
+            // B2: the synthetic fallback node's spec Value dies with this
+            // call, so its address must never key a cache entry (see the
+            // insert guard in render_meshplot).
+            return self.render_meshplot(&fallback, theme, ds, cx, false);
         }
         self.render_error(error, theme, ds)
     }
@@ -16495,15 +16498,27 @@ impl PythonIrShowcase {
     /// Resource validation and native plot construction happen before the
     /// retained cache is committed, so a malformed patch leaves the previous
     /// frame visible. Hover is deliberately not sent across the Python pipe.
+    ///
+    /// `insert_cache` must be true only for mainline renders where `node`
+    /// owns a live spec Value: the retained cache is keyed by that Value's
+    /// address, so an entry written from a Value that is freed afterwards
+    /// (the B2 error-fallback synthetic node) could false-hit on address
+    /// reuse and silently skip the revision check, resource validation, and
+    /// re-prepare.
     pub(super) fn render_meshplot(
         &mut self,
         node: &MeshPlotNode,
         theme: &Theme,
         ds: &DesignSystem,
         cx: &mut Context<Self>,
+        insert_cache: bool,
     ) -> AnyElement {
         let source_address = (&raw const node.spec) as usize;
-        let cached = self.prepared_mesh_plots.get(&node.id).cloned();
+        let cached = if insert_cache {
+            self.prepared_mesh_plots.get(&node.id).cloned()
+        } else {
+            None
+        };
         let (spec, prepared, unchanged_source) = if let Some(cached) = cached.as_ref()
             && cached.source_address == source_address
         {
@@ -16552,14 +16567,24 @@ impl PythonIrShowcase {
                         .render_meshplot_error_or_last_valid(node, &spec, &error, theme, ds, cx);
                 }
             };
-            self.prepared_mesh_plots.insert(
-                node.id.clone(),
-                CachedNativeMeshPlot {
-                    source_address,
-                    spec: Rc::clone(&spec),
-                    prepared: prepared.clone(),
-                },
-            );
+            // B2: only mainline renders may write the render cache. The error
+            // fallback re-enters render_meshplot with a synthetic spec Value
+            // whose address is freed when that call returns; a cache entry
+            // keyed by it could false-hit if the allocator later reuses that
+            // address for a different node.spec with the same node.id,
+            // silently skipping the revision check, resource validation, and
+            // re-prepare. The fallback render therefore passes
+            // insert_cache = false and never populates the cache.
+            if insert_cache {
+                self.prepared_mesh_plots.insert(
+                    node.id.clone(),
+                    CachedNativeMeshPlot {
+                        source_address,
+                        spec: Rc::clone(&spec),
+                        prepared: prepared.clone(),
+                    },
+                );
+            }
             (spec, prepared, false)
         };
         let positions = prepared.mesh().positions.len();
