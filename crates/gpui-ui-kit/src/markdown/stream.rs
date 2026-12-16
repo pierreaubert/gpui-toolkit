@@ -63,7 +63,14 @@ impl MarkdownStreamBuffer {
         if chunk.is_empty() {
             return;
         }
-        let check_from = self.source.len().saturating_sub(8);
+        let mut check_from = self.source.len().saturating_sub(8);
+        // The window start may land inside a multi-byte character (routine for
+        // CJK/emoji token streams); snap back to a char boundary. Snapping
+        // backward only enlarges the scan window, so a "]:" definition spanning
+        // the chunk boundary is still caught (index 0 is always a boundary).
+        while check_from > 0 && !self.source.is_char_boundary(check_from) {
+            check_from -= 1;
+        }
         self.source.push_str(chunk);
         self.cached_doc = OnceLock::new();
 

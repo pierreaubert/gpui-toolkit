@@ -571,6 +571,36 @@ All chunks arrived cleanly.
     assert_eq!(streamed_doc.source_hash, reference_doc.source_hash);
 }
 
+#[test]
+fn stream_buffer_push_chunk_handles_multibyte_chunks_without_panic() {
+    // Regression (bugs-20251215.md U1): push_chunk computed the "]:" scan
+    // window as a byte offset (`source.len() - 8`). When that offset landed
+    // inside a multi-byte character — routine for CJK/emoji token streams —
+    // slicing the source panicked with "byte index N is not a char boundary".
+    let mut stream = MarkdownStreamBuffer::new();
+    stream.push_chunk("测试测试");
+    stream.push_chunk(" hello\n");
+    stream.push_chunk("世界");
+    stream.push_chunk("🎉 done");
+    assert_eq!(stream.source(), "测试测试 hello\n世界🎉 done");
+}
+
+#[test]
+fn stream_buffer_ref_def_window_spans_chunk_boundary() {
+    // Characterization guard for the same window: a "]:" definition split
+    // across two chunks ("]" ends chunk 1, ":" starts chunk 2) must still be
+    // detected. Detection sets has_global_refs, which suppresses sealing —
+    // observable via sealed_byte_len() staying 0 despite the "\n" in chunk 2.
+    let mut stream = MarkdownStreamBuffer::new();
+    stream.push_chunk("see [x]");
+    stream.push_chunk(": http://example.com\n\npara one\n\npara two\n\npara three\n");
+    assert_eq!(
+        stream.sealed_byte_len(),
+        0,
+        "']:' split across chunks must set has_global_refs and suppress sealing"
+    );
+}
+
 // ============================================================================
 // 6. Headless GPUI Window Tests (`#[gpui::test]`)
 // ============================================================================
