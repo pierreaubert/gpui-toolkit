@@ -1126,6 +1126,12 @@ impl WorkflowCanvas {
                 let origin_y: f32 = bounds.origin.y.into();
                 entity.update(cx, |this, _| {
                     this.canvas_origin = Position::new(origin_x, origin_y);
+                    // Keep viewport.size in sync with the element's real bounds:
+                    // the paste handler centers dropped nodes on this size, and
+                    // it used to stay at ViewportState::Default (800, 600)
+                    // forever, pasting off-canvas in any window of another size.
+                    this.state.viewport.size =
+                        (bounds.size.width.into(), bounds.size.height.into());
                 });
                 (
                     Arc::clone(&connections),

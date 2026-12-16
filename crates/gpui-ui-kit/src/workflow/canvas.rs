@@ -3,6 +3,8 @@
 mod draw;
 #[cfg(test)]
 mod drag_release_tests;
+#[cfg(test)]
+mod paste_center_tests;
 mod misc;
 mod types;
 mod workflow_canvas;
