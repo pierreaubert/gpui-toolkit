@@ -89,12 +89,16 @@ impl HitTester {
         obstacles: &[ObstacleRect],
     ) -> HitTestResult {
         // Test ports first (highest priority)
-        // Port positions are calculated in screen coordinates for accurate hit testing
+        // Port positions are calculated in screen coordinates for accurate hit testing.
+        // The hit radius scales with zoom to match the drawn port size, mirroring
+        // `hit_test_with_world_node_rects`; the base radius is `self.port_radius`
+        // (seedable via `with_port_radius`) because this legacy path carries no theme.
+        let hit_radius = self.port_radius * viewport.zoom.max(1e-3);
         for node in graph.nodes.values() {
             // Test output ports
             for i in 0..node.output_count {
                 let port_pos = self.port_screen_position(node, i, false, viewport);
-                if screen_point.distance(&port_pos) <= self.port_radius {
+                if screen_point.distance(&port_pos) <= hit_radius {
                     return HitTestResult::OutputPort(node.id, i);
                 }
             }
@@ -102,7 +106,7 @@ impl HitTester {
             // Test input ports
             for i in 0..node.input_count {
                 let port_pos = self.port_screen_position(node, i, true, viewport);
-                if screen_point.distance(&port_pos) <= self.port_radius {
+                if screen_point.distance(&port_pos) <= hit_radius {
                     return HitTestResult::InputPort(node.id, i);
                 }
             }
@@ -133,6 +137,12 @@ impl HitTester {
 
     /// Hit test using world-space node obstacle rects `(NodeId, ObstacleRect)`,
     /// sharing the world-space `CONNECTION_PATH_CACHE` with `draw_connection`.
+    ///
+    /// The port hit radius is `world_port_radius * zoom` screen pixels, matching
+    /// the drawn port size (`WorkflowTheme::scale` feeds node.rs). The caller
+    /// passes the active theme's radius (seeded at the canvas dispatch site), so
+    /// zoomed-in canvases hit the whole drawn port and zoomed-out canvases stop
+    /// letting an oversized halo steal clicks.
     pub(crate) fn hit_test_with_world_node_rects(
         &self,
         screen_point: Position,
@@ -141,16 +151,17 @@ impl HitTester {
         world_node_rects: &[(NodeId, ObstacleRect)],
         world_port_radius: f32,
     ) -> HitTestResult {
+        let hit_radius = world_port_radius * viewport.zoom.max(1e-3);
         for node in graph.nodes.values() {
             for i in 0..node.output_count {
                 let port_pos = self.port_screen_position(node, i, false, viewport);
-                if screen_point.distance(&port_pos) <= self.port_radius {
+                if screen_point.distance(&port_pos) <= hit_radius {
                     return HitTestResult::OutputPort(node.id, i);
                 }
             }
             for i in 0..node.input_count {
                 let port_pos = self.port_screen_position(node, i, true, viewport);
-                if screen_point.distance(&port_pos) <= self.port_radius {
+                if screen_point.distance(&port_pos) <= hit_radius {
                     return HitTestResult::InputPort(node.id, i);
                 }
             }
@@ -682,6 +693,111 @@ mod tests {
                 0.0,
             ),
             HitTestResult::Canvas
+        );
+    }
+
+    // === U9 regression pins: the port hit radius must match the drawn radius ===
+    //
+    // Ports are drawn at `theme.port_radius * zoom` screen pixels
+    // (`WorkflowTheme::scale` feeds node.rs). A hit radius that ignores zoom
+    // and the active theme leaves the outer ring unhittable when zoomed in
+    // and lets an oversized halo steal clicks when zoomed out.
+
+    /// The node from `create_test_graph` with exactly one output port.
+    fn single_output_node(graph: &WorkflowGraph) -> &WorkflowNodeData {
+        graph
+            .nodes
+            .values()
+            .find(|n| n.output_count == 1)
+            .expect("fixture graph must contain a node with one output port")
+    }
+
+    #[test]
+    fn port_hit_radius_scales_with_zoom_in() {
+        let graph = create_test_graph();
+        let tester = HitTester::new();
+        let viewport = ViewportState {
+            zoom: 4.0,
+            offset: Position::new(0.0, 0.0),
+            size: (800.0, 600.0),
+        };
+        let node = single_output_node(&graph);
+        let port_pos = tester.port_screen_position(node, 0, false, &viewport);
+
+        // Positive control: a press exactly on the port hits at any radius,
+        // proving the fixture and the coordinate path are wired.
+        let result = tester.hit_test_with_world_node_rects(port_pos, &graph, &viewport, &[], 6.0);
+        assert!(
+            matches!(result, HitTestResult::OutputPort(_, 0)),
+            "port center must hit, got {result:?}"
+        );
+
+        // Drawn radius at zoom 4 with the default theme radius 6.0 is 24 px
+        // on screen; 15 px from the center is inside the drawn port but
+        // outside the buggy fixed 10 px hit radius.
+        let inside_drawn = Position::new(port_pos.x + 15.0, port_pos.y);
+        let result =
+            tester.hit_test_with_world_node_rects(inside_drawn, &graph, &viewport, &[], 6.0);
+        assert!(
+            matches!(result, HitTestResult::OutputPort(_, 0)),
+            "a point 15 px from the port center is inside the drawn 24 px port at zoom 4 and must hit, got {result:?}"
+        );
+    }
+
+    #[test]
+    fn port_hit_radius_follows_theme_radius() {
+        let graph = create_test_graph();
+        let tester = HitTester::new();
+        let viewport = ViewportState::default();
+        let node = single_output_node(&graph);
+        let port_pos = tester.port_screen_position(node, 0, false, &viewport);
+
+        // Positive control: the port center hits at zoom 1.
+        let result = tester.hit_test_with_world_node_rects(port_pos, &graph, &viewport, &[], 18.0);
+        assert!(
+            matches!(result, HitTestResult::OutputPort(_, 0)),
+            "port center must hit, got {result:?}"
+        );
+
+        // A custom theme with radius 18 draws an 18 px port at zoom 1; a
+        // point 15 px away is inside it. The fixed 10 px default misses it.
+        let inside_drawn = Position::new(port_pos.x + 15.0, port_pos.y);
+        let result =
+            tester.hit_test_with_world_node_rects(inside_drawn, &graph, &viewport, &[], 18.0);
+        assert!(
+            matches!(result, HitTestResult::OutputPort(_, 0)),
+            "a point 15 px from the center is inside the drawn 18 px port (custom theme) and must hit, got {result:?}"
+        );
+    }
+
+    #[test]
+    fn port_hit_radius_shrinks_with_zoom_out() {
+        let graph = create_test_graph();
+        let tester = HitTester::new();
+        let viewport = ViewportState {
+            zoom: 0.5,
+            offset: Position::new(0.0, 0.0),
+            size: (800.0, 600.0),
+        };
+        let node = single_output_node(&graph);
+        let port_pos = tester.port_screen_position(node, 0, false, &viewport);
+
+        // Positive control: the port center still hits when zoomed out.
+        let result = tester.hit_test_with_world_node_rects(port_pos, &graph, &viewport, &[], 6.0);
+        assert!(
+            matches!(result, HitTestResult::OutputPort(_, 0)),
+            "port center must hit at zoom 0.5, got {result:?}"
+        );
+
+        // Drawn radius at zoom 0.5 with theme radius 6.0 is 3 px; 8 px above
+        // the center is outside the drawn port. The buggy fixed 10 px radius
+        // lets the halo steal this click.
+        let outside_drawn = Position::new(port_pos.x, port_pos.y - 8.0);
+        let result =
+            tester.hit_test_with_world_node_rects(outside_drawn, &graph, &viewport, &[], 6.0);
+        assert!(
+            !matches!(result, HitTestResult::OutputPort(..)),
+            "a point 8 px from the center is outside the drawn 3 px port at zoom 0.5 and must not fire the port, got {result:?}"
         );
     }
 }
