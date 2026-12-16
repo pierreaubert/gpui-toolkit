@@ -13,7 +13,9 @@ pub const MESH_COMPUTE_WGSL: &str = r"
 // on those newer names: NaN is the only value unequal to itself and infinity
 // exceeds the largest finite f32 magnitude.
 fn finite(value: f32) -> bool {
-    return (value == value) && (abs(value) <= 3.402823466e38);
+    // Threshold is exactly f32::MAX = (2^24 - 1) * 2^104, written in full so
+    // no decimal-literal conversion can round it below the largest finite f32.
+    return (value == value) && (abs(value) <= 3.40282346638528859811704183484516925440e38);
 }
 
 struct PartialRange {

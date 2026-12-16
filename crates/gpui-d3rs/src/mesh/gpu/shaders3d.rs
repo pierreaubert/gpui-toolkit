@@ -156,7 +156,9 @@ fn isoline_alpha(value: f32, step: f32, width: f32) -> f32 {
 // Keep this portable across the Naga revisions used by GPUI. Some supported
 // WGPU backends do not expose WGSL's isNan/isInf builtins yet.
 fn finite(value: f32) -> bool {
-    return value == value && abs(value) <= 3.402823466e38;
+    // Threshold is exactly f32::MAX = (2^24 - 1) * 2^104, written in full so
+    // no decimal-literal conversion can round it below the largest finite f32.
+    return value == value && abs(value) <= 3.40282346638528859811704183484516925440e38;
 }
 
 @fragment
