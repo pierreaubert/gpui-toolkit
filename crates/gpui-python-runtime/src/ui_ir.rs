@@ -313,24 +313,27 @@ fn with_node_mut(
     id: &str,
     f: impl FnOnce(&mut Value) -> Result<(), UiIrError>,
 ) -> Result<(), UiIrError> {
-    let mut f = Some(f);
+    let mut callback = Some(f);
     let mut outcome = None;
-    let found = for_each_section_content_mut(value, |content| {
-        if let Some(node) = find_node_mut(content, id) {
-            if let Some(callback) = f.take() {
-                outcome = Some(callback(node));
-            }
-            true
-        } else {
-            false
+    for_each_section_content_mut(value, |content| {
+        if let Some(node) = find_node_mut(content, id)
+            && let Some(first) = callback.take()
+        {
+            outcome = Some(first(node));
+            return true;
         }
+        false
     });
-    if !found {
-        return Err(UiIrError::UnknownNodeId { id: id.into() });
+    // B5: the walk stops at the first node with this id, so `outcome` is
+    // Some exactly when the node was found — a "matched more than once"
+    // state cannot exist here, and duplicate ids are already rejected
+    // upstream by ensure_unique_ids on every validate(). The old dead
+    // error branch is replaced by the single not-found path (outcome is
+    // None exactly when the id was absent).
+    match outcome {
+        Some(result) => result,
+        None => Err(UiIrError::UnknownNodeId { id: id.into() }),
     }
-    outcome.ok_or_else(|| UiIrError::InvalidPatch {
-        message: format!("node {id:?} was matched more than once"),
-    })?
 }
 
 fn apply_patch_op(tree: &mut Value, op: &crate::session::PatchOp) -> Result<(), UiIrError> {
@@ -5118,6 +5121,39 @@ mod tests {
                 {"kind": "text", "id": "dup", "text": "b"}
             ]
         }));
+    }
+
+    /// B5 equivalence lock for `with_node_mut`'s reachable contract: the
+    /// first-match walk patches exactly the first node with the id, a
+    /// hand-crafted duplicate (bypassing validate) is not an error, and a
+    /// missing id is the ONLY error path. The old "matched more than once"
+    /// branch was unreachable (the walk stops at the first match, so the
+    /// callback outcome is always Some when found) — these pins prove the
+    /// dead-branch removal changes no reachable behavior.
+    #[test]
+    fn with_node_mut_targets_first_match_and_errors_only_when_absent() {
+        let mut tree = serde_json::json!({
+            "sections": [{
+                "id": "main",
+                "content": {"kind": "vstack", "id": "root", "children": [
+                    {"kind": "text", "id": "dup", "text": "a"},
+                    {"kind": "text", "id": "dup", "text": "b"}
+                ]}
+            }]
+        });
+        let mut hits = 0;
+        with_node_mut(&mut tree, "dup", |node| {
+            hits += 1;
+            node["text"] = serde_json::json!("patched");
+            Ok(())
+        })
+        .expect("first match must be patched");
+        assert_eq!(hits, 1, "the callback must run exactly once");
+        assert_eq!(tree["sections"][0]["content"]["children"][0]["text"], "patched");
+        assert_eq!(tree["sections"][0]["content"]["children"][1]["text"], "b");
+
+        let err = with_node_mut(&mut tree, "absent", |_| Ok(())).unwrap_err();
+        assert!(matches!(err, UiIrError::UnknownNodeId { .. }));
     }
 
     #[test]
