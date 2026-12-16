@@ -78,11 +78,12 @@ pub fn tick_step(start: f64, stop: f64, count: usize) -> f64 {
 
     let error = step0 / step1;
 
-    if error >= 10.0_f64.sqrt() * 5.0 {
+    // d3-array tickStep thresholds: e10 = sqrt(50), e5 = sqrt(10), e2 = sqrt(2).
+    if error >= 50.0_f64.sqrt() {
         step1 * 10.0
-    } else if error >= 10.0_f64.sqrt() * 2.0 {
-        step1 * 5.0
     } else if error >= 10.0_f64.sqrt() {
+        step1 * 5.0
+    } else if error >= 2.0_f64.sqrt() {
         step1 * 2.0
     } else {
         step1
@@ -100,11 +101,12 @@ pub fn tick_increment(start: f64, stop: f64, count: usize) -> f64 {
     let power = step.log10().floor();
     let error = step / 10_f64.powf(power);
 
-    if error >= 10.0_f64.sqrt() * 5.0 {
+    // Same d3 thresholds as tick_step (d3-scale's tickIncrement).
+    if error >= 50.0_f64.sqrt() {
         10_f64.powf(power + 1.0)
-    } else if error >= 10.0_f64.sqrt() * 2.0 {
-        5.0 * 10_f64.powf(power)
     } else if error >= 10.0_f64.sqrt() {
+        5.0 * 10_f64.powf(power)
+    } else if error >= 2.0_f64.sqrt() {
         2.0 * 10_f64.powf(power)
     } else {
         10_f64.powf(power)

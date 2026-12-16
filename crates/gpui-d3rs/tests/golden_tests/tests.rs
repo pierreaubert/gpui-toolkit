@@ -1077,14 +1077,25 @@ fn test_array_ticks_golden() {
 
         // Test ticks
         if let Some(expected_ticks) = case.get("ticks") {
-            let _expected: Vec<f64> = serde_json::from_value(expected_ticks.clone()).unwrap();
+            // Regression guard (bugs-20251215.md D1/D2): the golden file records
+            // exact d3-array output, so compare the full vector — the previous
+            // sanity-only checks could never catch a divergent tick_step.
+            let expected: Vec<f64> = serde_json::from_value(expected_ticks.clone()).unwrap();
             let actual = ticks(start, stop, count);
 
-            // Verify ticks are reasonable
-            assert!(
-                !actual.is_empty(),
-                "case '{name}': ticks should not be empty"
+            assert_eq!(
+                actual.len(),
+                expected.len(),
+                "case '{name}': tick count {} != d3 expected {} — actual {actual:?}, expected {expected:?}",
+                actual.len(),
+                expected.len()
             );
+            for (i, (tick, exp)) in actual.iter().zip(expected.iter()).enumerate() {
+                assert!(
+                    approx_eq(*exp, *tick),
+                    "case '{name}': tick[{i}] = {tick} != d3 expected {exp}"
+                );
+            }
 
             // Verify ticks are within range (with some tolerance for nice numbers)
             for tick in &actual {
@@ -1101,6 +1112,28 @@ fn test_array_ticks_golden() {
                     "case '{name}': ticks not monotonic at index {i}"
                 );
             }
+        }
+
+        // Test nice() domain extension
+        if let Some(expected_nice) = case.get("nice") {
+            use d3rs::array::nice;
+            let expected: Vec<f64> = serde_json::from_value(expected_nice.clone()).unwrap();
+            assert_eq!(
+                expected.len(),
+                2,
+                "case '{name}': nice golden must be [start, stop]"
+            );
+            let (nice_start, nice_stop) = nice(start, stop, count);
+            assert!(
+                approx_eq(expected[0], nice_start),
+                "case '{name}': nice start = {nice_start} != d3 expected {}",
+                expected[0]
+            );
+            assert!(
+                approx_eq(expected[1], nice_stop),
+                "case '{name}': nice stop = {nice_stop} != d3 expected {}",
+                expected[1]
+            );
         }
 
         // Test tick_step

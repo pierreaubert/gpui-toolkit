@@ -28,16 +28,23 @@ pub(super) fn test_linear_ticks(case: &serde_json::Value) {
     let config = &case["config"];
     let domain: Vec<f64> = serde_json::from_value(config["domain"].clone()).unwrap();
     let count = case["ticks_count"].as_u64().unwrap_or(10) as usize;
-    let _expected: Vec<f64> = serde_json::from_value(case["ticks"].clone()).unwrap();
+    let expected: Vec<f64> = serde_json::from_value(case["ticks"].clone()).unwrap();
 
     let scale = LinearScale::new().domain(domain[0], domain[1]);
     let ticks = scale.ticks(count);
 
-    // Check that ticks are reasonable (may not be exact match due to algorithm differences)
-    assert!(
-        !ticks.is_empty(),
-        "case '{name}': ticks should not be empty"
+    // D2 (bugs-20251215.md): assert exact parity with d3.scaleLinear().ticks().
+    assert_eq!(
+        ticks.len(),
+        expected.len(),
+        "case '{name}': tick count mismatch: actual={ticks:?}, expected={expected:?}"
     );
+    for (i, (&actual, &exp)) in ticks.iter().zip(expected.iter()).enumerate() {
+        assert!(
+            approx_eq(actual, exp),
+            "case '{name}': tick[{i}] = {actual} (expected {exp})"
+        );
+    }
 
     // Check first and last tick are within domain extent
     let first = ticks.first().unwrap();
