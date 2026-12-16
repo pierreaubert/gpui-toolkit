@@ -15,9 +15,11 @@
 
 use crate::ComponentTheme;
 use crate::theme::ThemeExt;
-use gpui::prelude::{InteractiveElement, IntoElement, ParentElement, RenderOnce, Styled};
+use gpui::prelude::{
+    InteractiveElement, IntoElement, ParentElement, RenderOnce, StatefulInteractiveElement, Styled,
+};
 use gpui::{
-    App, Div, ElementId, FontWeight, MouseButton, Rgba, SharedString, Stateful, Window, div, px,
+    App, Div, ElementId, FontWeight, Rgba, SharedString, Stateful, Window, div, px,
 };
 
 /// Notification variant
@@ -213,7 +215,7 @@ impl Notification {
 
             if let Some(handler) = self.action_handler {
                 action_btn =
-                    action_btn.on_mouse_up(MouseButton::Left, move |_event, window, cx| {
+                    action_btn.on_click(move |_event, window, cx| {
                         handler(window, cx);
                     });
             }
@@ -236,7 +238,7 @@ impl Notification {
 
             if let Some(handler) = self.on_dismiss {
                 dismiss_btn =
-                    dismiss_btn.on_mouse_up(MouseButton::Left, move |_event, window, cx| {
+                    dismiss_btn.on_click(move |_event, window, cx| {
                         handler(window, cx);
                     });
             }

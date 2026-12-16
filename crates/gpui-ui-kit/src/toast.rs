@@ -4,9 +4,11 @@
 
 use crate::accessibility::{AccessibilityExt, AccessibilityNode, AriaLive, AriaProps, AriaRole};
 use crate::theme::{Theme, ThemeExt};
-use gpui::prelude::{InteractiveElement, IntoElement, ParentElement, RenderOnce, Styled};
+use gpui::prelude::{
+    InteractiveElement, IntoElement, ParentElement, RenderOnce, StatefulInteractiveElement, Styled,
+};
 use gpui::{
-    App, Div, ElementId, FontWeight, MouseButton, Rgba, SharedString, Stateful, Window, div, px,
+    App, Div, ElementId, FontWeight, Rgba, SharedString, Stateful, Window, div, px,
 };
 use gpui_design::DesignSystem;
 use std::sync::Arc;
@@ -252,7 +254,7 @@ impl Toast {
                         .text_color(text_muted)
                         .cursor_pointer()
                         .hover(move |s| s.text_color(text_primary))
-                        .on_mouse_up(MouseButton::Left, move |_event, window, cx| {
+                        .on_click(move |_event, window, cx| {
                             handler_rc(window, cx);
                         })
                         .child("x"),

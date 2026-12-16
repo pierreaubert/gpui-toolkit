@@ -79,6 +79,9 @@ mod tag_test;
 mod toolbar_test;
 mod tree_view_test;
 
+// Press-tracking regression pins (U8): toast close + notification buttons
+mod press_tracking_tests;
+
 #[cfg(test)]
 mod tests {
     #[test]
