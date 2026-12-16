@@ -403,6 +403,16 @@ impl Treemap {
         // Validate
         validate_dimensions(layout_width, layout_height)?;
 
+        // A5: same padding gate as layout() — build() used to pass
+        // self.padding straight to compute_treemap, so negative padding
+        // drew rects outside the viewport and NaN produced NaN coords.
+        if !self.padding.is_finite() || self.padding < 0.0 {
+            return Err(ChartError::InvalidData {
+                field: "padding",
+                reason: "Padding must be finite and non-negative",
+            });
+        }
+
         let total_value = self.root.total_value();
         if !total_value.is_finite() || total_value <= 0.0 {
             return Err(ChartError::InvalidData {

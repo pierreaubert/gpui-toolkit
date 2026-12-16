@@ -964,3 +964,46 @@ fn colorbar_wide_domain_labels_fit_canvas() {
         );
     }
 }
+
+#[test]
+fn treemap_build_rejects_invalid_padding_like_layout() {
+    // A5: Treemap::layout() rejects non-finite/negative padding
+    // (treemap.rs:108-113), but build() passed self.padding straight to
+    // compute_treemap — negative padding drew rects outside the viewport
+    // and NaN produced NaN rect coords. Both live paths must reject
+    // identically.
+    let root = TreemapNode::new("Root", 0.0)
+        .add_child(TreemapNode::new("Alpha", 45.0))
+        .add_child(TreemapNode::new("Beta", 35.0))
+        .add_child(TreemapNode::new("Gamma", 20.0));
+
+    for bad in [-5.0_f64, f64::NAN, f64::INFINITY] {
+        // layout() is the reference behavior: already rejects (control).
+        assert!(
+            matches!(
+                treemap(&root).padding(bad).layout(400.0, 300.0),
+                Err(gpui_px::ChartError::InvalidData { field, .. }) if field == "padding"
+            ),
+            "layout() must reject padding {bad:?} with InvalidData(padding)"
+        );
+
+        // build() must match — pre-fix it silently accepted.
+        assert!(
+            matches!(
+                treemap(&root).padding(bad).build(),
+                Err(gpui_px::ChartError::InvalidData { field, .. }) if field == "padding"
+            ),
+            "build() must reject padding {bad:?} with InvalidData(padding), like layout() does"
+        );
+    }
+
+    // Positive control: valid padding still builds and lays out.
+    let _ = treemap(&root)
+        .padding(2.0)
+        .build()
+        .expect("valid padding must build");
+    let _ = treemap(&root)
+        .padding(2.0)
+        .layout(400.0, 300.0)
+        .expect("valid padding must lay out");
+}
