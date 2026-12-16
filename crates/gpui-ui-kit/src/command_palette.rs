@@ -401,7 +401,19 @@ impl CommandPalette {
                             }
                         }
                         DataNavigationAction::Activate => {
-                            if !disabled.get(selected_index).copied().unwrap_or(true)
+                            // U5 (bugs-20251215.md): `selected_index` is
+                            // parent-owned and can go stale when the query
+                            // changes — the selected item may no longer be in
+                            // the filtered list (rendering highlights nothing
+                            // for it). Activating a filtered-out row would fire
+                            // `on_select` for an invisible item, so require the
+                            // selection to survive the current filter.
+                            // Deliberately a no-op rather than falling back to
+                            // the first visible item: the user never highlighted
+                            // it, and arrow-key navigation is the sanctioned way
+                            // to move the selection into view.
+                            if filtered_for_key.contains(&selected_index)
+                                && !disabled.get(selected_index).copied().unwrap_or(true)
                                 && let Some(id) = item_ids.get(selected_index).cloned()
                                 && let Some(ref handler) = on_select_for_key
                             {
@@ -585,6 +597,108 @@ impl RenderOnce for CommandPalette {
 #[cfg(test)]
 mod tests {
     use super::{CommandItem, CommandPalette};
+    use gpui::{Context, FocusHandle, IntoElement, ParentElement, Render, Styled, TestAppContext, VisualTestContext, Window, div, px};
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    /// Host that renders a palette from raw (id, label) pairs — `CommandItem`
+    /// is not `Clone`, so the builder is reconstructed each frame. The focus
+    /// handle is host-owned so tests can focus it explicitly; the
+    /// `Window::focus_next` route did not reliably land on the palette.
+    struct PaletteHost {
+        ids: Vec<(&'static str, &'static str)>,
+        query: &'static str,
+        selected_index: usize,
+        focus: FocusHandle,
+        selected: Rc<RefCell<Vec<String>>>,
+    }
+
+    impl Render for PaletteHost {
+        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            let items: Vec<CommandItem> = self
+                .ids
+                .iter()
+                .map(|(id, label)| CommandItem::new(*id, *label))
+                .collect();
+            let selected = self.selected.clone();
+            div().size(px(500.0)).child(
+                CommandPalette::new("u5-palette", items)
+                    .query(self.query)
+                    .selected_index(self.selected_index)
+                    .focus_handle(self.focus.clone())
+                    .on_select(move |id, _window, _cx| {
+                        selected.borrow_mut().push(id.to_string());
+                    }),
+            )
+        }
+    }
+
+    /// Render the palette with query "beta" (filters the three items down to
+    /// index 1), the given `selected_index`, focus its handle, press Enter,
+    /// and return the ids `on_select` fired with. The explicit focus assert
+    /// keeps the negative test from passing vacuously when dispatch is
+    /// broken — the positive-path test pairs with it for the same reason.
+    fn palette_enter_selection(
+        cx: &mut TestAppContext,
+        selected_index: usize,
+    ) -> Rc<RefCell<Vec<String>>> {
+        let selected: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
+        let selected_for_window = selected.clone();
+        let focus = cx.update(|cx| cx.focus_handle());
+        let focus_for_window = focus.clone();
+        let window = cx.add_window(move |_, _| PaletteHost {
+            ids: vec![("alpha", "Alpha"), ("beta", "Beta"), ("gamma", "Gamma")],
+            query: "beta",
+            selected_index,
+            focus: focus_for_window,
+            selected: selected_for_window,
+        });
+        let mut vcx = VisualTestContext::from_window(window.into(), cx);
+        vcx.run_until_parked();
+
+        vcx.update(|window, app| window.focus(&focus, app));
+        vcx.run_until_parked();
+        assert!(
+            vcx.update(|window, _| focus.is_focused(window)),
+            "palette focus handle must accept focus in the test harness"
+        );
+
+        vcx.simulate_keystrokes("enter");
+        vcx.run_until_parked();
+
+        selected
+    }
+
+    /// U5 (bugs-20251215.md): `selected_index` is parent-owned and can go
+    /// stale when the query changes. Item 0 ("alpha") is filtered out by the
+    /// query "beta" — rendering highlights nothing for it (the `i ==
+    /// selected_index` comparison only runs over filtered indices) — yet
+    /// Enter still fired `on_select` for the invisible row.
+    #[gpui::test]
+    fn enter_does_not_activate_an_item_filtered_out(cx: &mut TestAppContext) {
+        let selected = palette_enter_selection(cx, 0);
+        assert!(
+            selected.borrow().is_empty(),
+            "Enter must not activate a filtered-out item, got {:?}",
+            selected.borrow()
+        );
+    }
+
+    /// Positive-path characterization: when the selection survives the
+    /// filter (item 1 "beta" matches the query "beta"), Enter must fire
+    /// `on_select`. Pairs with the negative test so a broken focus/dispatch
+    /// harness cannot make the negative test pass vacuously.
+    #[gpui::test]
+    fn enter_activates_the_selected_item_when_it_survives_the_filter(
+        cx: &mut TestAppContext,
+    ) {
+        let selected = palette_enter_selection(cx, 1);
+        assert_eq!(
+            selected.borrow().as_slice(),
+            ["beta"],
+            "Enter must activate the highlighted item"
+        );
+    }
 
     #[test]
     fn command_item_caches_lowercase_label() {
