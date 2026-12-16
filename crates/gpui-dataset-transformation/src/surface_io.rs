@@ -25,11 +25,13 @@ use std::fmt::Write as _;
 ///
 /// Returns a description of the first structural problem encountered.
 pub fn read_stl(bytes: &[u8]) -> Result<DataSet, String> {
-    if bytes.len() >= 84 && !is_ascii_stl(bytes) {
-        Ok(weld(read_stl_binary(bytes)?))
+    let dataset = if bytes.len() >= 84 && !is_ascii_stl(bytes) {
+        weld(read_stl_binary(bytes)?)
     } else {
-        Ok(weld(parse_ascii_stl(bytes)?))
-    }
+        weld(parse_ascii_stl(bytes)?)
+    };
+    dataset.validate().map_err(|e| e.to_string())?;
+    Ok(dataset)
 }
 
 fn is_ascii_stl(bytes: &[u8]) -> bool {
@@ -42,6 +44,13 @@ fn read_stl_binary(bytes: &[u8]) -> Result<Vec<[[f64; 3]; 3]>, String> {
             .try_into()
             .map_err(|_| "bad STL header".to_string())?,
     ) as usize;
+    // Validate the declared count against the file size BEFORE reserving:
+    // with_capacity from the raw header u32 would ask for ~309 GiB (72 B
+    // per triangle) before the truncation guard ever runs — capacity
+    // overflow on 32-bit targets, allocation-failure abort elsewhere.
+    if count > bytes.len().saturating_sub(84) / 50 {
+        return Err("binary STL is truncated".into());
+    }
     let mut out = Vec::with_capacity(count);
     let mut cursor = 84usize;
     for _ in 0..count {
@@ -198,12 +207,18 @@ pub fn read_obj(text: &str) -> Result<DataSet, String> {
         return Err("OBJ file has no vertices".into());
     }
     let refs: Vec<(CellType, &[u32])> = cells.iter().map(|(t, n)| (*t, n.as_slice())).collect();
-    Ok(DataSet::new("obj", positions, Cells::from_cells(&refs)))
+    let dataset = DataSet::new("obj", positions, Cells::from_cells(&refs));
+    dataset.validate().map_err(|e| e.to_string())?;
+    Ok(dataset)
 }
 
 /// Writes a dataset as OBJ text (boundary triangles as faces).
-#[must_use]
-pub fn write_obj(dataset: &DataSet) -> String {
+///
+/// # Errors
+///
+/// Returns an error when the dataset is invalid.
+pub fn write_obj(dataset: &DataSet) -> Result<String, String> {
+    dataset.validate().map_err(|e| e.to_string())?;
     let mut out = String::new();
     for p in dataset.positions.iter() {
         let _ = writeln!(out, "v {} {} {}", p[0], p[1], p[2]);
@@ -211,7 +226,7 @@ pub fn write_obj(dataset: &DataSet) -> String {
     for tri in boundary_triangles(dataset) {
         let _ = writeln!(out, "f {} {} {}", tri[0] + 1, tri[1] + 1, tri[2] + 1);
     }
-    out
+    Ok(out)
 }
 
 /// Reads an ASCII PLY file (vertex positions + triangle/quad faces).
@@ -243,7 +258,10 @@ pub fn read_ply(text: &str) -> Result<DataSet, String> {
     if body.is_none() {
         return Err("PLY file has no end_header".into());
     }
-    let mut positions = Vec::with_capacity(vertices);
+    // Never pre-allocate from the declared count: a hostile header can claim
+    // usize::MAX, and Vec::with_capacity would panic on capacity overflow
+    // (or abort on a huge allocation) before a single body line is read.
+    let mut positions = Vec::new();
     for line in lines.by_ref().take(vertices) {
         let fields: Vec<&str> = line.split_whitespace().collect();
         if fields.len() < 3 {
@@ -255,6 +273,12 @@ pub fn read_ply(text: &str) -> Result<DataSet, String> {
             fields[2].parse().map_err(|_| "bad PLY vertex")?,
         ]);
     }
+    if positions.len() != vertices {
+        return Err(format!(
+            "PLY vertex count mismatch: header declares {vertices}, body has {}",
+            positions.len()
+        ));
+    }
     let mut cells: Vec<(CellType, Vec<u32>)> = Vec::new();
     for line in lines.take(faces) {
         let fields: Vec<&str> = line.split_whitespace().collect();
@@ -262,13 +286,19 @@ pub fn read_ply(text: &str) -> Result<DataSet, String> {
             continue;
         }
         let count: usize = fields[0].parse().map_err(|_| "bad PLY face")?;
-        if fields.len() < count + 1 {
+        // Overflow-safe: `count + 1` wraps for usize::MAX (debug panics on
+        // the add; release passes the guard and then panics on the
+        // fields[1..=count] slice). A zero-node face is malformed too.
+        if count == 0 || count >= fields.len() {
             return Err("PLY face line too short".into());
         }
         let nodes: Vec<u32> = fields[1..=count]
             .iter()
             .map(|f| f.parse::<u32>().map_err(|_| "bad PLY face index"))
             .collect::<Result<_, _>>()?;
+        if nodes.iter().any(|&index| index as usize >= positions.len()) {
+            return Err("PLY face index out of range".into());
+        }
         let kind = match count {
             3 => CellType::Triangle,
             4 => CellType::Quad,
@@ -276,13 +306,25 @@ pub fn read_ply(text: &str) -> Result<DataSet, String> {
         };
         cells.push((kind, nodes));
     }
+    if cells.len() != faces {
+        return Err(format!(
+            "PLY face count mismatch: header declares {faces}, body has {}",
+            cells.len()
+        ));
+    }
     let refs: Vec<(CellType, &[u32])> = cells.iter().map(|(t, n)| (*t, n.as_slice())).collect();
-    Ok(DataSet::new("ply", positions, Cells::from_cells(&refs)))
+    let dataset = DataSet::new("ply", positions, Cells::from_cells(&refs));
+    dataset.validate().map_err(|e| e.to_string())?;
+    Ok(dataset)
 }
 
 /// Writes a dataset as ASCII PLY (boundary triangles).
-#[must_use]
-pub fn write_ply(dataset: &DataSet) -> String {
+///
+/// # Errors
+///
+/// Returns an error when the dataset is invalid.
+pub fn write_ply(dataset: &DataSet) -> Result<String, String> {
+    dataset.validate().map_err(|e| e.to_string())?;
     let triangles = boundary_triangles(dataset);
     let mut out = String::new();
     let _ = writeln!(out, "ply\nformat ascii 1.0");
@@ -296,7 +338,7 @@ pub fn write_ply(dataset: &DataSet) -> String {
     for tri in triangles {
         let _ = writeln!(out, "3 {} {} {}", tri[0], tri[1], tri[2]);
     }
-    out
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -323,13 +365,42 @@ mod tests {
         assert_eq!(back.point_count(), 4);
         assert_eq!(back.cell_count(), 4);
 
-        let back = read_obj(&write_obj(&ds)).unwrap();
+        let back = read_obj(&write_obj(&ds).unwrap()).unwrap();
         assert_eq!(back.cell_count(), 4);
         assert_eq!(back.positions.len(), 4);
 
-        let back = read_ply(&write_ply(&ds)).unwrap();
+        let back = read_ply(&write_ply(&ds).unwrap()).unwrap();
         assert_eq!(back.cell_count(), 4);
         assert_eq!(back.validate(), Ok(()));
+    }
+
+    #[test]
+    fn writers_reject_invalid_datasets() {
+        // write_stl already validated its input; OBJ and PLY must not
+        // silently export a dataset that DataSet::validate rejects. The
+        // valid tetra surface is the positive control proving the writers
+        // themselves still work.
+        let bad = DataSet::new(
+            "malformed",
+            vec![[0.0; 3]; 3],
+            Cells::from_cells(&[(CellType::Polygon, &[]), (CellType::Triangle, &[0, 1, 2])]),
+        );
+        assert!(
+            write_obj(&bad).is_err(),
+            "write_obj accepted a malformed dataset"
+        );
+        assert!(
+            write_ply(&bad).is_err(),
+            "write_ply accepted a malformed dataset"
+        );
+        assert!(
+            write_stl(&bad).is_err(),
+            "write_stl accepted a malformed dataset"
+        );
+        let good = tetra_surface();
+        write_obj(&good).expect("write_obj rejected a valid dataset");
+        write_ply(&good).expect("write_ply rejected a valid dataset");
+        write_stl(&good).expect("write_stl rejected a valid dataset");
     }
 
     #[test]
@@ -340,5 +411,91 @@ mod tests {
         let obj = "v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1/1/1 2/2/2 3/3/3\n";
         let ds = read_obj(obj).unwrap();
         assert_eq!(ds.cell_count(), 1);
+    }
+
+    const PLY_HEADER: &str = "ply\nformat ascii 1.0\nelement vertex 3\nproperty float x\nproperty float y\nproperty float z\nelement face 2\nproperty list uchar int vertex_indices\nend_header\n";
+
+    #[test]
+    fn ply_corrupt_face_counts_are_rejected() {
+        // count = usize::MAX makes `count + 1` overflow: debug traps on
+        // the add, release (no overflow-checks) wraps and then panics on
+        // `fields[1..=count]`; count = 0 inverts the slice range. Neither
+        // may crash the process.
+        let max_count = format!("{PLY_HEADER}0 0 0\n1 0 0\n0 1 0\n{}\n0\n", usize::MAX);
+        let err = read_ply(&max_count).unwrap_err();
+        assert!(err.contains("too short"), "{err}");
+        let zero_count = format!("{PLY_HEADER}0 0 0\n1 0 0\n0 1 0\n0\n");
+        let err = read_ply(&zero_count).unwrap_err();
+        assert!(err.contains("too short"), "{err}");
+    }
+
+    #[test]
+    fn ply_truncated_vertex_body_is_rejected() {
+        // The declared `element vertex N` count must be reconciled with
+        // the lines actually read, or a truncated file returns Ok with
+        // fewer positions.
+        let text = "ply\nformat ascii 1.0\nelement vertex 5\nproperty float x\nproperty float y\nproperty float z\nelement face 0\nproperty list uchar int vertex_indices\nend_header\n0 0 0\n1 0 0\n";
+        let err = read_ply(text).unwrap_err();
+        assert!(err.contains("mismatch"), "{err}");
+    }
+
+    #[test]
+    fn ply_face_index_out_of_range_is_rejected() {
+        // Face indices must be range-checked against the positions
+        // (read_obj already does); index 7 with 3 positions is corrupt.
+        let text = "ply\nformat ascii 1.0\nelement vertex 3\nproperty float x\nproperty float y\nproperty float z\nelement face 1\nproperty list uchar int vertex_indices\nend_header\n0 0 0\n1 0 0\n0 1 0\n3 0 1 7\n";
+        let err = read_ply(text).unwrap_err();
+        assert!(err.contains("out of range"), "{err}");
+    }
+
+    #[test]
+    fn readers_reject_nonfinite_vertices() {
+        // read_stl/read_obj/read_ply never call `dataset.validate()`,
+        // unlike read_vtk/read_vtu/read_xdmf and write_stl; "nan" parses
+        // as f64, so nonfinite positions flow through unrejected.
+        let ply = "ply\nformat ascii 1.0\nelement vertex 1\nproperty float x\nproperty float y\nproperty float z\nelement face 0\nproperty list uchar int vertex_indices\nend_header\nnan 0 0\n";
+        assert!(read_ply(ply).is_err(), "PLY accepted a nonfinite vertex");
+        let obj = "v nan 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n";
+        assert!(read_obj(obj).is_err(), "OBJ accepted a nonfinite vertex");
+        let stl = "solid t\n facet normal 0 0 1\n  outer loop\n   vertex nan 0 0\n   vertex 1 0 0\n   vertex 0 1 0\n  endloop\n endfacet\nendsolid t\n";
+        assert!(read_stl(stl.as_bytes()).is_err(), "STL accepted a nonfinite vertex");
+    }
+
+    #[test]
+    fn ply_huge_declared_vertex_count_is_rejected() {
+        // A declared count of usize::MAX must not be consumed by
+        // Vec::with_capacity before the body is read (capacity overflow);
+        // reconciliation against the lines actually read rejects it instead.
+        let text = format!(
+            "ply\nformat ascii 1.0\nelement vertex {}\nproperty float x\nproperty float y\nproperty float z\nelement face 0\nproperty list uchar int vertex_indices\nend_header\n0 0 0\n1 0 0\n",
+            usize::MAX
+        );
+        let err = read_ply(&text).unwrap_err();
+        assert!(err.contains("mismatch"), "{err}");
+    }
+
+    #[test]
+    fn binary_stl_huge_header_count_is_rejected() {
+        // T4: read_stl_binary ran Vec::with_capacity(count) from the raw
+        // header u32 BEFORE the truncation guard, so a hostile header
+        // claiming u32::MAX triangles asked the allocator for ~309 GiB
+        // (72 B/triangle) first — capacity overflow on 32-bit targets,
+        // allocation-failure abort on memory-constrained systems. The count
+        // must be validated against the file size before reserving.
+        // NOTE: on a 64-bit overcommit host the pre-fix code returns the
+        // same Err (the virtual reservation succeeds), so this test pins
+        // the error contract; the allocation avoidance is verified by the
+        // size guard landing before with_capacity.
+        let mut bytes = vec![0u8; 84 + 50];
+        bytes[80..84].copy_from_slice(&u32::MAX.to_le_bytes());
+        let err = read_stl(&bytes).unwrap_err();
+        assert!(err.contains("truncated"), "{err}");
+    }
+
+    #[test]
+    fn ply_truncated_face_body_is_rejected() {
+        let text = "ply\nformat ascii 1.0\nelement vertex 3\nproperty float x\nproperty float y\nproperty float z\nelement face 2\nproperty list uchar int vertex_indices\nend_header\n0 0 0\n1 0 0\n0 1 0\n3 0 1 2\n";
+        let err = read_ply(text).unwrap_err();
+        assert!(err.contains("face count mismatch"), "{err}");
     }
 }

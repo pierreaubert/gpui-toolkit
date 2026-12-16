@@ -719,7 +719,7 @@ pub fn mesh_read(request_json: &str) -> Result<String, String> {
 /// # Errors
 ///
 /// Returns a message for malformed JSON, an invalid spec, an unknown
-/// format, or a serialisation failure.
+/// format, an invalid dataset, or a serialisation failure.
 pub fn mesh_write(request_json: &str) -> Result<String, String> {
     let request: Value = serde_json::from_str(request_json).map_err(|e| e.to_string())?;
     let format = request
@@ -730,8 +730,8 @@ pub fn mesh_write(request_json: &str) -> Result<String, String> {
     let bytes: Vec<u8> = match format {
         "vtu" => gpui_dataset_transformation::write_vtu(&dataset).into_bytes(),
         "vtu-zlib" => gpui_dataset_transformation::write_vtu_compressed(&dataset).into_bytes(),
-        "obj" => gpui_dataset_transformation::write_obj(&dataset).into_bytes(),
-        "ply" => gpui_dataset_transformation::write_ply(&dataset).into_bytes(),
+        "obj" => gpui_dataset_transformation::write_obj(&dataset).map(String::into_bytes)?,
+        "ply" => gpui_dataset_transformation::write_ply(&dataset).map(String::into_bytes)?,
         "stl" => gpui_dataset_transformation::write_stl(&dataset)?,
         other => return Err(format!("unsupported mesh format '{other}'")),
     };

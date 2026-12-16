@@ -147,6 +147,10 @@ fn volume_faces(kind: CellType) -> &'static [[usize; 4]] {
 /// triangulated from the owning cell's node order.
 /// Boundary faces are emitted in canonical node-set order for repeatability.
 ///
+/// Cells whose node list disagrees with their cell type — exactly the cells
+/// [`DataSet::validate`] rejects — are skipped, so an unvalidated dataset
+/// yields a partial surface instead of panicking.
+///
 /// # Panics
 ///
 /// Panics when the volume-face workspace would exceed
@@ -238,6 +242,18 @@ fn visit_boundary_with_grid<E>(
             continue;
         };
         let kind = dataset.cells.types[cell];
+        // Unvalidated datasets can carry cells whose node list disagrees with
+        // their type — exactly what DataSet::validate rejects. Skip those
+        // cells instead of panicking: a zero-node surface cell underflows
+        // the fan below (`nodes.len() - 1`), and a short volume cell indexes
+        // past its node list inside Face::new.
+        let malformed = match kind {
+            CellType::Polygon => nodes.len() < 3,
+            _ => nodes.len() != kind.node_count(),
+        };
+        if malformed {
+            continue;
+        }
         match kind {
             CellType::Triangle | CellType::Quad | CellType::Polygon => {
                 for i in 1..nodes.len() - 1 {
@@ -594,6 +610,10 @@ impl<F> ChunkBuilder<F> {
 /// convenience API retains all output and runs under the
 /// [`SurfaceExtractionLimits::default`] face-workspace bound. Prefer
 /// [`try_for_each_surface_chunk_with_limits`] for a streaming consumer.
+///
+/// Cells whose node list disagrees with their cell type — exactly the cells
+/// [`DataSet::validate`] rejects — are skipped, so an unvalidated dataset
+/// yields partial chunks instead of panicking.
 ///
 /// # Panics
 ///
@@ -1093,6 +1113,63 @@ mod tests {
         assert_eq!(
             std::mem::size_of::<Face>(),
             std::mem::size_of::<Option<Face>>()
+        );
+    }
+
+    #[test]
+    fn boundary_triangles_skip_zero_node_surface_cells() {
+        // Unvalidated datasets can carry a Polygon with no nodes: the fan
+        // `1..nodes.len() - 1` underflows (debug) or wraps into an
+        // out-of-bounds `nodes[0]` (release). The valid Triangle beside it
+        // is the positive control proving the extraction actually ran.
+        let dataset = DataSet::new(
+            "malformed-surface",
+            vec![[0.0; 3]; 3],
+            Cells::from_cells(&[(CellType::Polygon, &[]), (CellType::Triangle, &[0, 1, 2])]),
+        );
+        assert_eq!(boundary_triangles(&dataset), [[0, 1, 2]]);
+    }
+
+    #[test]
+    fn boundary_triangles_skip_wrong_arity_volume_cells() {
+        // A Tetra declared with three nodes indexes nodes[3] out of bounds
+        // inside Face::new. The valid tetra's four faces are the control.
+        let dataset = DataSet::new(
+            "malformed-volume",
+            vec![[0.0; 3]; 7],
+            Cells::from_cells(&[(CellType::Tetra, &[4, 5, 6]), (CellType::Tetra, &[0, 1, 2, 3])]),
+        );
+        let triangles = boundary_triangles(&dataset);
+        assert_eq!(triangles.len(), 4);
+        assert!(
+            triangles
+                .iter()
+                .flat_map(|tri| tri.iter())
+                .all(|&node| node <= 3),
+            "malformed cell leaked a node: {triangles:?}"
+        );
+    }
+
+    #[test]
+    fn surface_chunks_skip_malformed_cells_without_panic() {
+        // The same malformed fixtures through the chunking entry point;
+        // the chunk total must match the legacy entry point's output.
+        let surface = DataSet::new(
+            "malformed-surface",
+            vec![[0.0; 3]; 3],
+            Cells::from_cells(&[(CellType::Polygon, &[]), (CellType::Triangle, &[0, 1, 2])]),
+        );
+        let chunks = surface_chunks(&surface, 10);
+        assert_eq!(chunks.iter().map(|c| c.indices.len() / 3).sum::<usize>(), 1);
+        let volume = DataSet::new(
+            "malformed-volume",
+            vec![[0.0; 3]; 7],
+            Cells::from_cells(&[(CellType::Tetra, &[4, 5, 6]), (CellType::Tetra, &[0, 1, 2, 3])]),
+        );
+        let chunks = surface_chunks(&volume, 10);
+        assert_eq!(
+            chunks.iter().map(|c| c.indices.len() / 3).sum::<usize>(),
+            boundary_triangles(&volume).len()
         );
     }
 }
