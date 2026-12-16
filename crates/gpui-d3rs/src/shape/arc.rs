@@ -3,7 +3,7 @@
 //! Generates arc shapes for pie and donut charts, including tangent-circle
 //! `corner_radius` rounding and linear `pad_radius` parallel-edge padding.
 
-use std::f64::consts::PI;
+use std::f64::consts::{PI, TAU};
 use std::fmt;
 
 use super::path::{Path, PathBuilder, Point};
@@ -47,6 +47,19 @@ impl fmt::Display for ArcGenerationError {
 }
 
 impl std::error::Error for ArcGenerationError {}
+
+/// d3-shape's `math.js` asin: clamps `|x| >= 1` to ±pi/2 instead of
+/// returning NaN. This is what keeps oversized pads collapsing a ring to
+/// its midpoint instead of poisoning the sector angles.
+fn d3_asin(x: f64) -> f64 {
+    if x >= 1.0 {
+        PI / 2.0
+    } else if x <= -1.0 {
+        -PI / 2.0
+    } else {
+        x.asin()
+    }
+}
 
 /// Arc datum containing the angles and radii for an arc.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -223,59 +236,55 @@ impl Arc {
                 .build();
         }
 
-        // Compute outer and inner start/end angles after angular or parallel-edge padding.
+        // Padding model mirrors d3-shape 3.2.0 arc.js: the pad radius
+        // defaults to sqrt(r0^2 + r1^2) when unset, and each ring receives
+        // its own angular pad p = asin(rp / r * sin(pad_angle / 2)) using
+        // d3's guarded asin (math.js clamps |x| >= 1 to ±pi/2). Inner and
+        // outer pads therefore differ, giving parallel gaps between
+        // adjacent slices (D3). A ring whose padded span collapses keeps
+        // its own radius: the apex stays on the inner circle and the pie
+        // still closes at the centre — r0 is never relocated (D4).
         let (mut a01, mut a11, mut a00, mut a10) = (a0_raw, a1_raw, a0_raw, a1_raw);
-        if datum.pad_angle > 0.0 {
-            if let Some(rp) = self.pad_radius.filter(|&rp| rp > 0.0 && rp.is_finite()) {
-                let p0 = rp * (datum.pad_angle * 0.5).sin();
-                // Outer arc angles
-                if p0 >= r1 {
-                    let mid = f64::midpoint(a0_raw, a1_raw);
-                    a01 = mid;
-                    a11 = mid;
-                } else {
-                    let pad_out = (p0 / r1).clamp(-1.0, 1.0).asin();
-                    if da > 2.0 * pad_out {
-                        a01 += pad_out;
-                        a11 -= pad_out;
-                    } else {
-                        let mid = f64::midpoint(a0_raw, a1_raw);
-                        a01 = mid;
-                        a11 = mid;
-                    }
-                }
-                // Inner arc angles (or inward shifted apex if `r0 <= p0`)
-                if r0 <= 1e-12 || r0 <= p0 {
-                    let sin_half = (da * 0.5).sin();
-                    if sin_half > 1e-9 {
-                        r0 = (p0 / sin_half).min(r1);
-                    }
-                    let mid = f64::midpoint(a0_raw, a1_raw);
-                    a00 = mid;
-                    a10 = mid;
-                } else {
-                    let pad_in = (p0 / r0).clamp(-1.0, 1.0).asin();
-                    if da > 2.0 * pad_in {
-                        a00 += pad_in;
-                        a10 -= pad_in;
-                    } else {
-                        let mid = f64::midpoint(a0_raw, a1_raw);
-                        a00 = mid;
-                        a10 = mid;
-                    }
-                }
-            } else if da > datum.pad_angle {
-                let pad = datum.pad_angle * 0.5;
-                a01 += pad;
-                a11 -= pad;
-                a00 += pad;
-                a10 -= pad;
+        let ap = if datum.pad_angle.is_finite() {
+            (datum.pad_angle * 0.5).clamp(0.0, PI * 0.5)
+        } else {
+            0.0
+        };
+        let rp = if ap > 1e-12 {
+            self.pad_radius
+                .filter(|rp| rp.is_finite() && *rp > 0.0)
+                .unwrap_or_else(|| (r0 * r0 + r1 * r1).sqrt())
+        } else {
+            0.0
+        };
+        if rp > 1e-12 {
+            let mid = f64::midpoint(a0_raw, a1_raw);
+            let sin_ap = ap.sin();
+            // Outer ring: d3 keeps the ring while `da - 2p > epsilon`.
+            let pad_out = d3_asin(rp / r1 * sin_ap);
+            if da - 2.0 * pad_out > 1e-12 {
+                a01 += pad_out;
+                a11 -= pad_out;
             } else {
-                let mid = f64::midpoint(a0_raw, a1_raw);
                 a01 = mid;
                 a11 = mid;
-                a00 = mid;
-                a10 = mid;
+            }
+            // Inner ring. For the degenerate pie (r0 ≈ 0) the inner
+            // angles only feed the rounded-corner ray gate below, so
+            // track the outer ring exactly like the old equal-angle
+            // branch did.
+            if r0 > 1e-12 {
+                let pad_in = d3_asin(rp / r0 * sin_ap);
+                if da - 2.0 * pad_in > 1e-12 {
+                    a00 += pad_in;
+                    a10 -= pad_in;
+                } else {
+                    a00 = mid;
+                    a10 = mid;
+                }
+            } else {
+                a00 = a01;
+                a10 = a11;
             }
         }
 
@@ -288,8 +297,8 @@ impl Arc {
             0.0
         };
 
-        // Standard sharp-cornered arc when `corner_radius <= 0` or parallel padding skewed ray angles.
-        if rc <= 1e-9 || (a01 - a00).abs() > 1e-7 || (a11 - a10).abs() > 1e-7 || da_outer <= 1e-9 {
+        // Standard sharp-cornered arc when `corner_radius <= 0` or the outer arc collapsed.
+        if rc <= 1e-9 || da_outer <= 1e-9 {
             let outer_start = Point::new(cx + r1 * a01.cos(), cy + r1 * a01.sin());
             if r0 > 1e-12 && da_inner > 1e-9 {
                 let inner_end = Point::new(cx + r0 * a10.cos(), cy + r0 * a10.sin());
@@ -316,73 +325,178 @@ impl Arc {
             return builder.build();
         }
 
-        // Rounded corners via exact tangent circles on radial rays `a0 = a01` and `a1 = a11`.
-        let a0 = a01;
-        let a1 = a11;
-        let half = (da_outer * 0.5).min(PI * 0.5);
+        // Rounded corners via exact tangent circles on the start and end edges.
+        // For parallel-padded annular arcs (`r0 > 0 && da_inner > 0`), the start/end
+        // edges are parallel to `a0_raw`/`a1_raw` at perpendicular offset `p = rp * sin(ap)`.
+        // For radial edges (unpadded or pie slice `r0 == 0`), `p = 0` and edges follow `a01`/`a11`.
+        let parallel_edges = r0 > 1e-12 && da_inner > 1e-9;
+        let p = if parallel_edges && rp > 1e-12 {
+            rp * ap.sin()
+        } else {
+            0.0
+        };
+        let edge_a0 = if parallel_edges { a0_raw } else { a01 };
+        let edge_a1 = if parallel_edges { a1_raw } else { a11 };
+        let edge_da = (edge_a1 - edge_a0).max(0.0);
+
+        // Unit direction vectors (outward along edges) and inward normals (pointing into sector).
+        let u0 = (edge_a0.cos(), edge_a0.sin());
+        let n0 = (-u0.1, u0.0);
+        let u1 = (edge_a1.cos(), edge_a1.sin());
+        let n1 = (u1.1, -u1.0);
+
+        // Outer corner tangent radius clamped to sector wedge capacity (d3-shape arc.js).
+        let half = (edge_da * 0.5).min(PI * 0.5);
         let sin_half = half.sin();
-
-        // Outer corner tangent radius clamped to sector wedge capacity.
-        let rc_out_limit = r1 * sin_half / (1.0 + sin_half);
+        let rc_out_limit = if edge_da < PI && sin_half > 1e-12 {
+            ((r1 * sin_half - p) / (1.0 + sin_half)).max(0.0)
+        } else {
+            ((r1 - p) * 0.5).max(0.0)
+        };
         let rc_out = rc.min(rc_out_limit);
-        let r_ray_out = ((r1 - rc_out).powi(2) - rc_out * rc_out).max(0.0).sqrt();
 
-        let p_out_ray0 = Point::new(cx + r_ray_out * a0.cos(), cy + r_ray_out * a0.sin());
-        let p_out_ray1 = Point::new(cx + r_ray_out * a1.cos(), cy + r_ray_out * a1.sin());
+        let outer_corner = |u: (f64, f64), n: (f64, f64), rad: f64| -> (Point, Point) {
+            let d_n = p + rad;
+            let big_r = (r1 - rad).max(0.0);
+            let s = (big_r * big_r - d_n * d_n).max(0.0).sqrt();
+            let c_x = d_n * n.0 + s * u.0;
+            let c_y = d_n * n.1 + s * u.1;
+            let edge_pt = Point::new(cx + c_x - rad * n.0, cy + c_y - rad * n.1);
+            let scale = if big_r > 1e-12 { r1 / big_r } else { 0.0 };
+            let arc_pt = Point::new(cx + c_x * scale, cy + c_y * scale);
+            (edge_pt, arc_pt)
+        };
+
+        let (p_out_ray0, p_arc0) = outer_corner(u0, n0, rc_out);
+        let (p_out_ray1, p_arc1) = outer_corner(u1, n1, rc_out);
 
         builder = builder.move_to(p_out_ray0.x, p_out_ray0.y);
 
-        if rc_out >= rc_out_limit - 1e-9 {
-            // Single outer cap tangent to both rays and outer arc.
-            builder = builder.elliptical_arc(rc_out, rc_out, 0.0, false, true, p_out_ray1.x, p_out_ray1.y);
+        if rc_out <= 1e-9 {
+            let outer_start = Point::new(cx + r1 * a01.cos(), cy + r1 * a01.sin());
+            builder = builder
+                .line_to(outer_start.x, outer_start.y)
+                .arc(cx, cy, r1, a01, a11, false);
+        } else if edge_da < PI && rc_out >= rc_out_limit - 1e-9 {
+            // Single outer cap tangent to both edges and outer arc.
+            builder = builder.elliptical_arc(
+                rc_out,
+                rc_out,
+                0.0,
+                false,
+                true,
+                p_out_ray1.x,
+                p_out_ray1.y,
+            );
         } else {
-            let alpha_out = (rc_out / (r1 - rc_out)).clamp(-1.0, 1.0).asin();
-            let t0 = a0 + alpha_out;
-            let t1 = a1 - alpha_out;
-            let p_arc0 = Point::new(cx + r1 * t0.cos(), cy + r1 * t0.sin());
-            let p_arc1 = Point::new(cx + r1 * t1.cos(), cy + r1 * t1.sin());
+            let t0 = (p_arc0.y - cy).atan2(p_arc0.x - cx);
+            let t1 = (p_arc1.y - cy).atan2(p_arc1.x - cx);
+            let mut span = t1 - t0;
+            if span < 0.0 {
+                span += TAU;
+            }
             builder = builder.elliptical_arc(rc_out, rc_out, 0.0, false, true, p_arc0.x, p_arc0.y);
-            if t1 - t0 > 1e-9 {
-                let large = (t1 - t0) > PI;
+            if span > 1e-9 && span < TAU - 1e-9 {
+                let large = span > PI;
                 builder = builder.elliptical_arc(r1, r1, 0.0, large, true, p_arc1.x, p_arc1.y);
             }
-            builder = builder.elliptical_arc(rc_out, rc_out, 0.0, false, true, p_out_ray1.x, p_out_ray1.y);
+            builder = builder.elliptical_arc(
+                rc_out,
+                rc_out,
+                0.0,
+                false,
+                true,
+                p_out_ray1.x,
+                p_out_ray1.y,
+            );
         }
 
-        if r0 > 1e-12 {
-            // Inner corner tangent radius clamped to sector wedge capacity.
-            let rc_in_limit = if sin_half < 1.0 - 1e-9 {
-                r0 * sin_half / (1.0 - sin_half)
+        if r0 > 1e-12 && da_inner > 1e-9 {
+            // Inner corner tangent radius clamped to sector wedge capacity (d3-shape arc.js).
+            let rc_in_limit = if edge_da < PI && sin_half < 1.0 - 1e-9 {
+                ((r0 * sin_half - p) / (1.0 - sin_half)).max(0.0)
             } else {
                 f64::INFINITY
             };
             let rc_in = rc.min(rc_in_limit);
-            let r_ray_in = ((r0 + rc_in).powi(2) - rc_in * rc_in).max(0.0).sqrt();
-            let p_in_ray1 = Point::new(cx + r_ray_in * a1.cos(), cy + r_ray_in * a1.sin());
-            let p_in_ray0 = Point::new(cx + r_ray_in * a0.cos(), cy + r_ray_in * a0.sin());
 
-            builder = builder.line_to(p_in_ray1.x, p_in_ray1.y);
-            if rc_in >= rc_in_limit - 1e-9 {
-                builder = builder.elliptical_arc(rc_in, rc_in, 0.0, false, true, p_in_ray0.x, p_in_ray0.y);
+            if rc_in <= 1e-9 {
+                let inner_end = Point::new(cx + r0 * a10.cos(), cy + r0 * a10.sin());
+                builder = builder
+                    .line_to(inner_end.x, inner_end.y)
+                    .arc(cx, cy, r0, a10, a00, true);
             } else {
-                let alpha_in = (rc_in / (r0 + rc_in)).clamp(-1.0, 1.0).asin();
-                let u1 = a1 - alpha_in;
-                let u0 = a0 + alpha_in;
-                let p_in_arc1 = Point::new(cx + r0 * u1.cos(), cy + r0 * u1.sin());
-                let p_in_arc0 = Point::new(cx + r0 * u0.cos(), cy + r0 * u0.sin());
-                builder =
-                    builder.elliptical_arc(rc_in, rc_in, 0.0, false, true, p_in_arc1.x, p_in_arc1.y);
-                if u1 - u0 > 1e-9 {
-                    let large = (u1 - u0) > PI;
-                    builder =
-                        builder.elliptical_arc(r0, r0, 0.0, large, false, p_in_arc0.x, p_in_arc0.y);
+                let inner_corner = |u: (f64, f64), n: (f64, f64), rad: f64| -> (Point, Point) {
+                    let d_n = p + rad;
+                    let big_r = r0 + rad;
+                    let s = (big_r * big_r - d_n * d_n).max(0.0).sqrt();
+                    let c_x = d_n * n.0 + s * u.0;
+                    let c_y = d_n * n.1 + s * u.1;
+                    let edge_pt = Point::new(cx + c_x - rad * n.0, cy + c_y - rad * n.1);
+                    let scale = r0 / big_r;
+                    let arc_pt = Point::new(cx + c_x * scale, cy + c_y * scale);
+                    (edge_pt, arc_pt)
+                };
+
+                let (p_in_ray1, p_in_arc1) = inner_corner(u1, n1, rc_in);
+                let (p_in_ray0, p_in_arc0) = inner_corner(u0, n0, rc_in);
+
+                builder = builder.line_to(p_in_ray1.x, p_in_ray1.y);
+                if edge_da < PI && rc_in >= rc_in_limit - 1e-9 {
+                    builder = builder.elliptical_arc(
+                        rc_in,
+                        rc_in,
+                        0.0,
+                        false,
+                        true,
+                        p_in_ray0.x,
+                        p_in_ray0.y,
+                    );
+                } else {
+                    let u_a0 = (p_in_arc0.y - cy).atan2(p_in_arc0.x - cx);
+                    let u_a1 = (p_in_arc1.y - cy).atan2(p_in_arc1.x - cx);
+                    let mut span = u_a1 - u_a0;
+                    if span < 0.0 {
+                        span += TAU;
+                    }
+                    builder = builder.elliptical_arc(
+                        rc_in,
+                        rc_in,
+                        0.0,
+                        false,
+                        true,
+                        p_in_arc1.x,
+                        p_in_arc1.y,
+                    );
+                    if span > 1e-9 && span < TAU - 1e-9 {
+                        let large = span > PI;
+                        builder = builder.elliptical_arc(
+                            r0,
+                            r0,
+                            0.0,
+                            large,
+                            false,
+                            p_in_arc0.x,
+                            p_in_arc0.y,
+                        );
+                    }
+                    builder = builder.elliptical_arc(
+                        rc_in,
+                        rc_in,
+                        0.0,
+                        false,
+                        true,
+                        p_in_ray0.x,
+                        p_in_ray0.y,
+                    );
                 }
-                builder =
-                    builder.elliptical_arc(rc_in, rc_in, 0.0, false, true, p_in_ray0.x, p_in_ray0.y);
             }
             builder = builder.close_path();
+        } else if r0 > 1e-12 {
+            let apex = Point::new(cx + r0 * a00.cos(), cy + r0 * a00.sin());
+            builder = builder.line_to(apex.x, apex.y).close_path();
         } else {
-            // Pie slice apex: round inner tip if `rc > 0` and `half < PI/2`, else sharp center.
+            // Pie slice apex: sharp center.
             builder = builder.line_to(cx, cy).close_path();
         }
 
@@ -668,6 +782,118 @@ mod tests {
                 parameter: "outer_radius",
                 value: f64::INFINITY,
             }
+        );
+    }
+
+    #[test]
+    fn test_arc_default_pad_radius_gives_parallel_gaps() {
+        // D3 (bugs-20251215.md): d3-shape 3.2.0 arc.js defaults padRadius
+        // to sqrt(r0^2 + r1^2) when unset and pads each ring by its own
+        // angular amount p = asin(rp / r * sin(pad_angle / 2)) (guarded
+        // asin, math.js), so the gaps between adjacent slices are parallel:
+        // inner gap == outer gap == 2 * rp * sin(ap). d3rs used to inset
+        // both rings by pad_angle / 2, wedging the gap.
+        let r0 = 167.5;
+        let r1 = 249.0;
+        let datum = ArcDatum::new()
+            .inner_radius(r0)
+            .outer_radius(r1)
+            .start_angle(0.0)
+            .end_angle(PI / 2.0)
+            .pad_angle(0.004);
+        let path = Arc::new().generate(&datum);
+        let pts = path.flatten(0.001);
+        // Sharp-cornered annular sector: MoveTo(outer_start), outer arc,
+        // LineTo(inner_end), inner arc, close. pts[0] is outer_start; the
+        // first point whose radius drops below the mid-radius is inner_end.
+        let outer_start = pts[0];
+        let mid_radius = f64::midpoint(r0, r1);
+        let inner_end = *pts
+            .iter()
+            .find(|p| (p.x * p.x + p.y * p.y).sqrt() < mid_radius)
+            .expect("inner-ring points");
+        let gap_inner = 2.0 * inner_end.y.abs();
+        let gap_outer = 2.0 * outer_start.x;
+        assert!(
+            (gap_inner - gap_outer).abs() < 1e-9,
+            "slice gaps must be parallel (inner == outer), got inner {gap_inner} vs outer {gap_outer}"
+        );
+        // Pin the d3 values: rp * sin(ap) with rp = sqrt(r0^2 + r1^2).
+        let rp = (r0 * r0 + r1 * r1).sqrt();
+        let expected_gap = 2.0 * rp * (0.004 * 0.5_f64).sin();
+        assert!(
+            (gap_inner - expected_gap).abs() < 1e-6,
+            "inner gap {gap_inner} must equal 2 * rp * sin(ap) = {expected_gap}"
+        );
+    }
+
+    #[test]
+    fn test_arc_oversized_pad_keeps_apex_on_inner_circle() {
+        // D4 (bugs-20251215.md): with pad_radius 70 and inner_radius 3,
+        // the linear pad p0 = 70 * sin(0.05) = 3.4985 exceeds r0. d3-shape
+        // clamps the inner asin to pi/2 (math.js), the padded span
+        // collapses, and the apex stays a point on the ORIGINAL inner
+        // circle at the sector midpoint. d3rs used to relocate the apex
+        // outward to p0 / sin(da/2) = 4.948 (mutating r0).
+        let datum = ArcDatum::new()
+            .inner_radius(3.0)
+            .outer_radius(100.0)
+            .start_angle(0.0)
+            .end_angle(PI / 2.0)
+            .pad_angle(0.1);
+        let path = Arc::new().pad_radius(70.0).generate(&datum);
+        let pts = path.flatten(0.01);
+        // Collapsed-inner apex branch: MoveTo(apex), LineTo(outer_start),
+        // outer arc, close — pts[0] is the apex.
+        let apex = pts[0];
+        let radius = (apex.x * apex.x + apex.y * apex.y).sqrt();
+        assert!(
+            (radius - 3.0).abs() < 1e-9,
+            "apex must stay on the inner circle (radius 3.0), got {radius}"
+        );
+        // Sector [0, pi/2] spans raw angles [-pi/2, 0]; midpoint is -pi/4.
+        let angle = apex.y.atan2(apex.x);
+        assert!(
+            (angle + PI / 4.0).abs() < 1e-9,
+            "collapsed apex must sit at the sector midpoint (-pi/4), got {angle}"
+        );
+    }
+
+    #[test]
+    fn test_arc_padded_annular_preserves_corner_radius() {
+        // D3 + corner_radius: parallel padding on an annular arc must still
+        // emit rounded corner arcs rather than silently falling back to sharp corners.
+        let datum = ArcDatum::new()
+            .inner_radius(60.0)
+            .outer_radius(100.0)
+            .start_angle(0.0)
+            .end_angle(PI / 2.0)
+            .pad_angle(0.05)
+            .corner_radius(8.0);
+        let path_str = Arc::new().path_string(&datum);
+        // 4 corner arcs + 2 ring arcs = 6 SVG 'A' commands (sharp fallback emits only 2).
+        let arc_cmd_count = path_str.matches('A').count();
+        assert_eq!(
+            arc_cmd_count, 6,
+            "padded annular arc with corner_radius must emit 6 arc segments (4 corners + 2 rings), got {arc_cmd_count}: {path_str}"
+        );
+    }
+
+    #[test]
+    fn test_arc_pie_with_explicit_pad_radius_closes_at_center() {
+        // D4 (r0 == 0): pie slice with explicit pad_radius stays closed at (0, 0).
+        let datum = ArcDatum::new()
+            .inner_radius(0.0)
+            .outer_radius(100.0)
+            .start_angle(0.0)
+            .end_angle(PI / 2.0)
+            .pad_angle(0.1);
+        let path = Arc::new().pad_radius(70.0).generate(&datum);
+        let pts = path.flatten(0.01);
+        assert!(
+            pts[0].x.abs() < 1e-9 && pts[0].y.abs() < 1e-9,
+            "pie apex must remain at origin, got {:?}",
+            pts[0]
         );
     }
 }
