@@ -129,7 +129,10 @@ impl MeterFifo {
     ///
     /// Copies `min(frame.len(), channels)` samples into the private write
     /// slot and publishes it. Never allocates and never blocks on the UI
-    /// thread: the slot lock is uncontended by construction.
+    /// thread: the slot lock is uncontended by construction. Trailing
+    /// channels beyond the frame are zeroed, so a short frame can never
+    /// publish stale trailing values from an earlier frame that used the
+    /// same slot (slots are reused round-robin).
     pub fn push_frame(&self, frame: &[f32]) {
         let state = self.inner.state.0.load(Ordering::Acquire);
         let (write, _, _, _) = FifoState::unpack(state);
@@ -137,6 +140,13 @@ impl MeterFifo {
             let mut slot = unpoisoned(self.inner.slots[write].lock());
             for (dst, src) in slot.iter_mut().zip(frame.iter()) {
                 *dst = *src;
+            }
+            // Zero the tail the zip could not reach: the slot may still hold
+            // samples from an earlier frame, which would be published as
+            // fresh readings.
+            let tail = frame.len().min(self.inner.channels);
+            for dst in slot.iter_mut().skip(tail) {
+                *dst = 0.0;
             }
         }
         self.inner.state.publish();
@@ -217,6 +227,34 @@ mod tests {
         let mut scratch = Vec::new();
         assert!(fifo.snapshot(&mut scratch));
         assert_eq!(scratch, vec![0.7]);
+    }
+
+    // AQ-005 regression pin: a short frame must not publish stale trailing
+    // channel values from an earlier frame that used the same slot.
+
+    #[test]
+    fn short_frames_do_not_publish_stale_slot_tail() {
+        let fifo = MeterFifo::new(2);
+
+        // Positive control: a full frame publishes exactly what was pushed.
+        fifo.push_frame(&[0.1, 0.2]);
+        let mut scratch = Vec::new();
+        assert!(fifo.snapshot(&mut scratch));
+        assert_eq!(scratch, vec![0.1, 0.2]);
+
+        // Push two more full frames so every slot has been written with
+        // non-zero values, then a short frame: whichever slot the write
+        // index lands on, its tail holds a stale sample pre-fix.
+        fifo.push_frame(&[0.3, 0.4]);
+        fifo.push_frame(&[0.5, 0.6]);
+        fifo.push_frame(&[0.8]);
+
+        assert!(fifo.snapshot(&mut scratch));
+        assert_eq!(
+            scratch,
+            vec![0.8, 0.0],
+            "the channel missing from the short frame must read as silence, not a stale value"
+        );
     }
 
     #[test]
