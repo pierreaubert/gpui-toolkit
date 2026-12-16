@@ -1,6 +1,6 @@
 [package]
 name = "gpui-dataset-transformation"
-version = "0.11.8"
+version = "0.12.0"
 edition.workspace = true
 rust-version.workspace = true
 repository.workspace = true
@@ -37,7 +37,7 @@ wgpu = { workspace = true, optional = true }
 
 [target.'cfg(not(target_family = "wasm"))'.dev-dependencies]
 criterion = { workspace = true }
-gpui-profiler = { path = "../gpui-profiler", version = "0.11", features = ["global-allocator"] }
+gpui-profiler = { path = "../gpui-profiler", version = "0.12", features = ["global-allocator"] }
 
 [[bench]]
 name = "flow_bench"

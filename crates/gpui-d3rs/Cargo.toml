@@ -1,6 +1,6 @@
 [package]
 name = "gpui-d3rs"
-version = "0.11.8"
+version = "0.12.0"
 edition.workspace = true
 rust-version.workspace = true
 repository.workspace = true
@@ -107,7 +107,7 @@ wasm-bindgen-futures = { workspace = true }
 # vello demos instead. A direct path dep is used because Cargo rejects
 # `default-features = false` on a `workspace = true` dep whose package
 # depends back on this crate (the ui-kit → d3rs vello2d edge above).
-gpui-ui-kit = { path = "../gpui-ui-kit", version = "0.11", default-features = false }
+gpui-ui-kit = { path = "../gpui-ui-kit", version = "0.12", default-features = false }
 gpui-miniapp = { workspace = true }
 gpui-builder = { workspace = true }
 gpui-profiler = { workspace = true }

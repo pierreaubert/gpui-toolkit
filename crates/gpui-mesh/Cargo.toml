@@ -20,4 +20,4 @@ name = "gpui_mesh"
 thiserror = { workspace = true }
 
 [target.'cfg(not(target_family = "wasm"))'.dev-dependencies]
-gpui-profiler = { path = "../gpui-profiler", version = "0.11", features = ["global-allocator"] }
+gpui-profiler = { path = "../gpui-profiler", version = "0.12", features = ["global-allocator"] }

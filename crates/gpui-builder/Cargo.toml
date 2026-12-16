@@ -1,6 +1,6 @@
 [package]
 name = "gpui-builder"
-version = "0.11.8"
+version = "0.12.0"
 authors.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -60,7 +60,7 @@ required-features = ["showcase"]
 gpui = { workspace = true, features = ["test-support"] }
 serde_json = { workspace = true }
 criterion = { workspace = true }
-gpui-profiler = { path = "../gpui-profiler", version = "0.11", features = ["global-allocator"] }
+gpui-profiler = { path = "../gpui-profiler", version = "0.12", features = ["global-allocator"] }
 proptest = { workspace = true }
 
 [[bench]]
