@@ -118,6 +118,117 @@ fn test_walk_lines() {
     assert_eq!(lines.len(), 2);
 }
 
+// C3 regressions: WORD SPACE fitting-WORD overflowing-WORD. The pending
+// break is set at the space (pb_seg=2); the fitting word (segment 2) is
+// appended without clearing the pending break; the overflowing word
+// (segment 3) hits the pending-break emit, which must rewind the cursor
+// to pb_seg so the fitting word is re-laid-out on the next line instead
+// of being covered by no emitted line at all. Both greedy paths are
+// pinned: the simple fast path and the full complex walk.
+
+#[test]
+fn pending_break_overflow_rewinds_to_break_point_simple() {
+    let prepared = simple_prepared(
+        vec![30.0, 10.0, 10.0, 40.0],
+        vec![
+            SegmentBreakKind::Text,
+            SegmentBreakKind::Space,
+            SegmentBreakKind::Text,
+            SegmentBreakKind::Text,
+        ],
+    );
+    let profile = EngineProfile::default();
+    let mut lines = Vec::new();
+    let count = walk_prepared_lines(
+        &prepared,
+        50.0,
+        &profile,
+        Some(&mut |line: &InternalLayoutLine| {
+            lines.push(*line);
+        }),
+    );
+
+    // Coverage oracle: every segment appears in exactly one emitted line,
+    // in order. Pre-fix, segment 2 (the fitting word) appears in no line:
+    // the pending-break emit ends line 1 at pb_seg=2 and the cursor stays
+    // at the overflowing segment 3.
+    let ranges: Vec<(usize, usize)> = lines
+        .iter()
+        .map(|l| (l.start_segment_index, l.end_segment_index))
+        .collect();
+    assert_eq!(count, lines.len());
+    assert_eq!(ranges, vec![(0, 2), (2, 4)]);
+}
+
+#[test]
+fn pending_break_overflow_rewinds_to_break_point_complex() {
+    let mut prepared = simple_prepared(
+        vec![30.0, 10.0, 10.0, 40.0],
+        vec![
+            SegmentBreakKind::Text,
+            SegmentBreakKind::Space,
+            SegmentBreakKind::Text,
+            SegmentBreakKind::Text,
+        ],
+    );
+    prepared.simple_line_walk_fast_path = false;
+    let profile = EngineProfile::default();
+    let mut lines = Vec::new();
+    let count = walk_prepared_lines(
+        &prepared,
+        50.0,
+        &profile,
+        Some(&mut |line: &InternalLayoutLine| {
+            lines.push(*line);
+        }),
+    );
+
+    let ranges: Vec<(usize, usize)> = lines
+        .iter()
+        .map(|l| (l.start_segment_index, l.end_segment_index))
+        .collect();
+    assert_eq!(count, lines.len());
+    assert_eq!(ranges, vec![(0, 2), (2, 4)]);
+}
+
+// C3 regression (early soft-hyphen break): same orphaning shape on the
+// complex path's prefer_early_soft_hyphen_break branch — the pending
+// soft-hyphen break is emitted without rewinding the cursor, dropping
+// the segments appended after the hyphen.
+#[test]
+fn early_soft_hyphen_overflow_rewinds_to_break_point() {
+    let mut prepared = simple_prepared(
+        vec![30.0, 5.0, 10.0, 40.0],
+        vec![
+            SegmentBreakKind::Text,
+            SegmentBreakKind::SoftHyphen,
+            SegmentBreakKind::Text,
+            SegmentBreakKind::Text,
+        ],
+    );
+    prepared.simple_line_walk_fast_path = false;
+    let profile = EngineProfile {
+        prefer_early_soft_hyphen_break: true,
+        ..EngineProfile::default()
+    };
+    let mut lines = Vec::new();
+    let count = walk_prepared_lines(
+        &prepared,
+        50.0,
+        &profile,
+        Some(&mut |line: &InternalLayoutLine| {
+            lines.push(*line);
+        }),
+    );
+
+    let ranges: Vec<(usize, usize)> = lines
+        .iter()
+        .map(|l| (l.start_segment_index, l.end_segment_index))
+        .collect();
+    assert_eq!(count, lines.len());
+    assert_eq!(ranges, vec![(0, 2), (2, 4)]);
+}
+
 fn kp_params() -> KnuthPlassParams {
     KnuthPlassParams::default()
 }

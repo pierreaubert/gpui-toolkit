@@ -211,6 +211,12 @@ fn walk_prepared_lines_simple(
 
             if let Some(pb_seg) = pending_break_seg {
                 emit_line!(pb_seg, 0, pending_break_paint_w);
+                // Rewind to the break point: segments appended after the
+                // pending break belong to the next line, not the one just
+                // emitted — otherwise no emitted line covers them (C3 text
+                // loss). When pb_seg == i this is a no-op, preserving the
+                // existing break-at-overflow behavior.
+                i = pb_seg;
                 continue;
             }
 
@@ -466,6 +472,10 @@ pub fn walk_prepared_lines(
                     && let Some(pb_seg) = pending_break_seg
                 {
                     emit_line!(pb_seg, 0, pending_break_paint_w);
+                    // Rewind to the break point so segments appended after
+                    // the hyphen are re-laid-out on the next line instead
+                    // of being covered by no line (C3 text loss).
+                    i = pb_seg;
                     continue;
                 }
 
@@ -553,6 +563,10 @@ pub fn walk_prepared_lines(
                     && pending_break_fit_w <= max_width + eps
                 {
                     emit_line!(pb_seg, 0, pending_break_paint_w);
+                    // Rewind to the break point so segments appended after
+                    // the pending break are re-laid-out on the next line
+                    // instead of being covered by no line (C3 text loss).
+                    i = pb_seg;
                     continue;
                 }
 
