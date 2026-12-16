@@ -26,8 +26,7 @@ struct WizardTestView;
 impl Render for WizardTestView {
     fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
         div().child(
-            Wizard::new()
-                .id("wizard")
+            Wizard::new("wizard")
                 .steps(vec![
                     WizardStep::new("step1", "Step 1"),
                     WizardStep::new("step2", "Step 2"),
@@ -63,7 +62,7 @@ impl Render for WizardDensityView {
                     .steps(steps())
                     .current_step(1),
             )
-            .child(Wizard::new().id("qa-wizard").steps(steps()).current_step(1))
+            .child(Wizard::new("qa-wizard").steps(steps()).current_step(1))
     }
 }
 
@@ -127,7 +126,7 @@ async fn test_wizard_step_statuses(cx: &mut TestAppContext) {
     impl Render for StatusTestView {
         fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
             div().child(
-                Wizard::new()
+                Wizard::new("status-test-wizard")
                     .steps(vec![
                         WizardStep::new("step1", "Completed"),
                         WizardStep::new("step2", "Active"),
@@ -173,8 +172,7 @@ impl Render for WizardNavTestView {
         let finish_clicked = self.finish_clicked.clone();
 
         div().child(
-            Wizard::new()
-                .id("wizard")
+            Wizard::new("wizard")
                 .steps(vec![
                     WizardStep::new("step1", "Step 1"),
                     WizardStep::new("step2", "Step 2"),
@@ -439,7 +437,7 @@ async fn test_wizard_step_with_icons(cx: &mut TestAppContext) {
     impl Render for IconStepView {
         fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
             div().child(
-                Wizard::new()
+                Wizard::new("icon-step-wizard")
                     .steps(vec![
                         WizardStep::new("step1", "Upload").icon("📤"),
                         WizardStep::new("step2", "Configure").icon("⚙️"),
@@ -461,7 +459,7 @@ async fn test_wizard_step_options(cx: &mut TestAppContext) {
     impl Render for StepOptionsView {
         fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
             div().child(
-                Wizard::new()
+                Wizard::new("step-options-wizard")
                     .steps(vec![
                         WizardStep::new("step1", "Required").description("This step is required"),
                         WizardStep::new("step2", "Optional")

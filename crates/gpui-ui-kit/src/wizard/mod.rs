@@ -14,7 +14,6 @@ use crate::theme::ThemeExt;
 use crate::validation::{Validate, ValidationError};
 use gpui::prelude::{IntoElement, ParentElement, RenderOnce, Styled};
 use gpui::{App, Div, ElementId, FontWeight, InteractiveElement, SharedString, Window, div, px};
-use std::sync::atomic::{AtomicU64, Ordering};
 
 mod types;
 mod wizard_header;
@@ -27,8 +26,6 @@ pub use wizard_header::WizardHeader;
 pub use wizard_navigation::WizardNavigation;
 pub use wizard_step::WizardStep;
 use wizard_step_indicator_density::WizardStepIndicatorDensity;
-
-static NEXT_WIZARD_ID: AtomicU64 = AtomicU64::new(0);
 
 /// A wizard component for multi-step workflows
 #[derive(gpui::IntoElement)]
@@ -123,13 +120,16 @@ impl Validate for Wizard {
 }
 
 impl Wizard {
-    /// Create a new wizard
-    pub fn new() -> Self {
+    /// Create a new wizard with a caller-provided stable element-ID namespace.
+    ///
+    /// The `id` must be stable across re-renders of the same logical wizard:
+    /// every descendant control id derives from it (`{id}-step-{index}`,
+    /// `(id, "back")`, `(id, "next")`), and wizard is a `RenderOnce` element —
+    /// a constructor-minted id would churn on every parent render pass and
+    /// reset Stateful hover/active state (bugs-20251215.md U7).
+    pub fn new(id: impl Into<ElementId>) -> Self {
         Self {
-            id: ElementId::from(format!(
-                "wizard-{}",
-                NEXT_WIZARD_ID.fetch_add(1, Ordering::Relaxed)
-            )),
+            id: id.into(),
             steps: Vec::new(),
             step_statuses: Vec::new(),
             current_step: 0,
@@ -569,12 +569,6 @@ impl Wizard {
     }
 }
 
-impl Default for Wizard {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 impl RenderOnce for Wizard {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let global_theme = cx.theme();
@@ -591,7 +585,7 @@ mod tests {
     use super::{Validate, Wizard, WizardStep};
 
     fn two_step_wizard() -> Wizard {
-        Wizard::new().steps(vec![
+        Wizard::new("test-wizard").steps(vec![
             WizardStep::new("one", "One"),
             WizardStep::new("two", "Two"),
         ])
@@ -608,12 +602,24 @@ mod tests {
 
     #[test]
     fn empty_wizard_reports_missing_steps() {
-        let wizard = Wizard::new();
+        let wizard = Wizard::new("empty-test-wizard");
 
         let errors = wizard.validate().expect_err("wizard has no steps");
         assert_eq!(errors.len(), 1);
         assert_eq!(errors[0].field.as_ref(), "steps");
         assert!(!wizard.is_valid());
+    }
+
+    #[test]
+    fn same_logical_wizard_keeps_the_same_id() {
+        // U7 non-regression pin (bugs-20251215.md): the wizard id is
+        // caller-provided, so reconstructing the same logical wizard (same
+        // key) yields the same element id, and distinct keys stay distinct.
+        // Pre-fix, the global counter minted a fresh id per construction
+        // (RED: wizard-0 vs wizard-1), resetting Stateful hover/active state
+        // and id-keyed window state on every parent re-render.
+        assert_eq!(Wizard::new("board").id, Wizard::new("board").id);
+        assert_ne!(Wizard::new("board").id, Wizard::new("cancel").id);
     }
 
     #[test]

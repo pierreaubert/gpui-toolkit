@@ -2902,7 +2902,7 @@ impl ComponentLab {
                 .variant(tab_variant(&variant_name))
                 .design(design.clone())
                 .into_any_element(),
-            "ui-kit.wizard-component" => Wizard::new()
+            "ui-kit.wizard-component" => Wizard::new("ui-kit.wizard-component")
                 .steps(sample_wizard_steps())
                 .variant(WizardVariant::Horizontal)
                 .into_any_element(),

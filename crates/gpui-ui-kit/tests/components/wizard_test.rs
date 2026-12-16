@@ -62,7 +62,7 @@ fn test_wizard_variant_default() {
 
 #[test]
 fn test_wizard_creation() {
-    let wizard = Wizard::new();
+    let wizard = Wizard::new("component-test-wizard");
     drop(wizard);
 }
 
@@ -79,7 +79,7 @@ fn test_wizard_configuration() {
         StepStatus::NotVisited,
     ];
 
-    let wizard = Wizard::new()
+    let wizard = Wizard::new("component-config-wizard")
         .steps(steps)
         .step_statuses(statuses)
         .current_step(1)
@@ -98,7 +98,7 @@ fn test_wizard_configuration() {
 
 #[test]
 fn test_wizard_with_handlers() {
-    let wizard = Wizard::new()
+    let wizard = Wizard::new("component-handler-wizard")
         .steps(vec![WizardStep::new("s1", "Step 1")])
         .on_step_change(|_step, _window, _cx| {})
         .on_validate(|_step| true)
