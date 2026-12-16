@@ -100,7 +100,10 @@ impl GameSurface {
 impl RenderOnce for GameSurface {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let state = self.state.clone();
-        let scene = state.scene();
+        // Capture the scene once per render (bugs-20251215.md U6): the
+        // keyboard closures below share this Rc instead of deep-cloning
+        // the whole scene per render pass.
+        let scene = Rc::new(state.scene());
         let focus_handle = state.focus_handle(cx);
         state.set_input_handler(self.on_input.clone());
         let layout = Rc::new(RefCell::new(None::<Scene2DLayout>));
@@ -371,7 +374,7 @@ impl RenderOnce for GameSurface {
         if scene.input.keyboard {
             let key_down_state = state.clone();
             let key_down_input = self.on_input.clone();
-            let key_down_scene = scene.clone();
+            let key_down_scene = Rc::clone(&scene);
             let key_down_focus = focus_handle.clone();
             root = root.on_key_down(move |event: &KeyDownEvent, window, cx| {
                 if !key_down_focus.is_focused(window) {
@@ -395,7 +398,7 @@ impl RenderOnce for GameSurface {
 
             let key_up_state = state.clone();
             let key_up_input = self.on_input.clone();
-            let key_up_scene = scene.clone();
+            let key_up_scene = Rc::clone(&scene);
             let key_up_focus = focus_handle.clone();
             root = root.on_key_up(move |event: &KeyUpEvent, window, cx| {
                 if !key_up_focus.is_focused(window) {

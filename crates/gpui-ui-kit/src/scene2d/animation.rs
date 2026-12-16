@@ -304,6 +304,14 @@ impl Scene2DState {
     /// Returns a scene snapshot with current native interpolated transforms.
     pub fn presented_scene(&self) -> (Scene2DScene, bool) {
         let mut inner = self.inner.borrow_mut();
+        // Fast path (bugs-20251215.md U6): with no animations and no pending
+        // removals there is nothing to interpolate, complete, or splice out —
+        // one clone of the stored scene is the entire answer. The slow path
+        // used to deep-clone the scene three times per paint even when idle
+        // (snapshot clone, helper clone, per-node rebuild).
+        if inner.animations.is_empty() && inner.removals.is_empty() {
+            return (inner.scene.clone(), false);
+        }
         let now = effective_elapsed(&inner);
         let target = inner.scene.clone();
         let (mut scene, completed) = presented_scene(&target, &mut inner.animations, now);
@@ -632,10 +640,11 @@ fn presented_scene(
 ) -> (Scene2DScene, Vec<(String, String)>) {
     let mut scene = target.clone();
     let mut completed = Vec::new();
-    scene.nodes = target
-        .nodes
-        .iter()
-        .cloned()
+    // Rebuild from the clone's own node vector: `scene` already holds one
+    // cloned copy of every node, so moving those through the map below
+    // avoids a second per-node clone of `target` (bugs-20251215.md U6).
+    scene.nodes = std::mem::take(&mut scene.nodes)
+        .into_iter()
         .map(|mut node| {
             if let Some(motion) = animations.get(&node.id).cloned() {
                 apply_motion(&mut node, &motion, now);
