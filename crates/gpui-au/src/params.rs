@@ -271,7 +271,8 @@ struct ParamTreeWriter {
 // containing `Arc<AuParameter>` (`Send + Sync`); they are only freed in `Drop`.
 unsafe impl Send for ParamTreeWriter {}
 
-/// Owned set of [`AuParameter`]s with lock-free lookup and observer fan-out.
+/// Owned set of [`AuParameter`]s with lock-free value lookup; observer fan-out
+/// clones the observer list under the observer lock on the setter thread.
 ///
 /// Audio/automation threads call [`get_value`](Self::get_value) and
 /// [`set_value`](Self::set_value) without locking `params`: parameter lookup
@@ -395,7 +396,9 @@ impl AuParameterTree {
     }
 
     /// Store a clamped value (lock-free when no observers are registered) and
-    /// notify observers outside the observer lock.
+    /// notify observers outside the observer lock. With observers registered
+    /// the observer lock is taken on the calling thread, so real-time threads
+    /// must not call this while observers exist.
     /// Returns the stored value, or [`AuParamError::UnknownParameter`].
     pub fn set_value(&self, id: u32, value: f32) -> Result<f32, AuParamError> {
         let param = self

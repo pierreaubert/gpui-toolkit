@@ -130,7 +130,7 @@ pub const AU_SAFETY_BOUNDARIES: &[AuSafetyBoundary] = &[
         id: "parameter-tree-realtime-safety",
         area: "AUParameterTree lock-free value path",
         source: "params.rs",
-        invariant: "Parameter values are atomics, so audio-thread get/set never locks. Observer fan-out runs on the setter thread and must not re-enter the tree.",
+        invariant: "Parameter values are atomics, so audio-thread value get/set never locks the parameter table. With observers registered, set_value additionally clones the observer list under the observer lock on the setter thread — real-time callers must not set while observers exist. Observer fan-out runs on the setter thread and must not re-enter the tree.",
         current_gate: "Covered by `params::tests` (clamp, NaN, duplicate/unknown ids, observer tokens); Swift must still validate observer threading.",
         status: AuSafetyStatus::Audited,
     },

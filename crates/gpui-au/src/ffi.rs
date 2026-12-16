@@ -107,7 +107,9 @@ impl AuContext {
         }
     }
 
-    /// Shared lock-free parameter tree for real-time audio and UI access.
+    /// Shared parameter tree for real-time audio and UI access. Value
+    /// get/set is lock-free; observer fan-out takes the observer lock on
+    /// the setter thread when observers are registered.
     pub fn parameters(&self) -> &Arc<AuParameterTree> {
         &self.parameters
     }
@@ -118,14 +120,17 @@ thread_local! {
     static AU_CONTEXTS: OwnedEditorRegistry<AuContext> = OwnedEditorRegistry::new();
 }
 
-/// Wait-free parameter-tree table for `CoreAudio` real-time render/automation
-/// threads that must never block on a UI-thread `Mutex` or heap allocation.
+/// Parameter-tree table for `CoreAudio` real-time render/automation threads
+/// that must never block on a UI-thread `Mutex` or heap allocation on the
+/// fast path.
 ///
 /// The first `PARAM_TREE_SLOTS` concurrent AU instances live in a fixed atomic
 /// slot table: UI-thread `insert`/`remove` serialize on `writer_lock` (never
 /// touched by real-time readers), while `get` clones the `Arc<AuParameterTree>`
 /// inside a bounded `SeqCst` active-reader hazard guard. An overflow map is
-/// consulted only when `overflow_count > 0` (> 256 simultaneous live instances).
+/// consulted only when `overflow_count > 0` (> 256 simultaneous live
+/// instances) — and that fallback locks the overflow `Mutex` on the calling
+/// thread, so `get` is wait-free only while the slot table has capacity.
 const PARAM_TREE_SLOTS: usize = 256;
 
 struct ParamTreeSlot {
@@ -946,7 +951,9 @@ pub unsafe extern "C" fn gpui_au_delete_backward(context: *mut AuContext) {
 // ── Parameters & State ─────────────────────────────────────────────────────
 // Minimal `AUParameterTree` / `fullState` bridge: `AuContext` and `AuWindow`
 // share an `Arc<AuParameterTree>` so real-time audio/automation threads can
-// read/write parameter values lock-free without touching `!Send` `AuWindow`.
+// read/write parameter values without touching `!Send` `AuWindow`. Reads are
+// lock-free; writes are lock-free only while no observers are registered
+// (observer fan-out locks the observer list on the setter thread).
 
 /// Number of parameters in the plugin's parameter tree.
 /// # Safety
@@ -961,7 +968,10 @@ pub unsafe extern "C" fn gpui_au_parameter_count(context: *mut AuContext) -> usi
 
 /// Current value of a parameter; `ok` (when non-null) reports id lookup.
 /// Unknown ids (or a null context) yield `0.0` with `ok` set to false.
-/// Safe to call from real-time audio/automation threads while `context` is live.
+/// Safe to call from real-time audio/automation threads while `context` is
+/// live: value reads are lock-free. The only blocking path is the context
+/// table's overflow fallback (> 256 simultaneous live instances), which
+/// locks on the calling thread.
 /// # Safety
 ///
 /// `context` must be null or a live context from `gpui_au_create`.
@@ -985,8 +995,10 @@ pub unsafe extern "C" fn gpui_au_parameter_value(
 }
 
 /// Store a (clamped) parameter value. Returns false for a null context or
-/// an unknown id. Safe to call from real-time audio/automation threads while
-/// `context` is live.
+/// an unknown id. Real-time audio/automation threads may call this while
+/// `context` is live only when no observers are registered: with observers
+/// present, the write locks the observer list on the calling thread (and
+/// invokes every observer inline), which is not safe on an audio thread.
 /// # Safety
 ///
 /// `context` must be null or a live context from `gpui_au_create`.
