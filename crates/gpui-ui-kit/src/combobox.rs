@@ -390,11 +390,11 @@ impl Combobox {
             if query.is_empty() {
                 return (0..self.options.len()).collect();
             }
-            let query_lower = if query.is_ascii() {
-                String::new()
-            } else {
-                query.to_lowercase()
-            };
+            // Lowercase unconditionally: the fallback in
+            // `contains_case_insensitive_prelowered` must receive a real
+            // lowercased query even for ASCII queries — an empty-string
+            // sentinel would make `contains("")` match every non-ASCII label.
+            let query_lower = query.to_lowercase();
             self.options
                 .iter()
                 .enumerate()
@@ -803,6 +803,47 @@ mod tests {
     fn no_match_yields_empty_list() {
         let combo = Combobox::new("test").options(test_options()).query("zzz");
         assert!(combo.filtered_indices().is_empty());
+    }
+
+    // E1 regression pins: the default filter must not let an ASCII query
+    // match non-ASCII labels through an empty-string lowercased-query
+    // sentinel (`contains("")` matches every label).
+
+    #[test]
+    fn ascii_query_does_not_match_non_ascii_labels() {
+        let options = || {
+            vec![
+                ComboboxOption::new("eclair", "Éclair"),
+                ComboboxOption::new("tiramisu", "Tiramisu"),
+            ]
+        };
+
+        // Positive control first: the real substring still matches through
+        // the non-ASCII-label fallback path ("éclair" contains "clair").
+        let combo = Combobox::new("test").options(options()).query("clair");
+        assert_eq!(combo.filtered_indices(), vec![0]);
+
+        // Regression: "zzz" matches nothing; "Éclair" must not slip through
+        // the fallback with an empty lowercased query.
+        let combo = Combobox::new("test").options(options()).query("zzz");
+        let matched = combo.filtered_indices();
+        assert!(
+            matched.is_empty(),
+            "an ASCII query that matches nothing must not match the non-ASCII label, got {matched:?}"
+        );
+    }
+
+    #[test]
+    fn non_ascii_query_still_matches_across_scripts() {
+        // Control for the non-ASCII query branch (pre-existing behavior):
+        // "é" lowercases to "é" and matches "Éclair" only.
+        let combo = Combobox::new("test")
+            .options(vec![
+                ComboboxOption::new("eclair", "Éclair"),
+                ComboboxOption::new("tiramisu", "Tiramisu"),
+            ])
+            .query("é");
+        assert_eq!(combo.filtered_indices(), vec![0]);
     }
 
     #[test]
