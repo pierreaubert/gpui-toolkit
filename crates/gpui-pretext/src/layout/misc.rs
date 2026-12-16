@@ -146,8 +146,13 @@ pub(super) fn build_line_text_cow<'a>(
     end_seg: usize,
     end_graph: usize,
 ) -> Cow<'a, str> {
-    // Fast path: the line spans exactly one whole prepared segment.
+    // Fast path: the line spans exactly one whole prepared segment whose
+    // text the slow path would copy verbatim. Break segments contribute
+    // no text (build_line_text_into skips SoftHyphen/HardBreak, and
+    // renders a soft hyphen as a visible '-'), so they must fall through
+    // instead of leaking the raw break characters (C1).
     if start_graph == 0 && end_graph == 0 && start_seg + 1 == end_seg && start_seg < segments.len()
+        && !matches!(kinds[start_seg], SegmentBreakKind::SoftHyphen | SegmentBreakKind::HardBreak)
     {
         return Cow::Borrowed(&segments[start_seg]);
     }

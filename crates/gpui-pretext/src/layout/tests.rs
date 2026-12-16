@@ -3,7 +3,7 @@ use super::layout_next_line;
 use super::layout_optimal;
 use super::layout_with_lines;
 use super::layout_with_lines_optimal;
-use super::misc::{build_line_text, build_line_text_into};
+use super::misc::{build_line_text, build_line_text_cow, build_line_text_into};
 use super::prepare_options::PrepareOptions;
 use super::prepare_options::prepare;
 use super::prepare_options::prepare_with_segments;
@@ -139,6 +139,39 @@ fn test_build_line_text_into_matches() {
     let mut buf = String::new();
     build_line_text_into(&segments, &kinds, 0, 1, 0, 2, &mut buf);
     assert_eq!(buf, expected);
+}
+
+// C1 regression: the single-segment fast path in `build_line_text_cow`
+// must agree with the slow path for break-kind segments. The slow path
+// (`build_line_text_into`) skips SoftHyphen/HardBreak segments entirely
+// (and renders a soft hyphen as a visible '-'), so the fast path must
+// not borrow the raw break text for them.
+#[test]
+fn build_line_text_cow_fast_path_agrees_with_slow_path_for_breaks() {
+    let segments = vec!["word".to_string(), "\n".to_string(), "\u{AD}".to_string()];
+    let kinds = vec![
+        SegmentBreakKind::Text,
+        SegmentBreakKind::HardBreak,
+        SegmentBreakKind::SoftHyphen,
+    ];
+
+    // Positive control: a single whole Text segment still takes the fast
+    // path (borrowed, not rebuilt).
+    let text = build_line_text_cow(&segments, &kinds, 0, 0, 1, 0);
+    assert_eq!(text, "word");
+    assert!(
+        matches!(text, std::borrow::Cow::Borrowed(_)),
+        "the single-segment fast path must still fire for ordinary text"
+    );
+
+    // Regression: a single HardBreak segment renders as empty text, not
+    // the raw break character (the empty-chunk lines emitted by
+    // walk_optimal_multi_chunk hit exactly this shape).
+    assert_eq!(build_line_text_cow(&segments, &kinds, 1, 0, 2, 0), "");
+
+    // Regression: a single SoftHyphen segment renders the visible
+    // discretionary hyphen '-', matching the slow path.
+    assert_eq!(build_line_text_cow(&segments, &kinds, 2, 0, 3, 0), "-");
 }
 
 #[test]
