@@ -144,7 +144,10 @@ impl From<Bounds<Pixels>> for MacRect {
 /// One laid-out platform view, as of the last completed frame.
 #[derive(Debug, Clone, PartialEq)]
 pub struct MacPlatformViewFrame {
-    pub id: String,
+    /// Placeholder id; `SharedString` keeps per-paint recording
+    /// allocation-free for typical short ids (inline storage) and doubles
+    /// as the frame-store key without cloning to a `String`.
+    pub id: SharedString,
     pub frame: MacRect,
     pub z_index: i32,
     pub visible: bool,
@@ -163,9 +166,9 @@ struct FrameRecord {
 /// every thread reads correctly. (A `thread_local` here made off-main
 /// reads silently return an empty snapshot.) The view registry below
 /// stays thread-local: `ViewHandle` is `!Send` by design.
-static FRAMES: Mutex<BTreeMap<String, FrameRecord>> = Mutex::new(BTreeMap::new());
+static FRAMES: Mutex<BTreeMap<SharedString, FrameRecord>> = Mutex::new(BTreeMap::new());
 
-fn frames() -> std::sync::MutexGuard<'static, BTreeMap<String, FrameRecord>> {
+fn frames() -> std::sync::MutexGuard<'static, BTreeMap<SharedString, FrameRecord>> {
     FRAMES
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -333,7 +336,10 @@ impl MacPlatformView {
 
 impl RenderOnce for MacPlatformView {
     fn render(self, _window: &mut Window, _cx: &mut App) -> impl gpui::IntoElement {
-        let id = self.id.to_string();
+        // Move the id instead of converting it: the frame field and the
+        // frame-store key are both `SharedString`, so recording a frame
+        // no longer allocates for typical short ids.
+        let id = self.id;
         let z_index = self.z_index;
         let visible = self.visible;
         canvas(
@@ -669,7 +675,7 @@ mod tests {
         let seen = std::thread::spawn(|| frame_for("web").map(|frame| frame.id))
             .join()
             .expect("reader thread");
-        assert_eq!(seen.as_deref(), Some("web"));
+        assert_eq!(seen.as_ref().map(SharedString::as_str), Some("web"));
         clear_frames();
     }
 
@@ -688,6 +694,9 @@ mod tests {
 
     #[test]
     fn claim_applied_state_skips_unchanged_and_resets_on_unregister() {
+        // Mutates the global FRAMES store (clear_frames + unregister_view's
+        // forget_frame); serialize like every other frame-mutating test.
+        let _serialized = serial();
         clear_frames();
         // SAFETY: only pointer identity is used in tests; never dereferenced.
         let view = unsafe { ViewHandle::from_ptr(std::ptr::dangling_mut::<c_void>()) }.unwrap();
