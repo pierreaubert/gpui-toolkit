@@ -8,15 +8,47 @@ use d3rs::render2d::{Renderer2D, VelloBackend};
 use gpui::prelude::*;
 use gpui::*;
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::HashSet;
+use std::fmt::Write as _;
 use std::panic;
 
 thread_local! {
-    static METER_VALUE_LABEL_CACHE: RefCell<HashMap<i64, SharedString>> =
-        RefCell::new(HashMap::new());
+    static METER_VALUE_LABEL_CACHE: RefCell<HashSet<SharedString>> =
+        RefCell::new(HashSet::new());
 }
 
 const METER_VALUE_LABEL_CACHE_CAPACITY: usize = 256;
+
+struct StackLabelBuf {
+    bytes: [u8; 32],
+    len: usize,
+}
+
+impl StackLabelBuf {
+    const fn new() -> Self {
+        Self {
+            bytes: [0; 32],
+            len: 0,
+        }
+    }
+
+    fn as_str(&self) -> &str {
+        // Only valid UTF-8 chunks from `fmt::Write::write_str` are written.
+        std::str::from_utf8(&self.bytes[..self.len]).unwrap_or_default()
+    }
+}
+
+impl std::fmt::Write for StackLabelBuf {
+    fn write_str(&mut self, s: &str) -> std::fmt::Result {
+        let next = self.len.saturating_add(s.len());
+        if next > self.bytes.len() {
+            return Err(std::fmt::Error);
+        }
+        self.bytes[self.len..next].copy_from_slice(s.as_bytes());
+        self.len = next;
+        Ok(())
+    }
+}
 
 #[cfg(test)]
 mod renderer_contract_tests {
@@ -42,19 +74,32 @@ pub fn format_meter_value(value: f64) -> SharedString {
         return format!("{value:.1}").into();
     }
 
-    let key = (value * 10.0).round() as i64;
+    // Format into a stack buffer so we can look up by the exact `{:.1}`
+    // string via `Borrow<str>` with zero heap allocation on hits.
+    // This avoids both:
+    // - bucket-key collisions (decimal ties like -30.04 vs -29.95, and zero
+    //   band signs like -0.04 vs +0.04), and
+    // - live-meter cache thrashing from bit-exact `f64` keys where every
+    //   frame differs in lower decimal places despite producing the same
+    //   `{:.1}` label (e.g. -12.3418 vs -12.3392 -> "-12.3").
+    let mut buf = StackLabelBuf::new();
+    if write!(&mut buf, "{value:.1}").is_err() {
+        return format!("{value:.1}").into();
+    }
+    let formatted = buf.as_str();
+
     METER_VALUE_LABEL_CACHE.with(|cache| {
-        if let Some(cached) = cache.borrow().get(&key) {
+        if let Some(cached) = cache.borrow().get(formatted) {
             return cached.clone();
         }
-        let s: SharedString = format!("{value:.1}").into();
+        let s: SharedString = formatted.to_owned().into();
         let mut cache = cache.borrow_mut();
         if cache.len() >= METER_VALUE_LABEL_CACHE_CAPACITY
-            && let Some(evicted_key) = cache.keys().next().copied()
+            && let Some(evicted) = cache.iter().next().cloned()
         {
-            cache.remove(&evicted_key);
+            cache.remove(&evicted);
         }
-        cache.insert(key, s.clone());
+        cache.insert(s.clone());
         s
     })
 }
@@ -1041,6 +1086,34 @@ mod tests {
         assert_eq!(c, "-18.1");
     }
 
+    // AQ-001/AQ-004 regression pins: the label cache key must uniquely
+    // determine the `{:.1}` label. The old bucket key `(value * 10.0).round()`
+    // shared one key across values whose correct labels differ.
+
+    #[::core::prelude::v1::test]
+    fn format_meter_value_cache_key_distinguishes_decimal_ties() {
+        // Control: the first reading formats correctly (cache miss).
+        let first = format_meter_value(-30.04);
+        assert_eq!(first, "-30.0");
+
+        // Regression: -29.95 shares the old cache key (-300) with -30.04 but
+        // its correct label is "-29.9", not the cached "-30.0".
+        let second = format_meter_value(-29.95);
+        assert_eq!(second, "-29.9");
+    }
+
+    #[::core::prelude::v1::test]
+    fn format_meter_value_cache_key_distinguishes_zero_band_signs() {
+        // Control: -0.04 formats correctly (cache miss under the old key 0).
+        let neg = format_meter_value(-0.04);
+        assert_eq!(neg, "-0.0");
+
+        // Regression: +0.04 also keyed 0 under the old bucket; its correct
+        // label is "0.0", not the cached "-0.0".
+        let pos = format_meter_value(0.04);
+        assert_eq!(pos, "0.0");
+    }
+
     #[::core::prelude::v1::test]
     fn format_meter_value_keeps_non_finite_values_out_of_the_finite_cache() {
         assert_eq!(format_meter_value(f64::NAN), "NaN");
@@ -1056,6 +1129,20 @@ mod tests {
         }
         METER_VALUE_LABEL_CACHE.with(|cache| {
             assert!(cache.borrow().len() <= METER_VALUE_LABEL_CACHE_CAPACITY);
+        });
+    }
+
+    #[::core::prelude::v1::test]
+    fn format_meter_value_reuses_single_cache_entry_across_sub_tenth_jitter() {
+        METER_VALUE_LABEL_CACHE.with(|cache| cache.borrow_mut().clear());
+        let a = format_meter_value(-12.3418);
+        let b = format_meter_value(-12.3392);
+        let c = format_meter_value(-12.3001);
+        assert_eq!(a, "-12.3");
+        assert_eq!(b, "-12.3");
+        assert_eq!(c, "-12.3");
+        METER_VALUE_LABEL_CACHE.with(|cache| {
+            assert_eq!(cache.borrow().len(), 1);
         });
     }
 
