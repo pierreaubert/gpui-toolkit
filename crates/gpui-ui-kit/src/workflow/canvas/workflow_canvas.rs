@@ -1456,6 +1456,13 @@ impl Render for WorkflowCanvas {
                 }),
             )
             .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _window, cx| {
+                // Mirror ScrollArea: only react while the primary button is
+                // actually held. A release outside the canvas never reaches
+                // on_mouse_up, so without this guard a stale drag mode would
+                // keep moving nodes on plain hover.
+                if event.pressed_button != Some(MouseButton::Left) {
+                    return;
+                }
                 let x: f32 = event.position.x.into();
                 let y: f32 = event.position.y.into();
                 // Convert from window coordinates to canvas-element-relative coordinates
@@ -1465,6 +1472,25 @@ impl Render for WorkflowCanvas {
             .on_mouse_up(
                 MouseButton::Left,
                 cx.listener(|this, event: &MouseUpEvent, _window, cx| {
+                    let x: f32 = event.position.x.into();
+                    let y: f32 = event.position.y.into();
+                    // Convert from window coordinates to canvas-element-relative coordinates
+                    let pos = Position::new(x - this.canvas_origin.x, y - this.canvas_origin.y);
+                    this.handle_mouse_up(pos, cx);
+                }),
+            )
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|this, event: &MouseUpEvent, _window, cx| {
+                    // GPUI only delivers mouse-up to the element under the
+                    // cursor; this capture-phase listener ends drags that
+                    // were released outside the canvas, otherwise the canvas
+                    // stays stuck in DraggingNodes/BoxSelecting mode.
+                    // Skip unrelated clicks outside the canvas when idle so we
+                    // do not trigger spurious re-renders via handle_mouse_up.
+                    if this.state.mode == InteractionMode::None {
+                        return;
+                    }
                     let x: f32 = event.position.x.into();
                     let y: f32 = event.position.y.into();
                     // Convert from window coordinates to canvas-element-relative coordinates
