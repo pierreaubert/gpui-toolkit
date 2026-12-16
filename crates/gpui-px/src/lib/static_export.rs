@@ -1052,11 +1052,13 @@ pub(crate) fn render_heatmap_svg_with_meta(
     mut options: StaticSvgOptions,
 ) -> Result<String, ChartError> {
     validate_dimensions(options.width, options.height)?;
+    validate_data_array(series.z, "z")?;
     if meta.show_colorbar {
-        options.margin_right += 52.0;
+        // A2: reserve room for the actual tick labels — domain = z extent,
+        // the same domain draw time uses (see z_domain below).
+        options.margin_right += colorbar_margin_right(extent_padded(series.z, 0.0));
     }
     validate_plot_area(options)?;
-    validate_data_array(series.z, "z")?;
     validate_grid_dimensions(series.z, series.grid_width, series.grid_height)?;
 
     let x_values = resolve_heatmap_axis(
@@ -1591,7 +1593,11 @@ fn render_xy_svg(
 ) -> Result<String, ChartError> {
     validate_dimensions(options.width, options.height)?;
     if meta.show_colorbar && meta.point_colors.is_some() {
-        options.margin_right += 52.0;
+        // A2: reserve room for the actual tick labels — domain = point_colors
+        // extent, the same domain draw time uses (see color_domain below).
+        options.margin_right += colorbar_margin_right(
+            meta.point_colors.map_or((0.0, 1.0), |vals| extent_padded(vals, 0.0)),
+        );
     }
     validate_plot_area(options)?;
 
@@ -2296,6 +2302,28 @@ pub(crate) fn draw_axis_labels(
             escape_xml(yl)
         );
     }
+}
+
+/// Right-margin reservation for a chart-embedded colorbar (A2).
+///
+/// [`draw_svg_colorbar`] places the bar at `layout.right + 10` (12px wide)
+/// and its three `{:.2}` tick labels 4px past the bar at font-size 9. The
+/// old flat 52px only covered labels of four characters or fewer; wide
+/// domains (e.g. 1e6) overflowed the canvas and clipped. 52px is exactly
+/// reproduced for four-character labels, so typical layouts are unchanged.
+pub(crate) fn colorbar_margin_right(domain: (f64, f64)) -> f32 {
+    const BAR_OFFSET: f32 = 10.0;
+    const BAR_W: f32 = 12.0;
+    const LABEL_GAP: f32 = 4.0;
+    /// ~0.6em per character at font-size 9 (conservative upper bound).
+    const LABEL_CHAR_W: f32 = 5.5;
+    const PAD: f32 = 4.0;
+    let widest = [domain.0, f64::midpoint(domain.0, domain.1), domain.1]
+        .iter()
+        .map(|v| format!("{v:.2}").chars().count())
+        .max()
+        .unwrap_or(0);
+    BAR_OFFSET + BAR_W + LABEL_GAP + widest as f32 * LABEL_CHAR_W + PAD
 }
 
 pub(crate) fn draw_svg_colorbar(

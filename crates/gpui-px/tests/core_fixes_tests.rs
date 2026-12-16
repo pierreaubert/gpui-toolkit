@@ -868,3 +868,99 @@ fn interactive_chart_brush_drag_invokes_callback_zooms_supports_zoom_back_and_to
     assert!(state_check.zoom_back());
     assert!(!state_check.is_zoomed());
 }
+
+// ============================================================================
+// A2: Colorbar stop registration + margin reservation (bugs-20251215.md)
+// ============================================================================
+
+/// Extract the `fill` of each colorbar stop rect from an SVG string, in
+/// document order.
+fn colorbar_stop_fills(svg: &str) -> Vec<String> {
+    svg.split("class=\"gpui-px-colorbar-stop\"")
+        .skip(1)
+        .filter_map(|chunk| {
+            let start = chunk.find("fill=\"")? + "fill=\"".len();
+            let end = start + chunk[start..].find('"')?;
+            Some(chunk[start..end].to_string())
+        })
+        .collect()
+}
+
+#[test]
+fn colorbar_horizontal_stops_match_geometry() {
+    // A2(b): horizontal and vertical Colorbar::to_svg must sample the same
+    // endpoint-inclusive ramp (0/11..=11/11) so both 0.0 and 1.0 endpoints
+    // render and both orientations agree (matching draw_svg_colorbar).
+    let scale = ColorScale::default();
+    let svg = Colorbar::new("t")
+        .orientation(ColorbarOrientation::Horizontal)
+        .to_svg(0.0, 0.0, 120.0);
+    let fills = colorbar_stop_fills(&svg);
+    assert_eq!(fills.len(), 12, "expected 12 horizontal stop rects");
+    for (step, fill) in fills.iter().enumerate() {
+        let t = step as f64 / 11.0;
+        assert_eq!(
+            fill,
+            &scale.map(t).to_hex(),
+            "horizontal stop {step}: fill != scale at sample t={t}"
+        );
+    }
+
+    let vsvg = Colorbar::new("t").to_svg(0.0, 0.0, 120.0);
+    let vfills = colorbar_stop_fills(&vsvg);
+    assert_eq!(vfills.len(), 12, "expected 12 vertical stop rects");
+    for (step, fill) in vfills.iter().enumerate() {
+        let t = step as f64 / 11.0;
+        assert_eq!(
+            fill,
+            &scale.map(1.0 - t).to_hex(),
+            "vertical stop {step}: fill != scale at 1 - sample t={t}"
+        );
+    }
+    // Endpoints: both orientations span exact 0.0 and 1.0.
+    assert_eq!(fills.first().unwrap(), vfills.last().unwrap());
+    assert_eq!(fills.last().unwrap(), vfills.first().unwrap());
+}
+
+fn parse_svg_width(svg: &str) -> f64 {
+    let start = svg.find("width=\"").expect("svg width attr") + "width=\"".len();
+    let end = start + svg[start..].find('"').expect("svg width end");
+    svg[start..end].parse().expect("svg width parse")
+}
+
+/// The x positions of every `<text>` inside the chart-embedded colorbar
+/// group, in document order.
+fn colorbar_text_xs(svg: &str) -> Vec<f64> {
+    let g_start = svg.find("class=\"gpui-px-colorbar\"").expect("colorbar group");
+    let group = &svg[g_start..];
+    let group = &group[..group.find("</g>").expect("colorbar group end")];
+    group
+        .split("<text x=\"")
+        .skip(1)
+        .filter_map(|chunk| chunk.split('"').next()?.parse().ok())
+        .collect()
+}
+
+#[test]
+fn colorbar_wide_domain_labels_fit_canvas() {
+    // A2(c): chart-embedded colorbars reserved a flat 52px on the right;
+    // wide tick labels (large-magnitude domains) overflowed the canvas and
+    // got clipped. The reservation must grow with the widest "{:.2}" label.
+    let z: Vec<f64> = (0..16).map(|i| f64::from(i) * 66_666.0).collect(); // domain ~ (0, 999_990)
+    let svg = heatmap(&z, 4, 4)
+        .show_colorbar(true)
+        .to_svg()
+        .expect("heatmap svg");
+
+    let width = parse_svg_width(&svg);
+    // Widest label: "999990.00" (9 chars) at font-size 9; conservative 6px/char.
+    let label_w = 9.0_f64 * 6.0;
+    let xs = colorbar_text_xs(&svg);
+    assert!(!xs.is_empty(), "colorbar tick labels missing");
+    for tx in xs {
+        assert!(
+            tx + label_w <= width,
+            "colorbar label at x={tx:.2} + {label_w}px exceeds canvas width {width:.2} (clipped)"
+        );
+    }
+}

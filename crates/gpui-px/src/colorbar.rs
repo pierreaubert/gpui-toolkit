@@ -242,10 +242,14 @@ impl Colorbar {
             ColorbarOrientation::Vertical => {
                 let bar_width = 16.0;
                 for step in 0..12 {
-                    let t = f64::from(step) / 12.0;
-                    let rect_y = y + length * t;
+                    let pos_t = f64::from(step) / 12.0;
+                    // Sample endpoint-inclusively (`0/11..=11/11`) so both
+                    // `0.0` and `1.0` endpoints render, matching
+                    // `draw_svg_colorbar` and the horizontal branch.
+                    let sample_t = f64::from(step) / 11.0;
+                    let rect_y = y + length * pos_t;
                     let rect_height = (length / 12.0).ceil();
-                    let fill = self.scale.map(1.0 - t).to_hex();
+                    let fill = self.scale.map(1.0 - sample_t).to_hex();
                     let _ = writeln!(
                         svg,
                         "<rect class=\"gpui-px-colorbar-stop\" x=\"{x:.2}\" y=\"{rect_y:.2}\" width=\"{bar_width:.2}\" height=\"{rect_height:.2}\" fill=\"{fill}\"/>"
@@ -286,9 +290,12 @@ impl Colorbar {
             ColorbarOrientation::Horizontal => {
                 let bar_height = 16.0;
                 for step in 0..12 {
-                    let t = f64::from(step) / 12.0;
+                    // Sample endpoint-inclusively (`0/11..=11/11`) so both
+                    // `0.0` and `1.0` endpoints render, matching
+                    // `draw_svg_colorbar` and the vertical branch.
+                    let pos_t = f64::from(step) / 12.0;
                     let sample_t = f64::from(step) / 11.0;
-                    let rect_x = x + length * t;
+                    let rect_x = x + length * pos_t;
                     let rect_width = (length / 12.0).ceil();
                     let fill = self.scale.map(sample_t).to_hex();
                     let _ = writeln!(

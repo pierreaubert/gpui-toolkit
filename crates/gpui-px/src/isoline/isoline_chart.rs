@@ -230,7 +230,10 @@ impl IsolineChart {
         validate_grid_dimensions(&self.z, self.grid_width, self.grid_height)?;
         validate_dimensions(options.width, options.height)?;
         if self.show_colorbar {
-            options.margin_right += 52.0;
+            // A2: reserve room for the actual tick labels — domain = z
+            // extent, the same domain draw time uses (z_domain below).
+            options.margin_right +=
+                crate::static_export::colorbar_margin_right(extent_padded(&self.z, 0.0));
         }
         crate::static_export::validate_plot_area(options)?;
 

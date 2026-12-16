@@ -223,12 +223,31 @@ impl ContourChart {
         validate_data_array(&self.z, "z")?;
         validate_grid_dimensions(&self.z, self.grid_width, self.grid_height)?;
         validate_dimensions(options.width, options.height)?;
-        if self.show_colorbar {
-            options.margin_right += 52.0;
-        }
-        crate::static_export::validate_plot_area(options)?;
 
         let (x_values, y_values, bands) = self.resolved_axes_and_bands()?;
+
+        // A2: the colorbar's tick labels are sized from `band_domain`, which
+        // depends on the contour bands — so compute it (and the z extent it
+        // falls back to) before the margin reservation and make the
+        // reservation label-aware. Pure functions of `self`; no options.
+        let (z_min, z_max) = extent_padded(&self.z, 0.0);
+        let band_domain = if bands.is_empty() {
+            (z_min, z_max)
+        } else {
+            let min = bands
+                .iter()
+                .map(|band| band.lower)
+                .fold(f64::INFINITY, f64::min);
+            let max = bands
+                .iter()
+                .map(|band| band.upper)
+                .fold(f64::NEG_INFINITY, f64::max);
+            (min, max)
+        };
+        if self.show_colorbar {
+            options.margin_right += crate::static_export::colorbar_margin_right(band_domain);
+        }
+        crate::static_export::validate_plot_area(options)?;
 
         if let Some([min, max]) = self.x_range {
             validate_scale_range(min, max, self.x_scale_type, "x_range")?;
@@ -254,26 +273,11 @@ impl ContourChart {
             y_domain
         };
 
-        let (z_min, z_max) = extent_padded(&self.z, 0.0);
         let layout = crate::static_export::StaticLayout::new(options)?;
         let plot_left = layout.left;
         let plot_top = layout.top;
         let plot_right = layout.right;
         let plot_bottom = layout.bottom;
-
-        let band_domain = if bands.is_empty() {
-            (z_min, z_max)
-        } else {
-            let min = bands
-                .iter()
-                .map(|band| band.lower)
-                .fold(f64::INFINITY, f64::min);
-            let max = bands
-                .iter()
-                .map(|band| band.upper)
-                .fold(f64::NEG_INFINITY, f64::max);
-            (min, max)
-        };
 
         let mut svg = crate::static_export::svg_header(options);
         crate::static_export::draw_title(&mut svg, self.title.as_deref(), options.width);
