@@ -15,6 +15,11 @@ pub(crate) use timestamp::GpuTimestampRecorder;
 #[cfg(all(feature = "gpu-2d", not(test)))]
 mod shaders;
 
+/// Canonical colormap palettes shared by the CPU offscreen rasterizer and
+/// pinned against the shader sources by `tests/colormap_palette_tests.rs`
+/// (D7, bugs-20251215.md). Pure math, no feature gate, wasm-safe.
+pub mod colormap;
+
 /// Adapter compute never runs on wasm (webgpu handles are `!Sync`, and the
 /// blocking dispatch the service is built around must not execute there), so
 /// the whole compute stack — and its only consumer — stays off the target.

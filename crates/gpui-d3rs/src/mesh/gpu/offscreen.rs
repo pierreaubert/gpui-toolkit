@@ -507,36 +507,15 @@ fn clipped_pixel_range(values: [f32; 3], extent: u32) -> Option<(u32, u32)> {
 
 fn colormap(t: f32, map_id: u32) -> [u8; 3] {
     let rgb = match map_id {
-        0 => polynomial_map(
-            t,
-            [0.2777, 0.0054, 0.3340],
-            [0.1050, 0.6387, 0.2383],
-            [-0.3308, 0.3143, 0.5287],
-            [-4.6342, -5.7991, -19.3324],
-            [6.2282, 14.1799, 56.6905],
-            [4.7763, -13.7451, -65.3530],
-            [-5.4354, 4.6456, 26.3124],
-        ),
-        1 => polynomial_map(
-            t,
-            [0.0504, 0.0298, 0.5280],
-            [2.0280, -0.3996, -0.1361],
-            [-2.1285, 1.3971, -1.8103],
-            [-10.2107, 6.8536, 18.8406],
-            [33.6908, -21.2851, -41.8887],
-            [-38.8641, 25.8915, 35.6632],
-            [12.8861, -7.9772, -11.5408],
-        ),
-        2 => polynomial_map(
-            t,
-            [0.0002, 0.0016, 0.0139],
-            [0.1260, 0.4023, 1.3241],
-            [1.1661, 0.0868, -2.1073],
-            [-1.0127, 2.0841, 2.4048],
-            [-8.8174, 0.1567, -2.5439],
-            [17.5174, -4.5424, 0.8282],
-            [-9.5028, 3.3025, 0.0987],
-        ),
+        // D7 (bugs-20251215.md): viridis/plasma/inferno sample the
+        // canonical 10-anchor matplotlib palette — the same values baked
+        // into the mesh and 3D WGSL/MSL shaders and the gpu3d stops —
+        // instead of the old 7th-degree polynomial fits, which diverged
+        // from the GPU by up to several RGB units per channel. The drift
+        // guard in tests/colormap_palette_tests.rs pins every copy.
+        0 => super::colormap::sample_anchors(&super::colormap::VIRIDIS, t),
+        1 => super::colormap::sample_anchors(&super::colormap::PLASMA, t),
+        2 => super::colormap::sample_anchors(&super::colormap::INFERNO, t),
         3 => [
             (0.13572
                 + t * (4.6153 + t * (-42.6592 + t * (138.5676 + t * (-152.3494 + t * 59.2859)))))
@@ -556,37 +535,6 @@ fn colormap(t: f32, map_id: u32) -> [u8; 3] {
         }
     };
     rgb.map(|value| (value * 255.0).round().clamp(0.0, 255.0) as u8)
-}
-
-fn polynomial_map(
-    t: f32,
-    c0: [f32; 3],
-    c1: [f32; 3],
-    c2: [f32; 3],
-    c3: [f32; 3],
-    c4: [f32; 3],
-    c5: [f32; 3],
-    c6: [f32; 3],
-) -> [f32; 3] {
-    let powers = [
-        1.0,
-        t,
-        t * t,
-        t * t * t,
-        t * t * t * t,
-        t * t * t * t * t,
-        t * t * t * t * t * t,
-    ];
-    std::array::from_fn(|axis| {
-        (c0[axis] * powers[0]
-            + c1[axis] * powers[1]
-            + c2[axis] * powers[2]
-            + c3[axis] * powers[3]
-            + c4[axis] * powers[4]
-            + c5[axis] * powers[5]
-            + c6[axis] * powers[6])
-            .clamp(0.0, 1.0)
-    })
 }
 
 fn lerp_rgb(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
@@ -803,5 +751,27 @@ mod tests {
                 .pixels()
                 .all(|pixel| pixel.0[3] == 0)
         );
+    }
+
+    #[test]
+    fn cpu_colormap_matches_canonical_anchor_palette() {
+        // D7 (bugs-20251215.md): the CPU rasterizer fallback used 7th-degree
+        // polynomial fits for viridis/plasma/inferno while every shader copy
+        // (mesh WGSL/MSL, 3D WGSL/MSL) and the gpu3d CPU stops use the
+        // matplotlib 10-anchor palette, so the same scalar field rendered
+        // different colors on CPU vs GPU. Oracle: the canonical anchor
+        // values — viridis t=0 is #440154 = (68, 1, 84), t=1 is #FDE725.
+        assert_eq!(colormap(0.0, 0), [68, 1, 84]);
+        assert_eq!(colormap(1.0, 0), [253, 231, 37]);
+        assert_eq!(colormap(0.0, 1), [13, 8, 135]);
+        assert_eq!(colormap(1.0, 1), [240, 249, 33]);
+        assert_eq!(colormap(0.0, 2), [0, 0, 4]);
+        assert_eq!(colormap(1.0, 2), [252, 255, 164]);
+        // t = 0.5 lands mid-segment between anchors 4 and 5:
+        // ((38+31)/2, (131+158)/2, (143+137)/2) = (34.5, 144.5, 140).
+        let mid = colormap(0.5, 0);
+        assert!((i32::from(mid[0]) - 35).abs() <= 1, "viridis mid R: {mid:?}");
+        assert!((i32::from(mid[1]) - 145).abs() <= 1, "viridis mid G: {mid:?}");
+        assert!((i32::from(mid[2]) - 140).abs() <= 1, "viridis mid B: {mid:?}");
     }
 }

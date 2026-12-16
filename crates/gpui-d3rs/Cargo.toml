@@ -338,3 +338,8 @@ required-features = ["gpu-3d"]
 name = "mesh_metal_memory_evidence"
 path = "tests/mesh_metal_memory_evidence.rs"
 required-features = ["metal-qa"]
+
+[[test]]
+name = "colormap_palette_tests"
+path = "tests/colormap_palette_tests.rs"
+required-features = ["gpu-3d"]
