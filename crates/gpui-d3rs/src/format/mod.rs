@@ -136,9 +136,43 @@ mod tests {
 
     #[test]
     fn test_format_exponential() {
-        // Rust uses lowercase 'e' without + sign for positive exponents
-        assert_eq!(format(".2e")(1234.0), "1.23e3");
+        // JS `toExponential` always signs the exponent (d3-format parity).
+        assert_eq!(format(".2e")(1234.0), "1.23e+3");
         assert_eq!(format(".2e")(0.00123), "1.23e-3");
+    }
+
+    #[test]
+    fn test_format_js_rounding_ties_go_up() {
+        // JS toFixed rounds exact binary ties up; Rust's `{:.0}` rounds
+        // half-even (2.5 -> "2"). 1.005 is stored below the decimal tie
+        // (qa/numeric/wolfram_cross_checks.wls: wolfram_binary_1005), so it stays.
+        assert_eq!(format(".0f")(2.5), "3");
+        assert_eq!(format(".0f")(3.5), "4");
+        assert_eq!(format(".2f")(0.125), "0.13");
+        assert_eq!(format(".2f")(1.005), "1.00");
+        assert_eq!(format("d")(2.5), "3");
+    }
+
+    #[test]
+    fn test_format_general_and_default_types() {
+        // `g` is JS toPrecision; the empty type is d3's ".12~g" alias.
+        assert_eq!(format("g")(0.0000123), "0.0000123000");
+        assert_eq!(format(".3g")(1234.0), "1.23e+3");
+        assert_eq!(format("")(0.0000123), "0.0000123");
+        assert_eq!(format("")(123456789012345.0), "1.23456789012e+14");
+        // `n` is ",g" (precision 6, untrimmed); "," alone is ",.12~g".
+        assert_eq!(format("n")(1234.0), "1,234.00");
+        assert_eq!(format(",")(1234.0), "1,234");
+    }
+
+    #[test]
+    fn test_format_character_is_js_string() {
+        // d3-format's `c` is the raw JS string form, not a code point.
+        assert_eq!(format("c")(3.5), "3.5");
+        assert_eq!(format("c")(-42.0), "-42");
+        assert_eq!(format("c")(1e21), "1e+21");
+        assert_eq!(format("c")(0.000001), "0.000001");
+        assert_eq!(format("c")(1e-7), "1e-7");
     }
 
     #[test]

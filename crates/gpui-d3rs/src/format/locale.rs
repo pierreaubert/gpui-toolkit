@@ -87,21 +87,28 @@ impl Locale<'_> {
         }
 
         let raw_negative = value < 0.0;
+        let signed_value = value;
         value = value.abs();
 
-        // Format the number based on type (separating any SI unit suffix so trim & grouping work cleanly)
-        let (mut body, si_suffix) = self.format_number_parts(spec, value);
+        // Format the number based on type (separating any SI unit suffix so trim & grouping work cleanly).
+        // The `c` type is d3-format's raw string form of the signed value;
+        // its sign travels inside the string, so no sign is applied around it.
+        let is_character = spec.format_type == FormatType::Character;
+        let (mut body, si_suffix) = if is_character {
+            let mut body = js_number_string(signed_value);
+            if self.decimal != "." {
+                body = body.replace('.', self.decimal);
+            }
+            (body, "")
+        } else {
+            self.format_number_parts(spec, value)
+        };
 
         // Clean rounded negative zero (e.g. format(".0f")(-0.1) == "0", not "-0")
-        let negative = if raw_negative
-            && spec.format_type != FormatType::Character
-            && spec.format_type != FormatType::Exponent
-            && !body.bytes().any(|b| b.is_ascii_digit() && b != b'0')
-        {
-            false
-        } else {
-            raw_negative
-        };
+        let negative = raw_negative
+            && !is_character
+            && (spec.format_type == FormatType::Exponent
+                || body.bytes().any(|b| b.is_ascii_digit() && b != b'0'));
 
         match spec.sign {
             Sign::Plus if !negative => prefix.push('+'),
@@ -166,8 +173,8 @@ impl Locale<'_> {
             }
         }
 
-        // Apply grouping
-        if spec.comma {
+        // Apply grouping (never to the raw `c` string form)
+        if spec.comma && !is_character {
             body = self.apply_grouping(&body);
         }
 
@@ -184,7 +191,8 @@ impl Locale<'_> {
 
         // Apply padding
         let padded = self.apply_padding(spec, content, &prefix, &body, &suffix);
-        if spec.fill == '0' && spec.format_type != FormatType::Character && self.numerals.is_some() {
+        if spec.fill == '0' && spec.format_type != FormatType::Character && self.numerals.is_some()
+        {
             self.apply_zero_fill_numerals(padded, &prefix, &suffix)
         } else {
             padded
@@ -193,69 +201,30 @@ impl Locale<'_> {
 
     /// Format the numeric part of the value, returning `(numeric_body, si_suffix)`.
     fn format_number_parts(&self, spec: &FormatSpecifier, value: f64) -> (String, &'static str) {
-        let precision = spec.precision.unwrap_or(6);
+        // d3-format clamps precision: [1, 21] for significant-digit types
+        // (g, p, r, s), [0, 20] otherwise; the empty type defaults to 12.
+        let precision = match spec.format_type {
+            FormatType::General
+            | FormatType::Round
+            | FormatType::Si
+            | FormatType::PercentRounded => spec.precision.unwrap_or(6).clamp(1, 21),
+            FormatType::None => spec.precision.unwrap_or(12).clamp(1, 21),
+            _ => spec.precision.unwrap_or(6).min(20),
+        };
         let mut si_suffix = "";
 
         let mut result = match spec.format_type {
-            FormatType::None => {
-                if spec.precision.is_some() {
-                    format!("{value:.precision$}")
-                } else {
-                    format!("{value}")
-                }
-            }
-            FormatType::Exponent => {
-                format!("{value:.precision$e}")
-            }
-            FormatType::Fixed => {
-                format!("{value:.precision$}")
-            }
-            FormatType::General => {
-                // Use shorter of exponential or fixed
-                let exp = format!("{value:.precision$e}");
-                let fixed = format!("{value:.precision$}");
-                if exp.len() < fixed.len() { exp } else { fixed }
-            }
-            FormatType::Round => {
-                // Round to significant digits
-                if value == 0.0 {
-                    "0".to_string()
-                } else {
-                    let digits = precision.max(1);
-                    let magnitude = value.abs().log10().floor() as i32;
-                    let scale = 10_f64.powi(digits as i32 - 1 - magnitude);
-                    let rounded = (value * scale).round() / scale;
-                    format!("{rounded}")
-                }
-            }
+            // The empty type is d3-format's ".12~g" alias (trim applied below).
+            FormatType::None | FormatType::General => to_precision_js(value, precision),
+            FormatType::Exponent => to_exponential_js(value, precision),
+            FormatType::Fixed | FormatType::Percent => to_fixed_js(value, precision),
+            FormatType::Round | FormatType::PercentRounded => format_rounded_js(value, precision),
             FormatType::Si => {
                 let (num_str, pfx) = self.format_si_parts(value, precision);
                 si_suffix = pfx;
                 num_str
             }
-            FormatType::Percent => {
-                format!("{value:.precision$}")
-            }
-            FormatType::PercentRounded => {
-                if value == 0.0 {
-                    let frac = precision.saturating_sub(1);
-                    format!("{:.prec$}", 0.0, prec = frac)
-                } else {
-                    let digits = precision.max(1);
-                    let sci = format!("{value:.prec$e}", prec = digits - 1);
-                    if let Some((mantissa, exp_s)) = sci.split_once('e') {
-                        let exp10 = exp_s.parse::<i32>().unwrap_or(0);
-                        let frac = (digits as i32 - 1 - exp10).max(0) as usize;
-                        let rounded = mantissa.parse::<f64>().unwrap_or(0.0) * 10_f64.powi(exp10);
-                        format!("{rounded:.frac$}")
-                    } else {
-                        format!("{value:.precision$}")
-                    }
-                }
-            }
-            FormatType::Decimal => {
-                format!("{value:.0}")
-            }
+            FormatType::Decimal => to_fixed_js(value, 0),
             FormatType::Binary => {
                 format!("{:b}", value.round() as i64)
             }
@@ -268,13 +237,8 @@ impl Locale<'_> {
             FormatType::HexUpper => {
                 format!("{:X}", value.round() as i64)
             }
-            FormatType::Character => {
-                if let Some(c) = char::from_u32(value as u32) {
-                    c.to_string()
-                } else {
-                    String::new()
-                }
-            }
+            // Handled in `format` (needs the signed value); unreachable here.
+            FormatType::Character => js_number_string(value),
         };
 
         // Replace decimal point with locale-specific one
@@ -282,8 +246,8 @@ impl Locale<'_> {
             result = result.replace('.', self.decimal);
         }
 
-        // Trim trailing zeros if requested
-        if spec.trim {
+        // Trim insignificant zeros if requested (forced for the empty type).
+        if spec.trim || spec.format_type == FormatType::None {
             self.trim_trailing_zeros(&mut result);
         }
 
@@ -298,14 +262,9 @@ impl Locale<'_> {
             return (format!("{:.prec$}", 0.0, prec = frac), "");
         }
 
-        // Round to `p` significant digits in scientific form first so carries (e.g. 999.9 -> 1.00k)
-        // promote cleanly to the next SI prefix!
-        let sci = format!("{value:.prec$e}", prec = p - 1);
-        let Some((mantissa, exp_str)) = sci.split_once('e') else {
-            return (format!("{value}"), "");
-        };
-        let exp10 = exp_str.parse::<i32>().unwrap_or(0);
-        let digits: String = mantissa.chars().filter(|&c| c != '.').collect();
+        // Round to `p` significant digits first so carries (e.g. 999.9 -> 1.00k)
+        // promote cleanly to the next SI prefix.
+        let (digits, exp10) = rounded_significant(value, p);
 
         let exp3 = exp10.div_euclid(3).clamp(-10, 10);
         let si_index = (exp3 + 10) as usize;
@@ -472,16 +431,239 @@ impl Locale<'_> {
         result
     }
 
-    /// Trim trailing zeros after decimal point
+    /// Trim trailing zeros after the decimal point, in the mantissa when
+    /// the body uses exponent notation (d3-format's `formatTrim`).
     fn trim_trailing_zeros(&self, s: &mut String) {
         if !s.contains(self.decimal) {
+            return;
+        }
+        if let Some(e_pos) = s.find('e') {
+            let exponent = s.split_off(e_pos);
+            self.trim_trailing_zeros(s);
+            s.push_str(&exponent);
             return;
         }
         while s.ends_with('0') {
             s.pop();
         }
         if s.ends_with(self.decimal) {
+            // The decimal separator is a single character in supported locales.
             s.pop();
+        }
+    }
+}
+
+/// Fraction digits used to recover the exact decimal expansion of a
+/// binary64 value. The longest exact expansion needs 767 significant
+/// digits, so 800 digits are all exact (no rounding occurs within them).
+const EXACT_FRACTION_DIGITS: usize = 800;
+
+/// Exact decimal digits of a positive finite value: `(digits, exp)` with
+/// `value = d1.d2d3... * 10^exp` and `digits = "d1d2d3..."`.
+fn exact_digits(value: f64) -> (String, i32) {
+    debug_assert!(value > 0.0 && value.is_finite());
+    let sci = format!("{value:.EXACT_FRACTION_DIGITS$e}");
+    let (mantissa, exp_str) = sci.split_once('e').unwrap_or((sci.as_str(), "0"));
+    let digits: String = mantissa.chars().filter(|&c| c != '.').collect();
+    (digits, exp_str.parse::<i32>().unwrap_or(0))
+}
+
+/// Increments a decimal digit string by one; `true` on overflow (all nines).
+fn increment_digits(digits: &mut [u8]) -> bool {
+    for d in digits.iter_mut().rev() {
+        if *d == b'9' {
+            *d = b'0';
+        } else {
+            *d += 1;
+            return false;
+        }
+    }
+    true
+}
+
+/// Rounds exact `digits` (see [`exact_digits`]) half-up to `p` significant
+/// digits, as JS `toFixed`/`toExponential`/`toPrecision` specify (nearest,
+/// exact ties toward the larger value). Rust's float formatting rounds
+/// half-even instead, e.g. `format!("{:.0}", 2.5)` is `"2"` where JS
+/// `(2.5).toFixed(0)` is `"3"`.
+fn round_significant_digits(digits: &str, exp: i32, p: usize) -> (String, i32) {
+    debug_assert!(p >= 1);
+    let bytes = digits.as_bytes();
+    if bytes.len() <= p {
+        let mut out = digits.to_string();
+        out.extend(std::iter::repeat_n('0', p - bytes.len()));
+        return (out, exp);
+    }
+    let mut kept: Vec<u8> = bytes[..p].to_vec();
+    // Half-up: a first dropped digit of '5' rounds up whether the rest is
+    // nonzero (above the tie) or all zero (exact tie).
+    let round_up = bytes[p] >= b'5';
+    let mut exp = exp;
+    if round_up && increment_digits(&mut kept) {
+        kept = vec![b'1'];
+        kept.extend(std::iter::repeat_n(b'0', p - 1));
+        exp += 1;
+    }
+    (String::from_utf8(kept).unwrap_or_default(), exp)
+}
+
+/// `value` (> 0) rounded half-up to `p` significant digits: `(digits, exp)`.
+fn rounded_significant(value: f64, p: usize) -> (String, i32) {
+    let (digits, exp) = exact_digits(value);
+    round_significant_digits(&digits, exp, p)
+}
+
+/// Plain decimal assembly of rounded `digits` at decimal exponent `exp`
+/// (d3-format's `formatRounded` shape): point placed after `exp + 1`
+/// digits, zero-padded as needed, keeping significant trailing zeros.
+fn assemble_plain(digits: &str, exp: i32) -> String {
+    if exp >= 0 {
+        let int_len = (exp + 1) as usize;
+        if digits.len() > int_len {
+            format!("{}.{}", &digits[..int_len], &digits[int_len..])
+        } else {
+            let mut out = digits.to_string();
+            out.extend(std::iter::repeat_n('0', int_len - digits.len()));
+            out
+        }
+    } else {
+        let mut out = String::from("0.");
+        out.extend(std::iter::repeat_n('0', (-exp - 1) as usize));
+        out.push_str(digits);
+        out
+    }
+}
+
+/// JS `Number.prototype.toFixed(p)` for a non-negative finite value.
+fn to_fixed_js(value: f64, p: usize) -> String {
+    if value == 0.0 {
+        return if p == 0 {
+            "0".to_string()
+        } else {
+            format!("0.{:0<p$}", 0)
+        };
+    }
+    let (digits, exp) = exact_digits(value);
+    // Significant digits to keep so the last kept digit sits at 10^-p.
+    let keep = exp + 1 + p as i32;
+    if keep < 0 {
+        return to_fixed_js(0.0, p);
+    }
+    if keep == 0 {
+        // The first significant digit sits exactly one place past the cut:
+        // '5' or above (tie included) rounds up to one unit in the last place.
+        if digits.as_bytes()[0] >= b'5' {
+            if p == 0 {
+                return "1".to_string();
+            }
+            return format!("0.{:0<width$}1", "", width = p - 1);
+        }
+        return to_fixed_js(0.0, p);
+    }
+    let (kept, kept_exp) = round_significant_digits(&digits, exp, keep as usize);
+    let plain = assemble_plain(&kept, kept_exp);
+    // `assemble_plain` may yield fewer/more fraction digits than `p` when
+    // the value is an integer or the rounding carried; normalize to `p`.
+    let (int_part, frac_part) = match plain.split_once('.') {
+        Some((i, f)) => (i.to_string(), f.to_string()),
+        None => (plain, String::new()),
+    };
+    if p == 0 {
+        return int_part;
+    }
+    let mut frac = frac_part;
+    frac.truncate(p);
+    while frac.len() < p {
+        frac.push('0');
+    }
+    format!("{int_part}.{frac}")
+}
+
+/// JS `Number.prototype.toExponential(p)` for a non-negative finite value.
+fn to_exponential_js(value: f64, p: usize) -> String {
+    if value == 0.0 {
+        return if p == 0 {
+            "0e+0".to_string()
+        } else {
+            format!("0.{:0<p$}e+0", 0)
+        };
+    }
+    let (digits, exp) = rounded_significant(value, p + 1);
+    let sign = if exp < 0 { "-" } else { "+" };
+    if p == 0 {
+        format!("{}e{sign}{}", &digits[..1], exp.abs())
+    } else {
+        format!("{}.{}e{sign}{}", &digits[..1], &digits[1..], exp.abs())
+    }
+}
+
+/// JS `Number.prototype.toPrecision(p)` for a non-negative finite value.
+fn to_precision_js(value: f64, p: usize) -> String {
+    if value == 0.0 {
+        return if p <= 1 {
+            "0".to_string()
+        } else {
+            format!("0.{:0<width$}", "", width = p - 1)
+        };
+    }
+    let (digits, exp) = rounded_significant(value, p);
+    if exp < -6 || exp >= p as i32 {
+        let sign = if exp < 0 { "-" } else { "+" };
+        if p == 1 {
+            format!("{}e{sign}{}", &digits[..1], exp.abs())
+        } else {
+            format!("{}.{}e{sign}{}", &digits[..1], &digits[1..], exp.abs())
+        }
+    } else {
+        assemble_plain(&digits, exp)
+    }
+}
+
+/// d3-format's `formatRounded`: `p` significant digits, plain decimal form.
+fn format_rounded_js(value: f64, p: usize) -> String {
+    if value == 0.0 {
+        return assemble_plain(&"0".repeat(p.max(1)), 0);
+    }
+    let (digits, exp) = rounded_significant(value, p);
+    assemble_plain(&digits, exp)
+}
+
+/// JS `String(number)` (d3-format's `c` type): shortest round-trip digits,
+/// fixed notation for decimal exponents in `(-6, 21]`, else exponential.
+fn js_number_string(value: f64) -> String {
+    if value == 0.0 {
+        return "0".to_string();
+    }
+    if value < 0.0 {
+        return format!("-{}", js_number_string(-value));
+    }
+    // Rust's lower-exp display already yields shortest round-trip digits.
+    let sci = format!("{value:e}");
+    let (mantissa, exp_str) = sci.split_once('e').unwrap_or((sci.as_str(), "0"));
+    let exp: i32 = exp_str.parse().unwrap_or(0);
+    let digits: String = mantissa.chars().filter(|&c| c != '.').collect();
+    let digits = digits.trim_end_matches('0');
+    let digits = if digits.is_empty() { "0" } else { digits };
+    let k = digits.len() as i32;
+    let n = exp + 1; // value = digits * 10^(n - k)
+    if (1..=21).contains(&n) && n >= k {
+        let mut out = digits.to_string();
+        out.extend(std::iter::repeat_n('0', (n - k) as usize));
+        out
+    } else if (1..=21).contains(&n) {
+        format!("{}.{}", &digits[..n as usize], &digits[n as usize..])
+    } else if (-5..=0).contains(&n) {
+        // JS fixed-notation window is -6 < n <= 0 (n = -6 is exponential).
+        let mut out = String::from("0.");
+        out.extend(std::iter::repeat_n('0', (-n) as usize));
+        out.push_str(digits);
+        out
+    } else {
+        let sign = if exp < 0 { "-" } else { "+" };
+        if k == 1 {
+            format!("{digits}e{sign}{}", exp.abs())
+        } else {
+            format!("{}.{}e{sign}{}", &digits[..1], &digits[1..], exp.abs())
         }
     }
 }
@@ -529,11 +711,26 @@ mod tests {
 
     #[test]
     fn test_format_si() {
-        assert_eq!(DEFAULT_LOCALE.format(&parse_specifier(".2s"), 1234.0), "1.2k");
-        assert_eq!(DEFAULT_LOCALE.format(&parse_specifier(".3s"), 1234.0), "1.23k");
-        assert_eq!(DEFAULT_LOCALE.format(&parse_specifier(".4s"), 1234.0), "1.234k");
-        assert_eq!(DEFAULT_LOCALE.format(&parse_specifier(".3s"), 999.9), "1.00k");
-        assert_eq!(DEFAULT_LOCALE.format(&parse_specifier(".3~s"), 1200.0), "1.2k");
+        assert_eq!(
+            DEFAULT_LOCALE.format(&parse_specifier(".2s"), 1234.0),
+            "1.2k"
+        );
+        assert_eq!(
+            DEFAULT_LOCALE.format(&parse_specifier(".3s"), 1234.0),
+            "1.23k"
+        );
+        assert_eq!(
+            DEFAULT_LOCALE.format(&parse_specifier(".4s"), 1234.0),
+            "1.234k"
+        );
+        assert_eq!(
+            DEFAULT_LOCALE.format(&parse_specifier(".3s"), 999.9),
+            "1.00k"
+        );
+        assert_eq!(
+            DEFAULT_LOCALE.format(&parse_specifier(".3~s"), 1200.0),
+            "1.2k"
+        );
     }
 
     #[test]
@@ -628,7 +825,10 @@ mod tests {
             minus: "-",
             percent: "%",
         };
-        assert_eq!(indian.format(&parse_specifier(",d"), 123_456_789.0), "12,34,56,789");
+        assert_eq!(
+            indian.format(&parse_specifier(",d"), 123_456_789.0),
+            "12,34,56,789"
+        );
 
         const ARABIC_INDIC: &[&str] = &["٠", "١", "٢", "٣", "٤", "٥", "٦", "٧", "٨", "٩"];
         let arabic = Locale {

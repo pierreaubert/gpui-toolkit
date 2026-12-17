@@ -42,20 +42,47 @@ pub fn ticks(start: f64, stop: f64, count: usize) -> Vec<f64> {
         return vec![start];
     }
 
-    let tick_start = (start / step).ceil() * step;
-    let tick_stop = (stop / step).floor() * step;
-    if tick_start > tick_stop {
+    let mut result = stepped_ticks(start, stop, step);
+    if result.is_empty() {
         return vec![start];
     }
-
-    let n = (((tick_stop - tick_start) / step).round() as usize + 1).min(MAX_TICKS);
-    let mut result: Vec<f64> = (0..n).map(|i| tick_start + step * i as f64).collect();
 
     if reverse {
         result.reverse();
     }
 
     result
+}
+
+/// Ticks at multiples of `step` inside `[start, stop]` (`start <= stop`,
+/// `step > 0`), capped at [`MAX_TICKS`]. Empty when no multiple lies inside.
+///
+/// Fractional steps divide integers (`i / (1 / step)`) instead of
+/// multiplying (`i * step`), matching d3-array's tick generation: `3 * 0.1`
+/// is `0.30000000000000004` in binary64, while `3 / 10` rounds to the same
+/// value as the `0.3` literal, so fractional ticks stay clean decimals.
+fn stepped_ticks(start: f64, stop: f64, step: f64) -> Vec<f64> {
+    if step >= 1.0 {
+        let r0 = (start / step).ceil();
+        let r1 = (stop / step).floor();
+        if !r0.is_finite() || !r1.is_finite() || r1 < r0 {
+            return Vec::new();
+        }
+        let n = ((r1 - r0) as usize).saturating_add(1).min(MAX_TICKS);
+        (0..n).map(|i| (r0 + i as f64) * step).collect()
+    } else {
+        let inv = 1.0 / step;
+        if !inv.is_finite() {
+            return Vec::new();
+        }
+        let r0 = (start * inv).ceil();
+        let r1 = (stop * inv).floor();
+        if !r0.is_finite() || !r1.is_finite() || r1 < r0 {
+            return Vec::new();
+        }
+        let n = ((r1 - r0) as usize).saturating_add(1).min(MAX_TICKS);
+        (0..n).map(|i| (r0 + i as f64) / inv).collect()
+    }
 }
 
 /// Compute the step size for generating approximately `count` ticks.
@@ -215,8 +242,21 @@ pub fn nice_number(range: f64, round: bool) -> f64 {
 /// assert_eq!(t, vec![1.0, 10.0, 100.0, 1000.0]);
 /// ```
 pub fn log_ticks(min: f64, max: f64, base: f64, subdivisions: bool) -> Vec<f64> {
-    if !min.is_finite() || !max.is_finite() || !base.is_finite() || min <= 0.0 || max <= 0.0 || base <= 1.0 {
+    if !min.is_finite()
+        || !max.is_finite()
+        || !base.is_finite()
+        || min <= 0.0
+        || max <= 0.0
+        || base <= 1.0
+    {
         return vec![];
+    }
+    // Reversed domains (e.g. a log scale from 1000 down to 1) get the same
+    // ticks in descending order instead of none.
+    if min > max {
+        let mut ticks = log_ticks(max, min, base, subdivisions);
+        ticks.reverse();
+        return ticks;
     }
 
     let log_min = min.log(base).floor();
@@ -275,14 +315,19 @@ pub fn ticks_interval(start: f64, stop: f64, interval: f64) -> Vec<f64> {
         return vec![start];
     }
 
-    let tick_start = (start / interval).ceil() * interval;
-    let tick_stop = (stop / interval).floor() * interval;
-    if tick_start > tick_stop {
+    let (lo, hi, reverse) = if start > stop {
+        (stop, start, true)
+    } else {
+        (start, stop, false)
+    };
+    let mut result = stepped_ticks(lo, hi, interval);
+    if result.is_empty() {
         return vec![start];
     }
-
-    let n = (((tick_stop - tick_start) / interval).round() as usize + 1).min(MAX_TICKS);
-    (0..n).map(|i| tick_start + interval * i as f64).collect()
+    if reverse {
+        result.reverse();
+    }
+    result
 }
 
 /// Generate calendar-aware date/time ticks for Unix timestamps in seconds.
@@ -446,6 +491,39 @@ mod tests {
         // Huge base with subdivisions must not iterate ~base times.
         assert!(log_ticks(1.0, 100.0, 1e9, true).len() <= MAX_TICKS);
         assert!(time_ticks(0.0, 1e12, usize::MAX).len() <= MAX_TICKS);
+    }
+
+    #[test]
+    fn fractional_ticks_are_clean_decimals() {
+        // d3-array divides integers for fractional steps, so ticks equal the
+        // decimal literals bit-for-bit; `i * 0.1` would give
+        // 0.30000000000000004 at i = 3.
+        assert_eq!(
+            ticks(0.0, 1.0, 10),
+            vec![0.0, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1.0]
+        );
+        assert_eq!(ticks(0.11, 0.89, 5), vec![0.2, 0.4, 0.6, 0.8]);
+        assert_eq!(
+            ticks_interval(0.0, 0.5, 0.1),
+            vec![0.0, 0.1, 0.2, 0.3, 0.4, 0.5]
+        );
+        // Integer-step ticks are unchanged.
+        assert_eq!(
+            ticks(0.0, 100.0, 5),
+            vec![0.0, 20.0, 40.0, 60.0, 80.0, 100.0]
+        );
+        assert_eq!(
+            ticks_interval(1.0, 0.0, 0.25),
+            vec![1.0, 0.75, 0.5, 0.25, 0.0]
+        );
+    }
+
+    #[test]
+    fn log_ticks_reverse_with_domain() {
+        assert_eq!(
+            log_ticks(1000.0, 1.0, 10.0, false),
+            vec![1000.0, 100.0, 10.0, 1.0]
+        );
     }
 
     #[test]

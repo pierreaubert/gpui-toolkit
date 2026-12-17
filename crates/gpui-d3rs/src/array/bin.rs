@@ -251,7 +251,8 @@ impl<T: Clone + 'static> BinGenerator<T> {
                     if bin_width.is_finite() && bin_width > 0.0 {
                         let raw = (range / bin_width).ceil();
                         if raw.is_finite() && raw >= 1.0 {
-                            (raw.min(MAX_AUTO_BIN_COUNT as f64) as usize).clamp(1, MAX_AUTO_BIN_COUNT)
+                            (raw.min(MAX_AUTO_BIN_COUNT as f64) as usize)
+                                .clamp(1, MAX_AUTO_BIN_COUNT)
                         } else {
                             sturges_fallback()
                         }
@@ -268,7 +269,8 @@ impl<T: Clone + 'static> BinGenerator<T> {
                     if bin_width.is_finite() && bin_width > 0.0 {
                         let raw = (range / bin_width).ceil();
                         if raw.is_finite() && raw >= 1.0 {
-                            (raw.min(MAX_AUTO_BIN_COUNT as f64) as usize).clamp(1, MAX_AUTO_BIN_COUNT)
+                            (raw.min(MAX_AUTO_BIN_COUNT as f64) as usize)
+                                .clamp(1, MAX_AUTO_BIN_COUNT)
                         } else {
                             sturges_fallback()
                         }
@@ -341,11 +343,25 @@ pub fn nice_bin_edges(min: f64, max: f64, count: usize) -> Vec<f64> {
     let nice_min = (min / step).floor() * step;
     let nice_max = (max / step).ceil() * step;
 
-    let mut edges = Vec::new();
-    let mut edge = nice_min;
-    while edge <= nice_max + step * 0.5 {
-        edges.push(edge);
-        edge += step;
+    // Generate by index (`nice_min + i * step`) instead of accumulating
+    // `edge += step`: for data far from zero (e.g. [1e16, 1e16 + 2] with
+    // step 0.5, below one ulp of the values) the accumulated edge never
+    // advances and the loop never ends. The edge count is derived from
+    // the span, so generation is bounded by construction.
+    let steps = ((nice_max - nice_min) / step).round();
+    if !steps.is_finite() || steps < 0.0 {
+        return vec![min, max];
+    }
+    let steps = (steps as usize).min(super::ticks::MAX_TICKS);
+    let mut edges: Vec<f64> = Vec::new();
+    for i in 0..=steps {
+        let edge = nice_min + step * i as f64;
+        if edge > nice_max + step * 0.5 {
+            break;
+        }
+        if edges.last() != Some(&edge) {
+            edges.push(edge);
+        }
     }
 
     edges
@@ -525,5 +541,15 @@ mod tests {
         let edges = nice_bin_edges(0.3, 9.7, 5);
         assert!(edges.first().unwrap() <= &0.3);
         assert!(edges.last().unwrap() >= &9.7);
+    }
+
+    #[test]
+    fn test_nice_bin_edges_terminates_when_step_is_below_one_ulp() {
+        // Step 0.5 near 1e16 is below one ulp (2), so an accumulated
+        // `edge += step` loop never advances; index-based generation must
+        // still terminate with bracketing edges
+        // (qa/numeric/wolfram_cross_checks.wls: wolfram_ulp_absorption).
+        let edges = nice_bin_edges(1e16, 1e16 + 2.0, 5);
+        assert_eq!(edges, vec![1e16, 1e16 + 2.0]);
     }
 }

@@ -32,7 +32,7 @@ pub enum FormatType {
     HexLower,
     /// Hexadecimal uppercase
     HexUpper,
-    /// Character (Unicode code point)
+    /// Raw string form of the value (d3-format's `c`: JS `String(value)`)
     Character,
 }
 
@@ -188,9 +188,15 @@ pub fn parse_specifier(spec: &str) -> FormatSpecifier {
             result.trim = true;
         }
 
-        // Type
+        // Type (`n` is d3-format's alias for `,g`)
         if let Some(m) = caps.get(10) {
-            result.format_type = FormatType::from_char(m.as_str().chars().next().unwrap());
+            let type_char = m.as_str().chars().next().unwrap();
+            if type_char == 'n' {
+                result.comma = true;
+                result.format_type = FormatType::General;
+            } else {
+                result.format_type = FormatType::from_char(type_char);
+            }
         }
     }
 

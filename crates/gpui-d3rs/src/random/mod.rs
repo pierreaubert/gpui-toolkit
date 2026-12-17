@@ -141,7 +141,7 @@ impl RandomNormal {
 
     /// Sample a random value using Box-Muller transform
     pub fn sample(&self) -> f64 {
-        let u1 = self.rng.next_f64();
+        let u1 = positive_uniform(&self.rng);
         let u2 = self.rng.next_f64();
         let z = (-2.0 * u1.ln()).sqrt() * (2.0 * std::f64::consts::PI * u2).cos();
         self.mean + z * self.std_dev
@@ -204,7 +204,7 @@ impl RandomExponential {
 
     /// Sample a random value
     pub fn sample(&self) -> f64 {
-        -self.rng.next_f64().ln() / self.lambda
+        exp_deviate(&self.rng) / self.lambda
     }
 }
 
@@ -267,21 +267,36 @@ impl RandomPoisson {
         }
     }
 
-    /// Sample a random value using the Knuth algorithm
+    /// Sample a random value (d3-random's gamma/binomial decomposition).
     pub fn sample(&self) -> u64 {
-        let l = (-self.lambda).exp();
-        let mut k = 0u64;
-        let mut p = 1.0;
-
-        loop {
-            k += 1;
-            p *= self.rng.next_f64();
-            if p <= l {
+        // Knuth's multiplicative algorithm compares against exp(-lambda),
+        // which underflows to 0 for lambda >~ 745 and then stops near the
+        // underflow point (~745 events) regardless of lambda. Following
+        // d3-random, large rates are decomposed: a Gamma(n) waiting time
+        // either covers the remaining rate (finish binomially) or consumes
+        // n certain events; the residual rate (<= 16) uses Knuth's method
+        // in log form (exponential inter-arrival sums).
+        let mut acc: u64 = 0;
+        let mut l = self.lambda;
+        while l > 16.0 {
+            let n = (0.875 * l).floor();
+            let t = sample_gamma_shape(&self.rng, n, 1.0);
+            if t > l {
+                return acc + sample_binomial_count(&self.rng, (n as u64).saturating_sub(1), l / t);
+            }
+            if t <= 0.0 || t.is_nan() {
                 break;
             }
+            acc += n as u64;
+            l -= t;
         }
-
-        k - 1
+        let mut s = exp_deviate(&self.rng);
+        let mut k: u64 = 0;
+        while s <= l {
+            s += exp_deviate(&self.rng);
+            k += 1;
+        }
+        acc + k
     }
 }
 
@@ -509,9 +524,34 @@ mod tests {
     }
 }
 
+/// Uniform deviate in `(0, 1)`: redraws the zero outcome of
+/// [`LcgRng::next_f64`] so logarithms of the result stay finite.
+/// `next_f64` returns exactly `0.0` whenever the LCG state lands below
+/// `2^11` (probability `2^-53` per draw, and constructible by seed choice).
+fn positive_uniform(rng: &LcgRng) -> f64 {
+    loop {
+        let u = rng.next_f64();
+        if u > 0.0 {
+            return u;
+        }
+    }
+}
+
+/// Exponential(1) deviate as `-ln(1 - U)` for `U` in `[0, 1)`
+/// (d3-random's `-log1p(-source())` idiom); finite even when `U = 0`.
+fn exp_deviate(rng: &LcgRng) -> f64 {
+    let u = rng.next_f64();
+    -(-u).ln_1p()
+}
+
+/// Binomial(n, p) count by direct Bernoulli trials on a shared RNG stream.
+fn sample_binomial_count(rng: &LcgRng, n: u64, p: f64) -> u64 {
+    (0..n).filter(|_| rng.next_f64() < p).count() as u64
+}
+
 /// Standard normal draw from a raw RNG (Box-Muller), shared by samplers.
 fn standard_normal_sample(rng: &LcgRng) -> f64 {
-    let u1 = rng.next_f64();
+    let u1 = positive_uniform(rng);
     let u2 = rng.next_f64();
     (-2.0 * u1.ln()).sqrt() * (2.0 * std::f64::consts::PI * u2).cos()
 }
@@ -618,7 +658,7 @@ impl RandomGeometric {
         if self.p <= 0.0 {
             return u64::MAX;
         }
-        (self.rng.next_f64().ln() / (1.0 - self.p).ln()).floor() as u64
+        (positive_uniform(&self.rng).ln() / (1.0 - self.p).ln()).floor() as u64
     }
 }
 
@@ -629,7 +669,7 @@ fn sample_gamma_shape(rng: &LcgRng, k: f64, theta: f64) -> f64 {
         return sample_gamma_shape(rng, k + 1.0, theta) * rng.next_f64().powf(1.0 / k);
     }
     if k == 1.0 {
-        return -rng.next_f64().ln() * theta;
+        return exp_deviate(rng) * theta;
     }
     let d = k - 1.0 / 3.0;
     let c = 1.0 / (3.0 * d.sqrt());
@@ -759,7 +799,7 @@ impl RandomWeibull {
 
     /// Sample a random value.
     pub fn sample(&self) -> f64 {
-        self.a * (-self.rng.next_f64().ln()).powf(1.0 / self.k) + self.b
+        self.a * exp_deviate(&self.rng).powf(1.0 / self.k) + self.b
     }
 }
 
@@ -972,6 +1012,75 @@ mod distribution_tests {
         let m = mean_f64(500, || bin.sample() as f64);
         assert!((m - 5.0).abs() < 0.8, "mean {m}");
         assert_eq!(RandomBinomial::with_seed(10, 1.0, 1).sample(), 10);
+    }
+
+    /// Seed whose first LCG transition lands on state 0, so the first
+    /// `next_f64()` is exactly `0.0`. It solves `seed * A + C == 0 (mod 2^64)`
+    /// for the generator constants (qa/numeric/wolfram_cross_checks.wls:
+    /// wolfram_lcg_zero_seed, wolfram_lcg_seed_derivation).
+    const ZERO_DRAW_SEED: u64 = 11066951453180645397;
+
+    #[test]
+    fn zero_uniform_draw_still_yields_finite_samples() {
+        use super::LcgRng;
+        // The hazard is real: this seed's first draw is exactly zero, and
+        // ln(0) previously produced inf/NaN samples below.
+        assert_eq!(LcgRng::new(ZERO_DRAW_SEED).next_f64(), 0.0);
+        assert!(
+            RandomExponential::with_seed(1.0, ZERO_DRAW_SEED)
+                .sample()
+                .is_finite()
+        );
+        assert!(
+            RandomNormal::with_seed(0.0, 1.0, ZERO_DRAW_SEED)
+                .sample()
+                .is_finite()
+        );
+        assert!(
+            RandomWeibull::with_seed(1.5, 1.0, 0.0, ZERO_DRAW_SEED)
+                .sample()
+                .is_finite()
+        );
+        assert!(
+            RandomGamma::with_seed(1.0, 2.0, ZERO_DRAW_SEED)
+                .sample()
+                .is_finite()
+        );
+        assert!(
+            RandomGamma::with_seed(3.0, 1.0, ZERO_DRAW_SEED)
+                .sample()
+                .is_finite()
+        );
+        assert!(RandomGeometric::with_seed(0.5, ZERO_DRAW_SEED).sample() < u64::MAX);
+        assert!(
+            RandomLogNormal::with_seed(0.0, 1.0, ZERO_DRAW_SEED)
+                .sample()
+                .is_finite()
+        );
+    }
+
+    #[test]
+    fn poisson_large_lambda_has_correct_mean_and_variance() {
+        // exp(-1000) underflows to 0, so Knuth multiplication previously
+        // returned ~745 events on average instead of ~1000.
+        // Tolerances: with n = 512 samples the mean's standard error is
+        // sqrt(1000/512) ~ 1.4, so +-12 around 1000 fails with probability
+        // ~9e-18 (qa/numeric/wolfram_cross_checks.wls:
+        // wolfram_poisson_tolerance); variance 1000 +- 250 is ~4 sigma.
+        let poi = RandomPoisson::with_seed(1000.0, 42);
+        let n = 512;
+        let samples: Vec<f64> = (0..n).map(|_| poi.sample() as f64).collect();
+        let mean = samples.iter().sum::<f64>() / n as f64;
+        let variance = samples.iter().map(|x| (x - mean).powi(2)).sum::<f64>() / (n - 1) as f64;
+        assert!((mean - 1000.0).abs() < 12.0, "mean {mean}");
+        assert!((variance - 1000.0).abs() < 250.0, "variance {variance}");
+        // Small and moderate rates keep their means.
+        let small = RandomPoisson::with_seed(3.0, 7);
+        let m = mean_f64(2000, || small.sample() as f64);
+        assert!((m - 3.0).abs() < 0.2, "mean {m}");
+        let mid = RandomPoisson::with_seed(100.0, 7);
+        let m = mean_f64(512, || mid.sample() as f64);
+        assert!((m - 100.0).abs() < 2.0, "mean {m}");
     }
 
     #[test]

@@ -1,13 +1,32 @@
+/// Maximum axis ticks generated here; bounds label layout work.
+const MAX_LINEAR_TICKS: usize = 10_000;
+
 pub(super) fn linear_step_ticks(min: f64, max: f64, step: f64) -> Vec<f64> {
     if !min.is_finite() || !max.is_finite() || !step.is_finite() || step <= 0.0 {
         return Vec::new();
     }
     let start = (min / step).ceil() * step;
-    let mut ticks = Vec::new();
-    let mut value = start;
-    while value <= max + step * 1e-3 {
-        ticks.push(value);
-        value += step;
+    if !start.is_finite() {
+        return Vec::new();
+    }
+    // Generate by index (`start + i * step`) instead of accumulating
+    // `value += step`: a step below one ulp of the values is absorbed by
+    // the addition, so the accumulated loop would never terminate.
+    let count = ((max - start) / step + 1e-3).floor();
+    let count = if count.is_finite() && count >= 0.0 {
+        (count as usize).min(MAX_LINEAR_TICKS - 1)
+    } else {
+        0
+    };
+    let mut ticks: Vec<f64> = Vec::new();
+    for i in 0..=count {
+        let value = start + step * i as f64;
+        if value > max + step * 1e-3 {
+            break;
+        }
+        if ticks.last() != Some(&value) {
+            ticks.push(value);
+        }
     }
     ticks
 }
@@ -73,4 +92,29 @@ pub(super) fn linear_subdivision_ticks(min: f64, max: f64, divisions: usize) -> 
     (0..=divisions)
         .map(|i| min + (max - min) * i as f64 / divisions as f64)
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn step_ticks_terminate_when_step_is_below_one_ulp() {
+        // ulp(1e16) is 2 in binary64, so `value += 0.5` never advances;
+        // index-based generation must still terminate
+        // (qa/numeric/wolfram_cross_checks.wls: wolfram_ulp_absorption).
+        assert_eq!(
+            linear_step_ticks(1e16, 1e16 + 2.0, 0.5),
+            vec![1e16, 1e16 + 2.0]
+        );
+        assert_eq!(
+            linear_nice_ticks(1e16, 1e16 + 2.0, 5),
+            vec![1e16, 1e16 + 2.0]
+        );
+        // Ordinary ranges keep their historical ticks.
+        assert_eq!(
+            linear_step_ticks(0.0, 100.0, 20.0),
+            vec![0.0, 20.0, 40.0, 60.0, 80.0, 100.0]
+        );
+    }
 }

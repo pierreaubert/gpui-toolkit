@@ -79,6 +79,21 @@ fn test_exp() {
 }
 
 #[test]
+fn test_exp_and_elastic_match_d3_tpmt() {
+    // d3-ease uses tpmt(x) = (2^(-10x) - 2^-10) / (1 - 2^-10), so
+    // tpmt(1/2) = 1/33 exactly (qa/numeric/wolfram_cross_checks.wls:
+    // wolfram_tpmt_half, wolfram_elastic_half; run via `just qa-wolfram`).
+    // The unnormalized 2^(10t-10) curve gives 1/32 instead (3% off).
+    assert!((ease_exp_in(0.5) - 1.0 / 33.0).abs() < 1e-12);
+    assert!((ease_exp_out(0.5) - 32.0 / 33.0).abs() < 1e-12);
+    // Elastic defaults (a = 1, period = 0.3): s/p = Pi/2 and (1/2)/p = 10*Pi/3,
+    // so sin((s + 1/2)/p) = cos(10*Pi/3) = -1/2, giving
+    // elastic_out(1/2) = 1 + (1/33)/2 = 67/66 and elastic_in(1/2) = -1/66.
+    assert!((ease_elastic_out(0.5) - 67.0 / 66.0).abs() < 1e-9);
+    assert!((ease_elastic_in(0.5) + 1.0 / 66.0).abs() < 1e-9);
+}
+
+#[test]
 fn test_circle() {
     assert!(approx_eq(ease_circle_in(0.0), 0.0));
     assert!(approx_eq(ease_circle_in(1.0), 1.0));

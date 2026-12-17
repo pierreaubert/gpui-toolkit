@@ -92,6 +92,12 @@ qa-miri:
 qa-fuzz:
 	bash scripts/qa_fuzz_check.sh
 
+# Wolfram oracles for mathematical constants asserted by Rust tests
+# (skips when wolframscript is absent; QA_REQUIRE_WOLFRAM=1 to require it).
+[group('qa')]
+qa-wolfram:
+	bash scripts/qa_wolfram_check.sh
+
 [group('qa')]
 qa-gpui-conformance:
 	mkdir -p target/gpui-conformance
@@ -176,6 +182,7 @@ qa-scripts:
 	python3 scripts/qa_embedded_assets.py
 	bash -n scripts/run_linux_native_ui_smoke.sh
 	bash -n scripts/qa_fuzz_check.sh
+	bash -n scripts/qa_wolfram_check.sh
 	bash -n scripts/qa_mesh_lod.sh
 	python3 scripts/qa_desktop_accessibility.py --output-json target/qa/accessibility/desktop-evidence.json --output-markdown target/qa/accessibility/desktop-evidence.md
 

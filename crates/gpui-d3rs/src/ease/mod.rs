@@ -130,37 +130,31 @@ pub fn ease_sin_in_out(t: f64) -> f64 {
     (1.0 - (t * PI).cos()) / 2.0
 }
 
+/// Two to the power of minus ten times `x`, rescaled to `[0, 1]`
+/// (d3-ease `tpmt`): `(2^(-10x) - 2^-10) / (1 - 2^-10)`, so `tpmt(0) = 1`
+/// and `tpmt(1) = 0` exactly. The literals are d3-ease's own constants
+/// (`2^-10` and the binary64 value of `1 / (1 - 2^-10)`).
+fn tpmt(x: f64) -> f64 {
+    (2.0_f64.powf(-10.0 * x) - 0.0009765625) * 1.0009775171065494
+}
+
 /// Exponential ease-in
 pub fn ease_exp_in(t: f64) -> f64 {
-    if t <= 0.0 {
-        0.0
-    } else {
-        2.0_f64.powf(10.0 * t - 10.0)
-    }
+    tpmt(1.0 - t)
 }
 
 /// Exponential ease-out
 pub fn ease_exp_out(t: f64) -> f64 {
-    if t >= 1.0 {
-        1.0
-    } else {
-        1.0 - 2.0_f64.powf(-10.0 * t)
-    }
+    1.0 - tpmt(t)
 }
 
 /// Exponential ease-in-out
 pub fn ease_exp_in_out(t: f64) -> f64 {
-    if t <= 0.0 {
-        return 0.0;
-    }
-    if t >= 1.0 {
-        return 1.0;
-    }
     let t = t * 2.0;
     if t <= 1.0 {
-        2.0_f64.powf(10.0 * t - 10.0) / 2.0
+        tpmt(1.0 - t) / 2.0
     } else {
-        (2.0 - 2.0_f64.powf(10.0 - 10.0 * t)) / 2.0
+        (2.0 - tpmt(t - 1.0)) / 2.0
     }
 }
 
@@ -198,7 +192,8 @@ pub fn ease_elastic_in_with(amplitude: f64, period: f64) -> impl Fn(f64) -> f64 
         if t >= 1.0 {
             return 1.0;
         }
-        a * 2.0_f64.powf(10.0 * t - 10.0) * ((s - t + 1.0) / p).sin()
+        // d3-ease: a * tpmt(1 - t) * sin((s + 1 - t) / p).
+        a * tpmt(1.0 - t) * ((s - t + 1.0) / p).sin()
     }
 }
 
@@ -214,7 +209,8 @@ pub fn ease_elastic_out_with(amplitude: f64, period: f64) -> impl Fn(f64) -> f64
         if t >= 1.0 {
             return 1.0;
         }
-        1.0 - a * 2.0_f64.powf(-10.0 * t) * ((t + s) / p).sin()
+        // d3-ease: 1 - a * tpmt(t) * sin((t + s) / p).
+        1.0 - a * tpmt(t) * ((t + s) / p).sin()
     }
 }
 

@@ -16,10 +16,11 @@
 //! assert!((cx - 50.0).abs() < 1e-6);
 //! ```
 
-/// Compute the signed area of a polygon.
+/// Compute the (unsigned) area of a polygon.
 ///
-/// Returns a positive value for counter-clockwise polygons,
-/// negative for clockwise polygons.
+/// The result is the absolute area, independent of winding order. Use
+/// [`polygon_area_signed`] when the sign matters. This differs from
+/// d3-polygon's `polygonArea`, which is signed.
 ///
 /// # Example
 ///
@@ -252,6 +253,17 @@ mod tests {
     fn test_polygon_area_square() {
         let square = vec![(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)];
         assert!((polygon_area(&square) - 1.0).abs() < 1e-10);
+    }
+
+    #[test]
+    fn test_polygon_area_is_unsigned_for_both_windings() {
+        // `polygon_area` is the magnitude; only `polygon_area_signed`
+        // reflects winding. (The doc previously claimed signed behavior.)
+        let ccw = vec![(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)];
+        let cw: Vec<_> = ccw.iter().rev().copied().collect();
+        assert!((polygon_area(&ccw) - 1.0).abs() < 1e-12);
+        assert!((polygon_area(&cw) - 1.0).abs() < 1e-12);
+        assert!((polygon_area_signed(&cw) + 1.0).abs() < 1e-12);
     }
 
     #[test]
