@@ -70,7 +70,7 @@ pub(crate) fn smooth_stroke_segment(
     }
 
     if smoothing_max_deviation_px > 0.0
-        && max_polyline_deviation(&smoothed, points, closed) > smoothing_max_deviation_px
+        && exceeds_local_polyline_deviation(&smoothed, points, closed, smoothing_max_deviation_px)
     {
         points.to_vec()
     } else {
@@ -145,52 +145,154 @@ fn lerp_point(a: StrokePoint, b: StrokePoint, t: f32) -> StrokePoint {
     StrokePoint::new(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t)
 }
 
-fn max_polyline_deviation(
+/// Returns `true` if the local-correspondence Hausdorff deviation between
+/// `candidate` (produced by Chaikin corner-cutting of `original`) and `original`
+/// exceeds `max_deviation_px`.
+///
+/// Each Chaikin iteration doubles the vertex count while keeping every point's
+/// basis support within 3 consecutive vertices of `original`, so checking each
+/// point only against its local segment window runs in $O(2^k \cdot N)$ time
+/// instead of $O(2^k \cdot N^2)$, equals the exact Hausdorff distance on simple
+/// polylines, and is a guaranteed upper bound ($\ge$ exact Hausdorff) even on
+/// self-intersecting curves.
+fn exceeds_local_polyline_deviation(
     candidate: &[StrokePoint],
     original: &[StrokePoint],
     closed: bool,
-) -> f32 {
-    let candidate_to_original = candidate
-        .iter()
-        .map(|point| point_to_polyline_distance(*point, original, closed))
-        .fold(0.0, f32::max);
-    let original_to_candidate = original
-        .iter()
-        .map(|point| point_to_polyline_distance(*point, candidate, closed))
-        .fold(0.0, f32::max);
+    max_deviation_px: f32,
+) -> bool {
+    let n = original.len();
+    let m = candidate.len();
+    if n < 2 || m < 2 {
+        return false;
+    }
 
-    candidate_to_original.max(original_to_candidate)
+    let max_dev_sq = max_deviation_px * max_deviation_px;
+    let scale = (m / n).max(1);
+
+    // Direction 1: every candidate point to its local original segments (O(1) per point).
+    for (j, &point) in candidate.iter().enumerate() {
+        let i0 = (j / scale).min(n - 1);
+        let min_dist_sq = local_candidate_to_original_dist_sq(point, i0, original, closed);
+        if min_dist_sq > max_dev_sq {
+            return true;
+        }
+    }
+
+    // Direction 2: every original vertex to its local candidate segments (O(2^k) per vertex).
+    for (i, &point) in original.iter().enumerate() {
+        let min_dist_sq = local_original_to_candidate_dist_sq(point, i, scale, candidate, closed);
+        if min_dist_sq > max_dev_sq {
+            return true;
+        }
+    }
+
+    false
 }
 
-fn point_to_polyline_distance(point: StrokePoint, polyline: &[StrokePoint], closed: bool) -> f32 {
-    if polyline.len() < 2 {
-        return 0.0;
-    }
-
-    let mut min_distance = f32::INFINITY;
-    for pair in polyline.windows(2) {
-        min_distance = min_distance.min(point_to_segment_distance(point, pair[0], pair[1]));
-    }
+#[inline]
+fn local_candidate_to_original_dist_sq(
+    point: StrokePoint,
+    i0: usize,
+    original: &[StrokePoint],
+    closed: bool,
+) -> f32 {
+    let n = original.len();
+    let mut min_dist_sq = f32::INFINITY;
 
     if closed {
-        min_distance = min_distance.min(point_to_segment_distance(
-            point,
-            polyline[polyline.len() - 1],
-            polyline[0],
-        ));
+        if n <= 4 {
+            for s in 0..n {
+                min_dist_sq = min_dist_sq.min(point_to_segment_distance_sq(
+                    point,
+                    original[s],
+                    original[(s + 1) % n],
+                ));
+            }
+        } else {
+            let start = (i0 + n - 1) % n;
+            for offset in 0..4 {
+                let s = (start + offset) % n;
+                min_dist_sq = min_dist_sq.min(point_to_segment_distance_sq(
+                    point,
+                    original[s],
+                    original[(s + 1) % n],
+                ));
+            }
+        }
+    } else {
+        let start = i0.saturating_sub(2);
+        let end = (i0 + 1).min(n - 2);
+        for s in start..=end {
+            min_dist_sq = min_dist_sq.min(point_to_segment_distance_sq(
+                point,
+                original[s],
+                original[s + 1],
+            ));
+        }
     }
 
-    min_distance
+    min_dist_sq
 }
 
-fn point_to_segment_distance(point: StrokePoint, start: StrokePoint, end: StrokePoint) -> f32 {
+#[inline]
+fn local_original_to_candidate_dist_sq(
+    point: StrokePoint,
+    i: usize,
+    scale: usize,
+    candidate: &[StrokePoint],
+    closed: bool,
+) -> f32 {
+    let m = candidate.len();
+    let mut min_dist_sq = f32::INFINITY;
+
+    if closed {
+        let window = 3 * scale + 1;
+        if window >= m {
+            for u in 0..m {
+                min_dist_sq = min_dist_sq.min(point_to_segment_distance_sq(
+                    point,
+                    candidate[u],
+                    candidate[(u + 1) % m],
+                ));
+            }
+        } else {
+            let back = 2 * scale;
+            let start = (i * scale + m - back) % m;
+            for offset in 0..window {
+                let u = (start + offset) % m;
+                min_dist_sq = min_dist_sq.min(point_to_segment_distance_sq(
+                    point,
+                    candidate[u],
+                    candidate[(u + 1) % m],
+                ));
+            }
+        }
+    } else {
+        let center = i * scale;
+        let start = center.saturating_sub(scale);
+        let end = (center + 2 * scale - 1).min(m - 2);
+        for u in start..=end {
+            min_dist_sq = min_dist_sq.min(point_to_segment_distance_sq(
+                point,
+                candidate[u],
+                candidate[u + 1],
+            ));
+        }
+    }
+
+    min_dist_sq
+}
+
+#[inline]
+fn point_to_segment_distance_sq(point: StrokePoint, start: StrokePoint, end: StrokePoint) -> f32 {
     let dx = end.x - start.x;
     let dy = end.y - start.y;
     let len_sq = dx * dx + dy * dy;
     if len_sq <= f32::EPSILON {
         let point_dx = point.x - start.x;
         let point_dy = point.y - start.y;
-        return (point_dx * point_dx + point_dy * point_dy).sqrt();
+        return point_dx * point_dx + point_dy * point_dy;
     }
 
     let t = (((point.x - start.x) * dx + (point.y - start.y) * dy) / len_sq).clamp(0.0, 1.0);
@@ -198,7 +300,7 @@ fn point_to_segment_distance(point: StrokePoint, start: StrokePoint, end: Stroke
     let nearest_y = start.y + dy * t;
     let nearest_dx = point.x - nearest_x;
     let nearest_dy = point.y - nearest_y;
-    (nearest_dx * nearest_dx + nearest_dy * nearest_dy).sqrt()
+    nearest_dx * nearest_dx + nearest_dy * nearest_dy
 }
 
 #[cfg(test)]
@@ -275,5 +377,122 @@ mod tests {
         assert_eq!(segments.len(), 2);
         assert_eq!(segments[0], points[..3]);
         assert_eq!(segments[1], points[3..]);
+    }
+
+    fn exact_hausdorff_reference(
+        candidate: &[StrokePoint],
+        original: &[StrokePoint],
+        closed: bool,
+    ) -> f32 {
+        let point_to_poly = |point: StrokePoint, poly: &[StrokePoint]| -> f32 {
+            let mut best = f32::INFINITY;
+            for pair in poly.windows(2) {
+                best = best.min(point_to_segment_distance_sq(point, pair[0], pair[1]));
+            }
+            if closed && poly.len() >= 2 {
+                best = best.min(point_to_segment_distance_sq(
+                    point,
+                    poly[poly.len() - 1],
+                    poly[0],
+                ));
+            }
+            best.sqrt()
+        };
+        let c_to_o = candidate
+            .iter()
+            .map(|&p| point_to_poly(p, original))
+            .fold(0.0_f32, f32::max);
+        let o_to_c = original
+            .iter()
+            .map(|&p| point_to_poly(p, candidate))
+            .fold(0.0_f32, f32::max);
+        c_to_o.max(o_to_c)
+    }
+
+    fn local_max_deviation(candidate: &[StrokePoint], original: &[StrokePoint], closed: bool) -> f32 {
+        let n = original.len();
+        let m = candidate.len();
+        let scale = (m / n).max(1);
+        let mut max_sq = 0.0_f32;
+        for (j, &point) in candidate.iter().enumerate() {
+            let i0 = (j / scale).min(n - 1);
+            max_sq = max_sq.max(local_candidate_to_original_dist_sq(
+                point, i0, original, closed,
+            ));
+        }
+        for (i, &point) in original.iter().enumerate() {
+            max_sq = max_sq.max(local_original_to_candidate_dist_sq(
+                point, i, scale, candidate, closed,
+            ));
+        }
+        max_sq.sqrt()
+    }
+
+    #[test]
+    fn local_deviation_matches_exact_hausdorff_across_shapes_and_iterations() {
+        // Closed polygon (irregular star), open zigzag, and asymmetric legs.
+        let closed_star: Vec<StrokePoint> = (0..24)
+            .map(|i| {
+                let angle = i as f32 * std::f32::consts::TAU / 24.0;
+                let r = if i % 2 == 0 { 80.0 } else { 45.0 };
+                StrokePoint::new(r * angle.cos(), r * angle.sin())
+            })
+            .collect();
+        let open_zigzag: Vec<StrokePoint> = (0..15)
+            .map(|i| StrokePoint::new(i as f32 * 12.0, if i % 2 == 0 { 0.0 } else { 18.0 }))
+            .collect();
+        let asymmetric_open = vec![
+            StrokePoint::new(0.0, 0.0),
+            StrokePoint::new(1.0, 0.0),
+            StrokePoint::new(100.0, 50.0),
+            StrokePoint::new(102.0, 50.0),
+            StrokePoint::new(200.0, 0.0),
+        ];
+
+        for (name, pts, closed) in [
+            ("closed_star", &closed_star, true),
+            ("open_zigzag", &open_zigzag, false),
+            ("asymmetric_open", &asymmetric_open, false),
+        ] {
+            for iterations in 1..=4 {
+                let mut cand = pts.clone();
+                for _ in 0..iterations {
+                    cand = chaikin_iteration(&cand, closed);
+                }
+                let exact = exact_hausdorff_reference(&cand, pts, closed);
+                let local = local_max_deviation(&cand, pts, closed);
+                assert!(
+                    (local - exact).abs() < 1e-3,
+                    "{name} (iter={iterations}): local={local} vs exact={exact}"
+                );
+                // Threshold just below exact rejects; just above exact accepts.
+                assert!(exceeds_local_polyline_deviation(
+                    &cand,
+                    pts,
+                    closed,
+                    (exact - 1e-2).max(1e-4)
+                ));
+                assert!(!exceeds_local_polyline_deviation(
+                    &cand,
+                    pts,
+                    closed,
+                    exact + 1e-2
+                ));
+            }
+        }
+    }
+
+    #[test]
+    fn large_ring_smoothing_is_linear_and_fast() {
+        let n = 10_000;
+        let ring: Vec<StrokePoint> = (0..n)
+            .map(|i| {
+                let angle = i as f32 * std::f32::consts::TAU / n as f32;
+                StrokePoint::new(500.0 * angle.cos(), 500.0 * angle.sin())
+            })
+            .collect();
+
+        let smoothed = smooth_stroke_segment(&ring, true, true, 2, 2.0);
+        assert_eq!(smoothed.len(), n * 4);
     }
 }

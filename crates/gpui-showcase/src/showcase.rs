@@ -296,8 +296,8 @@ pub struct Showcase {
     // Wizard state
     pub wizard_step: usize,
     pub wizard_statuses: Vec<StepStatus>,
-    // Persistent workflow canvas entity; graph state lives inside it.
-    pub workflow_canvas: Entity<WorkflowCanvas>,
+    // Persistent workflow canvas entity; lazily created when Workflow is visited.
+    pub workflow_canvas: Option<Entity<WorkflowCanvas>>,
     pub workflow_node_counter: usize,
     // Table states
     pub users: Vec<User>,
@@ -347,8 +347,8 @@ pub struct Showcase {
     header_entity: Entity<ShowcaseHeader>,
     content_entity: Entity<ShowcaseContent>,
     audio_visuals_entity: Entity<AudioVisuals>,
-    thinking_orbs_entity: Entity<ThinkingOrbsLab>,
-    games_entity: Entity<sections::games::GamesShowcase>,
+    thinking_orbs_entity: Option<Entity<ThinkingOrbsLab>>,
+    games_entity: Option<Entity<sections::games::GamesShowcase>>,
 }
 
 #[derive(Clone)]
@@ -374,7 +374,18 @@ impl ShowcaseHandle {
 
 impl Showcase {
     pub fn new(cx: &mut Context<Self>) -> Self {
-        let workflow_canvas = cx.new(|cx| WorkflowCanvas::with_graph(WorkflowGraph::new(), cx));
+        Self::with_section(initial_section(), false, cx)
+    }
+
+    pub fn embedded_section(section: ShowcaseSection, cx: &mut Context<Self>) -> Self {
+        Self::with_section(section, true, cx)
+    }
+
+    fn with_section(
+        current_section: ShowcaseSection,
+        embedded: bool,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let entity = cx.entity().clone();
         let parent = entity.downgrade();
         let self_handle = ShowcaseHandle(parent.clone());
@@ -383,19 +394,10 @@ impl Showcase {
         let header_entity = cx.new(|_cx| ShowcaseHeader::new());
         let content_entity = cx.new(|_cx| ShowcaseContent::new(parent.clone()));
         let audio_visuals_entity = cx.new(|_cx| AudioVisuals::new());
-        let thinking_orbs_entity = cx.new(ThinkingOrbsLab::new);
-        let games_entity = cx.new(sections::games::GamesShowcase::new);
-        let current_section = initial_section();
-        games_entity.update(cx, |games, cx| {
-            games.set_active(current_section.is_game(), cx);
-            if let Some(game) = sections::games::game_kind_for_section(current_section) {
-                games.set_game(game, cx);
-            }
-        });
         let scene2d_state = Scene2DState::new(sections::render_scene2d::demo_scene(12))
             .expect("the built-in Scene2D showcase is valid");
 
-        Self {
+        let mut showcase = Self {
             last_button_clicked: None,
             button_selected_demo: true,
             toggle_on: true,
@@ -457,7 +459,7 @@ impl Showcase {
                 page_size: 5,
                 total_items: 5,
             },
-            workflow_canvas,
+            workflow_canvas: None,
             workflow_node_counter: 0,
             pane_left_collapsed: false,
             pane_left_width: 200.0,
@@ -485,7 +487,7 @@ impl Showcase {
             animated_qr_tiny: None,
             animated_qr_small: None,
             current_section,
-            embedded: false,
+            embedded,
             entity: Some(entity),
             self_handle,
             focus_handle: cx.focus_handle(),
@@ -493,23 +495,32 @@ impl Showcase {
             header_entity,
             content_entity,
             audio_visuals_entity,
-            thinking_orbs_entity,
-            games_entity,
-        }
+            thinking_orbs_entity: None,
+            games_entity: None,
+        };
+        showcase.sync_section_lifecycle(current_section, cx);
+        showcase
     }
 
-    pub fn embedded_section(section: ShowcaseSection, cx: &mut Context<Self>) -> Self {
-        let mut showcase = Self::new(cx);
-        showcase.current_section = section;
-        showcase.games_entity.update(cx, |games, cx| {
-            games.set_active(section.is_game(), cx);
-            if let Some(game) = sections::games::game_kind_for_section(section) {
-                games.set_game(game, cx);
-            }
-        });
-        showcase.ensure_animated_qr(section, cx);
-        showcase.embedded = true;
-        showcase
+    pub fn ensure_workflow_canvas(&mut self, cx: &mut Context<Self>) -> Entity<WorkflowCanvas> {
+        self.workflow_canvas
+            .get_or_insert_with(|| cx.new(|cx| WorkflowCanvas::with_graph(WorkflowGraph::new(), cx)))
+            .clone()
+    }
+
+    fn ensure_thinking_orbs(&mut self, cx: &mut Context<Self>) -> Entity<ThinkingOrbsLab> {
+        self.thinking_orbs_entity
+            .get_or_insert_with(|| cx.new(ThinkingOrbsLab::new))
+            .clone()
+    }
+
+    fn ensure_games_entity(
+        &mut self,
+        cx: &mut Context<Self>,
+    ) -> Entity<sections::games::GamesShowcase> {
+        self.games_entity
+            .get_or_insert_with(|| cx.new(sections::games::GamesShowcase::new))
+            .clone()
     }
 
     fn ensure_animated_qr(&mut self, section: ShowcaseSection, cx: &mut Context<Self>) {
@@ -526,23 +537,43 @@ impl Showcase {
             }));
     }
 
-    /// Switch the visible section. Public so embedders and benchmarks can
-    /// drive the showcase without going through navigation clicks.
-    pub fn select_section(&mut self, section: ShowcaseSection, cx: &mut Context<Self>) {
-        if section != ShowcaseSection::QrCode {
+    /// Synchronize background timers and lazily initialized section entities
+    /// for `section`.
+    fn sync_section_lifecycle(&mut self, section: ShowcaseSection, cx: &mut Context<Self>) {
+        if section == ShowcaseSection::QrCode {
+            self.ensure_animated_qr(section, cx);
+        } else {
             // AnimatedQrCode owns a 30 Hz timer. Releasing its entities while
             // the section is hidden prevents idle redraws across the app.
             self.animated_qr_tiny = None;
             self.animated_qr_small = None;
         }
-        self.ensure_animated_qr(section, cx);
+
+        if section == ShowcaseSection::ThinkingOrbs {
+            let orbs = self.ensure_thinking_orbs(cx);
+            orbs.update(cx, |lab, cx| lab.set_active(true, cx));
+        } else if let Some(orbs) = &self.thinking_orbs_entity {
+            orbs.update(cx, |lab, cx| lab.set_active(false, cx));
+        }
+
+        if section.is_game() {
+            let games = self.ensure_games_entity(cx);
+            games.update(cx, |games, cx| {
+                games.set_active(true, cx);
+                if let Some(game) = sections::games::game_kind_for_section(section) {
+                    games.set_game(game, cx);
+                }
+            });
+        } else if let Some(games) = &self.games_entity {
+            games.update(cx, |games, cx| games.set_active(false, cx));
+        }
+    }
+
+    /// Switch the visible section. Public so embedders and benchmarks can
+    /// drive the showcase without going through navigation clicks.
+    pub fn select_section(&mut self, section: ShowcaseSection, cx: &mut Context<Self>) {
         self.current_section = section;
-        self.games_entity.update(cx, |games, cx| {
-            games.set_active(section.is_game(), cx);
-            if let Some(game) = sections::games::game_kind_for_section(section) {
-                games.set_game(game, cx);
-            }
-        });
+        self.sync_section_lifecycle(section, cx);
         self.content_entity.update(cx, |content, cx| {
             content
                 .scroll_handle
@@ -600,6 +631,11 @@ impl Render for Showcase {
                     header.compact = compact;
                 });
             }
+        }
+
+        let section_changed = self.content_entity.read(cx).current_section != current_section;
+        if section_changed {
+            self.sync_section_lifecycle(current_section, cx);
         }
 
         {
@@ -750,7 +786,16 @@ impl Showcase {
             | ShowcaseSection::Sudoku
             | ShowcaseSection::Tetris
             | ShowcaseSection::Chess
-            | ShowcaseSection::Othello => self.games_entity.clone().into_any_element(),
+            | ShowcaseSection::Othello => {
+                let games = self.ensure_games_entity(cx);
+                games.update(cx, |games, cx| {
+                    games.set_active(true, cx);
+                    if let Some(game) = sections::games::game_kind_for_section(section) {
+                        games.set_game(game, cx);
+                    }
+                });
+                games.into_any_element()
+            }
             ShowcaseSection::QrCode => self.render_qr_section(cx).into_any_element(),
             ShowcaseSection::ContextMenu => self.render_context_menu_section(cx).into_any_element(),
             ShowcaseSection::Popover => self.render_popover_section(cx).into_any_element(),
@@ -825,7 +870,11 @@ impl Showcase {
             // children. A default cached refinement reserves no layout space,
             // making the entire demo invisible while it still paints.
             ShowcaseSection::AudioVisuals => self.audio_visuals_entity.clone().into_any_element(),
-            ShowcaseSection::ThinkingOrbs => self.thinking_orbs_entity.clone().into_any_element(),
+            ShowcaseSection::ThinkingOrbs => {
+                let orbs = self.ensure_thinking_orbs(cx);
+                orbs.update(cx, |lab, cx| lab.set_active(true, cx));
+                orbs.into_any_element()
+            }
         }
     }
 }
@@ -1019,9 +1068,11 @@ impl Render for ShowcaseSidebar {
                                 // Keyboard play starts as soon as a game opens.
                                 if section.is_game() {
                                     let board = parent.update(cx, |this, cx| {
-                                        this.games_entity
-                                            .read(cx)
-                                            .surface_state_for_section(section)
+                                        this.games_entity.as_ref().and_then(|games| {
+                                            games.update(cx, |games, _cx| {
+                                                games.surface_state_for_section(section)
+                                            })
+                                        })
                                     });
                                     if let Some(state) = board {
                                         state.focus(window, cx);
@@ -1093,9 +1144,11 @@ impl Render for ShowcaseSidebar {
                             // Keyboard play starts as soon as a game opens.
                             if section.is_game() {
                                 let board = parent.update(cx, |this, cx| {
-                                    this.games_entity
-                                        .read(cx)
-                                        .surface_state_for_section(section)
+                                    this.games_entity.as_ref().and_then(|games| {
+                                        games.update(cx, |games, _cx| {
+                                            games.surface_state_for_section(section)
+                                        })
+                                    })
                                 });
                                 if let Some(state) = board {
                                     state.focus(window, cx);
@@ -1318,5 +1371,64 @@ mod responsive_tests {
     fn non_mobile_platforms_have_no_synthetic_safe_area() {
         #[cfg(not(any(target_os = "ios", target_os = "tvos")))]
         assert_eq!(platform_safe_area_insets(), (0.0, 0.0, 0.0, 0.0));
+    }
+
+    #[gpui::test]
+    fn heavy_sections_are_lazily_constructed_and_orbs_pause_when_hidden(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use gpui_ui_kit::theme::{ThemeState, ThemeVariant};
+
+        cx.update(|app| {
+            app.set_global(ThemeState::with_variant(ThemeVariant::Dark));
+        });
+        let showcase = cx.new(|cx| Showcase::embedded_section(ShowcaseSection::Buttons, cx));
+        showcase.update(cx, |showcase, cx| {
+            assert!(
+                showcase.workflow_canvas.is_none(),
+                "workflow canvas should stay uninitialized until Workflow is visited"
+            );
+            assert!(
+                showcase.thinking_orbs_entity.is_none(),
+                "thinking orbs should stay uninitialized until ThinkingOrbs is visited"
+            );
+            assert!(
+                showcase.games_entity.is_none(),
+                "games showcase should stay uninitialized until a game section is visited"
+            );
+
+            showcase.select_section(ShowcaseSection::ThinkingOrbs, cx);
+            let orbs = showcase
+                .thinking_orbs_entity
+                .as_ref()
+                .expect("thinking orbs created on visit");
+            assert!(orbs.read(cx).is_active());
+
+            showcase.select_section(ShowcaseSection::Buttons, cx);
+            let orbs = showcase
+                .thinking_orbs_entity
+                .as_ref()
+                .expect("thinking orbs retained after visit");
+            assert!(
+                !orbs.read(cx).is_active(),
+                "thinking orbs must pause when hidden"
+            );
+
+            showcase.select_section(ShowcaseSection::ThinkingOrbs, cx);
+            let orbs = showcase
+                .thinking_orbs_entity
+                .as_ref()
+                .expect("thinking orbs retained");
+            assert!(
+                orbs.read(cx).is_active(),
+                "thinking orbs must resume when re-selected"
+            );
+
+            let _ = showcase.ensure_workflow_canvas(cx);
+            assert!(showcase.workflow_canvas.is_some());
+
+            showcase.select_section(ShowcaseSection::Chess, cx);
+            assert!(showcase.games_entity.is_some());
+        });
     }
 }

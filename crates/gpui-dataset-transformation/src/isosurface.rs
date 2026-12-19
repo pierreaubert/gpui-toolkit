@@ -102,6 +102,14 @@ impl IsoBuilder<'_> {
     }
 
     fn march_tet(&mut self, mut tet: [u32; 4]) {
+        let b0 = u8::from(self.scalars[tet[0] as usize] >= self.value);
+        let b1 = u8::from(self.scalars[tet[1] as usize] >= self.value);
+        let b2 = u8::from(self.scalars[tet[2] as usize] >= self.value);
+        let b3 = u8::from(self.scalars[tet[3] as usize] >= self.value);
+        let mut mask = b0 | (b1 << 1) | (b2 << 2) | (b3 << 3);
+        if mask == 0 || mask == 15 {
+            return;
+        }
         let p0 = self.dataset.positions[tet[0] as usize];
         let p1 = self.dataset.positions[tet[1] as usize];
         let p2 = self.dataset.positions[tet[2] as usize];
@@ -114,12 +122,8 @@ impl IsoBuilder<'_> {
             + e1[2] * (e2[0] * e3[1] - e2[1] * e3[0]);
         if det < 0.0 {
             tet.swap(2, 3);
+            mask = b0 | (b1 << 1) | (b3 << 2) | (b2 << 3);
         }
-        let b0 = u8::from(self.scalars[tet[0] as usize] >= self.value);
-        let b1 = u8::from(self.scalars[tet[1] as usize] >= self.value);
-        let b2 = u8::from(self.scalars[tet[2] as usize] >= self.value);
-        let b3 = u8::from(self.scalars[tet[3] as usize] >= self.value);
-        let mask = b0 | (b1 << 1) | (b2 << 2) | (b3 << 3);
         let (tri0, tri1, count) = MT_TRIANGLES[mask as usize];
         if count >= 1 {
             let [e0, e1, e2] = tri0;
@@ -185,12 +189,15 @@ pub fn isosurface(
     // Output points are unique crossed tet edges. Builders mint u32 ids
     // from `positions.len()`, so prove the total fits before marching
     // instead of letting ids wrap on huge inputs.
-    if !volume_cells.is_empty() {
-        let bound = max_output_points(volume_cells.len()).ok_or_else(|| {
-            TransformError::Degenerate("output exceeds u32 point indices".into())
-        })?;
-        crate::geometry::output_base(0, bound)?;
+    if volume_cells.is_empty() {
+        return Err(TransformError::Degenerate(
+            "dataset holds no volume cells".into(),
+        ));
     }
+    let bound = max_output_points(volume_cells.len()).ok_or_else(|| {
+        TransformError::Degenerate("output exceeds u32 point indices".into())
+    })?;
+    crate::geometry::output_base(0, bound)?;
     let locals = crate::parallel::parallel_ranges(volume_cells.len(), |range| {
         let mut builder = IsoBuilder {
             dataset,
@@ -205,6 +212,20 @@ pub fn isosurface(
         for index in range {
             let cell = volume_cells[index];
             let nodes = dataset.cells.cell(cell).unwrap_or(&[]);
+            // Skip cells whose vertices all fall on one side of `value`
+            // before decomposing into tetrahedra.
+            let mut any_above = false;
+            let mut any_below = false;
+            for &node in nodes {
+                if scalars[node as usize] >= value {
+                    any_above = true;
+                } else {
+                    any_below = true;
+                }
+            }
+            if !(any_above && any_below) {
+                continue;
+            }
             for tet in tetrahedralize(dataset.cells.types[cell], nodes) {
                 if field.valid.is_none() || tet.iter().all(|&node| field.is_valid(node as usize)) {
                     builder.march_tet(tet);
@@ -213,46 +234,53 @@ pub fn isosurface(
         }
         builder
     });
-    let mut builder = IsoBuilder {
-        dataset,
-        scalars,
-        value,
-        positions: Vec::new(),
-        weights: Vec::new(),
-        triangles: Vec::new(),
-        edge_points: HashMap::new(),
-        point_edges: Vec::new(),
+    let builder = if locals.len() == 1 {
+        locals.into_iter().next().unwrap()
+    } else {
+        let mut merged = IsoBuilder {
+            dataset,
+            scalars,
+            value,
+            positions: Vec::new(),
+            weights: Vec::new(),
+            triangles: Vec::new(),
+            edge_points: HashMap::new(),
+            point_edges: Vec::new(),
+        };
+        let mut remap: Vec<u32> = Vec::new();
+        for local in locals {
+            if local.triangles.is_empty() {
+                continue;
+            }
+            remap.clear();
+            remap.reserve(local.positions.len());
+            for ((position, weights), key) in local
+                .positions
+                .into_iter()
+                .zip(local.weights)
+                .zip(local.point_edges)
+            {
+                let global = if let Some(&id) = merged.edge_points.get(&key) {
+                    id
+                } else {
+                    let id = merged.positions.len() as u32;
+                    merged.positions.push(position);
+                    merged.weights.push(weights);
+                    merged.edge_points.insert(key, id);
+                    id
+                };
+                remap.push(global);
+            }
+            for tri in local.triangles {
+                merged.triangles.push([
+                    remap[tri[0] as usize],
+                    remap[tri[1] as usize],
+                    remap[tri[2] as usize],
+                ]);
+            }
+        }
+        merged
     };
-    for local in locals {
-        let mut remap = vec![0u32; local.positions.len()];
-        for (local_id, (position, weights)) in
-            local.positions.iter().zip(local.weights.iter()).enumerate()
-        {
-            let key = local.point_edges[local_id];
-            let global = if let Some(id) = builder.edge_points.get(&key) {
-                *id
-            } else {
-                let id = builder.positions.len() as u32;
-                builder.positions.push(*position);
-                builder.weights.push(weights.clone());
-                builder.edge_points.insert(key, id);
-                id
-            };
-            remap[local_id] = global;
-        }
-        for tri in &local.triangles {
-            builder.triangles.push([
-                remap[tri[0] as usize],
-                remap[tri[1] as usize],
-                remap[tri[2] as usize],
-            ]);
-        }
-    }
-    if volume_cells.is_empty() {
-        return Err(TransformError::Degenerate(
-            "dataset holds no volume cells".into(),
-        ));
-    }
     let fields = interpolate_point_fields(dataset, &builder.weights);
     let cells = Cells::triangles(&builder.triangles);
     let mut result = DataSet::new(format!("{}-iso-{value}", dataset.id), builder.positions, cells);
@@ -378,5 +406,25 @@ mod tests {
         // (2^32 / 36) + 1 hexahedra can mint more points than u32 holds.
         let huge = max_output_points((u32::MAX as usize / 36) + 1).expect("fits usize");
         crate::geometry::output_base(0, huge).expect_err("bound past u32 ids must be rejected");
+    }
+
+    #[test]
+    fn non_crossing_levels_and_masked_nan_cells_emit_empty_surface() {
+        let mut ds = DataSet::structured_grid("grid", [5, 5, 5], [0.0; 3], [1.0; 3]).unwrap();
+        let n = ds.point_count();
+        let mut vals = vec![2.0; n];
+        vals[0] = f64::NAN;
+        let mut valid = vec![true; n];
+        valid[0] = false;
+        let mut field = Field::scalar("s", vals);
+        field.valid = Some(valid.into());
+        ds.point_data.push(field);
+
+        for level in [-10.0, 2.0, 10.0] {
+            let iso = isosurface(&ds, "s", level).unwrap();
+            assert_eq!(iso.cell_count(), 0, "level {level} should emit no triangles");
+            assert_eq!(iso.point_count(), 0);
+            assert_eq!(iso.validate(), Ok(()));
+        }
     }
 }

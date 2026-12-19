@@ -234,7 +234,12 @@ impl<'a> StencilLocator<'a> {
         self.has_volume
     }
 
-    fn eval_cell(&self, cell: usize, p: [f64; 3]) -> Option<([u32; 4], [f64; 4])> {
+    fn eval_cell(
+        &self,
+        cell: usize,
+        p: [f64; 3],
+        extra_valid: Option<&[bool]>,
+    ) -> Option<([u32; 4], [f64; 4])> {
         let kind = *self.dataset.cells.types.get(cell)?;
         if !kind.is_volume() {
             return None;
@@ -250,6 +255,7 @@ impl<'a> StencilLocator<'a> {
             if self
                 .valid
                 .is_some_and(|mask| tet.iter().any(|&node| !mask[node as usize]))
+                || extra_valid.is_some_and(|mask| tet.iter().any(|&node| !mask[node as usize]))
             {
                 continue;
             }
@@ -266,15 +272,24 @@ impl<'a> StencilLocator<'a> {
         p: [f64; 3],
         last_cell: &mut Option<usize>,
     ) -> Option<([u32; 4], [f64; 4])> {
+        self.weights_with_hint_masked(p, None, last_cell)
+    }
+
+    pub(crate) fn weights_with_hint_masked(
+        &self,
+        p: [f64; 3],
+        extra_valid: Option<&[bool]>,
+        last_cell: &mut Option<usize>,
+    ) -> Option<([u32; 4], [f64; 4])> {
         if self.nodes.is_empty() || !p.iter().all(|v| v.is_finite()) {
             return None;
         }
         if let Some(cell) = *last_cell
-            && let Some(hit) = self.eval_cell(cell, p)
+            && let Some(hit) = self.eval_cell(cell, p, extra_valid)
         {
             return Some(hit);
         }
-        let (hit, found_cell) = self.search_bvh(p);
+        let (hit, found_cell) = self.search_bvh(p, extra_valid);
         *last_cell = found_cell;
         hit
     }
@@ -283,10 +298,14 @@ impl<'a> StencilLocator<'a> {
         if self.nodes.is_empty() || !p.iter().all(|v| v.is_finite()) {
             return None;
         }
-        self.search_bvh(p).0
+        self.search_bvh(p, None).0
     }
 
-    fn search_bvh(&self, p: [f64; 3]) -> (Option<StencilHit>, Option<usize>) {
+    fn search_bvh(
+        &self,
+        p: [f64; 3],
+        extra_valid: Option<&[bool]>,
+    ) -> (Option<StencilHit>, Option<usize>) {
         // Median splits bound depth by log2(cell count). An allocatable usize
         // slice cannot reach depth 64, including the pending sibling stack.
         let mut stack = [0usize; 64];
@@ -325,6 +344,8 @@ impl<'a> StencilLocator<'a> {
                     if self
                         .valid
                         .is_some_and(|mask| tet.iter().any(|&node| !mask[node as usize]))
+                        || extra_valid
+                            .is_some_and(|mask| tet.iter().any(|&node| !mask[node as usize]))
                     {
                         continue;
                     }

@@ -1101,12 +1101,13 @@ where
 
 /// Vello-backed compatibility entry point for legacy grid rendering.
 #[cfg(feature = "vello-gpui")]
+#[track_caller]
 pub fn render_grid<XS, YS>(x_scale: &XS, y_scale: &YS, config: &GpuGridConfig) -> impl IntoElement
 where
     XS: Scale<f64, f64>,
     YS: Scale<f64, f64>,
 {
-    use crate::vello2d::kurbo::Stroke;
+    use crate::vello2d::kurbo::{BezPath, Circle, PathEl, Shape, Stroke};
     use crate::vello2d::peniko::{Brush, Color};
 
     let x_ticks = config
@@ -1124,22 +1125,18 @@ where
     let x_positions = if x_span == 0.0 {
         Default::default()
     } else {
-        {
-            x_ticks
-                .iter()
-                .map(|&x| ((x_scale.scale(x) - x_min) / x_span) as f32)
-                .collect::<Vec<_>>()
-        }
+        x_ticks
+            .iter()
+            .map(|&x| ((x_scale.scale(x) - x_min) / x_span) as f32)
+            .collect::<Vec<_>>()
     };
     let y_positions = if y_span == 0.0 {
         Default::default()
     } else {
-        {
-            y_ticks
-                .iter()
-                .map(|&y| (1.0 - (y_scale.scale(y) - y_min) / y_span) as f32)
-                .collect::<Vec<_>>()
-        }
+        y_ticks
+            .iter()
+            .map(|&y| (1.0 - (y_scale.scale(y) - y_min) / y_span) as f32)
+            .collect::<Vec<_>>()
     };
     let line_width = config.line_width;
     let line_color = [
@@ -1159,49 +1156,79 @@ where
     let show_horizontal = config.show_horizontal_lines;
     let show_dots = config.show_dots;
 
+    let mut key = crate::vello2d::SceneCacheKey::new();
+    key.add(show_vertical)
+        .add(show_horizontal)
+        .add(show_dots)
+        .add_f32(line_width)
+        .add_f32(dot_radius);
+    for c in line_color {
+        key.add_f32(c);
+    }
+    for c in dot_color {
+        key.add_f32(c);
+    }
+    key.add(x_positions.len());
+    for &x in &x_positions {
+        key.add_f32(x);
+    }
+    key.add(y_positions.len());
+    for &y in &y_positions {
+        key.add_f32(y);
+    }
+    let cache_key = key.finish();
+
     crate::vello2d::VelloChartElement::with_builder(move |width, height| {
         let mut scene = crate::vello2d::ChartScene::new();
-        let line_brush = Brush::Solid(Color::new(line_color));
-        if show_vertical {
-            for &x in &x_positions {
-                let x = x * width;
-                scene.stroke_polyline(
-                    &[(f64::from(x), 0.0), (f64::from(x), f64::from(height))],
-                    Stroke::new(f64::from(line_width)),
-                    line_brush.clone(),
-                );
-            }
-        }
-        if show_horizontal {
-            for &y in &y_positions {
-                let y = y * height;
-                scene.stroke_polyline(
-                    &[(0.0, f64::from(y)), (f64::from(width), f64::from(y))],
-                    Stroke::new(f64::from(line_width)),
-                    line_brush.clone(),
-                );
-            }
-        }
-        if show_dots {
-            let dot_brush = Brush::Solid(Color::new(dot_color));
-            for &y in &y_positions {
+        if show_vertical || show_horizontal {
+            let mut line_path = BezPath::new();
+            if show_vertical {
+                let h = f64::from(height);
                 for &x in &x_positions {
-                    scene.fill_circle(
-                        f64::from(x * width),
-                        f64::from(y * height),
-                        f64::from(dot_radius),
-                        dot_brush.clone(),
-                    );
+                    let x = f64::from(x * width);
+                    line_path.push(PathEl::MoveTo((x, 0.0).into()));
+                    line_path.push(PathEl::LineTo((x, h).into()));
                 }
+            }
+            if show_horizontal {
+                let w = f64::from(width);
+                for &y in &y_positions {
+                    let y = f64::from(y * height);
+                    line_path.push(PathEl::MoveTo((0.0, y).into()));
+                    line_path.push(PathEl::LineTo((w, y).into()));
+                }
+            }
+            if !line_path.is_empty() {
+                scene.stroke_path(
+                    line_path,
+                    Stroke::new(f64::from(line_width)),
+                    Brush::Solid(Color::new(line_color)),
+                );
+            }
+        }
+        if show_dots && dot_radius > 0.0 {
+            let mut dot_path = BezPath::new();
+            let r = f64::from(dot_radius);
+            for &y in &y_positions {
+                let cy = f64::from(y * height);
+                for &x in &x_positions {
+                    let cx = f64::from(x * width);
+                    dot_path.extend(Circle::new((cx, cy), r).path_elements(0.1));
+                }
+            }
+            if !dot_path.is_empty() {
+                scene.fill_path(dot_path, Brush::Solid(Color::new(dot_color)));
             }
         }
         scene
     })
+    .cache_key(cache_key)
     .absolute()
 }
 
 /// Vello-backed compatibility entry point for legacy scatter rendering.
 #[cfg(feature = "vello-gpui")]
+#[track_caller]
 pub fn render_scatter<XS, YS>(
     x_scale: &XS,
     y_scale: &YS,
@@ -1223,6 +1250,7 @@ where
 
 /// Vello-backed compatibility entry point for legacy bar rendering.
 #[cfg(feature = "vello-gpui")]
+#[track_caller]
 pub fn render_bars<XS, YS>(
     x_scale: &XS,
     y_scale: &YS,
@@ -1248,6 +1276,7 @@ where
 
 /// Vello-backed compatibility entry point for legacy line rendering.
 #[cfg(feature = "vello-gpui")]
+#[track_caller]
 pub fn render_line<XS, YS>(
     x_scale: &XS,
     y_scale: &YS,
@@ -1269,6 +1298,7 @@ where
 
 /// Vello-backed compatibility entry point for legacy `gpu2d::render_contour`.
 #[cfg(feature = "vello-gpui")]
+#[track_caller]
 pub fn render_contour<XS, YS>(
     contours: impl Into<Arc<[Contour]>>,
     x_scale: &XS,
@@ -1279,18 +1309,18 @@ where
     XS: Scale<f64, f64> + Clone + 'static,
     YS: Scale<f64, f64> + Clone + 'static,
 {
-    let contours = contours.into();
-    let x_scale = x_scale.clone();
-    let y_scale = y_scale.clone();
-    let config = config.clone();
-    crate::vello2d::VelloChartElement::with_builder(move |width, height| {
-        crate::shape::contour_chart_scene(&contours, &x_scale, &y_scale, &config, width, height)
-    })
-    .absolute()
+    crate::shape::render_contour_vello(
+        contours,
+        x_scale,
+        y_scale,
+        config,
+        crate::vello2d::RasterBackend::Auto,
+    )
 }
 
 /// Vello-backed compatibility entry point for legacy contour-band rendering.
 #[cfg(feature = "vello-gpui")]
+#[track_caller]
 pub fn render_contour_bands<XS, YS>(
     bands: impl Into<Arc<[ContourBand]>>,
     x_scale: &XS,
@@ -1301,18 +1331,18 @@ where
     XS: Scale<f64, f64> + Clone + 'static,
     YS: Scale<f64, f64> + Clone + 'static,
 {
-    let bands = bands.into();
-    let x_scale = x_scale.clone();
-    let y_scale = y_scale.clone();
-    let config = config.clone();
-    crate::vello2d::VelloChartElement::with_builder(move |width, height| {
-        crate::shape::contour_bands_chart_scene(&bands, &x_scale, &y_scale, &config, width, height)
-    })
-    .absolute()
+    crate::shape::render_contour_bands_vello(
+        bands,
+        x_scale,
+        y_scale,
+        config,
+        crate::vello2d::RasterBackend::Auto,
+    )
 }
 
 /// Vello-backed compatibility entry point for legacy heatmap rendering.
 #[cfg(feature = "vello-gpui")]
+#[track_caller]
 pub fn render_heatmap<XS, YS>(
     data: HeatmapData,
     x_scale: &XS,
@@ -1323,13 +1353,13 @@ where
     XS: Scale<f64, f64> + Clone + 'static,
     YS: Scale<f64, f64> + Clone + 'static,
 {
-    let x_scale = x_scale.clone();
-    let y_scale = y_scale.clone();
-    let config = config.clone();
-    crate::vello2d::VelloChartElement::with_builder(move |width, height| {
-        crate::shape::heatmap_chart_scene(&data, &x_scale, &y_scale, &config, width, height)
-    })
-    .absolute()
+    crate::shape::render_heatmap_vello(
+        data,
+        x_scale,
+        y_scale,
+        config,
+        crate::vello2d::RasterBackend::Auto,
+    )
 }
 
 #[cfg(test)]

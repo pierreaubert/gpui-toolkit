@@ -14,6 +14,7 @@
 use crate::error_codes::{ErrorCode, Suggestion, ToolkitError};
 use gpui_component_lab::{ComponentStory, StoryProp, StoryPropValue, builtin_story_registry};
 use serde::Serialize;
+use std::sync::OnceLock;
 
 /// Discriminator for component detail payloads.
 pub const COMPONENT_DETAIL_TYPE: &str = "component.detail";
@@ -199,17 +200,25 @@ pub struct ComponentBatch {
     pub results: Vec<ComponentBatchItem>,
 }
 
-/// Loads all stories sorted by id.
+/// Process-wide cached story catalog, sorted once by story id.
+static STORY_CATALOG: OnceLock<Result<Vec<ComponentStory>, String>> = OnceLock::new();
+
+/// Loads all stories sorted by id, caching the built catalog across calls.
 ///
 /// # Errors
 ///
 /// Returns [`ErrorCode::CatalogLoad`] when the registry cannot build.
-fn load_stories() -> Result<Vec<ComponentStory>, ToolkitError> {
-    let registry = builtin_story_registry()
-        .map_err(|error| ToolkitError::new(ErrorCode::CatalogLoad, error.to_string()))?;
-    let mut stories: Vec<ComponentStory> = registry.stories().cloned().collect();
-    stories.sort_by(|left, right| left.id.cmp(&right.id));
-    Ok(stories)
+pub(crate) fn load_stories() -> Result<&'static [ComponentStory], ToolkitError> {
+    let cached = STORY_CATALOG.get_or_init(|| {
+        let registry = builtin_story_registry().map_err(|error| error.to_string())?;
+        let mut stories: Vec<ComponentStory> = registry.stories().cloned().collect();
+        stories.sort_by(|left, right| left.id.cmp(&right.id));
+        Ok(stories)
+    });
+    match cached {
+        Ok(stories) => Ok(stories.as_slice()),
+        Err(message) => Err(ToolkitError::new(ErrorCode::CatalogLoad, message.clone())),
+    }
 }
 
 /// Returns the full document for one component.
@@ -233,13 +242,14 @@ fn load_stories() -> Result<Vec<ComponentStory>, ToolkitError> {
 /// ```
 pub fn component_detail(name: &str) -> Result<ComponentDetail, ToolkitError> {
     let stories = load_stories()?;
-    if let Some(story) = find_story(&stories, name) {
+    if let Some(story) = find_story(stories, name) {
         return Ok(detail_for(story));
     }
-    Err(missing_component(&stories, name))
+    Err(missing_component(stories, name))
 }
 
-/// Matches a name against story ids exactly, then titles.
+/// Matches a name against story ids exactly (binary search on sorted ids),
+/// then titles case-insensitively.
 ///
 /// Title matching is case-insensitive, so both `ui-kit.button` and
 /// `button` resolve.
@@ -247,13 +257,25 @@ fn find_story<'stories>(
     stories: &'stories [ComponentStory],
     name: &str,
 ) -> Option<&'stories ComponentStory> {
-    if let Some(story) = stories.iter().find(|story| story.id == name) {
-        return Some(story);
+    if let Ok(index) = stories.binary_search_by(|story| story.id.as_str().cmp(name)) {
+        return Some(&stories[index]);
     }
-    let lowered = name.to_lowercase();
-    stories
-        .iter()
-        .find(|story| story.title.to_lowercase() == lowered)
+    if name.is_ascii() {
+        let mut lowered: Option<String> = None;
+        stories.iter().find(|story| {
+            if story.title.is_ascii() {
+                story.title.eq_ignore_ascii_case(name)
+            } else {
+                let needle = lowered.get_or_insert_with(|| name.to_lowercase());
+                story.title.to_lowercase() == *needle
+            }
+        })
+    } else {
+        let lowered = name.to_lowercase();
+        stories
+            .iter()
+            .find(|story| story.title.to_lowercase() == lowered)
+    }
 }
 
 /// Builds the unknown-component error with up to three suggestions.
@@ -296,19 +318,18 @@ pub fn component_batch(names: &[String], props_only: bool) -> Result<ComponentBa
     let mut results = Vec::with_capacity(names.len());
     let mut ok = 0;
     for name in names {
-        if let Some(story) = find_story(&stories, name) {
+        if let Some(story) = find_story(stories, name) {
             ok += 1;
-            let detail = detail_for(story);
             let (detail, props) = if props_only {
                 (
                     None,
                     Some(ComponentProps {
-                        id: detail.story.id.clone(),
-                        props: detail.story.props.clone(),
+                        id: story.id.clone(),
+                        props: story.props.clone(),
                     }),
                 )
             } else {
-                (Some(detail), None)
+                (Some(detail_for(story)), None)
             };
             results.push(ComponentBatchItem {
                 name: name.clone(),
@@ -320,7 +341,7 @@ pub fn component_batch(names: &[String], props_only: bool) -> Result<ComponentBa
                 suggestions: Vec::new(),
             });
         } else {
-            let suggestions: Vec<String> = search_in(&stories, name, 3)
+            let suggestions: Vec<String> = search_in(stories, name, 3)
                 .results
                 .into_iter()
                 .map(|hit| hit.id)
@@ -418,11 +439,14 @@ pub fn component_list(level: DetailLevel) -> Result<ComponentList, ToolkitError>
 /// assert!(props.props.iter().any(|prop| prop.name == "label"));
 /// ```
 pub fn component_props(name: &str) -> Result<ComponentProps, ToolkitError> {
-    let detail = component_detail(name)?;
-    Ok(ComponentProps {
-        id: detail.story.id.clone(),
-        props: detail.story.props.clone(),
-    })
+    let stories = load_stories()?;
+    if let Some(story) = find_story(stories, name) {
+        return Ok(ComponentProps {
+            id: story.id.clone(),
+            props: story.props.clone(),
+        });
+    }
+    Err(missing_component(stories, name))
 }
 
 /// Ranks stories against a free-text query.
@@ -447,38 +471,86 @@ pub fn component_props(name: &str) -> Result<ComponentProps, ToolkitError> {
 /// ```
 pub fn search(query: &str, limit: usize) -> Result<SearchResults, ToolkitError> {
     let stories = load_stories()?;
-    Ok(search_in(&stories, query, limit))
+    Ok(search_in(stories, query, limit))
+}
+
+/// Zero-allocation ASCII case-insensitive equality when both inputs are ASCII,
+/// with exact Unicode lowercase fallback otherwise.
+fn eq_ci(haystack: &str, needle_lower: &str, needle_is_ascii: bool) -> bool {
+    if needle_is_ascii && haystack.is_ascii() {
+        haystack.eq_ignore_ascii_case(needle_lower)
+    } else {
+        haystack.to_lowercase() == needle_lower
+    }
+}
+
+/// Zero-allocation ASCII case-insensitive prefix test when both inputs are
+/// ASCII, with exact Unicode lowercase fallback otherwise.
+fn starts_with_ci(haystack: &str, needle_lower: &str, needle_is_ascii: bool) -> bool {
+    if needle_is_ascii && haystack.is_ascii() {
+        let hb = haystack.as_bytes();
+        let nb = needle_lower.as_bytes();
+        hb.len() >= nb.len() && hb[..nb.len()].eq_ignore_ascii_case(nb)
+    } else {
+        haystack.to_lowercase().starts_with(needle_lower)
+    }
+}
+
+/// Zero-allocation ASCII case-insensitive substring search when both inputs
+/// are ASCII, with exact Unicode lowercase fallback otherwise.
+fn contains_ci(haystack: &str, needle_lower: &str, needle_is_ascii: bool) -> bool {
+    if needle_is_ascii && haystack.is_ascii() {
+        let nb = needle_lower.as_bytes();
+        if nb.is_empty() {
+            return true;
+        }
+        let hb = haystack.as_bytes();
+        if nb.len() > hb.len() {
+            return false;
+        }
+        let first = nb[0];
+        let first_upper = first.to_ascii_uppercase();
+        let last_start = hb.len() - nb.len();
+        let mut index = 0;
+        while index <= last_start {
+            let byte = hb[index];
+            if (byte == first || byte == first_upper)
+                && hb[index + 1..index + nb.len()].eq_ignore_ascii_case(&nb[1..])
+            {
+                return true;
+            }
+            index += 1;
+        }
+        false
+    } else {
+        haystack.to_lowercase().contains(needle_lower)
+    }
 }
 
 /// Ranks preloaded stories against a query; see [`search`].
+///
+/// Expects `stories` sorted by `id`; the stable score sort preserves that
+/// deterministic tie-break without redundant `id` comparisons.
 fn search_in(stories: &[ComponentStory], query: &str, limit: usize) -> SearchResults {
     let needle = query.to_lowercase();
-    let mut scored: Vec<(u32, &str, &ComponentStory)> = Vec::new();
+    let needle_is_ascii = needle.is_ascii();
+    let mut scored: Vec<(u32, &'static str, &ComponentStory)> = Vec::new();
     for story in stories {
-        let id = story.id.to_lowercase();
-        let title = story.title.to_lowercase();
-        let description = story.description.to_lowercase();
-        let crate_name = story.crate_name.to_lowercase();
-        if id == needle {
+        if eq_ci(&story.id, &needle, needle_is_ascii) {
             scored.push((100, "exact id", story));
-        } else if id.starts_with(&needle) {
+        } else if starts_with_ci(&story.id, &needle, needle_is_ascii) {
             scored.push((80, "id prefix", story));
-        } else if title.contains(&needle) {
+        } else if contains_ci(&story.title, &needle, needle_is_ascii) {
             scored.push((60, "title match", story));
-        } else if id.contains(&needle) {
+        } else if contains_ci(&story.id, &needle, needle_is_ascii) {
             scored.push((50, "id match", story));
-        } else if description.contains(&needle) {
+        } else if contains_ci(&story.description, &needle, needle_is_ascii) {
             scored.push((30, "description match", story));
-        } else if crate_name.contains(&needle) {
+        } else if contains_ci(&story.crate_name, &needle, needle_is_ascii) {
             scored.push((10, "crate match", story));
         }
     }
-    scored.sort_by(|left, right| {
-        right
-            .0
-            .cmp(&left.0)
-            .then_with(|| left.2.id.cmp(&right.2.id))
-    });
+    scored.sort_by_key(|entry| std::cmp::Reverse(entry.0));
     let match_count = scored.len();
     let results = scored
         .into_iter()

@@ -462,6 +462,16 @@ pub struct AndroidPlatform {
     /// the launch callback synchronously (the host owns the loop) and
     /// `open_window` routes to the pending foreign window.
     foreign: bool,
+    /// Set once an `on_thermal_state_change` listener is registered.
+    has_thermal_listener: AtomicBool,
+    /// Set when Java's `OnThermalStatusChangedListener` pushes thermal updates
+    /// via `nativeSetThermalStatus`, disabling redundant JNI polling.
+    thermal_push_active: AtomicBool,
+    /// Set when `PowerManager.getCurrentThermalStatus()` is unavailable (API < 29).
+    thermal_jni_unsupported: AtomicBool,
+    /// Cached `PowerManager` global ref so polling avoids allocating `"power"`
+    /// and calling `getSystemService` on every check.
+    power_manager_cache: Mutex<Option<jni::objects::Global<jni::objects::JObject<'static>>>>,
 }
 
 /// Check whether a TrueType/OpenType font file contains CBDT (Color Bitmap
@@ -717,6 +727,10 @@ impl AndroidPlatform {
             callback_id,
             callback_thread: std::thread::current().id(),
             foreign: false,
+            has_thermal_listener: AtomicBool::new(false),
+            thermal_push_active: AtomicBool::new(false),
+            thermal_jni_unsupported: AtomicBool::new(false),
+            power_manager_cache: Mutex::new(None),
         }
     }
 
@@ -1181,22 +1195,86 @@ impl AndroidPlatform {
     /// loop tick rather than setting up a full JNI callback bridge.  The
     /// callback is stored and invoked when the thermal state changes.
     fn register_thermal_listener(&self, callback: Box<dyn FnMut()>) {
-        // A fully async approach would use `PowerManager.addThermalStatusListener`
-        // with a JNI callback proxy. The polling approach is simpler and avoids
-        // the complexity of bridging Java-to-Rust callbacks.
-        let current_state = self
-            .current_thermal_state_via_jni()
-            .unwrap_or(ThermalState::Nominal);
-        self.state.lock().thermal_state = current_state;
+        // Prefer Java's `OnThermalStatusChangedListener` push path when active;
+        // otherwise fall back to coarse cached-PowerManager polling only while
+        // a listener is actually registered.
+        self.has_thermal_listener.store(true, Ordering::Release);
+        if !self.thermal_push_active.load(Ordering::Acquire)
+            && !self.thermal_jni_unsupported.load(Ordering::Acquire)
+            && let Some(current_state) = self.current_thermal_state_via_jni()
+        {
+            let mut state = self.state.lock();
+            state.thermal_state = current_state;
+            state.last_thermal_check = Some(Instant::now());
+        }
         self.with_callbacks(|callbacks| {
             callbacks.thermal_state = Some(callback);
         });
-        log::debug!("register_thermal_listener: polling thermal state from tick");
+        log::debug!("register_thermal_listener: registered thermal state listener");
+    }
+
+    fn fire_thermal_listener(&self) {
+        let mut callback = self.with_callbacks(|callbacks| callbacks.thermal_state.take());
+        if let Some(mut callback) = callback.take() {
+            callback();
+            self.with_callbacks(|callbacks| {
+                if callbacks.thermal_state.is_none() {
+                    callbacks.thermal_state = Some(callback);
+                }
+            });
+        }
+    }
+
+    /// Update thermal state from Java's `OnThermalStatusChangedListener` push
+    /// callback (`nativeSetThermalStatus`), disabling redundant JNI polling.
+    pub(crate) fn update_thermal_status_from_jni(&self, status: u32) {
+        self.thermal_push_active.store(true, Ordering::Release);
+        let Ok(status_i32) = i32::try_from(status) else {
+            return;
+        };
+        let Some(next_thermal_state) = Self::thermal_state_from_android_status(status_i32) else {
+            return;
+        };
+        let changed = {
+            let mut state = self.state.lock();
+            if state.thermal_state == next_thermal_state {
+                false
+            } else {
+                state.thermal_state = next_thermal_state;
+                true
+            }
+        };
+        if changed && self.has_thermal_listener.load(Ordering::Acquire) {
+            if self.on_callback_thread() {
+                self.fire_thermal_listener();
+            } else {
+                let callback_id = self.callback_id;
+                let dispatcher = self.state.lock().dispatcher.clone();
+                dispatcher.dispatch_on_main_thread(move || {
+                    PLATFORM_CALLBACKS.with(|callbacks| {
+                        let taken = callbacks
+                            .borrow_mut()
+                            .get_mut(&callback_id)
+                            .and_then(|entry| entry.thermal_state.take());
+                        if let Some(mut callback) = taken {
+                            callback();
+                            if let Some(entry) = callbacks.borrow_mut().get_mut(&callback_id)
+                                && entry.thermal_state.is_none()
+                            {
+                                entry.thermal_state = Some(callback);
+                            }
+                        }
+                    });
+                });
+            }
+        }
     }
 
     /// Query the current thermal status via JNI.
     ///
-    /// Calls `PowerManager.getCurrentThermalStatus()` (API 29+).
+    /// Calls `PowerManager.getCurrentThermalStatus()` (API 29+), reusing a
+    /// cached `PowerManager` global ref across polls to avoid repeated
+    /// `getSystemService("power")` JNI lookups and Java string allocations.
     /// Returns the raw int status:
     /// - 0 = THERMAL_STATUS_NONE
     /// - 1 = THERMAL_STATUS_LIGHT
@@ -1211,6 +1289,46 @@ impl AndroidPlatform {
     fn query_thermal_status_via_jni(&self) -> i32 {
         use crate::android::jni as jni_helpers;
         use jni::objects::JValue;
+
+        if self.thermal_jni_unsupported.load(Ordering::Acquire) {
+            return -1;
+        }
+        // SAFETY: `android_get_device_api_level` is a stateless NDK query returning the API level.
+        if unsafe { ndk_sys::android_get_device_api_level() } < 29 {
+            self.thermal_jni_unsupported.store(true, Ordering::Release);
+            return -1;
+        }
+
+        // Fast path: reuse cached PowerManager global reference.
+        if self.power_manager_cache.lock().is_some() {
+            let cached = jni_helpers::with_env(|env| {
+                let cache = self.power_manager_cache.lock();
+                let pm = cache
+                    .as_ref()
+                    .ok_or_else(|| "PowerManager cache cleared".to_string())?;
+                match env
+                    .call_method(
+                        pm.as_obj(),
+                        jni::jni_str!("getCurrentThermalStatus"),
+                        jni::jni_sig!("()I"),
+                        &[],
+                    )
+                    .and_then(|v| v.i())
+                {
+                    Ok(s) => Ok(s),
+                    Err(_) => {
+                        env.exception_clear();
+                        Err("getCurrentThermalStatus() failed on cached PowerManager".to_string())
+                    }
+                }
+            });
+            if let Ok(status) = cached {
+                log::trace!("query_thermal_status_via_jni (cached): status={}", status);
+                return status;
+            }
+            // Drop stale cache entry so next query can re-resolve if needed.
+            self.power_manager_cache.lock().take();
+        }
 
         jni_helpers::with_env(|env| {
             let activity = jni_helpers::activity(env)?;
@@ -1246,9 +1364,14 @@ impl AndroidPlatform {
                 Ok(s) => s,
                 Err(_) => {
                     env.exception_clear();
+                    self.thermal_jni_unsupported.store(true, Ordering::Release);
                     return Err("getCurrentThermalStatus() failed".to_string());
                 }
             };
+
+            if let Ok(global_pm) = env.new_global_ref(&pm) {
+                *self.power_manager_cache.lock() = Some(global_pm);
+            }
 
             log::trace!("query_thermal_status_via_jni: status={}", status);
             Ok(status)
@@ -1271,6 +1394,14 @@ impl AndroidPlatform {
     }
 
     fn check_thermal_state(&self) {
+        if !crate::event_stages::should_poll_thermal_state(
+            self.has_thermal_listener.load(Ordering::Acquire),
+            self.thermal_push_active.load(Ordering::Acquire),
+            self.thermal_jni_unsupported.load(Ordering::Acquire),
+        ) {
+            return;
+        }
+
         let now = Instant::now();
         {
             let mut state = self.state.lock();
@@ -1284,24 +1415,18 @@ impl AndroidPlatform {
             return;
         };
 
-        let mut callback = {
+        let changed = {
             let mut state = self.state.lock();
             if state.thermal_state == next_thermal_state {
-                return;
+                false
+            } else {
+                state.thermal_state = next_thermal_state;
+                true
             }
-
-            state.thermal_state = next_thermal_state;
-            self.with_callbacks(|callbacks| callbacks.thermal_state.take())
         };
 
-        if let Some(mut callback) = callback.take() {
-            callback();
-
-            self.with_callbacks(|callbacks| {
-                if callbacks.thermal_state.is_none() {
-                    callbacks.thermal_state = Some(callback);
-                }
-            });
+        if changed {
+            self.fire_thermal_listener();
         }
     }
 
@@ -1709,6 +1834,24 @@ impl Platform for AndroidPlatform {
     }
 
     fn thermal_state(&self) -> ThermalState {
+        if !self.has_thermal_listener.load(Ordering::Acquire)
+            && !self.thermal_push_active.load(Ordering::Acquire)
+            && !self.thermal_jni_unsupported.load(Ordering::Acquire)
+        {
+            let now = Instant::now();
+            let due = {
+                let mut state = self.state.lock();
+                if thermal_check_is_due(state.last_thermal_check, now) {
+                    state.last_thermal_check = Some(now);
+                    true
+                } else {
+                    false
+                }
+            };
+            if due && let Some(next_thermal_state) = self.current_thermal_state_via_jni() {
+                self.state.lock().thermal_state = next_thermal_state;
+            }
+        }
         self.state.lock().thermal_state
     }
 

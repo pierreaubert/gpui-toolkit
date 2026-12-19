@@ -47,7 +47,7 @@ pub use legend::{
 pub use limits::{GpuUploadLimits, RenderLimits};
 pub use movie::{MovieError, TimedFrame, frame_rate, validate_frames};
 pub use prepare::{GpuChunk, prepare_chunks, prepare_chunks_with_limits};
-pub use raster::{Frame, render, render_with_limits};
+pub use raster::{Frame, render, render_into, render_into_with_limits, render_with_limits};
 #[doc(inline)]
 pub use retained::{PreparationStats, PreparedScene};
 pub use scene::{Actor, ClipBox, ClipPlane, Scene};

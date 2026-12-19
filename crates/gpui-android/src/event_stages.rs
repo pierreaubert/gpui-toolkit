@@ -10,11 +10,197 @@
 //! the loop's complexity testable: every branch below has a unit test.
 
 use std::collections::HashSet;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 /// Frame-pump cadence used when momentum scrolling or a fling animation needs
 /// continuous frames. Mirrors `android::jni::FRAME_POLL_INTERVAL`.
 pub const FRAME_POLL_INTERVAL: Duration = Duration::from_millis(8);
+
+/// Fallback `VSync` period (~60 Hz) used until `AChoreographer` reports two
+/// consecutive frame timestamps. Prevents over-polling a 60 Hz panel at 120 Hz.
+pub const DEFAULT_VSYNC_INTERVAL: Duration = Duration::from_nanos(16_666_667);
+
+/// Lower bound for plausible display refresh periods (250 Hz = 4 ms).
+const MIN_PLAUSIBLE_VSYNC_NS: u64 = 4_000_000;
+/// Upper bound for plausible display refresh periods (20 Hz = 50 ms); gaps
+/// longer than this reflect an idle pause rather than a refresh period.
+const MAX_PLAUSIBLE_VSYNC_NS: u64 = 50_000_000;
+
+/// Dirty-gated, `VSync`-aligned frame pacer for the Android event loop.
+///
+/// Separates *render demand* (`needs_render`) from *`VSync` delivery*
+/// (`AChoreographer` callbacks):
+/// - Idle ticks (`needs_render == false`) never arm `AChoreographer` and never
+///   trigger a render, avoiding wasted 120 Hz work and thermal throttling.
+/// - Dirty ticks arm at most one `AChoreographer` callback (`arm_vsync`) and
+///   wait for the hardware `VSync` before rendering.
+/// - Consecutive `VSync` timestamps derive the display's true refresh period
+///   (e.g., 60 / 90 / 120 Hz) for `PlatformDisplay::refresh_interval` and
+///   fallback pacing.
+/// - Under thermal throttling (`ThermalLevel != Nominal`), intermediate `VSync`
+///   ticks inside the throttled cadence are skipped cleanly.
+#[derive(Debug, Default)]
+pub struct VsyncPacer {
+    needs_render: AtomicBool,
+    vsync_armed: AtomicBool,
+    vsync_ready: AtomicBool,
+    vsync_period_ns: AtomicU64,
+    last_vsync_ns: AtomicU64,
+    last_rendered_vsync_ns: AtomicU64,
+}
+
+impl VsyncPacer {
+    /// Create a clean pacer with no pending render demand.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Mark the window dirty so the next `VSync` will render a frame.
+    /// Returns `true` if this transitioned the pacer from clean to dirty.
+    pub fn mark_dirty(&self) -> bool {
+        !self.needs_render.swap(true, Ordering::AcqRel)
+    }
+
+    /// Whether a render has been requested since the last frame was consumed.
+    #[must_use]
+    pub fn is_dirty(&self) -> bool {
+        self.needs_render.load(Ordering::Acquire)
+    }
+
+    /// Claim the right to post a single `AChoreographer` frame callback when
+    /// dirty and no callback is currently in flight.
+    ///
+    /// Returns `true` at most once per `VSync` cycle until [`on_vsync`](Self::on_vsync)
+    /// or [`reset_vsync`](Self::reset_vsync) runs.
+    pub fn arm_vsync(&self) -> bool {
+        if !self.needs_render.load(Ordering::Acquire) {
+            return false;
+        }
+        self.vsync_armed
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+    }
+
+    /// Whether an `AChoreographer` callback is currently armed and awaiting delivery.
+    #[must_use]
+    pub fn is_vsync_armed(&self) -> bool {
+        self.vsync_armed.load(Ordering::Acquire)
+    }
+
+    /// Whether a `VSync` signal has arrived and not yet been consumed.
+    #[must_use]
+    pub fn is_vsync_ready(&self) -> bool {
+        self.vsync_ready.load(Ordering::Acquire)
+    }
+
+    /// Record a hardware `VSync` tick from `AChoreographer`.
+    ///
+    /// Updates the measured display refresh interval from consecutive
+    /// timestamps and marks `VSync` ready only if a render is actually needed.
+    pub fn on_vsync(&self, frame_time_nanos: i64) {
+        self.vsync_armed.store(false, Ordering::Release);
+        if let Ok(ts) = u64::try_from(frame_time_nanos)
+            && ts > 0
+        {
+            let prev = self.last_vsync_ns.swap(ts, Ordering::AcqRel);
+            if prev > 0 && ts > prev {
+                let delta = ts - prev;
+                if (MIN_PLAUSIBLE_VSYNC_NS..=MAX_PLAUSIBLE_VSYNC_NS).contains(&delta) {
+                    let current = self.vsync_period_ns.load(Ordering::Acquire);
+                    // Ignore multi-frame idle/skipped gaps (> 1.5x current period)
+                    // while still adapting immediately to faster refresh rates or
+                    // gentle VRR shifts.
+                    if current == 0 || delta <= current + (current / 2) {
+                        self.vsync_period_ns.store(delta, Ordering::Release);
+                    }
+                }
+            }
+        }
+        if self.needs_render.load(Ordering::Acquire) {
+            self.vsync_ready.store(true, Ordering::Release);
+        }
+    }
+
+    /// Explicitly set the display refresh interval (e.g., from display metrics).
+    pub fn set_refresh_interval(&self, interval: Duration) {
+        if let Ok(ns) = u64::try_from(interval.as_nanos())
+            && (MIN_PLAUSIBLE_VSYNC_NS..=MAX_PLAUSIBLE_VSYNC_NS).contains(&ns)
+        {
+            self.vsync_period_ns.store(ns, Ordering::Release);
+        }
+    }
+
+    /// Observed or configured hardware refresh interval, if known.
+    #[must_use]
+    pub fn refresh_interval(&self) -> Option<Duration> {
+        let ns = self.vsync_period_ns.load(Ordering::Acquire);
+        (ns > 0).then(|| Duration::from_nanos(ns))
+    }
+
+    /// Effective target frame interval combining the panel refresh period and
+    /// any active thermal throttling band.
+    #[must_use]
+    pub fn effective_frame_interval(&self, thermal: ThermalLevel) -> Duration {
+        let panel = self.refresh_interval().unwrap_or(DEFAULT_VSYNC_INTERVAL);
+        panel.max(thermal.frame_interval())
+    }
+
+    /// Decide whether a frame should be rendered on this iteration.
+    ///
+    /// - Never renders when clean (`needs_render == false`).
+    /// - When `AChoreographer` is active, waits until `vsync_ready` is set and
+    ///   enforces thermal throttling cadence across consecutive `VSync` ticks.
+    /// - When `AChoreographer` is unavailable (fallback/headless), renders as
+    ///   soon as dirty.
+    pub fn ready_to_render(&self, choreographer_active: bool, thermal: ThermalLevel) -> bool {
+        if !self.needs_render.load(Ordering::Acquire) {
+            return false;
+        }
+        if !choreographer_active {
+            return true;
+        }
+        if !self.vsync_ready.load(Ordering::Acquire) {
+            return false;
+        }
+        if thermal != ThermalLevel::Nominal {
+            let last_rendered = self.last_rendered_vsync_ns.load(Ordering::Acquire);
+            let current_vsync = self.last_vsync_ns.load(Ordering::Acquire);
+            let min_gap = u64::try_from(thermal.frame_interval().as_nanos()).unwrap_or(u64::MAX);
+            if last_rendered > 0
+                && current_vsync > last_rendered
+                && current_vsync - last_rendered < min_gap
+            {
+                // Skip this intermediate VSync tick; keep `needs_render` set so
+                // the caller arms the next VSync.
+                self.vsync_ready.store(false, Ordering::Release);
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Consume render demand and `VSync` readiness right before invoking the
+    /// frame callback. Any re-dirtying during the frame callback sets
+    /// `needs_render` again for the next `VSync`.
+    pub fn consume_render(&self) -> bool {
+        let current_vsync = self.last_vsync_ns.load(Ordering::Acquire);
+        if current_vsync > 0 {
+            self.last_rendered_vsync_ns
+                .store(current_vsync, Ordering::Release);
+        }
+        self.vsync_ready.store(false, Ordering::Release);
+        self.needs_render.swap(false, Ordering::AcqRel)
+    }
+
+    /// Clear in-flight `VSync` arming/readiness (e.g., on pause or surface loss)
+    /// so resume cleanly re-arms when dirty.
+    pub fn reset_vsync(&self) {
+        self.vsync_armed.store(false, Ordering::Release);
+        self.vsync_ready.store(false, Ordering::Release);
+    }
+}
 
 /// One-shot frame demand registered by GPUI's `schedule_frame`.
 ///
@@ -86,6 +272,55 @@ pub fn frame_poll_timeout_with_interval(
     }
 }
 
+/// `VSync`-aware poll timeout for the Android `ALooper`.
+///
+/// * When `!needs_render` (idle), blocks until `next_delayed_task` (or
+///   indefinitely when `None`).
+/// * When `vsync_ready` is already set, returns `Some(Duration::ZERO)` so the
+///   frame renders without extra sleep.
+/// * When `AChoreographer` is active and `vsync_armed`, lets `ALooper` block
+///   on the choreographer's file descriptor (bounded only by `next_delayed_task`)
+///   instead of waking on a fixed 120 Hz poll timer.
+/// * When `AChoreographer` is unavailable, falls back to `frame_interval`
+///   clamped to `next_delayed_task` if sooner.
+#[allow(clippy::fn_params_excessive_bools)]
+pub fn frame_poll_timeout_vsync(
+    needs_render: bool,
+    choreographer_active: bool,
+    vsync_armed: bool,
+    vsync_ready: bool,
+    frame_interval: Duration,
+    next_delayed_task: Option<Duration>,
+) -> Option<Duration> {
+    if !needs_render {
+        return next_delayed_task;
+    }
+    if vsync_ready {
+        return Some(Duration::ZERO);
+    }
+    if choreographer_active && vsync_armed {
+        return next_delayed_task;
+    }
+    Some(match next_delayed_task {
+        Some(delay) => delay.min(frame_interval),
+        None => frame_interval,
+    })
+}
+
+/// Decide whether the platform tick should poll `PowerManager` over JNI.
+///
+/// Returns `false` when no thermal listener is registered, when Java's
+/// `OnThermalStatusChangedListener` push path is already active, or when the
+/// device API does not support `getCurrentThermalStatus()`.
+#[must_use]
+pub const fn should_poll_thermal_state(
+    has_listener: bool,
+    push_active: bool,
+    jni_unsupported: bool,
+) -> bool {
+    has_listener && !push_active && !jni_unsupported
+}
+
 /// Android `PowerManager` thermal status (0 none .. 6 shutdown),
 /// reduced to the bands the frame pump reacts to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default)]
@@ -147,6 +382,22 @@ pub fn should_pump_frame(
     needs_pump: bool,
 ) -> bool {
     init_done && active && (force_frame || event_woke || main_wake || needs_pump)
+}
+
+/// Dirty-gated, `VSync`-aware frame-pump predicate.
+///
+/// Unlike [`should_pump_frame`], idle wakes or `VSync` ticks without
+/// `needs_render` never schedule a render pass.
+#[allow(clippy::fn_params_excessive_bools)]
+#[must_use]
+pub const fn should_pump_frame_gated(
+    init_done: bool,
+    active: bool,
+    needs_render: bool,
+    vsync_ready: bool,
+    choreographer_active: bool,
+) -> bool {
+    init_done && active && needs_render && (!choreographer_active || vsync_ready)
 }
 
 /// Motion-event kind, independent of the NDK input types.
@@ -513,5 +764,148 @@ mod tests {
             false
         ));
         assert!(claims.is_empty());
+    }
+
+    #[test]
+    fn vsync_pacer_gates_idle_ticks_and_renders_dirty_once_per_vsync() {
+        let pacer = VsyncPacer::new();
+        assert!(!pacer.is_dirty());
+        assert!(
+            !pacer.arm_vsync(),
+            "clean pacer must not arm AChoreographer"
+        );
+        assert!(!pacer.ready_to_render(true, ThermalLevel::Nominal));
+        assert!(!pacer.ready_to_render(false, ThermalLevel::Nominal));
+
+        // Spurious/idle VSync tick while clean must not trigger a render.
+        pacer.on_vsync(1_000_000_000);
+        assert!(!pacer.is_vsync_ready());
+        assert!(!pacer.ready_to_render(true, ThermalLevel::Nominal));
+
+        // Dirtying allows arming exactly one VSync callback.
+        assert!(pacer.mark_dirty());
+        assert!(!pacer.mark_dirty());
+        assert!(pacer.arm_vsync());
+        assert!(
+            !pacer.arm_vsync(),
+            "duplicate arm while in-flight is ignored"
+        );
+        assert!(!pacer.ready_to_render(true, ThermalLevel::Nominal));
+
+        // Hardware VSync arrives -> ready to render once.
+        pacer.on_vsync(1_016_666_667);
+        assert!(!pacer.is_vsync_armed());
+        assert!(pacer.is_vsync_ready());
+        assert!(pacer.ready_to_render(true, ThermalLevel::Nominal));
+        assert!(should_pump_frame_gated(
+            true,
+            true,
+            pacer.is_dirty(),
+            pacer.is_vsync_ready(),
+            true
+        ));
+
+        // Consuming render returns pacer to clean idle state.
+        assert!(pacer.consume_render());
+        assert!(!pacer.is_dirty());
+        assert!(!pacer.is_vsync_ready());
+        assert!(!pacer.ready_to_render(true, ThermalLevel::Nominal));
+    }
+
+    #[test]
+    fn vsync_pacer_derives_refresh_interval_and_applies_thermal_throttling() {
+        let pacer = VsyncPacer::new();
+        assert_eq!(pacer.refresh_interval(), None);
+        assert_eq!(
+            pacer.effective_frame_interval(ThermalLevel::Nominal),
+            DEFAULT_VSYNC_INTERVAL
+        );
+
+        // Two 120 Hz VSync ticks (8.333 ms apart) establish the panel period.
+        pacer.mark_dirty();
+        pacer.on_vsync(1_000_000_000);
+        assert!(pacer.consume_render());
+
+        pacer.mark_dirty();
+        pacer.on_vsync(1_008_333_333);
+        assert_eq!(
+            pacer.refresh_interval(),
+            Some(Duration::from_nanos(8_333_333))
+        );
+        assert_eq!(
+            pacer.effective_frame_interval(ThermalLevel::Nominal),
+            Duration::from_nanos(8_333_333)
+        );
+        assert_eq!(
+            pacer.effective_frame_interval(ThermalLevel::Severe),
+            Duration::from_millis(33)
+        );
+
+        // Under Severe thermal throttling (33 ms), the 8.33 ms tick is skipped.
+        assert!(!pacer.ready_to_render(true, ThermalLevel::Severe));
+        assert!(pacer.is_dirty(), "skipped tick preserves dirty flag");
+        assert!(!pacer.is_vsync_ready());
+
+        // Once >= 33 ms has elapsed since the last rendered VSync, render proceeds.
+        pacer.on_vsync(1_033_333_333);
+        assert!(pacer.ready_to_render(true, ThermalLevel::Severe));
+        assert!(pacer.consume_render());
+
+        // Idle gap (> 50 ms) must not corrupt the measured refresh interval.
+        pacer.on_vsync(2_000_000_000);
+        assert_eq!(
+            pacer.refresh_interval(),
+            Some(Duration::from_nanos(8_333_333))
+        );
+    }
+
+    #[test]
+    fn frame_poll_timeout_vsync_sleeps_when_idle_or_choreographer_armed() {
+        // Idle -> block indefinitely (or until next delayed task).
+        assert_eq!(
+            frame_poll_timeout_vsync(false, true, false, false, FRAME_POLL_INTERVAL, None),
+            None
+        );
+        assert_eq!(
+            frame_poll_timeout_vsync(
+                false,
+                true,
+                false,
+                false,
+                FRAME_POLL_INTERVAL,
+                Some(Duration::from_millis(40))
+            ),
+            Some(Duration::from_millis(40))
+        );
+        // Armed AChoreographer -> wait on looper without synthetic 120 Hz timer.
+        assert_eq!(
+            frame_poll_timeout_vsync(true, true, true, false, FRAME_POLL_INTERVAL, None),
+            None
+        );
+        // VSync ready -> zero-timeout poll so render runs immediately.
+        assert_eq!(
+            frame_poll_timeout_vsync(true, true, false, true, FRAME_POLL_INTERVAL, None),
+            Some(Duration::ZERO)
+        );
+        // Fallback without choreographer -> use frame interval clamped by delayed task.
+        assert_eq!(
+            frame_poll_timeout_vsync(
+                true,
+                false,
+                false,
+                false,
+                DEFAULT_VSYNC_INTERVAL,
+                Some(Duration::from_millis(5))
+            ),
+            Some(Duration::from_millis(5))
+        );
+    }
+
+    #[test]
+    fn thermal_polling_runs_only_when_listener_active_and_push_unavailable() {
+        assert!(!should_poll_thermal_state(false, false, false));
+        assert!(should_poll_thermal_state(true, false, false));
+        assert!(!should_poll_thermal_state(true, true, false));
+        assert!(!should_poll_thermal_state(true, false, true));
     }
 }

@@ -11,13 +11,88 @@ use gpui_ui_kit::{
 use serde_json::Value;
 use std::borrow::Cow;
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fmt::Write as _;
 use std::hash::{Hash, Hasher};
 use std::sync::{Arc, Mutex, OnceLock};
 
-/// Cached lab id segments keyed by parts hash: `(segments, label)` per entry.
-type LabIdCache = HashMap<u64, Vec<(Box<[String]>, SharedString)>>;
+/// Maximum entries retained in the thread-local [`LAB_ID_CACHE`].
+pub(super) const LAB_ID_CACHE_MAX_ENTRIES: usize = 4_096;
+
+/// Collision bucket storing `(segments, shared_id)` entries for one parts hash.
+type LabIdBucket = Vec<(Box<[Box<str>]>, SharedString)>;
+
+/// Bounded FIFO cache for lab id segments keyed by parts hash.
+pub(super) struct BoundedLabIdCache {
+    buckets: HashMap<u64, LabIdBucket>,
+    order: VecDeque<u64>,
+    entry_count: usize,
+    max_entries: usize,
+}
+
+impl BoundedLabIdCache {
+    pub(super) fn with_max_entries(max_entries: usize) -> Self {
+        Self {
+            buckets: HashMap::new(),
+            order: VecDeque::new(),
+            entry_count: 0,
+            max_entries,
+        }
+    }
+
+    pub(super) fn get(&self, key: u64, parts: &[&str]) -> Option<SharedString> {
+        self.buckets.get(&key).and_then(|entries| {
+            entries
+                .iter()
+                .find(|(cached_parts, _)| {
+                    cached_parts.iter().map(Box::as_ref).eq(parts.iter().copied())
+                })
+                .map(|(_, cached)| cached.clone())
+        })
+    }
+
+    pub(super) fn insert(&mut self, key: u64, parts: &[&str], value: SharedString) {
+        if self.max_entries == 0 {
+            return;
+        }
+        while self.entry_count >= self.max_entries {
+            let Some(oldest_key) = self.order.pop_front() else {
+                break;
+            };
+            let remove_bucket = if let Some(bucket) = self.buckets.get_mut(&oldest_key) {
+                if !bucket.is_empty() {
+                    bucket.remove(0);
+                    self.entry_count = self.entry_count.saturating_sub(1);
+                }
+                bucket.is_empty()
+            } else {
+                false
+            };
+            if remove_bucket {
+                self.buckets.remove(&oldest_key);
+            }
+        }
+        let owned_parts: Box<[Box<str>]> = parts.iter().map(|part| (*part).into()).collect();
+        self.buckets
+            .entry(key)
+            .or_default()
+            .push((owned_parts, value));
+        self.order.push_back(key);
+        self.entry_count += 1;
+    }
+
+    #[cfg(test)]
+    pub(super) fn len(&self) -> usize {
+        self.entry_count
+    }
+
+    #[cfg(test)]
+    pub(super) fn clear(&mut self) {
+        self.buckets.clear();
+        self.order.clear();
+        self.entry_count = 0;
+    }
+}
 
 type VecPairCache = Mutex<HashMap<usize, (Arc<[f64]>, Arc<[f64]>)>>;
 type VecF64Cache = Mutex<HashMap<(usize, usize), Arc<[f64]>>>;
@@ -333,10 +408,11 @@ pub(super) fn treemap_story_data() -> TreemapNode {
 }
 
 thread_local! {
-    static LAB_ID_CACHE: RefCell<LabIdCache> = RefCell::new(HashMap::new());
+    static LAB_ID_CACHE: RefCell<BoundedLabIdCache> =
+        RefCell::new(BoundedLabIdCache::with_max_entries(LAB_ID_CACHE_MAX_ENTRIES));
 }
 
-fn lab_id_hash(parts: &[&str]) -> u64 {
+pub(super) fn lab_id_hash(parts: &[&str]) -> u64 {
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     parts.len().hash(&mut hasher);
     for part in parts {
@@ -348,18 +424,8 @@ fn lab_id_hash(parts: &[&str]) -> u64 {
 pub(super) fn lab_id(parts: &[&str]) -> SharedString {
     let key = lab_id_hash(parts);
     LAB_ID_CACHE.with(|cache| {
-        {
-            let cache = cache.borrow();
-            if let Some((_, cached)) = cache.get(&key).and_then(|entries| {
-                entries.iter().find(|(cached_parts, _)| {
-                    cached_parts
-                        .iter()
-                        .map(String::as_str)
-                        .eq(parts.iter().copied())
-                })
-            }) {
-                return cached.clone();
-            }
+        if let Some(cached) = cache.borrow().get(key, parts) {
+            return cached;
         }
 
         let mut s =
@@ -370,12 +436,19 @@ pub(super) fn lab_id(parts: &[&str]) -> SharedString {
             s.push_str(id_fragment(part).as_ref());
         }
         let shared = SharedString::new(s);
-        cache.borrow_mut().entry(key).or_default().push((
-            parts.iter().map(|part| (*part).to_owned()).collect(),
-            shared.clone(),
-        ));
+        cache.borrow_mut().insert(key, parts, shared.clone());
         shared
     })
+}
+
+#[cfg(test)]
+pub(super) fn lab_id_cache_len() -> usize {
+    LAB_ID_CACHE.with(|cache| cache.borrow().len())
+}
+
+#[cfg(test)]
+pub(super) fn clear_lab_id_cache() {
+    LAB_ID_CACHE.with(|cache| cache.borrow_mut().clear());
 }
 
 pub(super) fn id_fragment(value: &str) -> Cow<'_, str> {
@@ -470,6 +543,82 @@ pub(super) fn sidebar_window(selected: usize, total: usize, window: usize) -> (u
     let half = window / 2;
     let start = selected.saturating_sub(half).min(total - window);
     (start, start + window)
+}
+
+/// Maximum live preview cells rendered per page in Matrix mode.
+///
+/// The full responsive matrix crosses 4 viewports × 9 themes (36 cells), while
+/// only a compact 3×3 window fits comfortably on screen. Paginating matrix
+/// rendering avoids constructing and rasterizing off-page live previews every
+/// frame while preserving navigation across all matrix cells.
+pub(super) const MATRIX_PAGE_SIZE: usize = 9;
+
+/// Returns `(start, end, clamped_page, total_pages)` for a paginated matrix
+/// view over `total` cells.
+pub(super) fn matrix_page_window(
+    page: usize,
+    total: usize,
+    page_size: usize,
+) -> (usize, usize, usize, usize) {
+    if total == 0 {
+        return (0, 0, 0, 0);
+    }
+    if page_size == 0 || total <= page_size {
+        return (0, total, 0, 1);
+    }
+    let total_pages = total.div_ceil(page_size);
+    let clamped_page = page.min(total_pages - 1);
+    let start = clamped_page * page_size;
+    let end = (start + page_size).min(total);
+    (start, end, clamped_page, total_pages)
+}
+
+/// Static scope labels for the standard 36 matrix cells to avoid per-frame
+/// `format!("matrix-{index}")` allocations.
+const MATRIX_CELL_SCOPES: [&str; 36] = [
+    "matrix-0",
+    "matrix-1",
+    "matrix-2",
+    "matrix-3",
+    "matrix-4",
+    "matrix-5",
+    "matrix-6",
+    "matrix-7",
+    "matrix-8",
+    "matrix-9",
+    "matrix-10",
+    "matrix-11",
+    "matrix-12",
+    "matrix-13",
+    "matrix-14",
+    "matrix-15",
+    "matrix-16",
+    "matrix-17",
+    "matrix-18",
+    "matrix-19",
+    "matrix-20",
+    "matrix-21",
+    "matrix-22",
+    "matrix-23",
+    "matrix-24",
+    "matrix-25",
+    "matrix-26",
+    "matrix-27",
+    "matrix-28",
+    "matrix-29",
+    "matrix-30",
+    "matrix-31",
+    "matrix-32",
+    "matrix-33",
+    "matrix-34",
+    "matrix-35",
+];
+
+pub(super) fn matrix_cell_scope(index: usize) -> Cow<'static, str> {
+    MATRIX_CELL_SCOPES
+        .get(index)
+        .copied()
+        .map_or_else(|| Cow::Owned(format!("matrix-{index}")), Cow::Borrowed)
 }
 
 /// Pure dispatch decision behind `ComponentLab::render_story_preview`,

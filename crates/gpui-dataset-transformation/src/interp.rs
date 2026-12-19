@@ -12,20 +12,6 @@ pub(crate) fn single(point: u32) -> Weights {
     smallvec::smallvec![(point, 1.0)]
 }
 
-/// Blends two weight sets at factor `t` (0 = `a`, 1 = `b`).
-pub(crate) fn blend(a: &Weights, b: &Weights, t: f64) -> Weights {
-    let mut out: Weights = a.iter().map(|(i, w)| (*i, w * (1.0 - t))).collect();
-    for (i, w) in b {
-        let scaled = w * t;
-        if let Some(entry) = out.iter_mut().find(|(j, _)| j == i) {
-            entry.1 += scaled;
-        } else {
-            out.push((*i, scaled));
-        }
-    }
-    out
-}
-
 fn interpolate<'a, const N: usize>(
     field: &'a Field,
     values: &'a [[f64; N]],

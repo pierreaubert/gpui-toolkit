@@ -1,9 +1,10 @@
 use crate::error::Scene3DError;
 use crate::meshplot::MeshPlotSpec;
 use crate::scene3d::{LinesSpec, MeshSpec, SceneFingerprints, SceneSpec, SurfaceSpec};
+use serde_json::Value;
 use std::collections::HashMap;
-use std::hash::Hasher;
-use std::io;
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct DirtyResources {
@@ -221,51 +222,131 @@ fn spec_id(spec: &MeshPlotSpec) -> String {
 }
 
 fn mesh_plot_fingerprints(spec: &MeshPlotSpec) -> MeshPlotFingerprints {
+    let geometry = {
+        let mut hasher = DefaultHasher::new();
+        hash_json_value(&spec.geometry, &mut hasher);
+        spec.view.hash(&mut hasher);
+        hash_optional_json_value(spec.revolve.as_ref(), &mut hasher);
+        hasher.finish()
+    };
+    // The missing-value policy changes how the native field is validated
+    // and masked, so it belongs to the field dirty domain whenever a
+    // field is present. Keep a field-less plot at the zero fingerprint so
+    // changing an unused policy does not trigger a needless field write.
+    let field = spec.field.as_ref().map_or(0, |field| {
+        let mut hasher = DefaultHasher::new();
+        hash_json_value(field, &mut hasher);
+        spec.missing_value_policy.hash(&mut hasher);
+        hasher.finish()
+    });
+    let style = {
+        let mut hasher = DefaultHasher::new();
+        spec.mode.hash(&mut hasher);
+        spec.color_scale.hash(&mut hasher);
+        hash_json_value(&spec.color_range, &mut hasher);
+        spec.wireframe.hash(&mut hasher);
+        spec.title.hash(&mut hasher);
+        hash_optional_f32(spec.width, &mut hasher);
+        hash_optional_f32(spec.height, &mut hasher);
+        hash_optional_json_value(spec.selection.as_ref(), &mut hasher);
+        hash_optional_json_value(spec.contour_levels.as_ref(), &mut hasher);
+        spec.equal_aspect.hash(&mut hasher);
+        hash_optional_json_value(spec.axes.as_ref(), &mut hasher);
+        spec.interactions.hash(&mut hasher);
+        spec.renderer_backend.hash(&mut hasher);
+        hasher.finish()
+    };
+    let camera = {
+        let mut hasher = DefaultHasher::new();
+        spec.view.hash(&mut hasher);
+        hash_optional_json_value(spec.camera.as_ref(), &mut hasher);
+        hash_optional_json_value(spec.viewport.as_ref(), &mut hasher);
+        hasher.finish()
+    };
     MeshPlotFingerprints {
-        geometry: structural_fingerprint(&(&spec.geometry, &spec.view, &spec.revolve)),
-        // The missing-value policy changes how the native field is validated
-        // and masked, so it belongs to the field dirty domain whenever a
-        // field is present. Keep a field-less plot at the zero fingerprint so
-        // changing an unused policy does not trigger a needless field write.
-        field: spec.field.as_ref().map_or(0, |field| {
-            structural_fingerprint(&(field, &spec.missing_value_policy))
-        }),
-        style: structural_fingerprint(&(
-            &spec.mode,
-            &spec.color_scale,
-            &spec.color_range,
-            &spec.wireframe,
-            &spec.title,
-            &spec.width,
-            &spec.height,
-            &spec.selection,
-            &spec.contour_levels,
-            &spec.equal_aspect,
-            &spec.axes,
-            &spec.interactions,
-            &spec.renderer_backend,
-        )),
-        camera: structural_fingerprint(&(&spec.view, &spec.camera, &spec.viewport)),
+        geometry,
+        field,
+        style,
+        camera,
     }
 }
 
-struct FingerprintWriter(std::collections::hash_map::DefaultHasher);
-
-impl io::Write for FingerprintWriter {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.0.write(buf);
-        Ok(buf.len())
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
+fn hash_optional_f32(value: Option<f32>, hasher: &mut impl Hasher) {
+    value.is_some().hash(hasher);
+    if let Some(value) = value {
+        value.to_bits().hash(hasher);
     }
 }
 
-pub(crate) fn structural_fingerprint(value: &impl serde::Serialize) -> u64 {
-    let mut writer = FingerprintWriter(std::collections::hash_map::DefaultHasher::new());
-    serde_json::to_writer(&mut writer, value).expect("fingerprint serialization cannot fail");
-    writer.0.finish()
+pub(crate) fn hash_optional_json_value(value: Option<&Value>, hasher: &mut impl Hasher) {
+    value.is_some().hash(hasher);
+    if let Some(value) = value {
+        hash_json_value(value, hasher);
+    }
+}
+
+/// Hash a `serde_json::Value` directly by structure and exact numeric bit
+/// representation without serializing JSON text or allocating for sorted
+/// object maps.
+pub(crate) fn hash_json_value(value: &Value, hasher: &mut impl Hasher) {
+    std::mem::discriminant(value).hash(hasher);
+    match value {
+        Value::Null => {}
+        Value::Bool(value) => value.hash(hasher),
+        Value::Number(value) => {
+            if let Some(value) = value.as_i64() {
+                0_u8.hash(hasher);
+                value.hash(hasher);
+            } else if let Some(value) = value.as_u64() {
+                1_u8.hash(hasher);
+                value.hash(hasher);
+            } else if let Some(value) = value.as_f64() {
+                2_u8.hash(hasher);
+                value.to_bits().hash(hasher);
+            }
+        }
+        Value::String(value) => value.hash(hasher),
+        Value::Array(values) => {
+            values.len().hash(hasher);
+            for value in values {
+                hash_json_value(value, hasher);
+            }
+        }
+        Value::Object(values) => {
+            values.len().hash(hasher);
+            let mut prev: Option<&str> = None;
+            let mut sorted = true;
+            for key in values.keys() {
+                if let Some(prev_key) = prev
+                    && key.as_str() < prev_key
+                {
+                    sorted = false;
+                    break;
+                }
+                prev = Some(key.as_str());
+            }
+            if sorted {
+                for (key, value) in values {
+                    key.hash(hasher);
+                    hash_json_value(value, hasher);
+                }
+            } else {
+                let mut keys = values.keys().collect::<Vec<_>>();
+                keys.sort_unstable();
+                for key in keys {
+                    key.hash(hasher);
+                    hash_json_value(&values[key], hasher);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(feature = "showcase")]
+pub(crate) fn structural_fingerprint(value: &Value) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    hash_json_value(value, &mut hasher);
+    hasher.finish()
 }
 
 #[cfg(test)]

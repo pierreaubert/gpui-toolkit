@@ -8,8 +8,8 @@
 
 // Rust guideline compliant 2026-02-21
 
+use crate::component::load_stories;
 use crate::error_codes::{ErrorCode, ToolkitError};
-use gpui_component_lab::builtin_story_registry;
 use serde::Serialize;
 use std::path::PathBuf;
 
@@ -95,11 +95,8 @@ pub fn run_init(options: &InitOptions) -> Result<InitReceipt, ToolkitError> {
             ),
         ));
     }
-    let registry = builtin_story_registry()
-        .map_err(|error| ToolkitError::new(ErrorCode::CatalogLoad, error.to_string()))?;
-    let mut stories: Vec<_> = registry.stories().collect();
-    stories.sort_by(|left, right| left.id.cmp(&right.id));
-    let block = render_catalog_block(&stories);
+    let stories = load_stories()?;
+    let block = render_catalog_block(stories);
     let path = options.dir.join(&options.agents_file);
     let existing = match std::fs::read_to_string(&path) {
         Ok(content) => Some(content),
@@ -192,14 +189,17 @@ fn splice_catalog_block(
 }
 
 /// Renders the managed catalog block for sorted stories.
-fn render_catalog_block(stories: &[&gpui_component_lab::ComponentStory]) -> String {
+fn render_catalog_block(stories: &[gpui_component_lab::ComponentStory]) -> String {
+    use std::fmt::Write as _;
+
     let mut block = String::from(CATALOG_BEGIN);
     block.push_str("\n## Toolkit catalog (managed by `gpui-toolkit init`; do not hand-edit)\n");
     for story in stories {
-        block.push_str(&format!(
+        let _ = write!(
+            block,
             "\n- `{}` ({}) — {}: {}",
             story.id, story.crate_name, story.title, story.description
-        ));
+        );
     }
     block.push('\n');
     block.push_str(CATALOG_END);

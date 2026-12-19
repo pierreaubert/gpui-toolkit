@@ -190,22 +190,43 @@ pub fn upgrade_detect(
     collect_rust_files(dir, &mut files);
     let mut findings = Vec::new();
     let mut skipped_files = 0;
+    let mut matching_rules: Vec<usize> = Vec::with_capacity(rules.len());
     for file in &files {
         let Ok(text) = std::fs::read_to_string(file) else {
             skipped_files += 1;
             continue;
         };
-        let rel = file
-            .strip_prefix(dir)
-            .unwrap_or(file)
-            .to_string_lossy()
-            .into_owned();
+        // Pre-filter at the file level: if no rule's literal pattern occurs
+        // anywhere in the file, skip line splitting and comment stripping.
+        matching_rules.clear();
+        for (rule_index, rule) in rules.iter().enumerate() {
+            if text.contains(&rule.pattern) {
+                matching_rules.push(rule_index);
+            }
+        }
+        if matching_rules.is_empty() {
+            continue;
+        }
+        let mut rel: Option<String> = None;
         for (index, line) in text.lines().enumerate() {
+            if !matching_rules
+                .iter()
+                .any(|&rule_index| line.contains(&rules[rule_index].pattern))
+            {
+                continue;
+            }
             let code = code_without_line_comment(line);
-            for rule in &rules {
+            for &rule_index in &matching_rules {
+                let rule = &rules[rule_index];
                 if code.contains(&rule.pattern) {
+                    let file_rel = rel.get_or_insert_with(|| {
+                        file.strip_prefix(dir)
+                            .unwrap_or(file)
+                            .to_string_lossy()
+                            .into_owned()
+                    });
                     findings.push(UpgradeFinding {
-                        file: rel.clone(),
+                        file: file_rel.clone(),
                         line: index + 1,
                         rule: rule.id.clone(),
                         message: rule.message.clone(),

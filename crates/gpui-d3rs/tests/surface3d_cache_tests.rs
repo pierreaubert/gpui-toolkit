@@ -118,6 +118,63 @@ fn geometry_cache_key_changes_with_camera() {
 }
 
 #[test]
+fn static_geometry_cache_key_is_camera_invariant_and_data_sensitive() {
+    let mut element = test_element();
+    let key_initial = element.compute_static_geometry_cache_key();
+
+    // Camera orbit must not change the static geometry cache key.
+    element.state().borrow_mut().camera.position.x += 0.5;
+    assert_eq!(element.compute_static_geometry_cache_key(), key_initial);
+
+    // Changing colormap (render-only) must not invalidate static geometry.
+    element.set_config(Surface3DConfig::default().colormap(Colormap::Plasma));
+    assert_eq!(element.compute_static_geometry_cache_key(), key_initial);
+
+    // Enabling isolines or changing isoline_step invalidates static geometry.
+    let with_isolines = Surface3DConfig::default().isolines(true).isoline_step(0.2);
+    element.set_config(with_isolines);
+    let key_iso = element.compute_static_geometry_cache_key();
+    assert_ne!(key_iso, key_initial);
+
+    element.set_config(Surface3DConfig::default().isolines(true).isoline_step(0.1));
+    assert_ne!(element.compute_static_geometry_cache_key(), key_iso);
+
+    // Updating data invalidates static geometry.
+    let key_before_data = element.compute_static_geometry_cache_key();
+    element.set_data(SurfaceData::from_function(
+        (0.0, 100.0),
+        (0.0, 100.0),
+        5,
+        5,
+        |x, y| x * y,
+    ));
+    assert_ne!(element.compute_static_geometry_cache_key(), key_before_data);
+}
+
+#[test]
+fn camera_orbit_reuses_static_isoline_and_label_allocations() {
+    let data = SurfaceData::from_function((0.0, 10.0), (0.0, 10.0), 8, 8, |x, y| x + y);
+    let config = Surface3DConfig::default().isolines(true).isoline_step(0.2);
+    let element = Surface3DElement::new(data, config);
+    let bounds = test_bounds();
+    let cam1 = element.state().borrow().camera.clone();
+    let mut cam2 = cam1.clone();
+    cam2.position.x += 0.75;
+
+    let (reused_static, updated_projected, iso_count) =
+        element.verify_camera_orbit_reuses_static_cache_for_testing(bounds, 1.0, &cam1, &cam2);
+    assert!(iso_count > 0, "expected 3D isoline segments to be cached");
+    assert!(
+        reused_static,
+        "camera orbit must reuse cached 3D isolines and formatted labels"
+    );
+    assert!(
+        updated_projected,
+        "camera orbit must update projected cache key"
+    );
+}
+
+#[test]
 fn paint_overlay_color_contrasts_background() {
     // Dark text on light backgrounds, white text on dark ones (paint stage 1/4).
     let dark = overlay_color_for_background([1.0, 1.0, 1.0]);

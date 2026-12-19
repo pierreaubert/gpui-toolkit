@@ -15,7 +15,11 @@ publish = false
 workspace = true
 
 [features]
-default = []
+default = ["cli"]
+cli = ["dep:clap"]
+# Workspace feature-forwarding shims kept so `just` / CI scripts invoking
+# `-p gpui-design-tools --features autoeq,gpu-2d,gpu-3d,reqwest,showcase,spinorama,tokio,urlencoding`
+# continue to resolve cleanly.
 autoeq = []
 gpu-2d = []
 gpu-3d = []
@@ -27,7 +31,7 @@ urlencoding = []
 
 [dependencies]
 anyhow = { workspace = true }
-clap = { workspace = true }
+clap = { workspace = true, optional = true }
 gpui-design = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
@@ -40,15 +44,19 @@ path = "src/lib.rs"
 [[bin]]
 name = "gpui-export-design-tokens"
 path = "src/bin/gpui_export_design_tokens.rs"
+required-features = ["cli"]
 
 [[bin]]
 name = "gpui-import-design-tokens"
 path = "src/bin/gpui_import_design_tokens.rs"
+required-features = ["cli"]
 
 [[bin]]
 name = "gpui-validate-design-tokens"
 path = "src/bin/gpui_validate_design_tokens.rs"
+required-features = ["cli"]
 
 [[bin]]
 name = "gpui-diff-design-tokens"
 path = "src/bin/gpui_diff_design_tokens.rs"
+required-features = ["cli"]

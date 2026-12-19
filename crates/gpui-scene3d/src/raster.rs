@@ -7,7 +7,6 @@ use crate::clipping::{
     BoundsVisibility, Polygon, Vertex, classify_bounds, clip_frustum, clip_frustum_line_vertices,
     clip_line_vertices, clip_planes, triangle_visibility,
 };
-use crate::limits::frame_buffer;
 use crate::retained::PreparedGeometry;
 use crate::scene::Scene;
 use crate::{RenderLimits, SceneError};
@@ -101,6 +100,56 @@ pub fn render_with_limits(
     height: u32,
     limits: RenderLimits,
 ) -> Result<Frame, SceneError> {
+    let mut rgba = Vec::new();
+    let mut depth = Vec::new();
+    render_into_with_limits(scene, camera, width, height, limits, &mut rgba, &mut depth)?;
+    Ok(Frame {
+        width,
+        height,
+        rgba,
+    })
+}
+
+/// Renders a scene into caller-supplied RGBA and depth buffers, reusing their
+/// capacities across frames without per-frame heap reallocations.
+///
+/// # Errors
+///
+/// Returns the same errors as [`render`].
+pub fn render_into(
+    scene: &Scene,
+    camera: &Camera,
+    width: u32,
+    height: u32,
+    rgba: &mut Vec<u8>,
+    depth: &mut Vec<f32>,
+) -> Result<(), SceneError> {
+    render_into_with_limits(
+        scene,
+        camera,
+        width,
+        height,
+        RenderLimits::default(),
+        rgba,
+        depth,
+    )
+}
+
+/// Renders a scene into caller-supplied RGBA and depth buffers within explicit
+/// dimension and frame-memory limits, reusing buffer capacities across frames.
+///
+/// # Errors
+///
+/// Returns the same errors as [`render_with_limits`].
+pub fn render_into_with_limits(
+    scene: &Scene,
+    camera: &Camera,
+    width: u32,
+    height: u32,
+    limits: RenderLimits,
+    rgba: &mut Vec<u8>,
+    depth: &mut Vec<f32>,
+) -> Result<(), SceneError> {
     camera.validate()?;
     scene.validate_render_state()?;
     let pixels = limits.pixel_count(width, height, 8)?;
@@ -125,15 +174,35 @@ pub fn render_with_limits(
         ));
     }
     let prepared = scene.prepare()?;
-    let bg = scene.background;
-    let mut rgba = frame_buffer(pixels * 4, 0u8)?;
-    for px in rgba.as_chunks_mut::<4>().0 {
-        px[0] = (bg[0].clamp(0.0, 1.0) * 255.0) as u8;
-        px[1] = (bg[1].clamp(0.0, 1.0) * 255.0) as u8;
-        px[2] = (bg[2].clamp(0.0, 1.0) * 255.0) as u8;
-        px[3] = (bg[3].clamp(0.0, 1.0) * 255.0) as u8;
+    let rgba_len = pixels * 4;
+    if rgba.capacity() < rgba_len {
+        rgba.clear();
+        rgba.try_reserve_exact(rgba_len)
+            .map_err(|_| SceneError::Allocation {
+                bytes: rgba_len as u64,
+            })?;
     }
-    let mut depth = frame_buffer(pixels, f32::INFINITY)?;
+    let bg = scene.background;
+    let bg_px = [
+        (bg[0].clamp(0.0, 1.0) * 255.0) as u8,
+        (bg[1].clamp(0.0, 1.0) * 255.0) as u8,
+        (bg[2].clamp(0.0, 1.0) * 255.0) as u8,
+        (bg[3].clamp(0.0, 1.0) * 255.0) as u8,
+    ];
+    rgba.resize(rgba_len, 0);
+    for px in rgba.as_chunks_mut::<4>().0 {
+        *px = bg_px;
+    }
+    if depth.capacity() < pixels {
+        depth.clear();
+        depth
+            .try_reserve_exact(pixels)
+            .map_err(|_| SceneError::Allocation {
+                bytes: (pixels * size_of::<f32>()) as u64,
+            })?;
+    }
+    depth.clear();
+    depth.resize(pixels, f32::INFINITY);
     let scratch_bytes = limits.max_frame_bytes - pixels as u64 * 8;
     let light = normalize3([-0.4, 0.7, 0.6]);
     let eye = camera.eye();
@@ -156,8 +225,8 @@ pub fn render_with_limits(
             light,
             false,
             scratch_bytes,
-            &mut depth,
-            &mut rgba,
+            depth,
+            rgba,
         )?;
     }
     // Transparent actors back-to-front by bounds-centre distance.
@@ -190,15 +259,11 @@ pub fn render_with_limits(
             light,
             true,
             scratch_bytes,
-            &mut depth,
-            &mut rgba,
+            depth,
+            rgba,
         )?;
     }
-    Ok(Frame {
-        width,
-        height,
-        rgba,
-    })
+    Ok(())
 }
 
 #[derive(Clone, Copy)]
@@ -217,6 +282,10 @@ struct ScreenTriangle {
 
 struct RasterMaterial<'a> {
     transfer: Option<crate::PreparedTransfer<'a>>,
+    /// Precomputed 256-entry RGBA float LUT built once per actor from `transfer`
+    /// so fragment shading evaluates color in O(1) without per-pixel stop
+    /// binary searches.
+    lut: Option<[[f32; 4]; 256]>,
     transport: crate::scalar::ScalarTransport,
     scalar_offset: f64,
     scalar_scale: f64,
@@ -225,15 +294,54 @@ struct RasterMaterial<'a> {
     light: [f32; 3],
 }
 
-impl RasterMaterial<'_> {
+impl<'a> RasterMaterial<'a> {
+    fn new(
+        transfer: Option<crate::PreparedTransfer<'a>>,
+        transport: crate::scalar::ScalarTransport,
+        scalar_offset: f64,
+        scalar_scale: f64,
+        color: [f32; 4],
+        opacity: f32,
+        light: [f32; 3],
+    ) -> Self {
+        let lut = transfer.as_ref().map(crate::PreparedTransfer::color_lut);
+        Self {
+            transfer,
+            lut,
+            transport,
+            scalar_offset,
+            scalar_scale,
+            color,
+            opacity,
+            light,
+        }
+    }
+
+    #[inline]
     fn scalar_color(&self, scalar: f64) -> [f32; 4] {
-        self.transfer.as_ref().map_or(self.color, |tf| {
-            if self.transport.domain().is_some() {
-                tf.map_linear_position((scalar - self.scalar_offset) * self.scalar_scale)
-            } else {
-                tf.map(scalar)
-            }
-        })
+        let (Some(tf), Some(lut)) = (&self.transfer, &self.lut) else {
+            return self.color;
+        };
+        let t = if self.transport.domain().is_some() {
+            tf.normalize_linear_position((scalar - self.scalar_offset) * self.scalar_scale)
+        } else {
+            tf.normalize(scalar)
+        };
+        if !t.is_finite() {
+            return [0.0; 4];
+        }
+        let scaled = t.clamp(0.0, 1.0) * 255.0;
+        let lo = (scaled as usize).min(255);
+        let hi = (lo + 1).min(255);
+        let frac = (scaled - lo as f64) as f32;
+        let c0 = lut[lo];
+        let c1 = lut[hi];
+        [
+            c0[0] + (c1[0] - c0[0]) * frac,
+            c0[1] + (c1[1] - c0[1]) * frac,
+            c0[2] + (c1[2] - c0[2]) * frac,
+            c0[3] + (c1[3] - c0[3]) * frac,
+        ]
     }
 }
 
@@ -298,15 +406,15 @@ fn draw_actor(
         .transpose()?;
     let transport = geometry.scalar_transport();
     let [lo, hi] = transport.display_range(actor)?;
-    let material = RasterMaterial {
-        transport,
-        scalar_offset: lo,
-        scalar_scale: if hi == lo { 0.0 } else { 1.0 / (hi - lo) },
+    let material = RasterMaterial::new(
         transfer,
-        color: actor.color,
-        opacity: actor.opacity,
+        transport,
+        lo,
+        if hi == lo { 0.0 } else { 1.0 / (hi - lo) },
+        actor.color,
+        actor.opacity,
         light,
-    };
+    );
     // Screen triangles with their mean depth, for transparent sorting.
     let mut triangles: Vec<ScreenTriangle> = Vec::new();
     for chunk in &geometry.chunks {
@@ -571,6 +679,15 @@ fn draw_wireframe(
             chunk.origin,
             target.size[0] as f32 / target.size[1] as f32,
         );
+        let visibility = chunk
+            .bounds
+            .or(geometry.bounds)
+            .map_or(BoundsVisibility::Intersecting, |bounds| {
+                classify_bounds(bounds, chunk.origin, &matrix)
+            });
+        if visibility == BoundsVisibility::Outside {
+            continue;
+        }
         let planes = crate::scene::local_planes(&actor.clip_planes, chunk.origin)?;
         for edge in chunk.edges.as_chunks::<2>().0 {
             let vertices = edge.map(|i| {
@@ -586,8 +703,13 @@ fn draw_wireframe(
                     normal: [0.0; 3],
                 }
             });
-            let Some(mut vertices) = clip_line_vertices(vertices, &planes) else {
-                continue;
+            let mut vertices = if planes.is_empty() {
+                vertices
+            } else {
+                let Some(clipped) = clip_line_vertices(vertices, &planes) else {
+                    continue;
+                };
+                clipped
             };
             for vertex in &mut vertices {
                 vertex.position = transform(
@@ -595,8 +717,13 @@ fn draw_wireframe(
                     [vertex.position[0], vertex.position[1], vertex.position[2]],
                 );
             }
-            let Some(vertices) = clip_frustum_line_vertices(vertices) else {
-                continue;
+            let vertices = if visibility == BoundsVisibility::Inside {
+                vertices
+            } else {
+                let Some(clipped) = clip_frustum_line_vertices(vertices) else {
+                    continue;
+                };
+                clipped
             };
             let points = vertices.map(|v| {
                 (
@@ -1188,15 +1315,15 @@ mod tests {
             [0.0, 1.0],
             &[(0.0, [0.0, 0.0, 0.0, 1.0]), (1.0, [1.0; 4])],
         );
-        let material = RasterMaterial {
-            transport: crate::scalar::ScalarTransport::Raw,
-            scalar_offset: 0.0,
-            scalar_scale: 1.0,
-            transfer: Some(transfer.prepare().unwrap()),
-            color: [1.0; 4],
-            opacity: 1.0,
-            light: normalize3([-0.4, 0.7, 0.6]),
-        };
+        let material = RasterMaterial::new(
+            Some(transfer.prepare().unwrap()),
+            crate::scalar::ScalarTransport::Raw,
+            0.0,
+            1.0,
+            [1.0; 4],
+            1.0,
+            normalize3([-0.4, 0.7, 0.6]),
+        );
         for scale in [1.0, f32::from_bits(1), f32::MAX / 4.0] {
             let vertices = [
                 ScreenVertex {
@@ -1230,13 +1357,15 @@ mod tests {
             [-maximum, maximum],
             &[(0.0, [0.0, 0.0, 0.0, 1.0]), (1.0, [1.0; 4])],
         );
-        let material = RasterMaterial {
-            transport: crate::scalar::ScalarTransport::Raw,
-            scalar_offset: 0.0,
-            scalar_scale: 1.0,
-            transfer: Some(transfer.prepare().unwrap()),
-            ..material
-        };
+        let material = RasterMaterial::new(
+            Some(transfer.prepare().unwrap()),
+            crate::scalar::ScalarTransport::Raw,
+            0.0,
+            1.0,
+            material.color,
+            material.opacity,
+            material.light,
+        );
         let vertices = [f32::MAX; 3].map(|scalar| ScreenVertex {
             point: (0.0, 0.0, 0.5),
             clip_w: 1.0,
@@ -1695,6 +1824,107 @@ mod tests {
         let mut masked = scene(1.0);
         masked.actors[0].dataset.point_data[0].valid = Some(vec![false; 3].into());
         assert_eq!(total_red(&render(&masked, &camera, 64, 64).unwrap()), 0);
+    }
+
+    #[test]
+    fn render_into_reuses_rgba_and_depth_buffers_with_identical_output() {
+        let ds = DataSet::surface(
+            "reuse",
+            vec![[0.0; 3], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
+            &[[0, 1, 2]],
+        )
+        .with_field(Field::scalar("p", vec![0.0, 5.0, 10.0]));
+        let scene = Scene::new()
+            .with_actor(Actor::new(ds).coloured_by("p", TransferFunction::viridis([0.0, 10.0])));
+        let mut camera = Camera::fitted(scene.bounds().unwrap());
+        let mut rgba = Vec::new();
+        let mut depth = Vec::new();
+        render_into(&scene, &camera, 64, 64, &mut rgba, &mut depth).unwrap();
+        let expected = render(&scene, &camera, 64, 64).unwrap();
+        assert_eq!(rgba, expected.rgba);
+        let rgba_ptr = rgba.as_ptr();
+        let rgba_cap = rgba.capacity();
+        let depth_ptr = depth.as_ptr();
+        let depth_cap = depth.capacity();
+
+        // Repeated orbit frames at the same size must not reallocate.
+        for _ in 0..4 {
+            camera.orbit(0.2, 0.1);
+            render_into(&scene, &camera, 64, 64, &mut rgba, &mut depth).unwrap();
+            assert_eq!(rgba.as_ptr(), rgba_ptr);
+            assert_eq!(rgba.capacity(), rgba_cap);
+            assert_eq!(depth.as_ptr(), depth_ptr);
+            assert_eq!(depth.capacity(), depth_cap);
+            assert_eq!(rgba, render(&scene, &camera, 64, 64).unwrap().rgba);
+        }
+
+        // Smaller size reuses existing capacity without reallocating.
+        render_into(&scene, &camera, 32, 32, &mut rgba, &mut depth).unwrap();
+        assert_eq!(rgba.len(), 32 * 32 * 4);
+        assert_eq!(depth.len(), 32 * 32);
+        assert_eq!(rgba.as_ptr(), rgba_ptr);
+        assert_eq!(depth.as_ptr(), depth_ptr);
+        assert_eq!(rgba, render(&scene, &camera, 32, 32).unwrap().rgba);
+    }
+
+    #[test]
+    fn raster_material_lut_matches_transfer_function_across_ramps_and_nan() {
+        for tf in [
+            TransferFunction::viridis([0.0, 10.0]),
+            TransferFunction::coolwarm([-5.0, 5.0]),
+            TransferFunction::viridis([1.0, 1000.0]).log(),
+            TransferFunction::coolwarm([0.0, 1.0]).banded(5),
+        ] {
+            let prepared = tf.prepare().unwrap();
+            let material = RasterMaterial::new(
+                Some(prepared),
+                crate::scalar::ScalarTransport::Raw,
+                0.0,
+                1.0,
+                [1.0; 4],
+                1.0,
+                normalize3([-0.4, 0.7, 0.6]),
+            );
+            assert_eq!(material.scalar_color(f64::NAN), [0.0; 4]);
+            let [lo, hi] = tf.range;
+            for step in 0..=20 {
+                let s = lo + (hi - lo) * (f64::from(step) / 20.0);
+                let expected = prepared.map(s);
+                let actual = material.scalar_color(s);
+                for c in 0..4 {
+                    assert!(
+                        (actual[c] - expected[c]).abs() < 0.005,
+                        "s={s} c={c}: actual={actual:?} expected={expected:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn wireframe_frustum_culls_offscreen_chunks_and_draws_visible_chunks() {
+        let quad_at = |x: f64| {
+            DataSet::surface(
+                "quad",
+                vec![
+                    [x - 0.5, -0.5, 0.0],
+                    [x + 0.5, -0.5, 0.0],
+                    [x + 0.5, 0.5, 0.0],
+                    [x - 0.5, 0.5, 0.0],
+                ],
+                &[[0, 1, 2], [0, 2, 3]],
+            )
+        };
+        let visible = quad_at(0.0);
+        let offscreen = quad_at(100.0);
+        let camera = Camera::fitted(visible.bounds().unwrap());
+        let visible_only = Scene::new().with_actor(Actor::new(visible.clone()).wireframe(true));
+        let with_offscreen = Scene::new()
+            .with_actor(Actor::new(visible).wireframe(true))
+            .with_actor(Actor::new(offscreen).wireframe(true));
+        let a = render(&visible_only, &camera, 64, 64).unwrap();
+        let b = render(&with_offscreen, &camera, 64, 64).unwrap();
+        assert_eq!(a.rgba, b.rgba);
     }
 }
 

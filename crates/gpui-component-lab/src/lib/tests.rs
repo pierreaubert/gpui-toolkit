@@ -2,6 +2,8 @@
 use super::builtin::builtin_story_has_renderer;
 use super::builtin::builtin_story_registry;
 use super::builtin::builtin_story_renderers;
+use super::builtin::shared_builtin_story_registry;
+use super::builtin::shared_builtin_story_registry_arc;
 use super::component_lab_conformance_finding::ComponentLabConformanceFinding;
 use super::component_lab_conformance_report::{
     ComponentLabConformanceReport, ensure_component_lab_conformance_passed,
@@ -722,4 +724,23 @@ fn ensure_conformance_passed_reports_failures() {
     let passing = ComponentLabConformanceReport::new(1, &token_report, Vec::new());
     assert!(passing.passed());
     ensure_component_lab_conformance_passed(&passing).unwrap();
+}
+
+#[test]
+fn shared_builtin_story_registry_is_cached_without_cloning() {
+    let first = shared_builtin_story_registry();
+    let second = shared_builtin_story_registry();
+    assert!(
+        std::ptr::eq(first, second),
+        "shared_builtin_story_registry must return the same static OnceLock instance"
+    );
+
+    let arc1 = shared_builtin_story_registry_arc();
+    let arc2 = shared_builtin_story_registry_arc();
+    assert!(std::sync::Arc::ptr_eq(&arc1, &arc2));
+    assert!(std::ptr::eq(arc1.as_ref(), first));
+
+    let owned = builtin_story_registry().unwrap();
+    assert_eq!(&owned, first);
+    assert!(!first.is_empty());
 }

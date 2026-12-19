@@ -5,12 +5,20 @@ use super::deep_link::coerce_prop_value;
 use super::deep_link::encode_lab_deep_link;
 use super::deep_link::parse_lab_deep_link;
 use super::initial_lab_state::InitialLabState;
+use super::misc::BoundedLabIdCache;
+use super::misc::LAB_ID_CACHE_MAX_ENTRIES;
+use super::misc::MATRIX_PAGE_SIZE;
 use super::misc::StoryPreviewKind;
 use super::misc::button_variant;
+use super::misc::clear_lab_id_cache;
 use super::misc::design_for_theme_preset;
 use super::misc::id_fragment;
 use super::misc::lab_id;
+use super::misc::lab_id_cache_len;
+use super::misc::lab_id_hash;
 use super::misc::lock_recover;
+use super::misc::matrix_cell_scope;
+use super::misc::matrix_page_window;
 use super::misc::prop_number_label;
 use super::misc::prop_value_label;
 use super::misc::scatter_story_data;
@@ -693,4 +701,164 @@ fn deep_link_prop_coercion_matches_declared_types() {
         coerce_prop_value(&StoryPropValue::Text("a".into()), "b"),
         StoryPropValue::Text("b".into())
     );
+}
+
+#[test]
+fn lab_id_cache_is_bounded_with_fifo_eviction() {
+    let mut bounded = BoundedLabIdCache::with_max_entries(3);
+    let k0 = lab_id_hash(&["k", "0"]);
+    let k1 = lab_id_hash(&["k", "1"]);
+    let k2 = lab_id_hash(&["k", "2"]);
+    let k3 = lab_id_hash(&["k", "3"]);
+    bounded.insert(k0, &["k", "0"], SharedString::new("lab-k-0"));
+    bounded.insert(k1, &["k", "1"], SharedString::new("lab-k-1"));
+    bounded.insert(k2, &["k", "2"], SharedString::new("lab-k-2"));
+    assert_eq!(bounded.len(), 3);
+
+    // Inserting a 4th entry evicts the oldest entry (k0) while preserving k1..k3.
+    bounded.insert(k3, &["k", "3"], SharedString::new("lab-k-3"));
+    assert_eq!(bounded.len(), 3);
+    assert!(bounded.get(k0, &["k", "0"]).is_none());
+    assert_eq!(
+        bounded.get(k1, &["k", "1"]).as_deref(),
+        Some("lab-k-1")
+    );
+    assert_eq!(
+        bounded.get(k3, &["k", "3"]).as_deref(),
+        Some("lab-k-3")
+    );
+
+    // Hash collision inside the same bucket also evicts FIFO and respects cap.
+    let mut collision = BoundedLabIdCache::with_max_entries(2);
+    collision.insert(42, &["a"], SharedString::new("lab-a"));
+    collision.insert(42, &["b"], SharedString::new("lab-b"));
+    collision.insert(42, &["c"], SharedString::new("lab-c"));
+    assert_eq!(collision.len(), 2);
+    assert!(collision.get(42, &["a"]).is_none());
+    assert_eq!(collision.get(42, &["b"]).as_deref(), Some("lab-b"));
+    assert_eq!(collision.get(42, &["c"]).as_deref(), Some("lab-c"));
+
+    // Real thread-local cache never exceeds LAB_ID_CACHE_MAX_ENTRIES.
+    clear_lab_id_cache();
+    for i in 0..(LAB_ID_CACHE_MAX_ENTRIES + 128) {
+        let dynamic = format!("dynamic-story-{i}");
+        let id = lab_id(&["story", &dynamic]);
+        assert!(id.starts_with("lab-story-dynamic"));
+    }
+    assert_eq!(lab_id_cache_len(), LAB_ID_CACHE_MAX_ENTRIES);
+    // Recomputing an evicted entry remains deterministic.
+    assert_eq!(
+        lab_id(&["story", "dynamic-story-0"]),
+        "lab-story-dynamic~2dstory~2d0"
+    );
+    assert_eq!(lab_id_cache_len(), LAB_ID_CACHE_MAX_ENTRIES);
+}
+
+#[test]
+fn matrix_page_window_bounds_and_paginates_all_cells() {
+    assert_eq!(matrix_page_window(0, 0, MATRIX_PAGE_SIZE), (0, 0, 0, 0));
+    assert_eq!(matrix_page_window(0, 5, MATRIX_PAGE_SIZE), (0, 5, 0, 1));
+    assert_eq!(matrix_page_window(3, 5, MATRIX_PAGE_SIZE), (0, 5, 0, 1));
+    assert_eq!(matrix_page_window(0, 36, MATRIX_PAGE_SIZE), (0, 9, 0, 4));
+    assert_eq!(matrix_page_window(1, 36, MATRIX_PAGE_SIZE), (9, 18, 1, 4));
+    assert_eq!(matrix_page_window(3, 36, MATRIX_PAGE_SIZE), (27, 36, 3, 4));
+    assert_eq!(matrix_page_window(99, 36, MATRIX_PAGE_SIZE), (27, 36, 3, 4));
+    assert_eq!(matrix_page_window(1, 10, MATRIX_PAGE_SIZE), (9, 10, 1, 2));
+
+    assert!(matches!(
+        matrix_cell_scope(0),
+        std::borrow::Cow::Borrowed("matrix-0")
+    ));
+    assert!(matches!(
+        matrix_cell_scope(35),
+        std::borrow::Cow::Borrowed("matrix-35")
+    ));
+    assert_eq!(matrix_cell_scope(40).as_ref(), "matrix-40");
+}
+
+#[test]
+fn alloc_overlay_defaults_disabled_and_config_toggles() {
+    let default_cfg = super::lab_app_config::LabAppConfig::default();
+    assert!(!default_cfg.alloc_overlay_enabled());
+
+    let new_cfg = super::lab_app_config::LabAppConfig::new(
+        std::path::PathBuf::from("stories"),
+        Vec::new(),
+    );
+    assert!(!new_cfg.alloc_overlay_enabled());
+
+    let enabled_cfg = new_cfg.with_alloc_overlay(true);
+    assert!(enabled_cfg.alloc_overlay_enabled());
+}
+
+#[cfg(feature = "visual-capture")]
+#[gpui::test]
+async fn component_lab_shares_registry_and_gates_alloc_sampling(cx: &mut TestAppContext) {
+    let temporary = tempfile::tempdir().expect("temporary story directory");
+    let stories_dir = temporary.path().join("stories");
+    let lab1 = cx.new(|cx| {
+        ComponentLab::new(
+            super::lab_app_config::LabAppConfig::new(stories_dir.clone(), Vec::new()),
+            cx,
+        )
+    });
+    let lab2 = cx.new(|cx| {
+        ComponentLab::new(
+            super::lab_app_config::LabAppConfig::new(stories_dir, Vec::new()),
+            cx,
+        )
+    });
+
+    let registry1 = lab1.read_with(cx, |lab, _| std::sync::Arc::clone(&lab.registry));
+    let registry2 = lab2.read_with(cx, |lab, _| std::sync::Arc::clone(&lab.registry));
+    assert!(
+        std::sync::Arc::ptr_eq(&registry1, &registry2),
+        "ComponentLab instances must share the cached built-in StoryRegistry"
+    );
+
+    lab1.update(cx, |lab, cx| {
+        assert_eq!(
+            lab.documents.len(),
+            1,
+            "only the initially selected story should be materialized into documents"
+        );
+        assert!(!lab.is_alloc_overlay_enabled());
+
+        // Prop change while overlay is disabled does not populate allocation samples.
+        lab.select_story("ui-kit.button".to_owned(), cx);
+        assert!(lab.documents.len() <= 2);
+        assert!(lab.set_prop_without_notify(
+            "ui-kit.button",
+            "disabled",
+            StoryPropValue::Bool(true),
+        ));
+        assert!(lab.last_sample.is_none());
+
+        // Enabling the overlay activates sampling; disabling clears it.
+        lab.set_alloc_overlay(true, cx);
+        assert!(lab.is_alloc_overlay_enabled());
+        assert!(lab.set_prop_without_notify(
+            "ui-kit.button",
+            "disabled",
+            StoryPropValue::Bool(false),
+        ));
+        assert!(lab.last_sample.is_some());
+        lab.set_alloc_overlay(false, cx);
+        assert!(!lab.is_alloc_overlay_enabled());
+        assert!(lab.last_sample.is_none());
+
+        // Matrix mode paginates and clamps across all 36 cells.
+        if !lab.matrix_mode {
+            lab.toggle_matrix(cx);
+        }
+        assert!(lab.matrix_mode);
+        lab.set_matrix_page(0, cx);
+        assert_eq!(lab.matrix_page, 0);
+        lab.next_matrix_page(cx);
+        assert_eq!(lab.matrix_page, 1);
+        lab.prev_matrix_page(cx);
+        assert_eq!(lab.matrix_page, 0);
+        lab.set_matrix_page(999, cx);
+        assert_eq!(lab.matrix_page, 3);
+    });
 }

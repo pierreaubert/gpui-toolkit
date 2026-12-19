@@ -30,9 +30,27 @@ use ndk::configuration::Configuration;
 // Well-known Android density buckets (dp/inch).
 const DENSITY_DEFAULT: i32 = 160;
 static NEXT_ANDROID_DISPLAY_ID: AtomicU64 = AtomicU64::new(1);
+/// Observed hardware VSync period in nanoseconds (0 = not yet measured).
+static DISPLAY_REFRESH_INTERVAL_NS: AtomicU64 = AtomicU64::new(0);
 
 fn next_android_display_id() -> u64 {
     NEXT_ANDROID_DISPLAY_ID.fetch_add(1, Ordering::Relaxed)
+}
+
+/// Record the active display's observed VSync period (e.g., from `AChoreographer`).
+pub fn set_display_refresh_interval(interval: Duration) {
+    if let Ok(ns) = u64::try_from(interval.as_nanos())
+        && ns > 0
+    {
+        DISPLAY_REFRESH_INTERVAL_NS.store(ns, Ordering::Release);
+    }
+}
+
+/// Observed display refresh interval from `AChoreographer`, if measured.
+#[must_use]
+pub fn display_refresh_interval() -> Option<Duration> {
+    let ns = DISPLAY_REFRESH_INTERVAL_NS.load(Ordering::Acquire);
+    (ns > 0).then(|| Duration::from_nanos(ns))
 }
 
 // ── AndroidDisplay ────────────────────────────────────────────────────────────
@@ -60,6 +78,9 @@ pub struct AndroidDisplay {
     /// Generated monotonically because the NDK does not assign stable integer
     /// display IDs at the C level.
     id: u64,
+
+    /// Optional per-display refresh interval override.
+    refresh_interval: Option<Duration>,
 }
 
 impl AndroidDisplay {
@@ -86,6 +107,7 @@ impl AndroidDisplay {
             window: Some(window.clone()),
             scale_factor,
             id,
+            refresh_interval: None,
         }
     }
 
@@ -105,7 +127,15 @@ impl AndroidDisplay {
             window: None,
             scale_factor: 1.0,
             id: next_android_display_id(),
+            refresh_interval: None,
         }
+    }
+
+    /// Attach an explicit refresh interval for this display.
+    #[must_use]
+    pub fn with_refresh_interval(mut self, interval: Duration) -> Self {
+        self.refresh_interval = Some(interval);
+        self
     }
 
     // ── geometry ──────────────────────────────────────────────────────────────
@@ -231,8 +261,7 @@ impl fmt::Debug for AndroidDisplay {
 
 impl PlatformDisplay for AndroidDisplay {
     fn refresh_interval(&self) -> Option<Duration> {
-        // The NDK surface this backend uses does not expose a refresh rate.
-        None
+        self.refresh_interval.or_else(display_refresh_interval)
     }
 
     fn id(&self) -> DisplayId {

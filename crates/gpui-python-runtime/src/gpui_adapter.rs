@@ -144,12 +144,6 @@ impl Gpui3DCache {
     pub fn lines_element(&mut self, spec: &LinesSpec) -> Result<Lines3DElement, Scene3DError> {
         let update = self.resources.upsert_lines(spec)?;
 
-        if update.dirty.is_unchanged()
-            && let Some(element) = self.lines.get(&spec.id)
-        {
-            return Ok(element.clone());
-        }
-
         let state = match self.line_states.entry(spec.id.clone()) {
             Entry::Occupied(entry) => entry.get().clone(),
             Entry::Vacant(entry) => entry
@@ -159,6 +153,14 @@ impl Gpui3DCache {
 
         if update.dirty.updates_camera() {
             *state.borrow_mut() = lines_state(spec)?;
+        }
+
+        if !update.dirty.is_new
+            && !update.dirty.updates_geometry()
+            && !update.dirty.updates_material()
+            && let Some(element) = self.lines.get(&spec.id)
+        {
+            return Ok(element.clone());
         }
 
         let scene = lines_scene(spec);
@@ -211,7 +213,9 @@ impl Gpui3DCache {
         if update.dirty.updates_camera() {
             *state.borrow_mut() = scene_state(spec)?;
         }
-        if update.dirty.is_unchanged()
+        if !update.dirty.is_new
+            && !update.dirty.updates_geometry()
+            && !update.dirty.updates_material()
             && let Some(element) = self.scenes.get(&spec.id)
         {
             if let Some(renderer) = self.gpu_renderers.get(&spec.id) {
@@ -1368,12 +1372,35 @@ mod tests {
         };
         let _first = cache.scene_element(&scene).expect("first scene");
         let first_state = cache.scene_states.get("scene").unwrap().clone();
+        let first_gpu_state = cache.gpu_states.get("scene").unwrap().clone();
+        let first_geo_rev = first_gpu_state.borrow().geometry_rev;
+        let first_field_rev = first_gpu_state.borrow().field_rev;
+        let first_positions_ptr = first_gpu_state
+            .borrow()
+            .upload
+            .as_ref()
+            .unwrap()
+            .positions_f32
+            .as_ptr();
         first_state.borrow_mut().controls.azimuth = 0.2;
         scene.camera = CameraSpec::Orbit(OrbitCameraSpec::new(3.5, 90.0, 25.0));
         let _second = cache.scene_element(&scene).expect("camera update");
         let second_state = cache.scene_states.get("scene").unwrap().clone();
         assert_eq!(Rc::as_ptr(&first_state), Rc::as_ptr(&second_state));
         assert!((second_state.borrow().controls.azimuth - 90.0_f32.to_radians()).abs() < 1e-4);
+        assert_eq!(first_gpu_state.borrow().geometry_rev, first_geo_rev);
+        assert_eq!(first_gpu_state.borrow().field_rev, first_field_rev);
+        assert_eq!(
+            first_gpu_state
+                .borrow()
+                .upload
+                .as_ref()
+                .unwrap()
+                .positions_f32
+                .as_ptr(),
+            first_positions_ptr,
+            "camera-only orbit must not rebuild or replace GPU upload buffers"
+        );
         assert_eq!(cache.scenes.len(), 1);
     }
 

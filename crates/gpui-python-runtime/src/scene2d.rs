@@ -1000,6 +1000,280 @@ impl Scene2DCache {
     }
 }
 
+/// Convert a runtime `Scene2DScene` directly into a `gpui_ui_kit::Scene2DScene`
+/// without a `serde_json` serialization/deserialization round-trip.
+///
+/// # Errors
+/// Returns an error when `scene.version` does not match `SCENE2D_SCHEMA_VERSION`.
+#[cfg(feature = "showcase")]
+pub fn scene2d_to_ui_kit(scene: &Scene2DScene) -> Result<gpui_ui_kit::Scene2DScene, String> {
+    use gpui_ui_kit::scene2d as ui;
+
+    fn convert_point(point: ScenePoint) -> ui::ScenePoint {
+        ui::ScenePoint {
+            x: point.x,
+            y: point.y,
+        }
+    }
+
+    fn convert_rect(rect: SceneRect) -> ui::SceneRect {
+        ui::SceneRect {
+            x: rect.x,
+            y: rect.y,
+            width: rect.width,
+            height: rect.height,
+        }
+    }
+
+    fn convert_color(color: Scene2DColor) -> ui::Scene2DColor {
+        ui::Scene2DColor {
+            r: color.r,
+            g: color.g,
+            b: color.b,
+            a: color.a,
+        }
+    }
+
+    fn convert_brush(brush: Scene2DBrush) -> ui::Scene2DBrush {
+        match brush {
+            Scene2DBrush::Solid { color } => ui::Scene2DBrush::Solid {
+                color: convert_color(color),
+            },
+            Scene2DBrush::LinearGradient {
+                angle_degrees,
+                from,
+                to,
+            } => ui::Scene2DBrush::LinearGradient {
+                angle_degrees,
+                from: convert_color(from),
+                to: convert_color(to),
+            },
+        }
+    }
+
+    fn convert_stroke(stroke: Scene2DStroke) -> ui::Scene2DStroke {
+        ui::Scene2DStroke {
+            width: stroke.width,
+            color: convert_color(stroke.color),
+        }
+    }
+
+    fn convert_shadow(shadow: Scene2DShadow) -> ui::Scene2DShadow {
+        ui::Scene2DShadow {
+            offset_x: shadow.offset_x,
+            offset_y: shadow.offset_y,
+            blur_radius: shadow.blur_radius,
+            color: convert_color(shadow.color),
+        }
+    }
+
+    fn convert_semantic_role(role: Scene2DSemanticRole) -> ui::Scene2DSemanticRole {
+        match role {
+            Scene2DSemanticRole::Group => ui::Scene2DSemanticRole::Group,
+            Scene2DSemanticRole::Grid => ui::Scene2DSemanticRole::Grid,
+            Scene2DSemanticRole::Row => ui::Scene2DSemanticRole::Row,
+            Scene2DSemanticRole::GridCell => ui::Scene2DSemanticRole::GridCell,
+            Scene2DSemanticRole::Button => ui::Scene2DSemanticRole::Button,
+            Scene2DSemanticRole::Image => ui::Scene2DSemanticRole::Image,
+            Scene2DSemanticRole::Status => ui::Scene2DSemanticRole::Status,
+        }
+    }
+
+    fn convert_semantic(semantic: &Scene2DSemantic) -> ui::Scene2DSemantic {
+        ui::Scene2DSemantic {
+            role: convert_semantic_role(semantic.role),
+            label: semantic.label.clone(),
+            description: semantic.description.clone(),
+            value_text: semantic.value_text.clone(),
+            selected: semantic.selected,
+            disabled: semantic.disabled,
+        }
+    }
+
+    fn convert_transform(transform: Scene2DTransform) -> ui::Scene2DTransform {
+        ui::Scene2DTransform {
+            translate_x: transform.translate_x,
+            translate_y: transform.translate_y,
+            scale_x: transform.scale_x,
+            scale_y: transform.scale_y,
+            shear_x: transform.shear_x,
+            rotation_degrees: transform.rotation_degrees,
+        }
+    }
+
+    fn convert_easing(easing: Scene2DEasing) -> ui::Scene2DEasing {
+        match easing {
+            Scene2DEasing::Linear => ui::Scene2DEasing::Linear,
+            Scene2DEasing::EaseOutQuad => ui::Scene2DEasing::EaseOutQuad,
+            Scene2DEasing::EaseOutCubic => ui::Scene2DEasing::EaseOutCubic,
+            Scene2DEasing::EaseInOutCubic => ui::Scene2DEasing::EaseInOutCubic,
+            Scene2DEasing::EaseOutBack => ui::Scene2DEasing::EaseOutBack,
+            Scene2DEasing::EaseOutBounce => ui::Scene2DEasing::EaseOutBounce,
+        }
+    }
+
+    fn convert_transition(transition: &Scene2DTransition) -> ui::Scene2DTransition {
+        ui::Scene2DTransition {
+            duration_ms: transition.duration_ms,
+            easing: convert_easing(transition.easing),
+            completion_id: transition.completion_id.clone(),
+            animate_color: transition.animate_color,
+            reveal_path: transition.reveal_path,
+        }
+    }
+
+    fn convert_text_align(align: Scene2DTextAlign) -> ui::Scene2DTextAlign {
+        match align {
+            Scene2DTextAlign::Left => ui::Scene2DTextAlign::Left,
+            Scene2DTextAlign::Center => ui::Scene2DTextAlign::Center,
+            Scene2DTextAlign::Right => ui::Scene2DTextAlign::Right,
+        }
+    }
+
+    fn convert_path_command(command: Scene2DPathCommand) -> ui::Scene2DPathCommand {
+        match command {
+            Scene2DPathCommand::MoveTo { point } => ui::Scene2DPathCommand::MoveTo {
+                point: convert_point(point),
+            },
+            Scene2DPathCommand::LineTo { point } => ui::Scene2DPathCommand::LineTo {
+                point: convert_point(point),
+            },
+            Scene2DPathCommand::QuadraticTo { control, point } => {
+                ui::Scene2DPathCommand::QuadraticTo {
+                    control: convert_point(control),
+                    point: convert_point(point),
+                }
+            }
+            Scene2DPathCommand::CubicTo {
+                control_a,
+                control_b,
+                point,
+            } => ui::Scene2DPathCommand::CubicTo {
+                control_a: convert_point(control_a),
+                control_b: convert_point(control_b),
+                point: convert_point(point),
+            },
+            Scene2DPathCommand::Close => ui::Scene2DPathCommand::Close,
+        }
+    }
+
+    fn convert_node_kind(kind: &Scene2DNodeKind) -> ui::Scene2DNodeKind {
+        match kind {
+            Scene2DNodeKind::Group { children } => ui::Scene2DNodeKind::Group {
+                children: children.iter().map(convert_node).collect(),
+            },
+            Scene2DNodeKind::Rect { rect, fill, stroke } => ui::Scene2DNodeKind::Rect {
+                rect: convert_rect(*rect),
+                fill: fill.map(convert_brush),
+                stroke: stroke.map(convert_stroke),
+            },
+            Scene2DNodeKind::RoundedRect {
+                rect,
+                radius,
+                fill,
+                stroke,
+            } => ui::Scene2DNodeKind::RoundedRect {
+                rect: convert_rect(*rect),
+                radius: *radius,
+                fill: fill.map(convert_brush),
+                stroke: stroke.map(convert_stroke),
+            },
+            Scene2DNodeKind::Circle {
+                center,
+                radius,
+                fill,
+                stroke,
+            } => ui::Scene2DNodeKind::Circle {
+                center: convert_point(*center),
+                radius: *radius,
+                fill: fill.map(convert_brush),
+                stroke: stroke.map(convert_stroke),
+            },
+            Scene2DNodeKind::Line { start, end, stroke } => ui::Scene2DNodeKind::Line {
+                start: convert_point(*start),
+                end: convert_point(*end),
+                stroke: convert_stroke(*stroke),
+            },
+            Scene2DNodeKind::Path {
+                commands,
+                fill,
+                stroke,
+            } => ui::Scene2DNodeKind::Path {
+                commands: commands.iter().copied().map(convert_path_command).collect(),
+                fill: fill.map(convert_brush),
+                stroke: stroke.map(convert_stroke),
+            },
+            Scene2DNodeKind::Text {
+                origin,
+                content,
+                size,
+                color,
+                font,
+                align,
+            } => ui::Scene2DNodeKind::Text {
+                origin: convert_point(*origin),
+                content: content.clone(),
+                size: *size,
+                color: convert_color(*color),
+                font: font.clone(),
+                align: convert_text_align(*align),
+            },
+        }
+    }
+
+    fn convert_node(node: &Scene2DNode) -> ui::Scene2DNode {
+        ui::Scene2DNode {
+            id: node.id.clone(),
+            hit_id: node.hit_id.clone(),
+            hit_bounds: node.hit_bounds.map(convert_rect),
+            clip: node.clip.map(convert_rect),
+            shadow: node.shadow.map(convert_shadow),
+            semantic: node.semantic.as_ref().map(convert_semantic),
+            transform: convert_transform(node.transform),
+            opacity: node.opacity,
+            transition: node.transition.as_ref().map(convert_transition),
+            kind: convert_node_kind(&node.kind),
+        }
+    }
+
+    fn convert_grid(grid: &GridSpec) -> ui::Scene2DGrid {
+        ui::Scene2DGrid {
+            rows: grid.rows,
+            columns: grid.columns,
+            x: grid.x,
+            y: grid.y,
+            cell_width: grid.cell_width,
+            cell_height: grid.cell_height,
+            gap: grid.gap,
+            row_labels: grid.row_labels.clone(),
+            column_labels: grid.column_labels.clone(),
+        }
+    }
+
+    if scene.version != SCENE2D_SCHEMA_VERSION {
+        return Err(format!(
+            "unsupported Scene2D schema version {}; expected {}",
+            scene.version, SCENE2D_SCHEMA_VERSION
+        ));
+    }
+
+    Ok(ui::Scene2DScene {
+        version: scene.version,
+        revision: scene.revision,
+        view_box: convert_rect(scene.view_box),
+        nodes: scene.nodes.iter().map(convert_node).collect(),
+        grid: scene.grid.as_ref().map(convert_grid),
+        semantic: scene.semantic.as_ref().map(convert_semantic),
+        background: scene.background.map(convert_brush),
+        input: ui::Scene2DInputConfig {
+            pointer: scene.input.pointer,
+            continuous: scene.input.continuous,
+            capture: scene.input.capture,
+            keyboard: scene.input.keyboard,
+        },
+    })
+}
+
 fn validate_node(
     node: &Scene2DNode,
     group_depth: usize,
@@ -2142,6 +2416,288 @@ print(json.dumps(app.to_spec(), separators=(",", ":")))
         assert_eq!(
             serde_json::from_value::<Scene2DInput>(value).expect("deserialize event"),
             event
+        );
+    }
+
+    #[cfg(feature = "showcase")]
+    #[test]
+    fn direct_scene2d_to_ui_kit_matches_json_roundtrip() {
+        let scene = Scene2DScene {
+            version: SCENE2D_SCHEMA_VERSION,
+            revision: 7,
+            semantic: Some(Scene2DSemantic {
+                role: Scene2DSemanticRole::Grid,
+                label: "Board".into(),
+                description: Some("9x9".into()),
+                value_text: Some("turn 1".into()),
+                selected: Some(false),
+                disabled: Some(false),
+            }),
+            background: Some(Scene2DBrush::LinearGradient {
+                angle_degrees: 45.0,
+                from: Scene2DColor {
+                    r: 0.1,
+                    g: 0.2,
+                    b: 0.3,
+                    a: 1.0,
+                },
+                to: Scene2DColor {
+                    r: 0.4,
+                    g: 0.5,
+                    b: 0.6,
+                    a: 0.9,
+                },
+            }),
+            view_box: SceneRect {
+                x: 0.0,
+                y: 0.0,
+                width: 200.0,
+                height: 150.0,
+            },
+            grid: Some(GridSpec {
+                rows: 3,
+                columns: 4,
+                x: 10.0,
+                y: 20.0,
+                cell_width: 30.0,
+                cell_height: 25.0,
+                gap: 2.0,
+                row_labels: vec!["R1".into(), "R2".into(), "R3".into()],
+                column_labels: vec!["C1".into(), "C2".into(), "C3".into(), "C4".into()],
+            }),
+            input: Scene2DInputConfig {
+                pointer: true,
+                continuous: true,
+                capture: false,
+                keyboard: true,
+            },
+            nodes: vec![
+                Scene2DNode {
+                    id: "grp".into(),
+                    hit_id: Some("group-hit".into()),
+                    hit_bounds: Some(SceneRect {
+                        x: 0.0,
+                        y: 0.0,
+                        width: 100.0,
+                        height: 100.0,
+                    }),
+                    clip: Some(SceneRect {
+                        x: 1.0,
+                        y: 2.0,
+                        width: 90.0,
+                        height: 80.0,
+                    }),
+                    shadow: None,
+                    opacity: 0.85,
+                    transform: Scene2DTransform {
+                        translate_x: 5.0,
+                        translate_y: 6.0,
+                        scale_x: 1.2,
+                        scale_y: 0.9,
+                        rotation_degrees: 15.0,
+                        shear_x: 0.1,
+                    },
+                    transition: Some(Scene2DTransition {
+                        duration_ms: 250,
+                        easing: Scene2DEasing::EaseOutBack,
+                        completion_id: Some("done-1".into()),
+                        animate_color: true,
+                        reveal_path: false,
+                    }),
+                    semantic: Some(Scene2DSemantic {
+                        role: Scene2DSemanticRole::Button,
+                        label: "Action".into(),
+                        description: None,
+                        value_text: None,
+                        selected: Some(true),
+                        disabled: None,
+                    }),
+                    kind: Scene2DNodeKind::Group {
+                        children: vec![
+                            Scene2DNode {
+                                id: "rect".into(),
+                                hit_id: None,
+                                hit_bounds: None,
+                                clip: None,
+                                shadow: Some(Scene2DShadow {
+                                    offset_x: 2.0,
+                                    offset_y: 3.0,
+                                    blur_radius: 4.0,
+                                    color: Scene2DColor {
+                                        r: 0.0,
+                                        g: 0.0,
+                                        b: 0.0,
+                                        a: 0.5,
+                                    },
+                                }),
+                                opacity: 1.0,
+                                transform: Scene2DTransform::default(),
+                                transition: None,
+                                semantic: None,
+                                kind: Scene2DNodeKind::RoundedRect {
+                                    rect: SceneRect {
+                                        x: 4.0,
+                                        y: 5.0,
+                                        width: 40.0,
+                                        height: 20.0,
+                                    },
+                                    radius: 6.0,
+                                    fill: Some(Scene2DBrush::Solid {
+                                        color: Scene2DColor {
+                                            r: 1.0,
+                                            g: 0.5,
+                                            b: 0.25,
+                                            a: 1.0,
+                                        },
+                                    }),
+                                    stroke: Some(Scene2DStroke {
+                                        width: 1.5,
+                                        color: Scene2DColor {
+                                            r: 0.0,
+                                            g: 0.0,
+                                            b: 0.0,
+                                            a: 1.0,
+                                        },
+                                    }),
+                                },
+                            },
+                            Scene2DNode {
+                                id: "path".into(),
+                                hit_id: None,
+                                hit_bounds: None,
+                                clip: None,
+                                shadow: None,
+                                opacity: 1.0,
+                                transform: Scene2DTransform::default(),
+                                transition: Some(Scene2DTransition {
+                                    duration_ms: 120,
+                                    easing: Scene2DEasing::EaseOutBounce,
+                                    completion_id: None,
+                                    animate_color: false,
+                                    reveal_path: true,
+                                }),
+                                semantic: None,
+                                kind: Scene2DNodeKind::Path {
+                                    commands: vec![
+                                        Scene2DPathCommand::MoveTo {
+                                            point: ScenePoint { x: 0.0, y: 0.0 },
+                                        },
+                                        Scene2DPathCommand::LineTo {
+                                            point: ScenePoint { x: 10.0, y: 5.0 },
+                                        },
+                                        Scene2DPathCommand::QuadraticTo {
+                                            control: ScenePoint { x: 15.0, y: 0.0 },
+                                            point: ScenePoint { x: 20.0, y: 10.0 },
+                                        },
+                                        Scene2DPathCommand::CubicTo {
+                                            control_a: ScenePoint { x: 25.0, y: 12.0 },
+                                            control_b: ScenePoint { x: 30.0, y: 8.0 },
+                                            point: ScenePoint { x: 35.0, y: 15.0 },
+                                        },
+                                        Scene2DPathCommand::Close,
+                                    ],
+                                    fill: None,
+                                    stroke: Some(Scene2DStroke {
+                                        width: 2.0,
+                                        color: Scene2DColor {
+                                            r: 0.2,
+                                            g: 0.8,
+                                            b: 0.4,
+                                            a: 1.0,
+                                        },
+                                    }),
+                                },
+                            },
+                            Scene2DNode {
+                                id: "label".into(),
+                                hit_id: None,
+                                hit_bounds: None,
+                                clip: None,
+                                shadow: None,
+                                opacity: 1.0,
+                                transform: Scene2DTransform::default(),
+                                transition: None,
+                                semantic: None,
+                                kind: Scene2DNodeKind::Text {
+                                    origin: ScenePoint { x: 12.0, y: 14.0 },
+                                    content: "Score: 42".into(),
+                                    size: 16.0,
+                                    color: Scene2DColor {
+                                        r: 1.0,
+                                        g: 1.0,
+                                        b: 1.0,
+                                        a: 1.0,
+                                    },
+                                    font: Some("Inter".into()),
+                                    align: Scene2DTextAlign::Center,
+                                },
+                            },
+                        ],
+                    },
+                },
+                Scene2DNode {
+                    id: "dot".into(),
+                    hit_id: None,
+                    hit_bounds: None,
+                    clip: None,
+                    shadow: None,
+                    opacity: 1.0,
+                    transform: Scene2DTransform::default(),
+                    transition: None,
+                    semantic: None,
+                    kind: Scene2DNodeKind::Circle {
+                        center: ScenePoint { x: 50.0, y: 50.0 },
+                        radius: 8.0,
+                        fill: Some(Scene2DBrush::Solid {
+                            color: Scene2DColor {
+                                r: 0.9,
+                                g: 0.1,
+                                b: 0.2,
+                                a: 1.0,
+                            },
+                        }),
+                        stroke: None,
+                    },
+                },
+                Scene2DNode {
+                    id: "seg".into(),
+                    hit_id: None,
+                    hit_bounds: None,
+                    clip: None,
+                    shadow: None,
+                    opacity: 1.0,
+                    transform: Scene2DTransform::default(),
+                    transition: None,
+                    semantic: None,
+                    kind: Scene2DNodeKind::Line {
+                        start: ScenePoint { x: 1.0, y: 2.0 },
+                        end: ScenePoint { x: 9.0, y: 8.0 },
+                        stroke: Scene2DStroke {
+                            width: 1.0,
+                            color: Scene2DColor {
+                                r: 0.3,
+                                g: 0.4,
+                                b: 0.5,
+                                a: 1.0,
+                            },
+                        },
+                    },
+                },
+            ],
+        };
+
+        let direct = scene2d_to_ui_kit(&scene).expect("direct conversion succeeds");
+        let via_json: gpui_ui_kit::Scene2DScene =
+            serde_json::from_value(serde_json::to_value(&scene).expect("to_value"))
+                .expect("from_value");
+        assert_eq!(direct, via_json);
+
+        let mut bad_version = scene;
+        bad_version.version = SCENE2D_SCHEMA_VERSION + 1;
+        assert!(
+            scene2d_to_ui_kit(&bad_version)
+                .unwrap_err()
+                .contains("unsupported Scene2D schema version")
         );
     }
 }

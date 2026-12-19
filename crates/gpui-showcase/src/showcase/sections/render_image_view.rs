@@ -1,14 +1,21 @@
 use super::prelude::*;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
+
+fn demo_image() -> Arc<gpui::Image> {
+    static IMAGE: OnceLock<Arc<gpui::Image>> = OnceLock::new();
+    Arc::clone(IMAGE.get_or_init(|| {
+        Arc::new(gpui::Image::from_bytes(
+            gpui::ImageFormat::Png,
+            include_bytes!("../../../../gpui-ui-kit/docs/images/3.png").to_vec(),
+        ))
+    }))
+}
 
 impl Showcase {
     pub(crate) fn render_image_view_section(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let section_title = cx.t(TranslationKey::SectionImageView);
         let _theme = cx.theme();
-        let image = Arc::new(gpui::Image::from_bytes(
-            gpui::ImageFormat::Png,
-            include_bytes!("../../../../gpui-ui-kit/docs/images/3.png").to_vec(),
-        ));
+        let image = demo_image();
 
         VStack::new()
             .spacing(StackSpacing::Lg)
@@ -99,5 +106,18 @@ impl Showcase {
                     )
                     .build(),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn demo_image_reuses_cached_arc_and_image_id() {
+        let first = demo_image();
+        let second = demo_image();
+        assert!(Arc::ptr_eq(&first, &second));
+        assert_eq!(first.id(), second.id());
     }
 }

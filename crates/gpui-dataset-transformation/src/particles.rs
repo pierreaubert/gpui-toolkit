@@ -10,8 +10,10 @@
 // Rust guideline compliant 2026-02-21
 
 use crate::TransformError;
-use crate::streamline::Tracer;
+use crate::stencil::{StencilLocator, sample_values};
 use gpui_mesh::{Association, CellType, Cells, DataSet, Field, TimeAxis, TimeSeries};
+use std::collections::HashMap;
+use std::sync::Arc;
 
 /// Options for [`particle_frames`].
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -64,21 +66,105 @@ impl Default for ParticleOptions {
     }
 }
 
+type GeoPtrKey = (
+    *const [f64; 3],
+    usize,
+    *const CellType,
+    usize,
+    *const u64,
+    usize,
+    *const u32,
+    usize,
+);
+
+fn geo_ptr_key(ds: &DataSet) -> GeoPtrKey {
+    (
+        ds.positions.as_ptr(),
+        ds.positions.len(),
+        ds.cells.types.as_ptr(),
+        ds.cells.types.len(),
+        ds.cells.offsets.as_ptr(),
+        ds.cells.offsets.len(),
+        ds.cells.connectivity.as_ptr(),
+        ds.cells.connectivity.len(),
+    )
+}
+
+fn same_geometry_values(a: &DataSet, b: &DataSet) -> bool {
+    let same_pos = Arc::ptr_eq(&a.positions, &b.positions)
+        || (a.positions.len() == b.positions.len()
+            && a.positions.first() == b.positions.first()
+            && a.positions.last() == b.positions.last()
+            && a.positions.as_ref() == b.positions.as_ref());
+    if !same_pos {
+        return false;
+    }
+    let same_types = Arc::ptr_eq(&a.cells.types, &b.cells.types)
+        || (a.cells.types.len() == b.cells.types.len()
+            && a.cells.types.as_ref() == b.cells.types.as_ref());
+    if !same_types {
+        return false;
+    }
+    let same_offsets = Arc::ptr_eq(&a.cells.offsets, &b.cells.offsets)
+        || (a.cells.offsets.len() == b.cells.offsets.len()
+            && a.cells.offsets.as_ref() == b.cells.offsets.as_ref());
+    if !same_offsets {
+        return false;
+    }
+    Arc::ptr_eq(&a.cells.connectivity, &b.cells.connectivity)
+        || (a.cells.connectivity.len() == b.cells.connectivity.len()
+            && a.cells.connectivity.as_ref() == b.cells.connectivity.as_ref())
+}
+
+fn same_valid_mask(a: Option<&Arc<[bool]>>, b: Option<&Arc<[bool]>>) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(a), Some(b)) => Arc::ptr_eq(a, b) || a.as_ref() == b.as_ref(),
+        _ => false,
+    }
+}
+
+struct TimeStep<'a> {
+    locator_idx: usize,
+    valid_id: usize,
+    vectors: &'a [[f64; 3]],
+    extra_valid: Option<&'a [bool]>,
+    all_missing: bool,
+}
+
 /// Space-time velocity sampler over a series' steps.
 ///
 /// Spatial sampling is barycentric inside each step's tetrahedralisation;
-/// temporal sampling blends the two bracketing steps.
+/// temporal sampling blends the two bracketing steps. Steps that share
+/// identical mesh geometry reuse a single [`StencilLocator`], and temporal
+/// blends across a static topology with matching validity perform one cell
+/// lookup and evaluate both time steps with the cached weights.
 pub(crate) struct TimeSampler<'a> {
     axis: TimeAxis<'a>,
-    tracers: Vec<Tracer<'a>>,
+    locators: Vec<StencilLocator<'a>>,
+    steps: Vec<TimeStep<'a>>,
 }
 
 impl<'a> TimeSampler<'a> {
     pub(crate) fn new(series: &'a TimeSeries, field_name: &str) -> Result<Self, TransformError> {
         series.validate()?;
-        let mut tracers = Vec::with_capacity(series.len());
-        let mut units = None::<&Option<std::sync::Arc<str>>>;
-        for step in &series.steps {
+        struct RawStep<'a> {
+            locator_idx: usize,
+            vectors: &'a [[f64; 3]],
+            valid: Option<&'a Arc<[bool]>>,
+            all_missing: bool,
+        }
+        struct GeoGroup<'a> {
+            rep: &'a DataSet,
+            step_indices: Vec<usize>,
+        }
+
+        let mut raw_steps = Vec::with_capacity(series.len());
+        let mut groups: Vec<GeoGroup<'a>> = Vec::new();
+        let mut ptr_map: HashMap<GeoPtrKey, usize> = HashMap::new();
+        let mut units = None::<&Option<Arc<str>>>;
+
+        for (step_idx, step) in series.steps.iter().enumerate() {
             let field = step
                 .field(Association::Point, field_name)
                 .ok_or_else(|| TransformError::FieldNotFound(field_name.to_string()))?;
@@ -95,18 +181,134 @@ impl<'a> TimeSampler<'a> {
                 });
             }
             units = Some(&field.unit);
-            let tracer = Tracer::new(step, vectors, field.valid.as_deref());
-            if !tracer.has_volume() {
+            if !step.cells.types.iter().any(|kind| kind.is_volume()) {
                 return Err(TransformError::Degenerate(
                     "time step holds no volume cells".into(),
                 ));
             }
-            tracers.push(tracer);
+            let all_missing = field
+                .valid
+                .as_ref()
+                .is_some_and(|mask| mask.iter().all(|v| !v));
+            let eff_valid = field
+                .valid
+                .as_ref()
+                .filter(|mask| !mask.iter().all(|v| *v));
+
+            let key = geo_ptr_key(step);
+            let locator_idx = if let Some(&idx) = ptr_map.get(&key) {
+                idx
+            } else if let Some(last_idx) = groups.len().checked_sub(1)
+                && same_geometry_values(groups[last_idx].rep, step)
+            {
+                ptr_map.insert(key, last_idx);
+                last_idx
+            } else {
+                let idx = groups.len();
+                groups.push(GeoGroup {
+                    rep: step,
+                    step_indices: Vec::new(),
+                });
+                ptr_map.insert(key, idx);
+                idx
+            };
+            groups[locator_idx].step_indices.push(step_idx);
+            raw_steps.push(RawStep {
+                locator_idx,
+                vectors,
+                valid: eff_valid,
+                all_missing,
+            });
         }
+
+        let mut locators = Vec::with_capacity(groups.len());
+        let mut steps: Vec<TimeStep<'a>> = raw_steps
+            .iter()
+            .map(|raw| TimeStep {
+                locator_idx: raw.locator_idx,
+                valid_id: 0,
+                vectors: raw.vectors,
+                extra_valid: None,
+                all_missing: raw.all_missing,
+            })
+            .collect();
+
+        for group in &groups {
+            // Assign compact per-group validity ids so identical masks match in O(1).
+            let mut active_masks: Vec<Option<&'a Arc<[bool]>>> = Vec::new();
+            let mut first_all_missing: Option<&'a [bool]> = None;
+            for &si in &group.step_indices {
+                let raw = &raw_steps[si];
+                if raw.all_missing {
+                    if first_all_missing.is_none() {
+                        first_all_missing = raw.valid.map(Arc::as_ref);
+                    }
+                    continue;
+                }
+                let vid = if let Some(pos) = active_masks
+                    .iter()
+                    .position(|&existing| same_valid_mask(existing, raw.valid))
+                {
+                    pos
+                } else {
+                    let pos = active_masks.len();
+                    active_masks.push(raw.valid);
+                    pos
+                };
+                steps[si].valid_id = vid;
+            }
+            match active_masks.len() {
+                0 => {
+                    // Every step in this geometry group is wholly missing; build an empty locator.
+                    locators.push(StencilLocator::new(group.rep, first_all_missing));
+                }
+                1 => {
+                    // Every active step in this geometry group shares one validity mask;
+                    // bake it directly into the shared BVH so dead cells are pruned once.
+                    let common = active_masks[0].map(Arc::as_ref);
+                    locators.push(StencilLocator::new(group.rep, common));
+                }
+                _ => {
+                    // Active steps share geometry with differing masks; build one unmasked
+                    // shared BVH and apply each step's mask during queries.
+                    locators.push(StencilLocator::new(group.rep, None));
+                    for &si in &group.step_indices {
+                        if !raw_steps[si].all_missing {
+                            steps[si].extra_valid = raw_steps[si].valid.map(Arc::as_ref);
+                        }
+                    }
+                }
+            }
+        }
+
         Ok(Self {
             axis: series.time_axis()?,
-            tracers,
+            locators,
+            steps,
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn locator_count(&self) -> usize {
+        self.locators.len()
+    }
+
+    fn sample_step(
+        &self,
+        step_idx: usize,
+        p: [f64; 3],
+        last_cell: &mut Option<usize>,
+    ) -> Option<[f64; 3]> {
+        let step = &self.steps[step_idx];
+        if step.all_missing {
+            return None;
+        }
+        let (nodes, weights) = self.locators[step.locator_idx].weights_with_hint_masked(
+            p,
+            step.extra_valid,
+            last_cell,
+        )?;
+        sample_values(step.vectors, nodes, weights)
     }
 
     pub(crate) fn velocity_at_with_hint(
@@ -120,13 +322,32 @@ impl<'a> TimeSampler<'a> {
         }
         let (lo, hi, frac) = self.axis.locate(time).ok()?;
         if frac == 1.0 {
-            return self.tracers[hi].velocity_with_hint(p, last_cell);
+            return self.sample_step(hi, p, last_cell);
         }
-        let v_lo = self.tracers[lo].velocity_with_hint(p, last_cell)?;
         if lo == hi || frac == 0.0 {
-            return Some(v_lo);
+            return self.sample_step(lo, p, last_cell);
         }
-        let v_hi = self.tracers[hi].velocity_with_hint(p, last_cell)?;
+        let step_lo = &self.steps[lo];
+        let step_hi = &self.steps[hi];
+        if step_lo.all_missing || step_hi.all_missing {
+            return None;
+        }
+        if step_lo.locator_idx == step_hi.locator_idx && step_lo.valid_id == step_hi.valid_id {
+            let (nodes, weights) = self.locators[step_lo.locator_idx].weights_with_hint_masked(
+                p,
+                step_lo.extra_valid,
+                last_cell,
+            )?;
+            let v_lo = sample_values(step_lo.vectors, nodes, weights)?;
+            let v_hi = sample_values(step_hi.vectors, nodes, weights)?;
+            return Some([
+                crate::convert::blend(v_lo[0], v_hi[0], frac),
+                crate::convert::blend(v_lo[1], v_hi[1], frac),
+                crate::convert::blend(v_lo[2], v_hi[2], frac),
+            ]);
+        }
+        let v_lo = self.sample_step(lo, p, last_cell)?;
+        let v_hi = self.sample_step(hi, p, last_cell)?;
         Some([
             crate::convert::blend(v_lo[0], v_hi[0], frac),
             crate::convert::blend(v_lo[1], v_hi[1], frac),
@@ -393,6 +614,88 @@ mod tests {
                 .to_string()
                 .contains("nope")
         );
+    }
+
+    #[test]
+    fn time_sampler_shares_bvh_on_static_topology_and_preserves_masks() {
+        // 1. Shared-Arc static topology across 5 steps -> 1 shared StencilLocator.
+        let base = DataSet::structured_grid("static", [4, 4, 4], [0.0; 3], [1.0; 3]).unwrap();
+        let n = base.point_count();
+        let shared_steps: Vec<DataSet> = (0..5)
+            .map(|k| {
+                base.clone().with_field(Field::vector(
+                    "v",
+                    vec![[f64::from(k) + 1.0, 2.0 * f64::from(k), -0.5]; n],
+                ))
+            })
+            .collect();
+        let shared_series =
+            TimeSeries::new(shared_steps, vec![0.0, 1.0, 2.0, 3.0, 4.0]).unwrap();
+        let sampler = TimeSampler::new(&shared_series, "v").unwrap();
+        assert_eq!(sampler.locator_count(), 1);
+        let mut cell = None;
+        let v = sampler
+            .velocity_at_with_hint([1.3, 1.7, 0.4], 1.25, &mut cell)
+            .unwrap();
+        assert!((v[0] - 2.25).abs() < 1e-12);
+        assert!((v[1] - 2.5).abs() < 1e-12);
+        assert!((v[2] + 0.5).abs() < 1e-12);
+
+        // 2. Independently-constructed identical grids -> 1 shared StencilLocator.
+        let cloned_series = uniform_series(4);
+        let cloned_sampler = TimeSampler::new(&cloned_series, "v").unwrap();
+        assert_eq!(cloned_sampler.locator_count(), 1);
+
+        // 3. Moving mesh (distinct origins) -> 1 StencilLocator per distinct mesh.
+        let moving_steps: Vec<DataSet> = (0..3)
+            .map(|k| {
+                let ds = DataSet::structured_grid(
+                    "moving",
+                    [3, 3, 3],
+                    [f64::from(k) * 0.5, 0.0, 0.0],
+                    [1.0; 3],
+                )
+                .unwrap();
+                let count = ds.point_count();
+                ds.with_field(Field::vector("v", vec![[f64::from(k), 0.0, 0.0]; count]))
+            })
+            .collect();
+        let moving_series = TimeSeries::new(moving_steps, vec![0.0, 1.0, 2.0]).unwrap();
+        let moving_sampler = TimeSampler::new(&moving_series, "v").unwrap();
+        assert_eq!(moving_sampler.locator_count(), 3);
+
+        // 4. Static topology with differing per-step validity masks -> 1 shared BVH,
+        //    respecting each step's mask accurately.
+        let mut s0 = base
+            .clone()
+            .with_field(Field::vector("v", vec![[1.0, 0.0, 0.0]; n]));
+        let mut s1 = base
+            .clone()
+            .with_field(Field::vector("v", vec![[3.0, 0.0, 0.0]; n]));
+        let mut mask1 = vec![true; n];
+        mask1[0] = false;
+        s0.point_data[0].valid = None;
+        s1.point_data[0].valid = Some(mask1.into());
+        let masked_series = TimeSeries::new(vec![s0, s1], vec![0.0, 1.0]).unwrap();
+        let masked_sampler = TimeSampler::new(&masked_series, "v").unwrap();
+        assert_eq!(masked_sampler.locator_count(), 1);
+        let mut hint = None;
+        // Near vertex 0 (invalid in step 1): t=0 works, t=0.5 is unsupported.
+        assert!(
+            masked_sampler
+                .velocity_at_with_hint([0.1, 0.1, 0.1], 0.0, &mut hint)
+                .is_some()
+        );
+        assert!(
+            masked_sampler
+                .velocity_at_with_hint([0.1, 0.1, 0.1], 0.5, &mut hint)
+                .is_none()
+        );
+        // Far from vertex 0 (valid in both steps): blends cleanly to 2.0.
+        let far = masked_sampler
+            .velocity_at_with_hint([2.5, 2.5, 2.5], 0.5, &mut hint)
+            .unwrap();
+        assert!((far[0] - 2.0).abs() < 1e-12);
     }
 }
 

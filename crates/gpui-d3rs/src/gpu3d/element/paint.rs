@@ -4,18 +4,17 @@ use crate::shape::contour_smoothing::StrokePoint;
 use glam::Vec3;
 use gpui::*;
 
-pub(super) fn paint_stroke_segment(
+/// Append a polyline segment into an existing `PathBuilder` so callers can
+/// batch all segments sharing a stroke style into a single `window.paint_path`.
+pub(super) fn push_stroke_segment(
+    builder: &mut PathBuilder,
     segment: &[StrokePoint],
     bounds: Bounds<Pixels>,
-    width_px: f32,
-    color: Rgba,
-    window: &mut Window,
-) {
+) -> bool {
     if segment.len() < 2 {
-        return;
+        return false;
     }
 
-    let mut builder = PathBuilder::stroke(px(width_px));
     builder.move_to(Point {
         x: px(segment[0].x) + bounds.origin.x,
         y: px(segment[0].y) + bounds.origin.y,
@@ -26,25 +25,26 @@ pub(super) fn paint_stroke_segment(
             y: px(point.y) + bounds.origin.y,
         });
     }
-    if let Ok(path) = builder.build() {
-        window.paint_path(path, color);
-    }
+    true
 }
 
-pub(super) fn paint_depth_clipped_stroke_segment(
+/// Sample `start..=end` against `depth_buffer` and append each visible run into
+/// the caller-owned `builder`, reusing `visible_run` across segments to avoid
+/// per-segment allocations and `paint_path` calls.
+pub(super) fn push_depth_clipped_stroke_segment(
+    builder: &mut PathBuilder,
     start: Vec3,
     end: Vec3,
     depth_buffer: &ProjectedDepthBuffer,
     bounds: Bounds<Pixels>,
-    width_px: f32,
-    color: Rgba,
-    window: &mut Window,
-) {
+    visible_run: &mut Vec<StrokePoint>,
+) -> bool {
     let screen_length = (end - start).truncate().length();
     let steps = (screen_length / ISOLINE_OCCLUSION_SAMPLE_PX)
         .ceil()
         .max(1.0) as usize;
-    let mut visible_run = Vec::new();
+    visible_run.clear();
+    let mut emitted = false;
 
     for step in 0..=steps {
         let t = step as f32 / steps as f32;
@@ -53,13 +53,14 @@ pub(super) fn paint_depth_clipped_stroke_segment(
             visible_run.push(StrokePoint::new(point.x, point.y));
         } else {
             if visible_run.len() >= 2 {
-                paint_stroke_segment(&visible_run, bounds, width_px, color, window);
+                emitted |= push_stroke_segment(builder, visible_run, bounds);
             }
             visible_run.clear();
         }
     }
 
     if visible_run.len() >= 2 {
-        paint_stroke_segment(&visible_run, bounds, width_px, color, window);
+        emitted |= push_stroke_segment(builder, visible_run, bounds);
     }
+    emitted
 }

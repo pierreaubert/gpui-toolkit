@@ -1,7 +1,8 @@
 use d3rs::gpu3d::{
     Camera3D, CartesianGridLineDebugKind, OrbitControls, Projection, StandardView, Surface3DConfig,
     SurfaceData, cartesian_grid_lines_for_testing, projected_surface_depth_visibility_for_testing,
-    transparent_surface_clear_color_for_testing, unpremultiply_rgba_for_testing,
+    readback_unpadded_pixels_for_testing, transparent_surface_clear_color_for_testing,
+    unpremultiply_rgba_for_testing,
 };
 use d3rs::mesh::MeshBounds;
 use glam::Vec3;
@@ -152,6 +153,47 @@ fn transparent_surface_pixels_are_unpremultiplied_for_gpui_image() {
     assert_eq!(
         pixels,
         vec![64, 128, 191, 128, 10, 20, 30, 255, 8, 9, 10, 0]
+    );
+}
+
+#[test]
+fn lut_unpremultiply_matches_exact_rational_rounding_for_all_byte_pairs() {
+    for alpha in 1..=254u8 {
+        let mut pixels = Vec::with_capacity(256 * 4);
+        for channel in 0..=255u8 {
+            pixels.extend_from_slice(&[channel, channel, channel, alpha]);
+        }
+        unpremultiply_rgba_for_testing(&mut pixels);
+        for channel in 0..=255u8 {
+            let expected = ((f64::from(channel) * 255.0 / f64::from(alpha))
+                .round()
+                .clamp(0.0, 255.0)) as u8;
+            let base = usize::from(channel) * 4;
+            assert_eq!(
+                pixels[base], expected,
+                "mismatch for channel={channel}, alpha={alpha}"
+            );
+            assert_eq!(pixels[base + 3], alpha);
+        }
+    }
+}
+
+#[test]
+fn fused_readback_unpads_unpremultiplies_and_swizzles_bgra() {
+    // 2x2 image with 256-byte padded stride.
+    let mut padded = vec![0xAAu8; 512];
+    // Row 0: semi-transparent (32, 64, 96, 128), opaque (253, 14, 13, 255)
+    padded[0..8].copy_from_slice(&[32, 64, 96, 128, 253, 14, 13, 255]);
+    // Row 1: transparent (8, 9, 10, 0), semi-transparent (64, 0, 128, 128)
+    padded[256..264].copy_from_slice(&[8, 9, 10, 0, 64, 0, 128, 128]);
+
+    let fused = readback_unpadded_pixels_for_testing(&padded, 2, 2, 256, true, true);
+    assert_eq!(
+        fused,
+        vec![
+            191, 128, 64, 128, 13, 14, 253, 255, //
+            10, 9, 8, 0, 255, 0, 128, 128,
+        ]
     );
 }
 

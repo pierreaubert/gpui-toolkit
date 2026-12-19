@@ -16,6 +16,8 @@ use crate::shape::ScatterPoint;
 use gpui::IntoElement;
 #[cfg(not(feature = "vello-gpui"))]
 use gpui::{Bounds, Pixels};
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
 /// Rendering policy for [`render_lod_scatter`].
@@ -96,6 +98,7 @@ const MAX_DENSITY_DIMENSION: usize = 1024;
 pub struct LodScatter {
     normalized: Arc<[(f64, f64)]>,
     pyramid: Option<Arc<DensityPyramid>>,
+    data_hash: u64,
 }
 
 impl LodScatter {
@@ -106,6 +109,14 @@ impl LodScatter {
             .filter(|(x, y)| x.is_finite() && y.is_finite())
             .collect::<Vec<_>>()
             .into();
+        let mut hasher = DefaultHasher::new();
+        normalized.len().hash(&mut hasher);
+        for &(x, y) in normalized.iter() {
+            x.to_bits().hash(&mut hasher);
+            y.to_bits().hash(&mut hasher);
+        }
+        pyramid_dimension.hash(&mut hasher);
+        let data_hash = hasher.finish();
         let (x, y): (Vec<_>, Vec<_>) = normalized.iter().copied().unzip();
         let pyramid = DensityPyramid::build(
             &x,
@@ -118,6 +129,7 @@ impl LodScatter {
         Self {
             normalized,
             pyramid,
+            data_hash,
         }
     }
 
@@ -136,8 +148,14 @@ impl LodScatter {
     }
 
     #[cfg(feature = "vello-gpui")]
+    #[track_caller]
     pub fn render(&self, config: &LodScatterConfig) -> crate::vello2d::VelloChartElement {
-        render_cached_scatter_vello(self.normalized.clone(), self.pyramid.clone(), config)
+        render_cached_scatter_vello(
+            self.normalized.clone(),
+            self.pyramid.clone(),
+            self.data_hash,
+            config,
+        )
     }
 }
 
@@ -226,86 +244,202 @@ fn render_cached_scatter(
 }
 
 #[cfg(feature = "vello-gpui")]
+fn lod_scatter_scene_cache_key(
+    data_hash: u64,
+    has_pyramid: bool,
+    config: &LodScatterConfig,
+) -> u64 {
+    let color = to_color4(&config.color, config.opacity);
+    let mut key = crate::vello2d::SceneCacheKey::new();
+    key.add(data_hash)
+        .add(has_pyramid)
+        .add_f32(color[0])
+        .add_f32(color[1])
+        .add_f32(color[2])
+        .add_f32(color[3])
+        .add_f32(config.point_radius.max(0.0))
+        .add(config.direct_point_budget)
+        .add(config.max_upsample.max(1))
+        .add_f64(config.viewport.x0)
+        .add_f64(config.viewport.x1)
+        .add_f64(config.viewport.y0)
+        .add_f64(config.viewport.y1);
+    key.finish()
+}
+
+#[cfg(feature = "vello-gpui")]
+#[inline]
+fn push_rect_elements(
+    path: &mut crate::vello2d::kurbo::BezPath,
+    x0: f64,
+    y0: f64,
+    x1: f64,
+    y1: f64,
+) {
+    use crate::vello2d::kurbo::PathEl;
+    path.push(PathEl::MoveTo((x0, y0).into()));
+    path.push(PathEl::LineTo((x1, y0).into()));
+    path.push(PathEl::LineTo((x1, y1).into()));
+    path.push(PathEl::LineTo((x0, y1).into()));
+    path.push(PathEl::ClosePath);
+}
+
+#[cfg(feature = "vello-gpui")]
+fn lod_scatter_chart_scene(
+    normalized: &[(f64, f64)],
+    pyramid: Option<&DensityPyramid>,
+    color: [f32; 4],
+    point_radius: f32,
+    direct: bool,
+    viewport: LodBounds,
+    max_upsample: usize,
+    width: f32,
+    height: f32,
+) -> crate::vello2d::ChartScene {
+    use crate::vello2d::kurbo::{BezPath, Circle, Shape};
+    use crate::vello2d::peniko::{Brush, Color};
+
+    let mut scene = crate::vello2d::ChartScene::new();
+    let brush = |rgba: [f32; 4]| Brush::Solid(Color::new(rgba));
+    if direct {
+        if point_radius > 0.0 {
+            let mut path = BezPath::new();
+            let radius = f64::from(point_radius);
+            let w = f64::from(width);
+            let h = f64::from(height);
+            for &(x, y) in normalized {
+                if (0.0..=1.0).contains(&x) && (0.0..=1.0).contains(&y) {
+                    path.extend(Circle::new((x * w, (1.0 - y) * h), radius).path_elements(0.1));
+                }
+            }
+            if !path.is_empty() {
+                scene.fill_path(path, brush(color));
+            }
+        }
+        return scene;
+    }
+
+    let grid_width = width.ceil().clamp(1.0, MAX_DENSITY_DIMENSION as f32) as usize;
+    let grid_height = height.ceil().clamp(1.0, MAX_DENSITY_DIMENSION as f32) as usize;
+    let Some(grid) =
+        pyramid.and_then(|pyramid| pyramid.compose(viewport, grid_width, grid_height, max_upsample))
+    else {
+        let x_span = viewport.x1 - viewport.x0;
+        let y_span = viewport.y1 - viewport.y0;
+        let radius = f64::from(point_radius.max(1.5));
+        let w = f64::from(width);
+        let h = f64::from(height);
+        let mut path = BezPath::new();
+        for &(x, y) in normalized {
+            if x < viewport.x0 || x > viewport.x1 || y < viewport.y0 || y > viewport.y1 {
+                continue;
+            }
+            let cx = (x - viewport.x0) / x_span * w;
+            let cy = (1.0 - (y - viewport.y0) / y_span) * h;
+            path.extend(Circle::new((cx, cy), radius).path_elements(0.1));
+        }
+        if !path.is_empty() {
+            scene.fill_path(path, brush(color));
+        }
+        return scene;
+    };
+    let maximum = grid.values.iter().copied().fold(0.0_f32, f32::max);
+    if maximum <= 0.0 {
+        return scene;
+    }
+    let denominator = (1.0 + maximum).ln();
+    let cell_width = width / grid.width as f32;
+    let cell_height = height / grid.height as f32;
+    let cell_w_ceil = f64::from(cell_width.ceil());
+    let cell_h_ceil = f64::from(cell_height.ceil());
+
+    // Batch density rects by quantized 8-bit alpha (at most 255 fill commands)
+    // and merge contiguous horizontal runs of equal alpha within each row.
+    let mut alpha_buckets: Vec<Option<BezPath>> = vec![None; 256];
+    for grid_row in 0..grid.height {
+        let row = grid.height - grid_row - 1;
+        let y0 = f64::from(row as f32 * cell_height);
+        let y1 = y0 + cell_h_ceil;
+        let row_offset = grid_row * grid.width;
+
+        let mut run_alpha: u8 = 0;
+        let mut run_start_col: usize = 0;
+        let mut run_end_col: usize = 0;
+
+        for column in 0..grid.width {
+            let count = grid.values[row_offset + column];
+            let alpha_u8 = if count <= 0.0 {
+                0
+            } else {
+                let alpha = color[3] * ((1.0 + count).ln() / denominator);
+                (alpha.clamp(0.0, 1.0) * 255.0).round() as u8
+            };
+
+            if alpha_u8 == run_alpha {
+                if run_alpha != 0 {
+                    run_end_col = column;
+                }
+            } else {
+                if run_alpha != 0 {
+                    let x0 = f64::from(run_start_col as f32 * cell_width);
+                    let x1 = f64::from(run_end_col as f32 * cell_width) + cell_w_ceil;
+                    let path = alpha_buckets[usize::from(run_alpha)].get_or_insert_with(BezPath::new);
+                    push_rect_elements(path, x0, y0, x1, y1);
+                }
+                run_alpha = alpha_u8;
+                run_start_col = column;
+                run_end_col = column;
+            }
+        }
+
+        if run_alpha != 0 {
+            let x0 = f64::from(run_start_col as f32 * cell_width);
+            let x1 = f64::from(run_end_col as f32 * cell_width) + cell_w_ceil;
+            let path = alpha_buckets[usize::from(run_alpha)].get_or_insert_with(BezPath::new);
+            push_rect_elements(path, x0, y0, x1, y1);
+        }
+    }
+
+    for (alpha_u8, bucket) in alpha_buckets.into_iter().enumerate().skip(1) {
+        if let Some(path) = bucket
+            && !path.is_empty()
+        {
+            let alpha = alpha_u8 as f32 / 255.0;
+            scene.fill_path(path, brush([color[0], color[1], color[2], alpha]));
+        }
+    }
+    scene
+}
+
+#[cfg(feature = "vello-gpui")]
+#[track_caller]
 fn render_cached_scatter_vello(
     normalized: Arc<[(f64, f64)]>,
     pyramid: Option<Arc<DensityPyramid>>,
+    data_hash: u64,
     config: &LodScatterConfig,
 ) -> crate::vello2d::VelloChartElement {
-    use crate::vello2d::kurbo::Rect;
-    use crate::vello2d::peniko::{Brush, Color};
-
     let direct = normalized.len() <= config.direct_point_budget || pyramid.is_none();
     let color = to_color4(&config.color, config.opacity);
     let point_radius = config.point_radius.max(0.0);
     let viewport = config.viewport;
     let max_upsample = config.max_upsample.max(1);
+    let cache_key = lod_scatter_scene_cache_key(data_hash, pyramid.is_some(), config);
 
     crate::vello2d::VelloChartElement::with_builder(move |width, height| {
-        let mut scene = crate::vello2d::ChartScene::new();
-        let brush = |rgba: [f32; 4]| Brush::Solid(Color::new(rgba));
-        if direct {
-            for &(x, y) in normalized.iter() {
-                if (0.0..=1.0).contains(&x) && (0.0..=1.0).contains(&y) {
-                    scene.fill_circle(
-                        x * f64::from(width),
-                        (1.0 - y) * f64::from(height),
-                        f64::from(point_radius),
-                        brush(color),
-                    );
-                }
-            }
-            return scene;
-        }
-
-        let grid_width = width.ceil().clamp(1.0, MAX_DENSITY_DIMENSION as f32) as usize;
-        let grid_height = height.ceil().clamp(1.0, MAX_DENSITY_DIMENSION as f32) as usize;
-        let Some(grid) = pyramid
-            .as_ref()
-            .and_then(|pyramid| pyramid.compose(viewport, grid_width, grid_height, max_upsample))
-        else {
-            let x_span = viewport.x1 - viewport.x0;
-            let y_span = viewport.y1 - viewport.y0;
-            for &(x, y) in normalized.iter() {
-                if x < viewport.x0 || x > viewport.x1 || y < viewport.y0 || y > viewport.y1 {
-                    continue;
-                }
-                scene.fill_circle(
-                    (x - viewport.x0) / x_span * f64::from(width),
-                    (1.0 - (y - viewport.y0) / y_span) * f64::from(height),
-                    f64::from(point_radius.max(1.5)),
-                    brush(color),
-                );
-            }
-            return scene;
-        };
-        let maximum = grid.values.iter().copied().fold(0.0_f32, f32::max);
-        if maximum <= 0.0 {
-            return scene;
-        }
-        let denominator = (1.0 + maximum).ln();
-        let cell_width = width / grid.width as f32;
-        let cell_height = height / grid.height as f32;
-        for (index, count) in grid.values.iter().copied().enumerate() {
-            if count <= 0.0 {
-                continue;
-            }
-            let column = index % grid.width;
-            let row = grid.height - index / grid.width - 1;
-            let alpha = color[3] * ((1.0 + count).ln() / denominator);
-            let x = column as f32 * cell_width;
-            let y = row as f32 * cell_height;
-            scene.fill_rect(
-                Rect::new(
-                    f64::from(x),
-                    f64::from(y),
-                    f64::from(x + cell_width.ceil()),
-                    f64::from(y + cell_height.ceil()),
-                ),
-                brush([color[0], color[1], color[2], alpha]),
-            );
-        }
-        scene
+        lod_scatter_chart_scene(
+            &normalized,
+            pyramid.as_deref(),
+            color,
+            point_radius,
+            direct,
+            viewport,
+            max_upsample,
+            width,
+            height,
+        )
     })
+    .cache_key(cache_key)
     .absolute()
 }
 
@@ -317,6 +451,7 @@ fn render_cached_scatter_vello(
 /// element is deliberately stateless: construct a new element when changing
 /// scales or viewport, while the public [`DensityPyramid`] API is available
 /// for retained pan/zoom controllers.
+#[track_caller]
 pub fn render_lod_scatter<XS, YS>(
     x_scale: &XS,
     y_scale: &YS,
@@ -349,4 +484,37 @@ where
     }
 
     LodScatter::from_normalized(normalized, config.pyramid_dimension).render(config)
+}
+
+#[cfg(feature = "vello-gpui")]
+impl LodScatter {
+    /// Integration-test hook returning the batched `ChartScene` built for `config`.
+    #[doc(hidden)]
+    pub fn build_scene_for_testing(
+        &self,
+        config: &LodScatterConfig,
+        width: f32,
+        height: f32,
+    ) -> crate::vello2d::ChartScene {
+        let direct = self.normalized.len() <= config.direct_point_budget || self.pyramid.is_none();
+        let color = to_color4(&config.color, config.opacity);
+        let point_radius = config.point_radius.max(0.0);
+        lod_scatter_chart_scene(
+            &self.normalized,
+            self.pyramid.as_deref(),
+            color,
+            point_radius,
+            direct,
+            config.viewport,
+            config.max_upsample.max(1),
+            width,
+            height,
+        )
+    }
+
+    /// Integration-test hook returning the content-derived cache key for `config`.
+    #[doc(hidden)]
+    pub fn scene_cache_key_for_testing(&self, config: &LodScatterConfig) -> u64 {
+        lod_scatter_scene_cache_key(self.data_hash, self.pyramid.is_some(), config)
+    }
 }

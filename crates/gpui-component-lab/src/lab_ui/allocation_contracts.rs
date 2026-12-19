@@ -42,7 +42,9 @@ pub fn warmed_chart_story_data_sample() -> AllocSnapshot {
 
 /// Constructs a lab instance for the isolated visual allocation contract.
 pub fn new_component_lab(config: LabAppConfig, cx: &mut Context<ComponentLab>) -> ComponentLab {
-    ComponentLab::new(config, cx)
+    let mut lab = ComponentLab::new(config, cx);
+    lab.enable_allocation_contract_sampling();
+    lab
 }
 
 /// Applies one valid selected-story prop mutation and returns its allocation sample.

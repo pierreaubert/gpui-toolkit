@@ -5,8 +5,9 @@ impl Showcase {
         let theme = cx.theme();
         let entity = self.weak_entity_handle();
 
-        // Get stats from canvas
-        let (node_count, connection_count, _selected_count) = self.workflow_canvas.read(cx).stats();
+        // Lazily initialize and read stats from the workflow canvas.
+        let workflow_canvas = self.ensure_workflow_canvas(cx);
+        let (node_count, connection_count, _selected_count) = workflow_canvas.read(cx).stats();
 
         div()
             .flex()
@@ -63,7 +64,9 @@ impl Showcase {
                                                 let entity = entity.clone();
                                                 move |_, cx| {
                                                     entity.update(cx, |this, cx| {
-                                                        this.workflow_canvas.update(cx, gpui_ui_kit::WorkflowCanvas::clear);
+                                                        if let Some(canvas) = &this.workflow_canvas {
+                                                            canvas.update(cx, gpui_ui_kit::WorkflowCanvas::clear);
+                                                        }
                                                     });
                                                 }
                                             }),
@@ -81,7 +84,7 @@ impl Showcase {
                         div()
                             .flex_1()
                             .relative()
-                            .child(self.workflow_canvas.clone())
+                            .child(workflow_canvas)
                     )
 
                     // Footer instructions
@@ -111,7 +114,8 @@ impl Showcase {
             .with_ports(1, 1)
             .with_size(160.0, 70.0);
 
-        self.workflow_canvas.update(cx, |canvas, cx| {
+        let workflow_canvas = self.ensure_workflow_canvas(cx);
+        workflow_canvas.update(cx, |canvas, cx| {
             canvas.add_node_notify(node, cx);
         });
     }

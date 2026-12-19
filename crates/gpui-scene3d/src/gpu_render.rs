@@ -54,6 +54,9 @@ struct GpuChunkBuffers {
     /// Rebased-space AABB [`min_xyz`, `max_xyz`] for frustum culling.
     bounds: [[f32; 3]; 2],
     vertices: [wgpu::Buffer; 3],
+    /// Spare scalar vertex buffer for zero-allocation ping-pong updates on
+    /// scalar animation frames while preserving already-encoded passes.
+    scalar_spare: Option<wgpu::Buffer>,
     index: wgpu::Buffer,
     index_count: u32,
     edges: Option<(wgpu::Buffer, u32)>,
@@ -114,16 +117,23 @@ fn index_count(elements: usize, resource: &'static str) -> Result<u32, SceneErro
     })
 }
 
-fn chunk_layout(chunk: &crate::GpuChunk, limit: u64) -> Result<(u32, u32, u64), SceneError> {
-    let count = index_count(chunk.indices.len(), "GPU triangle index count")?;
-    let edges = index_count(chunk.edges.len(), "GPU wireframe index count")?;
+fn chunk_layout_counts(
+    positions: usize,
+    normals: usize,
+    scalars: usize,
+    indices: usize,
+    edges: usize,
+    limit: u64,
+) -> Result<(u32, u32, u64), SceneError> {
+    let count = index_count(indices, "GPU triangle index count")?;
+    let edge_count = index_count(edges, "GPU wireframe index count")?;
     let mut bytes = 0u64;
     for (elements, resource) in [
-        (chunk.positions.len(), "GPU position buffer bytes"),
-        (chunk.normals.len(), "GPU normal buffer bytes"),
-        (chunk.scalars.len(), "GPU scalar buffer bytes"),
-        (chunk.indices.len(), "GPU triangle buffer bytes"),
-        (chunk.edges.len(), "GPU wireframe buffer bytes"),
+        (positions, "GPU position buffer bytes"),
+        (normals, "GPU normal buffer bytes"),
+        (scalars, "GPU scalar buffer bytes"),
+        (indices, "GPU triangle buffer bytes"),
+        (edges, "GPU wireframe buffer bytes"),
     ] {
         bytes = bytes
             .checked_add(buffer_bytes(elements, limit, resource)?)
@@ -133,10 +143,41 @@ fn chunk_layout(chunk: &crate::GpuChunk, limit: u64) -> Result<(u32, u32, u64), 
                 limit: u64::MAX,
             })?;
     }
-    Ok((count, edges, bytes))
+    Ok((count, edge_count, bytes))
+}
+
+#[cfg(all(test, not(target_family = "wasm")))]
+fn chunk_layout(chunk: &crate::GpuChunk, limit: u64) -> Result<(u32, u32, u64), SceneError> {
+    chunk_layout_counts(
+        chunk.positions.len(),
+        chunk.normals.len(),
+        chunk.scalars.len(),
+        chunk.indices.len(),
+        chunk.edges.len(),
+        limit,
+    )
+}
+
+fn retained_chunk_layout(
+    chunk: &crate::retained::RetainedChunk,
+    limit: u64,
+) -> Result<(u32, u32, u64), SceneError> {
+    chunk_layout_counts(
+        chunk.positions.len(),
+        chunk.normals.len(),
+        chunk.scalars.len(),
+        chunk.indices.len(),
+        chunk.edges.len(),
+        limit,
+    )
 }
 
 const ACTOR_MATERIAL_BYTES: u64 = 256 * 4 + SCENE_UNIFORM_SIZE as u64;
+
+/// Maximum retained LUT texture + bind-group slots per actor for ring-buffer
+/// material updates without per-frame texture/bind-group allocations while
+/// keeping up to `LUT_RING_LEN` encoded revisions immutable in one submission.
+const LUT_RING_LEN: usize = 4;
 
 struct UploadPlan {
     geometry_bytes: u64,
@@ -175,6 +216,19 @@ fn chunk_bounds(positions: &[f32]) -> [[f32; 3]; 2] {
         return [[0.0; 3], [0.0; 3]];
     }
     [min, max]
+}
+
+/// Derives rebased-space AABB in O(1) from the chunk's world-space bounds and
+/// rebase origin, avoiding a linear scan over all vertex floats during upload.
+fn rebased_chunk_bounds(chunk: &crate::retained::RetainedChunk) -> [[f32; 3]; 2] {
+    if let Some(bounds) = chunk.bounds {
+        let min = std::array::from_fn(|axis| (bounds.min[axis] - chunk.origin[axis]) as f32);
+        let max = std::array::from_fn(|axis| (bounds.max[axis] - chunk.origin[axis]) as f32);
+        if min.iter().chain(&max).all(|v| v.is_finite()) {
+            return [min, max];
+        }
+    }
+    chunk_bounds(&chunk.positions)
 }
 
 /// Whether an AABB is fully outside the clip frustum of a column-major
@@ -259,7 +313,7 @@ fn upload_plan(
             if chunk.indices.is_empty() {
                 continue;
             }
-            let (_, _, bytes) = chunk_layout(chunk, buffer_limit)?;
+            let (_, _, bytes) = retained_chunk_layout(chunk, buffer_limit)?;
             live = checked_resource_sum(live, bytes, limits.max_resource_bytes)?;
             plan.resource_bytes += bytes;
             plan.geometry_bytes += bytes;
@@ -293,7 +347,10 @@ struct GpuActor {
     chunks: Vec<GpuChunkBuffers>,
     primitives: Vec<GpuPrimitiveBuffer>,
     uniform: wgpu::Buffer,
-    bind_group: wgpu::BindGroup,
+    /// Ring of `(lut_texture, bind_group)` pairs grown lazily up to
+    /// [`LUT_RING_LEN`] and reused via `queue.write_texture`.
+    lut_ring: Vec<(wgpu::Texture, wgpu::BindGroup)>,
+    lut_slot: usize,
     scalar_range: [f32; 2],
     scalar_transport: crate::scalar::ScalarTransport,
     opacity: f32,
@@ -303,9 +360,15 @@ struct GpuActor {
     transparent: bool,
     distance: f64,
     view_projection: [f32; 16],
-    lut: wgpu::Texture,
     transfer: Option<crate::TransferFunction>,
     color: [f32; 4],
+}
+
+impl GpuActor {
+    #[inline]
+    fn active_bind_group(&self) -> &wgpu::BindGroup {
+        &self.lut_ring[self.lut_slot].1
+    }
 }
 
 /// A scene whose geometry lives entirely in GPU buffers.
@@ -435,6 +498,18 @@ impl GpuStatsInner {
     }
 }
 
+/// Pooled uniform staging ring buffer + CPU scratch bytes, reused across
+/// frames via `queue.write_buffer` at advancing offsets so multi-pass encodes
+/// within a single host submission stay isolated without per-frame buffer
+/// allocation.
+#[derive(Default)]
+struct UniformStagingPool {
+    buffer: Option<wgpu::Buffer>,
+    capacity: u64,
+    offset: u64,
+    scratch: Vec<u8>,
+}
+
 /// wgpu surface renderer: one device, pipelines per colour format.
 pub struct GpuRenderer {
     stats: std::sync::Arc<GpuStatsInner>,
@@ -450,6 +525,9 @@ pub struct GpuRenderer {
     bind_layout: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
     format: wgpu::TextureFormat,
+    uniform_staging: std::sync::Mutex<UniformStagingPool>,
+    #[cfg(not(target_family = "wasm"))]
+    readback_buffer: std::sync::Mutex<Option<wgpu::Buffer>>,
 }
 
 impl GpuRenderer {
@@ -660,6 +738,9 @@ impl GpuRenderer {
             bind_layout,
             sampler,
             format,
+            uniform_staging: std::sync::Mutex::new(UniformStagingPool::default()),
+            #[cfg(not(target_family = "wasm"))]
+            readback_buffer: std::sync::Mutex::new(None),
         }
     }
 
@@ -757,22 +838,27 @@ impl GpuRenderer {
                 continue;
             }
             let (index_count, edge_count, _) =
-                chunk_layout(chunk, self.device.limits().max_buffer_size)?;
-            let make = |data: &[f32], label: &str| {
+                retained_chunk_layout(chunk, self.device.limits().max_buffer_size)?;
+            let make = |data: &[f32], label: &str, usage: wgpu::BufferUsages| {
                 self.device
                     .create_buffer_init(&wgpu::util::BufferInitDescriptor {
                         label: Some(label),
                         contents: bytemuck::cast_slice(data),
-                        usage: wgpu::BufferUsages::VERTEX,
+                        usage,
                     })
             };
             gpu_chunks.push(GpuChunkBuffers {
-                bounds: chunk_bounds(&chunk.positions),
+                bounds: rebased_chunk_bounds(chunk),
                 vertices: [
-                    make(&chunk.positions, "positions"),
-                    make(&chunk.normals, "normals"),
-                    make(&chunk.scalars, "scalars"),
+                    make(&chunk.positions, "positions", wgpu::BufferUsages::VERTEX),
+                    make(&chunk.normals, "normals", wgpu::BufferUsages::VERTEX),
+                    make(
+                        &chunk.scalars,
+                        "scalars",
+                        wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                    ),
                 ],
+                scalar_spare: None,
                 index: self
                     .device
                     .create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -804,25 +890,7 @@ impl GpuRenderer {
         // Colour LUT: the actor's transfer function, or a flat ramp.
         let scalar_transport = geometry.scalar_transport();
         let (lut_bytes, scalar_range) = material_lut(actor, scalar_transport)?;
-        let lut = self.device.create_texture_with_data(
-            &self.queue,
-            &wgpu::TextureDescriptor {
-                label: Some("gpui-scene3d lut"),
-                size: wgpu::Extent3d {
-                    width: 256,
-                    height: 1,
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D1,
-                format: wgpu::TextureFormat::Rgba8Unorm,
-                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-                view_formats: &[],
-            },
-            wgpu::wgt::TextureDataOrder::LayerMajor,
-            &lut_bytes,
-        );
+        let lut = self.create_lut_texture(&lut_bytes);
         let uniform = self.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("gpui-scene3d uniforms"),
             size: SCENE_UNIFORM_SIZE as u64,
@@ -834,7 +902,8 @@ impl GpuRenderer {
             chunks: gpu_chunks,
             primitives,
             uniform,
-            bind_group,
+            lut_ring: vec![(lut, bind_group)],
+            lut_slot: 0,
             scalar_range,
             scalar_transport,
             opacity: actor.opacity,
@@ -844,7 +913,6 @@ impl GpuRenderer {
             transparent: actor.is_transparent(),
             distance: 0.0,
             view_projection: [0.0; 16],
-            lut,
             transfer: actor.active_transfer().cloned(),
             color: actor.effective_color(),
         })
@@ -1083,29 +1151,18 @@ impl GpuRenderer {
                 || gpu.color != actor.effective_color()
             {
                 let (bytes, range) = material_lut(actor, gpu.scalar_transport)?;
-                // New material resources keep already-encoded passes immutable.
-                // A queue write into the old LUT would affect earlier passes
-                // when the host batches both revisions in one submission.
-                gpu.lut = self.device.create_texture_with_data(
-                    &self.queue,
-                    &wgpu::TextureDescriptor {
-                        label: Some("gpui-scene3d lut"),
-                        size: wgpu::Extent3d {
-                            width: 256,
-                            height: 1,
-                            depth_or_array_layers: 1,
-                        },
-                        mip_level_count: 1,
-                        sample_count: 1,
-                        dimension: wgpu::TextureDimension::D1,
-                        format: wgpu::TextureFormat::Rgba8Unorm,
-                        usage: wgpu::TextureUsages::TEXTURE_BINDING,
-                        view_formats: &[],
-                    },
-                    wgpu::wgt::TextureDataOrder::LayerMajor,
-                    &bytes,
-                );
-                gpu.bind_group = self.actor_bind_group(&gpu.uniform, &gpu.lut);
+                // Cycle through a small ring of LUT textures + bind groups so
+                // already-encoded passes in the same submission remain immutable
+                // while repeated material edits reuse textures via write_texture.
+                if gpu.lut_ring.len() < LUT_RING_LEN {
+                    let lut = self.create_lut_texture(&bytes);
+                    let bind_group = self.actor_bind_group(&gpu.uniform, &lut);
+                    gpu.lut_ring.push((lut, bind_group));
+                    gpu.lut_slot = gpu.lut_ring.len() - 1;
+                } else {
+                    gpu.lut_slot = (gpu.lut_slot + 1) % gpu.lut_ring.len();
+                    self.write_lut_texture(&gpu.lut_ring[gpu.lut_slot].0, &bytes);
+                }
                 gpu.scalar_range = range;
                 gpu.transfer = actor.active_transfer().cloned();
                 gpu.color = actor.effective_color();
@@ -1123,6 +1180,50 @@ impl GpuRenderer {
         Ok(uploaded_scalars)
     }
 
+    fn create_lut_texture(&self, bytes: &[u8; 256 * 4]) -> wgpu::Texture {
+        self.device.create_texture_with_data(
+            &self.queue,
+            &wgpu::TextureDescriptor {
+                label: Some("gpui-scene3d lut"),
+                size: wgpu::Extent3d {
+                    width: 256,
+                    height: 1,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D1,
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+            },
+            wgpu::wgt::TextureDataOrder::LayerMajor,
+            bytes,
+        )
+    }
+
+    fn write_lut_texture(&self, lut: &wgpu::Texture, bytes: &[u8; 256 * 4]) {
+        self.queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: lut,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            bytes,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(256 * 4),
+                rows_per_image: None,
+            },
+            wgpu::Extent3d {
+                width: 256,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+        );
+    }
+
     /// Replace only scalar vertex buffers from `prepared`, when every
     /// uploaded chunk lines up with a prepared chunk of the same shape.
     /// Returns false (changing nothing) when shapes differ.
@@ -1138,7 +1239,7 @@ impl GpuRenderer {
         }
         // Shape preflight first: no buffer is touched unless all match.
         for (gpu, geometry) in uploaded.actors.iter().zip(&visible) {
-            let live_chunks: Vec<&crate::GpuChunk> = geometry
+            let live_chunks: Vec<&crate::retained::RetainedChunk> = geometry
                 .chunks
                 .iter()
                 .filter(|chunk| !chunk.indices.is_empty())
@@ -1165,14 +1266,27 @@ impl GpuRenderer {
                 .iter_mut()
                 .zip(geometry.chunks.iter().filter(|c| !c.indices.is_empty()))
             {
-                gpu_chunk.vertices[2] =
-                    self.device
+                let byte_len = (chunk.scalars.len() * 4) as u64;
+                if let Some(spare) = gpu_chunk
+                    .scalar_spare
+                    .as_mut()
+                    .filter(|buf| buf.size() == byte_len)
+                {
+                    self.queue
+                        .write_buffer(spare, 0, bytemuck::cast_slice(&chunk.scalars));
+                    std::mem::swap(&mut gpu_chunk.vertices[2], spare);
+                } else {
+                    let fresh = self
+                        .device
                         .create_buffer_init(&wgpu::util::BufferInitDescriptor {
                             label: Some("scalars"),
                             contents: bytemuck::cast_slice(&chunk.scalars),
-                            usage: wgpu::BufferUsages::VERTEX,
+                            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
                         });
-                replaced_bytes = replaced_bytes.saturating_add((chunk.scalars.len() * 4) as u64);
+                    let previous = std::mem::replace(&mut gpu_chunk.vertices[2], fresh);
+                    gpu_chunk.scalar_spare = Some(previous);
+                }
+                replaced_bytes = replaced_bytes.saturating_add(byte_len);
             }
         }
         self.stats.update(|stats| {
@@ -1369,43 +1483,63 @@ impl GpuRenderer {
             (actor.view_projection, actor.distance) =
                 camera_frame.project_origin(actor.origin, actor.transparent)?;
         }
-        // Copies belong to this encoder, so encoding two cameras before one
-        // host submission preserves both views. Queue::write_buffer would
-        // otherwise make both passes observe the last camera's uniforms.
-        let staging = (!scene.actors.is_empty()).then(|| {
-            self.device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("gpui-scene3d frame uniforms"),
-                size: uniform_bytes,
-                usage: wgpu::BufferUsages::COPY_SRC,
-                mapped_at_creation: true,
-            })
-        });
-        if let Some(staging) = &staging {
-            let mut mapped = staging.slice(..).get_mapped_range_mut();
+        // Reuse a pooled uniform staging ring buffer via `queue.write_buffer`
+        // at advancing offsets, then emit encoder copies to each actor's uniform
+        // buffer so multiple cameras encoded before one host submission stay
+        // isolated without per-frame GPU buffer allocation.
+        if !scene.actors.is_empty() {
+            let max_buf = self.device.limits().max_buffer_size;
+            let mut pool = self
+                .uniform_staging
+                .lock()
+                .expect("uniform staging pool lock");
+            let byte_len = uniform_bytes as usize;
+            pool.scratch.resize(byte_len, 0);
             for (index, actor) in scene.actors.iter().enumerate() {
-                {
-                    let mut bytes = scene_uniform_block_with_equations(
-                        &actor.view_projection,
-                        actor.scalar_range,
-                        actor.opacity,
-                        &actor.clip_coefficients,
-                    );
-                    crate::shaders::set_viewport(&mut bytes, target.size)?;
-                    mapped
-                        .slice(index * SCENE_UNIFORM_SIZE..(index + 1) * SCENE_UNIFORM_SIZE)
-                        .copy_from_slice(&bytes);
-                }
+                let mut bytes = scene_uniform_block_with_equations(
+                    &actor.view_projection,
+                    actor.scalar_range,
+                    actor.opacity,
+                    &actor.clip_coefficients,
+                );
+                crate::shaders::set_viewport(&mut bytes, target.size)?;
+                pool.scratch[index * SCENE_UNIFORM_SIZE..(index + 1) * SCENE_UNIFORM_SIZE]
+                    .copy_from_slice(&bytes);
             }
-            drop(mapped);
-            staging.unmap();
+            if pool.buffer.is_none() || pool.capacity < uniform_bytes {
+                let desired = uniform_bytes
+                    .saturating_mul(16)
+                    .max(32 * 1024)
+                    .min(max_buf)
+                    .max(uniform_bytes);
+                pool.buffer = Some(self.device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("gpui-scene3d frame uniforms"),
+                    size: desired,
+                    usage: wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                }));
+                pool.capacity = desired;
+                pool.offset = 0;
+            }
+            if pool.offset.saturating_add(uniform_bytes) > pool.capacity {
+                pool.offset = 0;
+            }
+            let base_offset = pool.offset;
+            let staging = pool.buffer.as_ref().expect("uniform staging initialized");
+            self.queue
+                .write_buffer(staging, base_offset, &pool.scratch[..byte_len]);
             for (index, actor) in scene.actors.iter().enumerate() {
                 encoder.copy_buffer_to_buffer(
                     staging,
-                    index as u64 * SCENE_UNIFORM_SIZE as u64,
+                    base_offset + index as u64 * SCENE_UNIFORM_SIZE as u64,
                     &actor.uniform,
                     0,
                     SCENE_UNIFORM_SIZE as u64,
                 );
+            }
+            pool.offset = base_offset + uniform_bytes;
+            if pool.offset >= pool.capacity {
+                pool.offset = 0;
             }
         }
         scene.order.sort_unstable_by(|&left, &right| {
@@ -1454,7 +1588,7 @@ impl GpuRenderer {
                 } else {
                     &self.pipeline_opaque
                 });
-                pass.set_bind_group(0, &actor.bind_group, &[]);
+                pass.set_bind_group(0, actor.active_bind_group(), &[]);
                 for chunk in &actor.chunks {
                     if frustum_culls(&actor.view_projection, chunk.bounds) {
                         culled = culled.saturating_add(1);
@@ -1652,12 +1786,28 @@ impl GpuRenderer {
         }
         let bytes_per_row = layout.bytes_per_row;
         let padded = layout.padded;
-        let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("gpui-scene3d readback"),
-            size: layout.buffer_bytes,
-            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-            mapped_at_creation: false,
-        });
+        let mut rgba = Vec::new();
+        rgba.try_reserve_exact(layout.rgba_len)
+            .map_err(|_| SceneError::Allocation {
+                bytes: layout.rgba_len as u64,
+            })?;
+        rgba.resize(layout.rgba_len, 0);
+        let mut pooled = self
+            .readback_buffer
+            .lock()
+            .expect("gpu readback buffer lock");
+        let needs_alloc = pooled
+            .as_ref()
+            .is_none_or(|buf| buf.size() < layout.buffer_bytes);
+        if needs_alloc {
+            *pooled = Some(self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("gpui-scene3d readback"),
+                size: layout.buffer_bytes,
+                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                mapped_at_creation: false,
+            }));
+        }
+        let buffer = pooled.as_ref().expect("readback buffer initialized");
         let mut encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -1671,7 +1821,7 @@ impl GpuRenderer {
                 aspect: wgpu::TextureAspect::All,
             },
             wgpu::TexelCopyBufferInfo {
-                buffer: &buffer,
+                buffer,
                 layout: wgpu::TexelCopyBufferLayout {
                     offset: 0,
                     bytes_per_row: Some(padded),
@@ -1685,7 +1835,7 @@ impl GpuRenderer {
             },
         );
         self.queue.submit([encoder.finish()]);
-        let slice = buffer.slice(..);
+        let slice = buffer.slice(..layout.buffer_bytes);
         let (sender, receiver) = std::sync::mpsc::channel();
         slice.map_async(wgpu::MapMode::Read, move |result| {
             let _ = sender.send(result);
@@ -1708,46 +1858,107 @@ impl GpuRenderer {
             .recv()
             .map_err(|e| GpuRenderError::Device(e.to_string()))?
             .map_err(|e| GpuRenderError::Device(e.to_string()))?;
+        let is_bgra = matches!(
+            self.format,
+            wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Bgra8UnormSrgb
+        );
         let data = slice.get_mapped_range();
-        let mut rgba = Vec::new();
-        rgba.try_reserve_exact(layout.rgba_len)
-            .map_err(|_| SceneError::Allocation {
-                bytes: layout.rgba_len as u64,
-            })?;
-        for row in 0..target.height as usize {
-            let start = row * padded as usize;
-            rgba.extend_from_slice(&data[start..start + bytes_per_row as usize]);
-        }
+        unpad_swizzle_unpremultiply(
+            &data,
+            &mut rgba,
+            target.height as usize,
+            bytes_per_row as usize,
+            padded as usize,
+            is_bgra,
+        );
         drop(data);
         buffer.unmap();
-        // Swizzle BGRA targets to RGBA.
-        if self.format == wgpu::TextureFormat::Bgra8Unorm
-            || self.format == wgpu::TextureFormat::Bgra8UnormSrgb
-        {
-            for px in rgba.as_chunks_mut::<4>().0 {
-                px.swap(0, 2);
-            }
-        }
-        // The sampleable target is premultiplied for compositing; exported
-        // frames use straight RGBA, as required by PNG and image consumers.
-        for pixel in rgba.as_chunks_mut::<4>().0 {
-            let alpha = u32::from(pixel[3]);
-            if alpha == 255 {
-                continue;
-            }
-            for channel in &mut pixel[..3] {
-                *channel = if alpha == 0 {
-                    0
-                } else {
-                    ((u32::from(*channel) * 255 + alpha / 2) / alpha).min(255) as u8
-                };
-            }
-        }
         Ok(Frame {
             width: target.width,
             height: target.height,
             rgba,
         })
+    }
+}
+
+/// Fixed-point 16-bit reciprocal scale for straight-alpha un-premultiplication:
+/// `((c * UNPREMUL_SCALE[a] + 0x8000) >> 16).min(255)` equals
+/// `((c * 255 + a / 2) / a).min(255)` identically for all `a in 1..=254`, `c in 0..=255`.
+#[cfg(not(target_family = "wasm"))]
+const UNPREMUL_SCALE: [u32; 256] = {
+    let mut table = [0u32; 256];
+    let mut a = 1usize;
+    while a < 256 {
+        table[a] = (255u32 << 16).div_ceil(a as u32);
+        a += 1;
+    }
+    table
+};
+
+/// Fuses row-unpadding, optional BGRA->RGBA channel swizzle, and premultiplied
+/// to straight RGBA conversion into a single pass directly over the mapped
+/// readback staging slice.
+#[cfg(not(target_family = "wasm"))]
+fn unpad_swizzle_unpremultiply(
+    src: &[u8],
+    dst: &mut [u8],
+    height: usize,
+    bytes_per_row: usize,
+    padded: usize,
+    is_bgra: bool,
+) {
+    if is_bgra {
+        for row in 0..height {
+            let src_row = &src[row * padded..row * padded + bytes_per_row];
+            let dst_row = &mut dst[row * bytes_per_row..(row + 1) * bytes_per_row];
+            for (s, d) in src_row
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(dst_row.as_chunks_mut::<4>().0)
+            {
+                let a = s[3];
+                *d = if a == 255 {
+                    [s[2], s[1], s[0], 255]
+                } else if a == 0 {
+                    [0, 0, 0, 0]
+                } else {
+                    let scale = UNPREMUL_SCALE[usize::from(a)];
+                    [
+                        ((u32::from(s[2]) * scale + 0x8000) >> 16).min(255) as u8,
+                        ((u32::from(s[1]) * scale + 0x8000) >> 16).min(255) as u8,
+                        ((u32::from(s[0]) * scale + 0x8000) >> 16).min(255) as u8,
+                        a,
+                    ]
+                };
+            }
+        }
+    } else {
+        for row in 0..height {
+            let src_row = &src[row * padded..row * padded + bytes_per_row];
+            let dst_row = &mut dst[row * bytes_per_row..(row + 1) * bytes_per_row];
+            for (s, d) in src_row
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(dst_row.as_chunks_mut::<4>().0)
+            {
+                let a = s[3];
+                *d = if a == 255 {
+                    *s
+                } else if a == 0 {
+                    [0, 0, 0, 0]
+                } else {
+                    let scale = UNPREMUL_SCALE[usize::from(a)];
+                    [
+                        ((u32::from(s[0]) * scale + 0x8000) >> 16).min(255) as u8,
+                        ((u32::from(s[1]) * scale + 0x8000) >> 16).min(255) as u8,
+                        ((u32::from(s[2]) * scale + 0x8000) >> 16).min(255) as u8,
+                        a,
+                    ]
+                };
+            }
+        }
     }
 }
 
@@ -1802,14 +2013,18 @@ fn readback_layout(
 fn material_lut(
     actor: &crate::Actor,
     transport: crate::scalar::ScalarTransport,
-) -> Result<(Vec<u8>, [f32; 2]), SceneError> {
+) -> Result<([u8; 256 * 4], [f32; 2]), SceneError> {
     let range = transport.display_range(actor)?.map(|v| v as f32);
+    let mut bytes = [0u8; 256 * 4];
     if let Some(transfer) = actor.active_transfer() {
-        Ok((transfer.lut_bytes(), range))
+        transfer.write_lut_bytes(&mut bytes);
     } else {
         let color = actor.color.map(|value| (value * 255.0) as u8);
-        Ok((color.repeat(256), range))
+        for dst in bytes.as_chunks_mut::<4>().0 {
+            *dst = color;
+        }
     }
+    Ok((bytes, range))
 }
 
 fn validate_format(format: wgpu::TextureFormat) -> Result<(), GpuRenderError> {
@@ -2877,5 +3092,148 @@ mod tests {
             .is_err()
         );
         assert!(readback_layout(65_536, 65_536, RenderLimits::default()).is_err());
+    }
+
+    #[test]
+    fn fused_unpremultiply_lut_matches_exact_integer_division_for_all_pairs() {
+        for a in 1u32..=254 {
+            let scale = UNPREMUL_SCALE[a as usize];
+            for c in 0u32..=255 {
+                let exact = ((c * 255 + a / 2) / a).min(255) as u8;
+                let fast = ((c * scale + 0x8000) >> 16).min(255) as u8;
+                assert_eq!(fast, exact, "mismatch for c={c}, a={a}");
+            }
+        }
+        // Check fused row-unpadding + BGRA swizzle + un-premultiply on a 2x2 padded buffer.
+        let padded = 256usize;
+        let mut staged = vec![0u8; padded * 2];
+        // Row 0: (B=0, G=64, R=128, A=128) -> straight RGBA (255, 128, 0, 128);
+        //        (B=10, G=20, R=30, A=255) -> (30, 20, 10, 255)
+        staged[0..8].copy_from_slice(&[0, 64, 128, 128, 10, 20, 30, 255]);
+        // Row 1: (B=99, G=99, R=99, A=0) -> (0, 0, 0, 0);
+        //        (B=255, G=0, R=0, A=255) -> (0, 0, 255, 255)
+        staged[padded..padded + 8].copy_from_slice(&[99, 99, 99, 0, 255, 0, 0, 255]);
+        let mut out = vec![0u8; 2 * 2 * 4];
+        unpad_swizzle_unpremultiply(&staged, &mut out, 2, 8, padded, true);
+        assert_eq!(
+            out,
+            vec![255, 128, 0, 128, 30, 20, 10, 255, 0, 0, 0, 0, 0, 0, 255, 255]
+        );
+    }
+
+    #[test]
+    fn rebased_chunk_bounds_matches_vertex_scan_in_o1() {
+        let dataset =
+            DataSet::structured_grid("bounds", [4, 5, 6], [1000.25, -50.5, 12.0], [0.5; 3])
+                .unwrap();
+        let scene = Scene::new().with_actor(Actor::new(dataset));
+        let prepared = scene.prepare().unwrap();
+        let chunk = &prepared.actors[0].as_ref().unwrap().chunks[0];
+        assert!(chunk.bounds.is_some());
+        assert_eq!(rebased_chunk_bounds(chunk), chunk_bounds(&chunk.positions));
+    }
+
+    #[test]
+    fn pooled_uniform_scalar_lut_and_readback_buffers_are_reused() {
+        let Some(renderer) = renderer() else { return };
+        let data = DataSet::surface(
+            "pool",
+            vec![[-0.8, -0.8, 0.0], [0.8, -0.8, 0.0], [0.0, 0.8, 0.0]],
+            &[[0, 1, 2]],
+        )
+        .with_field(Field::scalar("p", vec![0.0, 0.5, 1.0]));
+        let mut scene = Scene::new()
+            .with_actor(Actor::new(data).coloured_by("p", TransferFunction::viridis([0.0, 1.0])));
+        let mut camera = Camera::fitted(scene.bounds().unwrap());
+        let mut uploaded = renderer.upload(&scene).unwrap();
+        let small = renderer.create_target(32, 32).unwrap();
+        let large = renderer.create_target(96, 96).unwrap();
+
+        // Uniform staging buffer is allocated once and reused across frames.
+        renderer.render(&mut uploaded, &camera, &small).unwrap();
+        let uniform_buf = renderer
+            .uniform_staging
+            .lock()
+            .unwrap()
+            .buffer
+            .clone()
+            .expect("uniform staging allocated");
+        for _ in 0..8 {
+            camera.orbit(0.1, 0.05);
+            renderer.render(&mut uploaded, &camera, &small).unwrap();
+            assert_eq!(
+                renderer.uniform_staging.lock().unwrap().buffer.as_ref(),
+                Some(&uniform_buf),
+                "uniform staging buffer must be reused across frames"
+            );
+        }
+
+        // Readback buffer is reused for same/smaller targets and grows for larger targets.
+        let _ = renderer.read_rgba(&small).unwrap();
+        let rb_small = renderer
+            .readback_buffer
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("readback buffer allocated");
+        let _ = renderer.read_rgba(&small).unwrap();
+        assert_eq!(
+            renderer.readback_buffer.lock().unwrap().as_ref(),
+            Some(&rb_small)
+        );
+        renderer.render(&mut uploaded, &camera, &large).unwrap();
+        let _ = renderer.read_rgba(&large).unwrap();
+        let rb_large = renderer
+            .readback_buffer
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("readback buffer grown");
+        assert!(rb_large.size() > rb_small.size());
+        let _ = renderer.read_rgba(&small).unwrap();
+        assert_eq!(
+            renderer.readback_buffer.lock().unwrap().as_ref(),
+            Some(&rb_large),
+            "smaller readback reuses larger pooled MAP_READ buffer"
+        );
+
+        // LUT ring grows up to LUT_RING_LEN then reuses textures in place.
+        for step in 0..8 {
+            let v = 1.0 + f64::from(step) * 0.1;
+            scene.actors[0].transfer = Some(TransferFunction::viridis([0.0, v]));
+            assert!(!renderer.sync(&mut uploaded, &scene).unwrap());
+        }
+        assert_eq!(uploaded.actors[0].lut_ring.len(), LUT_RING_LEN);
+        let ring_snapshot: Vec<wgpu::Texture> = uploaded.actors[0]
+            .lut_ring
+            .iter()
+            .map(|(t, _)| t.clone())
+            .collect();
+        scene.actors[0].transfer = Some(TransferFunction::coolwarm([0.0, 2.0]));
+        assert!(!renderer.sync(&mut uploaded, &scene).unwrap());
+        let ring_after: Vec<wgpu::Texture> = uploaded.actors[0]
+            .lut_ring
+            .iter()
+            .map(|(t, _)| t.clone())
+            .collect();
+        assert_eq!(
+            ring_snapshot, ring_after,
+            "LUT ring must reuse textures without reallocation"
+        );
+
+        // Scalar ping-pong reuses the two vertex buffers across animation frames.
+        let scalar_a = uploaded.actors[0].chunks[0].vertices[2].clone();
+        scene.actors[0].dataset.point_data[0].data =
+            gpui_mesh::FieldData::Scalar(vec![0.2, 0.4, 0.8].into());
+        assert!(renderer.sync(&mut uploaded, &scene).unwrap());
+        let scalar_b = uploaded.actors[0].chunks[0].vertices[2].clone();
+        assert_ne!(scalar_a, scalar_b);
+        scene.actors[0].dataset.point_data[0].data =
+            gpui_mesh::FieldData::Scalar(vec![0.9, 0.5, 0.1].into());
+        assert!(renderer.sync(&mut uploaded, &scene).unwrap());
+        assert_eq!(
+            uploaded.actors[0].chunks[0].vertices[2], scalar_a,
+            "second scalar update must reuse original scalar buffer via ping-pong"
+        );
     }
 }

@@ -7,7 +7,7 @@
 //! callback storage.
 
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 use web_time::Instant;
 
@@ -24,11 +24,16 @@ fn unpoison<T>(
     guard.unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+/// Sentinel `last_forward_ns` value indicating no frame has been forwarded yet.
+/// Actual timestamps are stored as `elapsed_nanos + 1` relative to `origin`.
+const NEVER_FORWARDED: u64 = 0;
+
 /// Coalesces host-pump overdrive; safe to share across threads.
 #[derive(Debug)]
 pub struct SyncFrameThrottle {
-    min_interval: Duration,
-    last_forward: Mutex<Option<Instant>>,
+    origin: Instant,
+    min_interval_ns: u64,
+    last_forward_ns: AtomicU64,
     coalesced: AtomicUsize,
 }
 
@@ -37,8 +42,9 @@ impl SyncFrameThrottle {
     #[must_use]
     pub fn new(min_interval: Duration) -> Self {
         Self {
-            min_interval,
-            last_forward: Mutex::new(None),
+            origin: Instant::now(),
+            min_interval_ns: u64::try_from(min_interval.as_nanos()).unwrap_or(u64::MAX),
+            last_forward_ns: AtomicU64::new(NEVER_FORWARDED),
             coalesced: AtomicUsize::new(0),
         }
     }
@@ -47,18 +53,37 @@ impl SyncFrameThrottle {
     /// callback. A tick inside the minimum interval is counted as
     /// coalesced and reports false.
     pub fn should_forward(&self) -> bool {
-        let mut last_forward = unpoison(self.last_forward.lock());
-        // Sample after acquiring the lock so concurrent claims use lock order.
-        self.claim(&mut last_forward, Instant::now())
+        if self.min_interval_ns == 0 {
+            return true;
+        }
+        self.claim_at(Instant::now())
     }
 
-    fn claim(&self, last_forward: &mut Option<Instant>, now: Instant) -> bool {
-        if last_forward.is_some_and(|last| now.duration_since(last) < self.min_interval) {
-            self.coalesced.fetch_add(1, Ordering::Relaxed);
-            return false;
+    fn claim_at(&self, now: Instant) -> bool {
+        if self.min_interval_ns == 0 {
+            return true;
         }
-        *last_forward = Some(now);
-        true
+        let elapsed_ns = u64::try_from(now.saturating_duration_since(self.origin).as_nanos())
+            .unwrap_or(u64::MAX - 1)
+            .min(u64::MAX - 1);
+        let encoded_now = elapsed_ns + 1;
+
+        let mut last = self.last_forward_ns.load(Ordering::Acquire);
+        loop {
+            if last != NEVER_FORWARDED && encoded_now.saturating_sub(last) < self.min_interval_ns {
+                self.coalesced.fetch_add(1, Ordering::Relaxed);
+                return false;
+            }
+            match self.last_forward_ns.compare_exchange_weak(
+                last,
+                encoded_now,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return true,
+                Err(current) => last = current,
+            }
+        }
     }
 
     /// Ticks coalesced so far. Realtime health signal for the host.
@@ -104,6 +129,10 @@ impl<S: Copy> Drop for ApplyGuard<'_, S> {
 #[derive(Debug)]
 pub struct SyncResizeDebounce<S: Copy + Send> {
     interval: Duration,
+    /// Lock-free fast-path flag mirroring `state.pending.is_some()`.
+    /// All mutations happen under `self.state` so idle `poll` ticks skip
+    /// both `Instant::now()` and the mutex lock.
+    has_pending: AtomicBool,
     state: Mutex<SyncDebounceState<S>>,
 }
 
@@ -113,6 +142,7 @@ impl<S: Copy + Send> SyncResizeDebounce<S> {
     pub fn new(interval: Duration) -> Self {
         Self {
             interval,
+            has_pending: AtomicBool::new(false),
             state: Mutex::new(SyncDebounceState {
                 last_apply: None,
                 pending: None,
@@ -129,6 +159,7 @@ impl<S: Copy + Send> SyncResizeDebounce<S> {
         let mut state = unpoison(self.state.lock());
         state.generation = state.generation.wrapping_add(1);
         state.pending = Some(size);
+        self.has_pending.store(true, Ordering::Release);
         drop(state);
         self.poll(apply);
     }
@@ -136,6 +167,9 @@ impl<S: Copy + Send> SyncResizeDebounce<S> {
     /// Apply a stashed size ahead of drawing, when the debounce window
     /// has elapsed. A no-op without a pending size.
     pub fn poll(&self, apply: impl FnOnce(S) -> bool) {
+        if !self.has_pending.load(Ordering::Acquire) {
+            return;
+        }
         let now = Instant::now();
         let (size, claimed_gen) = {
             let mut state = unpoison(self.state.lock());
@@ -143,6 +177,7 @@ impl<S: Copy + Send> SyncResizeDebounce<S> {
                 return;
             }
             let Some(size) = state.pending else {
+                self.has_pending.store(false, Ordering::Release);
                 return;
             };
             if state
@@ -152,6 +187,7 @@ impl<S: Copy + Send> SyncResizeDebounce<S> {
                 return;
             }
             state.pending = None;
+            self.has_pending.store(false, Ordering::Release);
             state.applying = true;
             (size, state.generation)
         };
@@ -169,12 +205,16 @@ impl<S: Copy + Send> SyncResizeDebounce<S> {
             state.last_apply = Some(now);
         } else if state.generation == claimed_gen && state.pending.is_none() {
             state.pending = Some(size);
+            self.has_pending.store(true, Ordering::Release);
         }
     }
 
     /// Newest size still waiting for the window to elapse, if any.
     #[must_use]
     pub fn pending(&self) -> Option<S> {
+        if !self.has_pending.load(Ordering::Acquire) {
+            return None;
+        }
         unpoison(self.state.lock()).pending
     }
 }
@@ -195,13 +235,25 @@ mod tests {
     fn overdrive_is_coalesced_and_counted() {
         let throttle = SyncFrameThrottle::default();
         let start = Instant::now();
-        let mut last_forward = unpoison(throttle.last_forward.lock());
-        assert!(throttle.claim(&mut last_forward, start));
-        assert!(!throttle.claim(&mut last_forward, start));
-        assert!(!throttle.claim(&mut last_forward, start + DEFAULT_FRAME_MIN_INTERVAL / 2));
+        assert!(throttle.claim_at(start));
+        assert!(!throttle.claim_at(start));
+        assert!(!throttle.claim_at(start + DEFAULT_FRAME_MIN_INTERVAL / 2));
         assert_eq!(throttle.coalesced(), 2);
-        assert!(throttle.claim(&mut last_forward, start + DEFAULT_FRAME_MIN_INTERVAL));
+        assert!(throttle.claim_at(start + DEFAULT_FRAME_MIN_INTERVAL));
         assert_eq!(throttle.coalesced(), 2);
+    }
+
+    #[test]
+    fn zero_and_max_intervals_behave_without_overflow() {
+        let zero = SyncFrameThrottle::new(Duration::ZERO);
+        assert!(zero.should_forward());
+        assert!(zero.should_forward());
+        assert_eq!(zero.coalesced(), 0);
+
+        let max = SyncFrameThrottle::new(Duration::MAX);
+        assert!(max.should_forward());
+        assert!(!max.should_forward());
+        assert_eq!(max.coalesced(), 1);
     }
 
     #[test]
@@ -305,5 +357,26 @@ mod tests {
         });
         assert_eq!(*unpoison(applied2.lock()), 300);
         assert_eq!(debounce2.pending(), None);
+    }
+
+    #[test]
+    fn idle_poll_fast_path_tracks_pending_flag() {
+        let debounce = SyncResizeDebounce::<u32>::new(Duration::ZERO);
+        assert!(!debounce.has_pending.load(Ordering::Acquire));
+        debounce.poll(|_| unreachable!("idle poll must not invoke apply"));
+        assert!(!debounce.has_pending.load(Ordering::Acquire));
+
+        debounce.submit(42, |_| false);
+        assert!(debounce.has_pending.load(Ordering::Acquire));
+        assert_eq!(debounce.pending(), Some(42));
+
+        let mut seen = None;
+        debounce.poll(|size| {
+            seen = Some(size);
+            true
+        });
+        assert_eq!(seen, Some(42));
+        assert!(!debounce.has_pending.load(Ordering::Acquire));
+        assert_eq!(debounce.pending(), None);
     }
 }

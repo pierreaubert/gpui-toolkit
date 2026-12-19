@@ -973,3 +973,125 @@ fn gap_report_honors_configured_issues_url() {
     let output = run_command(&cli).unwrap();
     assert!(output.text.contains("https://x.test/tracker/issues"));
 }
+
+#[test]
+fn run_command_with_format_skips_unused_output() {
+    use gpui_toolkit_cli::{OutputFormat, run_command_with_format};
+
+    let cases: &[&[&str]] = &[
+        &["gpui-toolkit", "manifest"],
+        &["gpui-toolkit", "component"],
+        &["gpui-toolkit", "component", "ui-kit.button"],
+        &["gpui-toolkit", "component", "ui-kit.button", "--props"],
+        &["gpui-toolkit", "search", "button"],
+        &["gpui-toolkit", "template", "settings-page"],
+        &["gpui-toolkit", "template", "settings-page", "--skeleton"],
+        &["gpui-toolkit", "theme", "list"],
+        &["gpui-toolkit", "layout", "expand", "V > B\"Hi\""],
+        &["gpui-toolkit", "layout", "grammar"],
+    ];
+
+    for argv in cases {
+        let cli = Cli::try_parse_from(*argv).unwrap();
+        let both = run_command(&cli).unwrap();
+        let text_only = run_command_with_format(&cli, OutputFormat::Text).unwrap();
+        let json_only = run_command_with_format(&cli, OutputFormat::Json).unwrap();
+
+        assert_eq!(text_only.text, both.text, "text mismatch for {argv:?}");
+        assert!(
+            text_only.json.is_empty(),
+            "text-only mode must skip JSON for {argv:?}"
+        );
+        assert_eq!(json_only.json, both.json, "json mismatch for {argv:?}");
+        assert!(
+            json_only.text.is_empty(),
+            "json-only mode must skip text for {argv:?}"
+        );
+        assert_eq!(text_only.exit_code, both.exit_code);
+        assert_eq!(json_only.exit_code, both.exit_code);
+    }
+}
+
+#[test]
+fn theme_build_matches_editor_theme_json_for_all_presets() {
+    use gpui_themes::{BuiltInThemePreset, EditorTheme};
+    use gpui_toolkit_cli::theme_build;
+
+    let dir = tempfile::tempdir().unwrap();
+    for &preset in BuiltInThemePreset::all() {
+        let build = theme_build(preset.id(), dir.path(), None).unwrap();
+        let written = std::fs::read_to_string(&build.path).unwrap();
+        let expected = EditorTheme::preset(preset)
+            .to_style_dictionary_json()
+            .unwrap();
+        assert_eq!(
+            written,
+            expected,
+            "single-pass export diverged for preset '{}'",
+            preset.id()
+        );
+    }
+}
+
+#[test]
+fn search_case_insensitive_ascii_matching_and_tie_breaking() {
+    let lower = search("ui-kit.button", 10).unwrap();
+    let upper = search("UI-KIT.BUTTON", 10).unwrap();
+    let mixed = search("Ui-Kit.BuTtOn", 10).unwrap();
+
+    assert_eq!(lower.match_count, upper.match_count);
+    assert_eq!(lower.results, upper.results);
+    assert_eq!(lower.results, mixed.results);
+    assert_eq!(upper.results[0].score, 100);
+
+    let title_upper = search("BUTTON", 10).unwrap();
+    let title_lower = search("button", 10).unwrap();
+    assert_eq!(title_upper.results, title_lower.results);
+}
+
+#[test]
+fn upgrade_detect_prefilter_handles_clean_and_comment_only_files() {
+    use gpui_toolkit_cli::upgrade_detect;
+
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("clean.rs"), "pub fn ok() -> usize { 42 }\n").unwrap();
+    std::fs::write(
+        dir.path().join("comment_only.rs"),
+        "// build_with_theme( is mentioned only in a comment\nfn f() {}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("hit.rs"),
+        "fn a() {}\nfn b() { x.build_with_theme(cx); }\n",
+    )
+    .unwrap();
+
+    let report = upgrade_detect(dir.path(), &[]).unwrap();
+    assert_eq!(report.scanned_files, 3);
+    assert_eq!(report.skipped_files, 0);
+    assert_eq!(report.count, 1);
+    assert_eq!(report.findings[0].file, "hit.rs");
+    assert_eq!(report.findings[0].line, 2);
+}
+
+#[test]
+fn layout_expand_to_file_cli_receipt_reports_exact_node_count() {
+    let dir = tempfile::tempdir().unwrap();
+    let expr = "V > (Tx\"Title\" + B\"Item\"*3)";
+    let cli = Cli::try_parse_from([
+        "gpui-toolkit",
+        "layout",
+        "expand",
+        expr,
+        "--out",
+        dir.path().to_str().unwrap(),
+    ])
+    .unwrap();
+    let output = run_command(&cli).unwrap();
+    // 1 VStack + 1 Text + 3 Buttons = 5 nodes
+    assert!(
+        output.text.contains("(5 nodes)"),
+        "unexpected receipt text: {}",
+        output.text
+    );
+}

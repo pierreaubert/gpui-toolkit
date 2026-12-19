@@ -282,11 +282,12 @@ pub fn export_design_tokens_with_options(
             }
         }
         DesignTokenFormat::W3cDtcgJson => {
-            let value = dtcg_export_value();
+            let export = DesignTokenExport::for_all_presets();
+            let dtcg = build_dtcg_tree(&export);
             if options.compact {
-                serde_json::to_string(&value).context(context)
+                serde_json::to_string(&dtcg).context(context)
             } else {
-                serde_json::to_string_pretty(&value).context(context)
+                serde_json::to_string_pretty(&dtcg).context(context)
             }
         }
     }
@@ -569,44 +570,76 @@ fn validate_design_token_export(
     }
 }
 
-/// Build the W3C DTCG JSON value for the built-in presets.
+/// Borrowed W3C DTCG group/leaf node serialized directly to JSON without
+/// building an intermediate `serde_json::Value` DOM or cloning key strings.
+#[derive(Default)]
+struct DtcgNode<'a> {
+    value: Option<(&'a str, &'a str)>,
+    children: BTreeMap<&'a str, DtcgNode<'a>>,
+}
+
+impl Serialize for DtcgNode<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+
+        let extra = usize::from(self.value.is_some()) * 2;
+        let mut map = serializer.serialize_map(Some(self.children.len() + extra))?;
+        if let Some((value, token_type)) = self.value {
+            let mut emitted_type = false;
+            let mut emitted_value = false;
+            for (&key, child) in &self.children {
+                if !emitted_type && "$type" < key {
+                    map.serialize_entry("$type", token_type)?;
+                    emitted_type = true;
+                }
+                if !emitted_value && "$value" < key {
+                    map.serialize_entry("$value", value)?;
+                    emitted_value = true;
+                }
+                map.serialize_entry(key, child)?;
+            }
+            if !emitted_type {
+                map.serialize_entry("$type", token_type)?;
+            }
+            if !emitted_value {
+                map.serialize_entry("$value", value)?;
+            }
+        } else {
+            for (&key, child) in &self.children {
+                map.serialize_entry(key, child)?;
+            }
+        }
+        map.end()
+    }
+}
+
+/// Build the borrowed W3C DTCG tree for the built-in presets.
 ///
 /// Presets become top-level groups, each token path becomes nested groups, and
 /// each leaf carries `$value`/`$type`. A node that is both a leaf and a group
 /// keeps its `$value`/`$type` alongside child groups so no token is lost.
-fn dtcg_export_value() -> Value {
-    let export = DesignTokenExport::for_all_presets();
-    let mut root = serde_json::Map::new();
+fn build_dtcg_tree(export: &DesignTokenExport) -> DtcgNode<'_> {
+    let mut root = DtcgNode::default();
     for preset in &export.presets {
-        let group = root
-            .entry(preset.preset_id.to_owned())
-            .or_insert_with(|| Value::Object(serde_json::Map::new()));
-        let group = group.as_object_mut().expect("preset group is an object");
+        let group = root.children.entry(preset.preset_id).or_default();
         for token in &preset.tokens {
             insert_dtcg_leaf(group, &token.path, &token.value, token.token_type);
         }
     }
-    Value::Object(root)
+    root
 }
 
-fn insert_dtcg_leaf(
-    group: &mut serde_json::Map<String, Value>,
-    path: &[&str],
-    value: &str,
-    token_type: &str,
+fn insert_dtcg_leaf<'a>(
+    group: &mut DtcgNode<'a>,
+    path: &[&'a str],
+    value: &'a str,
+    token_type: &'a str,
 ) {
     let mut current = group;
-    for segment in path {
-        let next = current
-            .entry((*segment).to_owned())
-            .or_insert_with(|| Value::Object(serde_json::Map::new()));
-        if !next.is_object() {
-            *next = Value::Object(serde_json::Map::new());
-        }
-        current = next.as_object_mut().expect("DTCG group is an object");
+    for &segment in path {
+        current = current.children.entry(segment).or_default();
     }
-    current.insert("$value".to_owned(), Value::String(value.to_owned()));
-    current.insert("$type".to_owned(), Value::String(token_type.to_owned()));
+    current.value = Some((value, token_type));
 }
 
 /// Single-pass borrowed validation for W3C DTCG JSON documents.
@@ -630,8 +663,11 @@ fn inspect_dtcg_value(raw: &Value) -> (usize, usize, Vec<Cow<'static, str>>) {
     }
     let mut findings = Vec::new();
     let mut token_count = 0usize;
+    let mut path_buf = String::with_capacity(64);
     for (preset_id, group) in root {
-        inspect_dtcg_node(group, preset_id.clone(), &mut token_count, &mut findings);
+        path_buf.clear();
+        path_buf.push_str(preset_id);
+        inspect_dtcg_node(group, &mut path_buf, &mut token_count, &mut findings);
     }
     if token_count == 0 {
         findings.push(Cow::Borrowed(
@@ -643,7 +679,7 @@ fn inspect_dtcg_value(raw: &Value) -> (usize, usize, Vec<Cow<'static, str>>) {
 
 fn inspect_dtcg_node(
     node: &Value,
-    path: String,
+    path: &mut String,
     token_count: &mut usize,
     findings: &mut Vec<Cow<'static, str>>,
 ) {
@@ -660,11 +696,15 @@ fn inspect_dtcg_node(
             findings.push(Cow::Owned(format!("{path}.$type must be a string")));
         }
     }
+    let base_len = path.len();
     for (key, child) in object {
         if key.starts_with('$') {
             continue;
         }
-        inspect_dtcg_node(child, format!("{path}.{key}"), token_count, findings);
+        path.push('.');
+        path.push_str(key);
+        inspect_dtcg_node(child, path, token_count, findings);
+        path.truncate(base_len);
     }
 }
 
@@ -764,7 +804,7 @@ pub fn diff_design_tokens(
         ),
         DesignTokenFormat::W3cDtcgJson => (flatten_dtcg(&old_raw)?, flatten_dtcg(&new_raw)?),
     };
-    Ok(diff_token_maps(&old_map, &new_map))
+    Ok(diff_token_maps(old_map, new_map))
 }
 
 /// Diff two token files in the same wire format.
@@ -781,7 +821,7 @@ pub fn diff_design_tokens_from_paths(
 }
 
 /// Flatten a Style Dictionary document to `preset/name -> (value, type)`.
-fn flatten_style_dictionary(raw: &Value) -> Result<BTreeMap<String, (String, String)>> {
+fn flatten_style_dictionary(raw: &Value) -> Result<BTreeMap<String, (&str, &str)>> {
     let presets = raw
         .get("presets")
         .and_then(Value::as_array)
@@ -810,31 +850,35 @@ fn flatten_style_dictionary(raw: &Value) -> Result<BTreeMap<String, (String, Str
                 .get("token_type")
                 .and_then(Value::as_str)
                 .unwrap_or_default();
-            map.insert(
-                format!("{preset_id}/{name}"),
-                (value.to_owned(), token_type.to_owned()),
-            );
+            let mut key = String::with_capacity(preset_id.len() + 1 + name.len());
+            key.push_str(preset_id);
+            key.push('/');
+            key.push_str(name);
+            map.insert(key, (value, token_type));
         }
     }
     Ok(map)
 }
 
-/// Flatten a W3C DTCG document to `preset/dotted.path -> (value, type)`.
-fn flatten_dtcg(raw: &Value) -> Result<BTreeMap<String, (String, String)>> {
+/// Flatten a W3C DTCG document to `preset.dotted.path -> (value, type)`.
+fn flatten_dtcg(raw: &Value) -> Result<BTreeMap<String, (&str, &str)>> {
     let root = raw
         .as_object()
         .context("diff requires a W3C DTCG JSON object of preset groups")?;
     let mut map = BTreeMap::new();
+    let mut path_buf = String::with_capacity(64);
     for (preset_id, group) in root {
-        flatten_dtcg_node(group, preset_id, &mut map)?;
+        path_buf.clear();
+        path_buf.push_str(preset_id);
+        flatten_dtcg_node(group, &mut path_buf, &mut map)?;
     }
     Ok(map)
 }
 
-fn flatten_dtcg_node(
-    node: &Value,
-    path: &str,
-    map: &mut BTreeMap<String, (String, String)>,
+fn flatten_dtcg_node<'a>(
+    node: &'a Value,
+    path: &mut String,
+    map: &mut BTreeMap<String, (&'a str, &'a str)>,
 ) -> Result<()> {
     let object = node
         .as_object()
@@ -847,42 +891,75 @@ fn flatten_dtcg_node(
             .get("$type")
             .and_then(Value::as_str)
             .unwrap_or_default();
-        map.insert(path.to_owned(), (value.to_owned(), token_type.to_owned()));
+        map.insert(path.clone(), (value, token_type));
     }
+    let base_len = path.len();
     for (key, child) in object {
         if key.starts_with('$') {
             continue;
         }
-        flatten_dtcg_node(child, &format!("{path}.{key}"), map)?;
+        path.push('.');
+        path.push_str(key);
+        flatten_dtcg_node(child, path, map)?;
+        path.truncate(base_len);
     }
     Ok(())
 }
 
+/// Linear O(N + M) two-pointer merge over two sorted `BTreeMap`s.
 fn diff_token_maps(
-    old: &BTreeMap<String, (String, String)>,
-    new: &BTreeMap<String, (String, String)>,
+    old: BTreeMap<String, (&str, &str)>,
+    new: BTreeMap<String, (&str, &str)>,
 ) -> DesignTokenDiff {
+    use std::cmp::Ordering;
+
     let mut diff = DesignTokenDiff::default();
-    for (id, (old_value, old_type)) in old {
-        match new.get(id) {
-            None => diff.removed.push(id.clone()),
-            Some((new_value, new_type)) if new_value != old_value || new_type != old_type => {
-                diff.changed.push(DesignTokenValueChange {
-                    id: id.clone(),
-                    old_value: old_value.clone(),
-                    new_value: new_value.clone(),
-                    old_type: old_type.clone(),
-                    new_type: new_type.clone(),
-                });
+    let mut old_iter = old.into_iter();
+    let mut new_iter = new.into_iter();
+    let mut old_next = old_iter.next();
+    let mut new_next = new_iter.next();
+
+    loop {
+        match (old_next, new_next) {
+            (Some((old_id, old_val)), Some((new_id, new_val))) => match old_id.cmp(&new_id) {
+                Ordering::Less => {
+                    diff.removed.push(old_id);
+                    old_next = old_iter.next();
+                    new_next = Some((new_id, new_val));
+                }
+                Ordering::Greater => {
+                    diff.added.push(new_id);
+                    old_next = Some((old_id, old_val));
+                    new_next = new_iter.next();
+                }
+                Ordering::Equal => {
+                    if old_val != new_val {
+                        diff.changed.push(DesignTokenValueChange {
+                            id: old_id,
+                            old_value: old_val.0.to_owned(),
+                            new_value: new_val.0.to_owned(),
+                            old_type: old_val.1.to_owned(),
+                            new_type: new_val.1.to_owned(),
+                        });
+                    }
+                    old_next = old_iter.next();
+                    new_next = new_iter.next();
+                }
+            },
+            (Some((old_id, _)), None) => {
+                diff.removed.push(old_id);
+                diff.removed.extend(old_iter.map(|(id, _)| id));
+                break;
             }
-            Some(_) => {}
+            (None, Some((new_id, _))) => {
+                diff.added.push(new_id);
+                diff.added.extend(new_iter.map(|(id, _)| id));
+                break;
+            }
+            (None, None) => break,
         }
     }
-    for id in new.keys() {
-        if !old.contains_key(id) {
-            diff.added.push(id.clone());
-        }
-    }
+
     diff
 }
 
@@ -1700,5 +1777,141 @@ mod tests {
                 .unwrap();
         assert!(imported.preset_count > 0);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn diff_token_maps_two_pointer_merge_edge_cases() {
+        let mut old = BTreeMap::new();
+        old.insert("a/only_old".to_owned(), ("1", "color"));
+        old.insert("b/same".to_owned(), ("2", "color"));
+        old.insert("c/val_changed".to_owned(), ("3", "color"));
+        old.insert("d/type_changed".to_owned(), ("4", "color"));
+        old.insert("z/tail_old".to_owned(), ("5", "number"));
+
+        let mut new = BTreeMap::new();
+        new.insert("0/head_new".to_owned(), ("0", "color"));
+        new.insert("b/same".to_owned(), ("2", "color"));
+        new.insert("c/val_changed".to_owned(), ("3b", "color"));
+        new.insert("d/type_changed".to_owned(), ("4", "dimension"));
+        new.insert("e/mid_new".to_owned(), ("6", "string"));
+        new.insert("zz/tail_new".to_owned(), ("7", "string"));
+
+        let diff = diff_token_maps(old, new);
+        assert_eq!(
+            diff.removed,
+            vec!["a/only_old".to_owned(), "z/tail_old".to_owned()]
+        );
+        assert_eq!(
+            diff.added,
+            vec![
+                "0/head_new".to_owned(),
+                "e/mid_new".to_owned(),
+                "zz/tail_new".to_owned(),
+            ]
+        );
+        assert_eq!(diff.changed.len(), 2);
+        assert_eq!(diff.changed[0].id, "c/val_changed");
+        assert_eq!(diff.changed[0].old_value, "3");
+        assert_eq!(diff.changed[0].new_value, "3b");
+        assert_eq!(diff.changed[1].id, "d/type_changed");
+        assert_eq!(diff.changed[1].old_type, "color");
+        assert_eq!(diff.changed[1].new_type, "dimension");
+
+        // Empty-side boundary cases
+        let mut single = BTreeMap::new();
+        single.insert("x/1".to_owned(), ("v", "t"));
+        let all_removed = diff_token_maps(single.clone(), BTreeMap::new());
+        assert_eq!(all_removed.removed, vec!["x/1".to_owned()]);
+        assert!(all_removed.added.is_empty());
+
+        let all_added = diff_token_maps(BTreeMap::new(), single);
+        assert_eq!(all_added.added, vec!["x/1".to_owned()]);
+        assert!(all_added.removed.is_empty());
+    }
+
+    #[test]
+    fn dtcg_traversal_reuses_path_buffer_accurately_across_siblings() {
+        let raw = serde_json::json!({
+            "dark": {
+                "color": {
+                    "accent": { "$value": 42 },
+                    "surface": {
+                        "primary": { "$value": "#111", "$type": "color" },
+                        "bad": "not-an-object"
+                    }
+                },
+                "spacing": {
+                    "md": { "$value": "8px", "$type": "dimension" }
+                }
+            },
+            "light": {
+                "color": {
+                    "text": { "$value": "#000", "$type": "color" }
+                }
+            }
+        });
+        let (presets, tokens, findings) = inspect_dtcg_value(&raw);
+        assert_eq!(presets, 2);
+        assert_eq!(tokens, 4);
+        assert!(
+            findings
+                .iter()
+                .any(|f| f == "dark.color.accent.$value must be a string"),
+            "findings: {findings:?}"
+        );
+        assert!(
+            findings
+                .iter()
+                .any(|f| f == "dark.color.accent.$type must be a string"),
+            "findings: {findings:?}"
+        );
+        assert!(
+            findings
+                .iter()
+                .any(|f| f == "dark.color.surface.bad must be a token group object"),
+            "findings: {findings:?}"
+        );
+
+        // Verify flatten_dtcg also produces exact dotted paths across nested sibling branches
+        let valid_old = r##"{
+            "dark": {
+                "color": {
+                    "accent": { "$value": "#0af", "$type": "color" },
+                    "surface": { "primary": { "$value": "#111", "$type": "color" } }
+                },
+                "spacing": { "md": { "$value": "8px", "$type": "dimension" } }
+            }
+        }"##;
+        let valid_new = r##"{
+            "dark": {
+                "color": {
+                    "accent": { "$value": "#0bf", "$type": "color" },
+                    "surface": { "secondary": { "$value": "#222", "$type": "color" } }
+                },
+                "spacing": { "md": { "$value": "8px", "$type": "dimension" } }
+            }
+        }"##;
+        let diff =
+            diff_design_tokens(valid_old, valid_new, DesignTokenFormat::W3cDtcgJson).unwrap();
+        assert_eq!(diff.removed, vec!["dark.color.surface.primary".to_owned()]);
+        assert_eq!(diff.added, vec!["dark.color.surface.secondary".to_owned()]);
+        assert_eq!(diff.changed.len(), 1);
+        assert_eq!(diff.changed[0].id, "dark.color.accent");
+    }
+
+    #[test]
+    fn dtcg_node_serializes_leaf_and_children_in_sorted_key_order() {
+        let mut root = DtcgNode::default();
+        insert_dtcg_leaf(&mut root, &["p", "color"], "#fff", "color");
+        insert_dtcg_leaf(&mut root, &["p", "color", "hover"], "#eee", "color");
+        let json = serde_json::to_string(&root).unwrap();
+        // Keys inside "color" must be sorted: "$type", "$value", "hover"
+        let type_idx = json.find("\"$type\"").unwrap();
+        let value_idx = json.find("\"$value\"").unwrap();
+        let hover_idx = json.find("\"hover\"").unwrap();
+        assert!(type_idx < value_idx && value_idx < hover_idx);
+        let parsed: Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed["p"]["color"]["$value"], "#fff");
+        assert_eq!(parsed["p"]["color"]["hover"]["$value"], "#eee");
     }
 }

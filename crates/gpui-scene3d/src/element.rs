@@ -4,7 +4,7 @@
 
 use crate::camera::Camera;
 use crate::presentation::{RenderKey, physical_size};
-use crate::raster::render;
+use crate::raster::render_into;
 use crate::scene::Scene;
 use gpui::{
     App, Bounds, Corners, Element, ElementId, GlobalElementId, InspectorElementId, IntoElement,
@@ -45,6 +45,8 @@ pub struct SceneElement {
 #[derive(Default)]
 struct ElementState {
     image: Option<(RenderKey, Arc<RenderImage>)>,
+    /// Reusable software-rasterizer depth buffer across fallback repaints.
+    depth: Vec<f32>,
     #[cfg(feature = "gpui-gpu")]
     gpu: Option<crate::gpu_element::RegisteredSceneDraw>,
 }
@@ -144,6 +146,7 @@ impl ElementState {
     ) -> Result<PaintSource, crate::SceneError> {
         if let Err(error) = crate::RenderLimits::default().pixel_count(size[0], size[1], 8) {
             self.clear_image(&mut evict);
+            self.depth = Vec::new();
             #[cfg(feature = "gpui-gpu")]
             drop(self.gpu.take());
             return Err(error);
@@ -157,11 +160,13 @@ impl ElementState {
                 Ok(true) => {
                     let draw_id = draw.id();
                     self.clear_image(&mut evict);
+                    self.depth = Vec::new();
                     return Ok(PaintSource::Custom(draw_id));
                 }
                 Ok(false) => {}
                 Err(error) => {
                     self.clear_image(&mut evict);
+                    self.depth = Vec::new();
                     drop(self.gpu.take());
                     return Err(error);
                 }
@@ -205,8 +210,9 @@ impl ElementState {
         // Drop and evict the previous frame from the window GPU atlas before allocating a replacement.
         self.clear_image(evict);
         let key = RenderKey::new(scene, camera, size)?;
-        let frame = render(scene, &camera, size[0], size[1])?;
-        let rgba_image = RgbaImage::from_raw(frame.width, frame.height, frame.rgba)
+        let mut rgba = Vec::new();
+        render_into(scene, &camera, size[0], size[1], &mut rgba, &mut self.depth)?;
+        let rgba_image = RgbaImage::from_raw(size[0], size[1], rgba)
             .expect("renderer returned a complete RGBA frame");
         let image = Arc::new(RenderImage::new(vec![Frame::new(rgba_image)]));
         self.image = Some((key, image.clone()));

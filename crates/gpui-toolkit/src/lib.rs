@@ -9,15 +9,18 @@
 //! Its feature sets define the public boundary used by release QA:
 //!
 //! - `ui` (default): UI components, design, layout, text, and keybindings.
-//! - `audio`, `charts`, and `themes`: opt-in product surfaces. Charts retain
-//!   the WGPU-backed defaults of `gpui-d3rs` and `gpui-px`.
+//! - `release-gates` (default): re-exports the dependency-free
+//!   `gpui-release-gates` metadata; omitted under `default-features = false`.
+//! - `audio`, `charts`, `charts-core`, and `themes`: opt-in product surfaces.
+//!   `charts-core` exposes `gpui-d3rs` and `gpui-px` without GPU/Vello/3D
+//!   defaults; `charts` retains the full WGPU-backed defaults.
 //! - `core`: compatibility aggregate containing `ui`, `audio`, `charts`, and
 //!   `themes`.
-//! - `tooling`: support crates for labs, design tools, scaffolding, profiling,
-//!   mini-app shells, and Python scene/runtime work.
-//! - `platform`: AU and Apple mobile platform integration crates that require
-//!   target-specific QA before public release.
-//! - `ios`: iOS integration as a target-specific opt-in.
+//! - `profiler`, `miniapp`, `design-tools`, `scaffolder`, `component-lab`,
+//!   and `python-runtime`: individual opt-in support crates, also grouped
+//!   under the backwards-compatible `tooling` umbrella.
+//! - `au` (macOS-only) and `ios`: target-specific platform integration crates,
+//!   also grouped under `platform`.
 //! - `all`: every aggregate feature.
 //!
 //! Release-QA metadata (`crate_stability_manifest`, `release_qa_matrix`, …)
@@ -27,6 +30,8 @@
 //! to avoid pulling the aggregate feature surface.
 //!
 //! ```rust
+//! # #[cfg(feature = "release-gates")]
+//! # {
 //! use gpui_toolkit::{
 //!     crate_stability_manifest, dependency_hygiene_report, publish_plan,
 //!     release_notes_artifact_report, release_notes_report, release_packaging_report,
@@ -44,26 +49,32 @@
 //! assert!(!release_qa_matrix().all_passed());
 //! assert!(!platform_capability_matrix().all_release_ready());
 //! assert!(!vendored_patch_manifest().patches.is_empty());
+//! # }
 //! ```
 
 // Release gates live in their own dependency-free crate; re-export the full
-// surface here so `gpui_toolkit::release_qa_matrix` and friends keep working.
+// surface here when `release-gates` is enabled (included in `default` and `all`)
+// so `gpui_toolkit::release_qa_matrix` and friends keep working.
+#[cfg(feature = "release-gates")]
 pub use gpui_release_gates::{
     AggregateFeature, CRATE_STABILITY_MANIFEST, CrateStability, PublishDecision, StabilityLevel,
     crate_stability_manifest,
 };
+#[cfg(feature = "release-gates")]
 pub use gpui_release_gates::{
     DEPENDENCY_HYGIENE_REPORT_TYPE, DEPENDENCY_HYGIENE_SCHEMA_VERSION, DependencyAdvisoryTriage,
     DependencyAdvisoryTriageStatus, DependencyHygieneCheck, DependencyHygieneReport,
     DependencyHygieneStatus, dependency_advisory_triage, dependency_hygiene_checks,
     dependency_hygiene_report,
 };
+#[cfg(feature = "release-gates")]
 pub use gpui_release_gates::{
     ExecutableGateCommand, GateExecutionOutput, RELEASE_PACKAGING_REPORT_TYPE,
     RELEASE_PACKAGING_SCHEMA_VERSION, ReleasePackagingEntry, ReleasePackagingReport,
     ReleasePackagingStatus, execute_gate_argv, execute_packaging_entry,
     parse_executable_gate_command, release_packaging_entries, release_packaging_report,
 };
+#[cfg(feature = "release-gates")]
 pub use gpui_release_gates::{
     PLATFORM_CAPABILITY_MATRIX_REPORT_TYPE, PLATFORM_CAPABILITY_MATRIX_SCHEMA_VERSION,
     PlatformCapability, PlatformCapabilityMatrix, PlatformCapabilityStatus, PlatformEvidence,
@@ -71,16 +82,19 @@ pub use gpui_release_gates::{
     ReleaseQaMatrix, ReleaseQaStatus, platform_capabilities, platform_capability_matrix,
     release_qa_gates, release_qa_matrix,
 };
+#[cfg(feature = "release-gates")]
 pub use gpui_release_gates::{
     PUBLISH_PLAN_REPORT_TYPE, PUBLISH_PLAN_SCHEMA_VERSION, PublishPlan, PublishPlanEntry,
     PublishPlanStatus, publish_plan, publish_plan_entries,
 };
+#[cfg(feature = "release-gates")]
 pub use gpui_release_gates::{
     RELEASE_NOTES_ARTIFACT_REPORT_TYPE, RELEASE_NOTES_REPORT_TYPE, RELEASE_NOTES_SCHEMA_VERSION,
     ReleaseNotesArtifact, ReleaseNotesArtifactReport, ReleaseNotesArtifactStatus,
     ReleaseNotesEntry, ReleaseNotesReport, ReleaseNotesStatus, release_notes_artifact_report,
     release_notes_artifacts, release_notes_entries, release_notes_report,
 };
+#[cfg(feature = "release-gates")]
 #[doc(inline)]
 pub use gpui_release_gates::{
     SOTF_THIRD_PARTIES_DIR_ENV, SOTF_THIRD_PARTIES_GIT_URL, VENDORED_PATCH_REPORT_TYPE,
@@ -88,19 +102,19 @@ pub use gpui_release_gates::{
     VendoredPatchStatus, sotf_third_parties_dir, vendored_patch_manifest, vendored_patches,
 };
 
-#[cfg(feature = "platform")]
+#[cfg(all(feature = "au", target_os = "macos"))]
 pub use gpui_au;
 #[cfg(feature = "audio")]
 pub use gpui_audio_kit;
 #[cfg(feature = "ui")]
 pub use gpui_builder;
-#[cfg(feature = "tooling")]
+#[cfg(feature = "component-lab")]
 pub use gpui_component_lab;
-#[cfg(feature = "charts")]
+#[cfg(feature = "charts-core")]
 pub extern crate d3rs as gpui_d3rs;
 #[cfg(feature = "ui")]
 pub use gpui_design;
-#[cfg(feature = "tooling")]
+#[cfg(feature = "design-tools")]
 pub use gpui_design_tools;
 
 #[cfg(feature = "ios")]
@@ -108,17 +122,17 @@ pub use gpui_ios;
 
 #[cfg(feature = "ui")]
 pub use gpui_keybinding;
-#[cfg(feature = "tooling")]
+#[cfg(feature = "miniapp")]
 pub use gpui_miniapp;
 #[cfg(feature = "ui")]
 pub use gpui_pretext;
-#[cfg(feature = "tooling")]
+#[cfg(feature = "profiler")]
 pub use gpui_profiler;
-#[cfg(feature = "charts")]
+#[cfg(feature = "charts-core")]
 pub use gpui_px;
-#[cfg(feature = "tooling")]
+#[cfg(feature = "python-runtime")]
 pub use gpui_python_runtime;
-#[cfg(feature = "tooling")]
+#[cfg(feature = "scaffolder")]
 pub use gpui_scaffolder;
 #[cfg(feature = "themes")]
 pub use gpui_themes;

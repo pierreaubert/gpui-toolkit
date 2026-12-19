@@ -50,7 +50,8 @@ pub use element::{
 pub use lines::{Line3D, Lines3DElement, Lines3DScene, Lines3DState, Polygon3D};
 pub use mesh::SurfaceMesh;
 pub use renderer::{
-    Surface3DRenderer, transparent_surface_clear_color_for_testing, unpremultiply_rgba_for_testing,
+    Surface3DRenderer, readback_unpadded_pixels_for_testing,
+    transparent_surface_clear_color_for_testing, unpremultiply_rgba_for_testing,
 };
 pub mod projection_tests;
 

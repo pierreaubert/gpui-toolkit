@@ -143,14 +143,43 @@ fn lookup_preset(id: &str) -> Result<BuiltInThemePreset, ToolkitError> {
     })
 }
 
-/// Renders one preset to deterministic Style Dictionary JSON.
+/// Borrowed Style Dictionary document matching `EditorTheme::to_style_dictionary_json`
+/// without rebuilding `style_dictionary_tokens()` a second time or allocating
+/// intermediate `serde_json::Value` maps.
+#[derive(Serialize)]
+struct StyleDictionaryDocument<'a> {
+    color: Vec<StyleDictionaryEntry<'a>>,
+}
+
+#[derive(Serialize)]
+struct StyleDictionaryEntry<'a> {
+    name: &'a str,
+    path: &'a [String],
+    value: &'a str,
+    #[serde(rename = "type")]
+    token_type: &'a str,
+}
+
+/// Renders one preset to deterministic Style Dictionary JSON in a single
+/// token-export pass.
 fn render_preset(preset: BuiltInThemePreset) -> Result<(String, usize), ToolkitError> {
     let theme = EditorTheme::preset(preset);
     let tokens = theme.style_dictionary_tokens();
-    let json = theme
-        .to_style_dictionary_json()
+    let token_count = tokens.len();
+    let doc = StyleDictionaryDocument {
+        color: tokens
+            .iter()
+            .map(|token| StyleDictionaryEntry {
+                name: &token.name,
+                path: &token.path,
+                value: &token.value,
+                token_type: &token.token_type,
+            })
+            .collect(),
+    };
+    let json = serde_json::to_string_pretty(&doc)
         .map_err(|error| ToolkitError::new(ErrorCode::Unknown, error.to_string()))?;
-    Ok((json, tokens.len()))
+    Ok((json, token_count))
 }
 
 /// Default output file name for a preset export.

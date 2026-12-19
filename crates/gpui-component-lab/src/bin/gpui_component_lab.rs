@@ -5,10 +5,10 @@ use gpui_component_lab::lab_ui::{ComponentLabCaptureReport, capture_component_la
 use gpui_component_lab::lab_ui::{LabAppConfig, run_lab_app};
 use gpui_component_lab::{
     COMPONENT_LAB_REPRESENTATIVE_PR_LIMIT, ComponentLabConformanceReport,
-    ComponentLabVisualDiffReport, ComponentLabVisualManifest, builtin_story_registry,
-    builtin_story_renderers, ensure_component_lab_conformance_passed,
-    generate_component_lab_gallery, latest_rust_source_modified, load_story_documents,
-    promote_component_lab_baselines, validate_component_lab_conformance,
+    ComponentLabVisualDiffReport, ComponentLabVisualManifest, builtin_story_renderers,
+    ensure_component_lab_conformance_passed, generate_component_lab_gallery,
+    latest_rust_source_modified, load_story_documents, promote_component_lab_baselines,
+    shared_builtin_story_registry, validate_component_lab_conformance,
 };
 use gpui_design_tools::{
     DesignTokenFormat, DesignTokenValidationReport, validate_current_design_tokens,
@@ -26,6 +26,9 @@ struct Args {
     /// Watch story/token state and print reload events.
     #[arg(long)]
     watch: bool,
+    /// Show the in-UI allocation overlay and collect per-frame allocation samples.
+    #[arg(long)]
+    alloc_overlay: bool,
     /// Token JSON files to reload while watching.
     #[arg(long = "token")]
     tokens: Vec<PathBuf>,
@@ -271,12 +274,16 @@ fn main() -> Result<()> {
     }
 
     if args.json {
-        let registry = builtin_story_registry()?;
-        println!("{}", serde_json::to_string_pretty(&registry)?);
+        let registry = shared_builtin_story_registry();
+        println!("{}", serde_json::to_string_pretty(registry)?);
         return Ok(());
     }
 
-    run_lab_app(LabAppConfig::new(args.stories_dir, args.tokens).with_watch(args.watch))
+    run_lab_app(
+        LabAppConfig::new(args.stories_dir, args.tokens)
+            .with_watch(args.watch)
+            .with_alloc_overlay(args.alloc_overlay),
+    )
 }
 
 fn run_visual_manifest(
@@ -284,10 +291,10 @@ fn run_visual_manifest(
     renderer_id: &str,
     pixel_scale: u32,
 ) -> Result<ComponentLabVisualManifest> {
-    let stories = builtin_story_registry()?;
+    let stories = shared_builtin_story_registry();
     let renderers = builtin_story_renderers()?;
     Ok(ComponentLabVisualManifest::from_registries_for_renderer(
-        &stories,
+        stories,
         &renderers,
         output_root,
         renderer_id,
@@ -409,11 +416,11 @@ fn run_conformance(
     stories_dir: &Path,
     tokens: &[PathBuf],
 ) -> Result<ComponentLabConformanceReport> {
-    let registry = builtin_story_registry()?;
+    let registry = shared_builtin_story_registry();
     let docs = load_story_documents(stories_dir)?;
     let token_report = validate_conformance_tokens(tokens)?;
     Ok(validate_component_lab_conformance(
-        &registry,
+        registry,
         &docs,
         &token_report,
     ))

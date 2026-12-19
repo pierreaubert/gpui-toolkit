@@ -29,7 +29,10 @@ pub mod theme;
 pub mod upgrade;
 
 #[doc(inline)]
-pub use cli::{Cli, CommandOutput, Commands, DetailArg, LayoutAction, ThemeAction, run_command};
+pub use cli::{
+    Cli, CommandOutput, Commands, DetailArg, LayoutAction, OutputFormat, ThemeAction, run_command,
+    run_command_with_format,
+};
 #[doc(inline)]
 pub use component::{
     COMPONENT_BATCH_TYPE, COMPONENT_DETAIL_TYPE, COMPONENT_LIST_TYPE, COMPONENT_PROPS_TYPE,

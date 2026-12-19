@@ -16,14 +16,15 @@ workspace = true
 
 [dependencies]
 anyhow = { workspace = true }
-clap = { workspace = true }
+clap = { workspace = true, optional = true }
 tempfile = { workspace = true }
 
 [dev-dependencies]
 toml = { workspace = true }
 
 [features]
-default = ["mobile"]
+default = ["cli", "mobile"]
+cli = ["dep:clap"]
 mobile = []
 
 [lib]
@@ -33,3 +34,4 @@ path = "src/lib.rs"
 [[bin]]
 name = "gpui-scaffolder"
 path = "src/main.rs"
+required-features = ["cli"]

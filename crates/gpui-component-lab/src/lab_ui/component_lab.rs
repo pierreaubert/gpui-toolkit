@@ -1,5 +1,6 @@
 use super::backend_compare::{
-    BackendCompareResult, COMPARE_LOGICAL_H, COMPARE_LOGICAL_W, run_backend_compare,
+    BackendCompareCache, BackendCompareKey, BackendCompareResult, COMPARE_LOGICAL_H,
+    COMPARE_LOGICAL_W, run_backend_compare,
 };
 use super::deep_link::coerce_prop_value;
 use super::deep_link::encode_lab_deep_link;
@@ -7,6 +8,7 @@ use super::deep_link::parse_lab_deep_link;
 use super::deep_link::prop_value_to_query_string;
 use super::initial_lab_state::InitialLabState;
 use super::lab_app_config::LabAppConfig;
+use super::misc::MATRIX_PAGE_SIZE;
 use super::misc::SIDEBAR_RENDER_WINDOW;
 use super::misc::StoryPreviewKind;
 use super::misc::alert_variant;
@@ -20,6 +22,8 @@ use super::misc::design_for_theme_preset;
 use super::misc::icon_button_variant;
 use super::misc::lab_id;
 use super::misc::live_reload_status;
+use super::misc::matrix_cell_scope;
+use super::misc::matrix_page_window;
 use super::misc::notification_variant;
 use super::misc::progress_variant;
 use super::misc::prop_value_label;
@@ -62,8 +66,8 @@ use super::types::line_story_data;
 use crate::{
     ComponentStory, LivePreviewReload, MotionPreset, ResponsivePreviewMatrix, StoryDocument,
     StoryProp, StoryPropValue, StoryRegistry, StoryRendererRegistry, ThemePreset, ViewportPreset,
-    builtin_story_registry, builtin_story_renderers, latest_story_or_token_modified,
-    load_story_documents, reload_live_preview_state,
+    builtin_story_renderers, latest_story_or_token_modified, load_story_documents,
+    reload_live_preview_state, shared_builtin_story_registry_arc,
 };
 use anyhow::{Context as AnyhowContext, Result};
 use d3rs::mesh::{
@@ -381,7 +385,7 @@ enum StatefulPreview {
 
 /// Interactive storybook/designer view.
 pub struct ComponentLab {
-    pub(super) registry: StoryRegistry,
+    pub(super) registry: Arc<StoryRegistry>,
     pub(super) renderers: StoryRendererRegistry,
     pub(super) documents: BTreeMap<String, StoryDocument>,
     pub(super) story_ids: Vec<String>,
@@ -392,6 +396,7 @@ pub struct ComponentLab {
     pub(super) selected_theme_id: String,
     pub(super) selected_motion_id: String,
     pub(super) matrix_mode: bool,
+    pub(super) matrix_page: usize,
     pub(super) layout_constraints: PreviewLayoutConstraints,
     layout_state_dirty: bool,
     pub(super) save_status: Option<SharedString>,
@@ -403,6 +408,7 @@ pub struct ComponentLab {
     pub(super) entity: Entity<Self>,
     pub(super) cached_matrix: ResponsivePreviewMatrix,
     story_revision: u64,
+    backend_compare_revision: u64,
     pub(super) sidebar_labels: BTreeMap<String, SharedString>,
     pub(super) prop_strings: BTreeMap<(String, String), CachedPropStrings>,
     // Persistent child render entities to avoid rebuilding stable UI every frame.
@@ -412,14 +418,18 @@ pub struct ComponentLab {
     preview_area_entity: Entity<LabPreviewArea>,
     // Allocation probe for tracking heap allocations during interactive events.
     alloc_probe: gpui_profiler::AllocProbe,
+    show_alloc_overlay: bool,
+    #[cfg(feature = "profiler")]
+    alloc_contract_sampling: bool,
     last_render_alloc: gpui_profiler::AllocSnapshot,
     last_mouse_move_alloc: gpui_profiler::AllocSnapshot,
-    last_sample: Option<(&'static str, gpui_profiler::AllocSnapshot)>,
+    pub(super) last_sample: Option<(&'static str, gpui_profiler::AllocSnapshot)>,
     last_window_size: Option<Size<Pixels>>,
     visual_capture_mode: bool,
-    // Mutated inline during render (see render_backend_compare_story):
-    // render may not reentrantly update its own entity, so the keyed
-    // snapshot cache uses interior mutability instead of entity.update.
+    // Keyed asynchronous snapshot cache for the backend-compare story.
+    // Interior mutability allows `render_backend_compare_story(&self, ...)` to
+    // inspect cached results and deduplicate background spawns without
+    // reentrantly borrowing the entity.
     backend_compare: RefCell<BackendCompareCache>,
 }
 
@@ -600,24 +610,11 @@ fn backend_caption(choice: &str) -> String {
     }
 }
 
-/// Keyed CPU-vs-GPU snapshot for the backend-compare story. Recomputed only
-/// when the preset/scale key changes; images are `Arc`s shared across frames.
-#[derive(Clone, Default)]
-pub(super) struct BackendCompareCache {
-    key: Option<(String, u32)>,
-    result: Option<BackendCompareResult>,
-    stale_images: Vec<Arc<RenderImage>>,
-}
-
 impl ComponentLab {
     pub(super) fn new(config: LabAppConfig, cx: &mut Context<Self>) -> Self {
-        let registry = builtin_story_registry().expect("builtin story registry");
+        let registry = shared_builtin_story_registry_arc();
         let renderers = builtin_story_renderers().expect("builtin story renderers");
-        let mut documents: BTreeMap<String, StoryDocument> = registry
-            .stories()
-            .cloned()
-            .map(|story| (story.id.clone(), StoryDocument::new(story)))
-            .collect();
+        let mut documents: BTreeMap<String, StoryDocument> = BTreeMap::new();
 
         if let Ok(loaded_docs) = load_story_documents(&config.stories_dir) {
             for doc in loaded_docs {
@@ -630,9 +627,19 @@ impl ComponentLab {
         let selected_story_id = visual_capture
             .as_ref()
             .map(|capture| capture.story_id.clone())
-            .filter(|story_id| documents.contains_key(story_id))
+            .filter(|story_id| {
+                documents.contains_key(story_id) || registry.story(story_id).is_some()
+            })
             .or_else(|| story_ids.first().cloned())
             .unwrap_or_default();
+        if !documents.contains_key(&selected_story_id)
+            && let Some(story) = registry.story(&selected_story_id)
+        {
+            documents.insert(
+                selected_story_id.clone(),
+                StoryDocument::new(story.clone()),
+            );
+        }
         // A showcase owns a full component-demo tree. Retain only the selected one at
         // startup; subsequent showcase stories are initialized on first selection.
         let ui_showcases = build_ui_showcase_entities(std::slice::from_ref(&selected_story_id), cx);
@@ -646,8 +653,8 @@ impl ComponentLab {
                 .unwrap_or(SystemTime::UNIX_EPOCH);
         let cached_matrix =
             ResponsivePreviewMatrix::for_story(&documents.get(&selected_story_id).unwrap().story);
-        let sidebar_labels = Self::build_sidebar_labels(&documents, &story_ids);
-        let prop_strings = Self::build_prop_strings(&documents);
+        let sidebar_labels = Self::build_sidebar_labels_for(&registry, &documents, &story_ids);
+        let prop_strings = Self::build_prop_strings_for(&registry, &documents, &story_ids);
 
         let entity = cx.entity().clone();
         let parent = entity.downgrade();
@@ -668,6 +675,7 @@ impl ComponentLab {
             selected_theme_id: initial_state.theme_id,
             selected_motion_id: initial_state.motion_id,
             matrix_mode: initial_state.matrix_mode,
+            matrix_page: 0,
             layout_constraints: initial_state.layout_constraints,
             layout_state_dirty: false,
             save_status: None,
@@ -679,6 +687,7 @@ impl ComponentLab {
             entity,
             cached_matrix,
             story_revision: 0,
+            backend_compare_revision: 0,
             sidebar_labels,
             prop_strings,
             sidebar_entity,
@@ -686,6 +695,9 @@ impl ComponentLab {
             controls_panel_entity,
             preview_area_entity,
             alloc_probe: gpui_profiler::AllocProbe::new(),
+            show_alloc_overlay: config.show_alloc_overlay,
+            #[cfg(feature = "profiler")]
+            alloc_contract_sampling: false,
             last_render_alloc: gpui_profiler::AllocSnapshot::default(),
             last_mouse_move_alloc: gpui_profiler::AllocSnapshot::default(),
             last_sample: None,
@@ -715,30 +727,57 @@ impl ComponentLab {
         lab
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn build_prop_strings(
         documents: &BTreeMap<String, StoryDocument>,
     ) -> BTreeMap<(String, String), CachedPropStrings> {
         let mut map = BTreeMap::new();
         for doc in documents.values() {
-            for prop in &doc.story.props {
-                map.insert(
-                    (doc.story.id.clone(), prop.name.clone()),
-                    CachedPropStrings {
-                        story_id: SharedString::new(doc.story.id.clone()),
-                        name: SharedString::new(prop.name.clone()),
-                        label: SharedString::new(prop.label.clone()),
-                        options: prop
-                            .options
-                            .iter()
-                            .map(|option| (option.clone(), SharedString::new(option.clone())))
-                            .collect(),
-                    },
-                );
+            Self::insert_story_prop_strings(&mut map, &doc.story);
+        }
+        map
+    }
+
+    pub(super) fn build_prop_strings_for(
+        registry: &StoryRegistry,
+        documents: &BTreeMap<String, StoryDocument>,
+        story_ids: &[String],
+    ) -> BTreeMap<(String, String), CachedPropStrings> {
+        let mut map = BTreeMap::new();
+        for story_id in story_ids {
+            if let Some(story) = documents
+                .get(story_id)
+                .map(|doc| &doc.story)
+                .or_else(|| registry.story(story_id))
+            {
+                Self::insert_story_prop_strings(&mut map, story);
             }
         }
         map
     }
 
+    fn insert_story_prop_strings(
+        map: &mut BTreeMap<(String, String), CachedPropStrings>,
+        story: &ComponentStory,
+    ) {
+        for prop in &story.props {
+            map.insert(
+                (story.id.clone(), prop.name.clone()),
+                CachedPropStrings {
+                    story_id: SharedString::new(story.id.clone()),
+                    name: SharedString::new(prop.name.clone()),
+                    label: SharedString::new(prop.label.clone()),
+                    options: prop
+                        .options
+                        .iter()
+                        .map(|option| (option.clone(), SharedString::new(option.clone())))
+                        .collect(),
+                },
+            );
+        }
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn build_sidebar_labels(
         documents: &BTreeMap<String, StoryDocument>,
         story_ids: &[String],
@@ -757,15 +796,54 @@ impl ComponentLab {
             .collect()
     }
 
+    pub(super) fn build_sidebar_labels_for(
+        registry: &StoryRegistry,
+        documents: &BTreeMap<String, StoryDocument>,
+        story_ids: &[String],
+    ) -> BTreeMap<String, SharedString> {
+        story_ids
+            .iter()
+            .filter_map(|story_id| {
+                documents
+                    .get(story_id)
+                    .map(|doc| &doc.story)
+                    .or_else(|| registry.story(story_id))
+                    .map(|story| {
+                        let label =
+                            SharedString::new(format!("{} / {}", story.crate_name, story.title));
+                        (story_id.clone(), label)
+                    })
+            })
+            .collect()
+    }
+
+    fn has_story(&self, story_id: &str) -> bool {
+        self.documents.contains_key(story_id) || self.registry.story(story_id).is_some()
+    }
+
+    fn ensure_document(&mut self, story_id: &str) -> Option<&mut StoryDocument> {
+        if !self.documents.contains_key(story_id) {
+            let story = self.registry.story(story_id)?.clone();
+            self.documents
+                .insert(story_id.to_owned(), StoryDocument::new(story));
+        }
+        self.documents.get_mut(story_id)
+    }
+
     fn rebuild_derived_state(&mut self) {
         self.cached_matrix = ResponsivePreviewMatrix::for_story(
             &self.documents.get(&self.selected_story_id).unwrap().story,
         );
+        let (_, _, clamped_page, _) =
+            matrix_page_window(self.matrix_page, self.cached_matrix.cells.len(), MATRIX_PAGE_SIZE);
+        self.matrix_page = clamped_page;
     }
 
     fn rebuild_sidebar_labels(&mut self) {
-        self.sidebar_labels = Self::build_sidebar_labels(&self.documents, &self.story_ids);
-        self.prop_strings = Self::build_prop_strings(&self.documents);
+        self.sidebar_labels =
+            Self::build_sidebar_labels_for(&self.registry, &self.documents, &self.story_ids);
+        self.prop_strings =
+            Self::build_prop_strings_for(&self.registry, &self.documents, &self.story_ids);
     }
 
     pub(super) fn start_live_preview(&mut self, cx: &mut Context<Self>) {
@@ -878,6 +956,7 @@ impl ComponentLab {
         self.layout_constraints = state.layout_constraints;
         self.layout_state_dirty = false;
         self.story_revision = self.story_revision.wrapping_add(1);
+        self.backend_compare_revision = self.backend_compare_revision.wrapping_add(1);
     }
 
     pub(super) fn selected_story(&self) -> &ComponentStory {
@@ -922,7 +1001,10 @@ impl ComponentLab {
 
     pub(super) fn select_story(&mut self, story_id: String, cx: &mut Context<Self>) {
         self.sync_layout_state();
-        if self.documents.contains_key(&story_id) {
+        if self.ensure_document(&story_id).is_some() {
+            if story_id != "audio-kit.backend-compare" {
+                self.backend_compare.borrow_mut().cancel_pending();
+            }
             let state = InitialLabState::from_document(&self.documents[&story_id]);
             self.ensure_ui_showcase(&story_id, cx);
             self.selected_story_id = story_id;
@@ -930,6 +1012,7 @@ impl ComponentLab {
             self.selected_theme_id = state.theme_id;
             self.selected_motion_id = state.motion_id;
             self.matrix_mode = state.matrix_mode;
+            self.matrix_page = 0;
             self.layout_constraints = state.layout_constraints;
             self.save_status = None;
             self.rebuild_derived_state();
@@ -961,7 +1044,7 @@ impl ComponentLab {
         let Some(link) = parse_lab_deep_link(query) else {
             return false;
         };
-        if !self.documents.contains_key(&link.story_id) {
+        if !self.has_story(&link.story_id) {
             return false;
         }
         self.select_story(link.story_id.clone(), cx);
@@ -1095,19 +1178,73 @@ impl ComponentLab {
         prop_name: &str,
         value: StoryPropValue,
     ) -> bool {
-        if let Some(doc) = self.documents.get_mut(story_id)
-            && doc.set_prop_value(prop_name, value).is_ok()
-        {
-            self.record_sample("prop-change");
-            self.save_status = Some("Unsaved changes".into());
-            self.story_revision = self.story_revision.wrapping_add(1);
-            return true;
+        if let Some(doc) = self.ensure_document(story_id) {
+            let value_changed = doc
+                .story
+                .props
+                .iter()
+                .find(|prop| prop.name == prop_name)
+                .is_some_and(|prop| prop.value != value);
+            if doc.set_prop_value(prop_name, value).is_ok() {
+                self.record_sample("prop-change");
+                self.save_status = Some("Unsaved changes".into());
+                self.story_revision = self.story_revision.wrapping_add(1);
+                if story_id == "audio-kit.backend-compare" && value_changed {
+                    self.backend_compare_revision = self.backend_compare_revision.wrapping_add(1);
+                }
+                return true;
+            }
         }
         false
     }
 
-    /// Sample allocations and remember the result as the most recent sample.
+    /// Returns whether the in-UI allocation overlay is enabled.
+    pub const fn is_alloc_overlay_enabled(&self) -> bool {
+        self.show_alloc_overlay
+    }
+
+    /// Enables or disables the in-UI allocation overlay and its sampling.
+    pub fn set_alloc_overlay(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        if self.show_alloc_overlay == enabled {
+            return;
+        }
+        self.show_alloc_overlay = enabled;
+        if enabled {
+            self.alloc_probe.reset();
+        } else {
+            self.last_render_alloc = gpui_profiler::AllocSnapshot::default();
+            self.last_mouse_move_alloc = gpui_profiler::AllocSnapshot::default();
+            self.last_sample = None;
+        }
+        cx.notify();
+    }
+
+    /// Toggles the in-UI allocation overlay.
+    pub fn toggle_alloc_overlay(&mut self, cx: &mut Context<Self>) {
+        self.set_alloc_overlay(!self.show_alloc_overlay, cx);
+    }
+
+    #[cfg(feature = "profiler")]
+    pub(super) fn enable_allocation_contract_sampling(&mut self) {
+        self.alloc_contract_sampling = true;
+        self.alloc_probe.reset();
+    }
+
+    /// Returns `true` when allocation sampling should collect stats.
+    fn alloc_sampling_enabled(&self) -> bool {
+        #[cfg(feature = "profiler")]
+        if self.alloc_contract_sampling {
+            return true;
+        }
+        self.show_alloc_overlay
+    }
+
+    /// Sample allocations and remember the result as the most recent sample
+    /// when the allocation overlay (or contract harness) is enabled.
     fn record_sample(&mut self, label: &'static str) -> gpui_profiler::AllocSnapshot {
+        if !self.alloc_sampling_enabled() {
+            return gpui_profiler::AllocSnapshot::default();
+        }
         let delta = self.alloc_probe.sample(label);
         self.last_sample = Some((label, delta));
         delta
@@ -1235,7 +1372,37 @@ impl ComponentLab {
 
     pub(super) fn toggle_matrix(&mut self, cx: &mut Context<Self>) {
         self.matrix_mode = !self.matrix_mode;
+        if self.matrix_mode {
+            // Land on the page containing the currently selected viewport/theme cell.
+            let selected_cell_index = self
+                .cached_matrix
+                .cells
+                .iter()
+                .position(|cell| {
+                    cell.viewport.id == self.selected_viewport_id
+                        && cell.theme.id == self.selected_theme_id
+                })
+                .unwrap_or(0);
+            self.matrix_page = selected_cell_index / MATRIX_PAGE_SIZE;
+        }
         self.mark_layout_state_dirty(cx);
+    }
+
+    pub(super) fn set_matrix_page(&mut self, page: usize, cx: &mut Context<Self>) {
+        let (_, _, clamped_page, _) =
+            matrix_page_window(page, self.cached_matrix.cells.len(), MATRIX_PAGE_SIZE);
+        if self.matrix_page != clamped_page {
+            self.matrix_page = clamped_page;
+            cx.notify();
+        }
+    }
+
+    pub(super) fn next_matrix_page(&mut self, cx: &mut Context<Self>) {
+        self.set_matrix_page(self.matrix_page.saturating_add(1), cx);
+    }
+
+    pub(super) fn prev_matrix_page(&mut self, cx: &mut Context<Self>) {
+        self.set_matrix_page(self.matrix_page.saturating_sub(1), cx);
     }
 
     fn mark_layout_state_dirty(&mut self, cx: &mut Context<Self>) {
@@ -2246,10 +2413,13 @@ impl ComponentLab {
         let story = self.selected_story();
         let motion_preset = self.selected_motion_preset();
         let matrix = &self.cached_matrix;
+        let (start, end, current_page, total_pages) =
+            matrix_page_window(self.matrix_page, matrix.cells.len(), MATRIX_PAGE_SIZE);
 
         let mut grid = div().flex().flex_wrap().gap_3().items_start();
-        for (index, cell) in matrix.cells.iter().enumerate() {
-            let scope = format!("matrix-{index}");
+        for (offset, cell) in matrix.cells[start..end].iter().enumerate() {
+            let index = start + offset;
+            let scope = matrix_cell_scope(index);
             let preview_design = design_for_theme_preset(&cell.theme);
             grid = grid.child(
                 div()
@@ -2298,7 +2468,7 @@ impl ComponentLab {
                             .p_3()
                             .child(self.render_story_preview(
                                 story,
-                                &scope,
+                                scope.as_ref(),
                                 false,
                                 preview_design,
                                 cx,
@@ -2307,7 +2477,65 @@ impl ComponentLab {
             );
         }
 
-        div().size_full().p_6().child(grid).into_any_element()
+        let mut container = div().size_full().flex().flex_col().gap_4().p_6();
+        if total_pages > 1 {
+            let entity_prev = self.entity.clone();
+            let entity_next = self.entity.clone();
+            container = container.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_3()
+                    .child(
+                        Text::new(format!(
+                            "Showing {}-{} of {} matrix cells (page {} / {})",
+                            start + 1,
+                            end,
+                            matrix.cells.len(),
+                            current_page + 1,
+                            total_pages,
+                        ))
+                        .size(TextSize::Xs)
+                        .muted(true),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                Button::new("lab-matrix-prev", "Prev")
+                                    .variant(ButtonVariant::Secondary)
+                                    .size(ButtonSize::Sm)
+                                    .disabled(current_page == 0)
+                                    .on_click(move |_window, cx| {
+                                        entity_prev.update(cx, ComponentLab::prev_matrix_page);
+                                    }),
+                            )
+                            .child(
+                                Button::new("lab-matrix-next", "Next")
+                                    .variant(ButtonVariant::Secondary)
+                                    .size(ButtonSize::Sm)
+                                    .disabled(current_page + 1 >= total_pages)
+                                    .on_click(move |_window, cx| {
+                                        entity_next.update(cx, ComponentLab::next_matrix_page);
+                                    }),
+                            ),
+                    ),
+            );
+        }
+
+        container
+            .child(
+                div()
+                    .id(lab_id(&["matrix-grid"]))
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .child(grid),
+            )
+            .into_any_element()
     }
 
     pub(super) fn render_story_preview(
@@ -3689,6 +3917,22 @@ impl ComponentLab {
             .into_any_element()
     }
 
+    fn finish_backend_compare(
+        &mut self,
+        key: BackendCompareKey,
+        generation: u64,
+        result: BackendCompareResult,
+        cx: &mut Context<Self>,
+    ) {
+        if self
+            .backend_compare
+            .borrow_mut()
+            .finish_snapshot(key, generation, result)
+        {
+            cx.notify();
+        }
+    }
+
     pub(super) fn render_backend_compare_story(
         &self,
         story: &ComponentStory,
@@ -3703,27 +3947,42 @@ impl ComponentLab {
         } else {
             2.0
         };
-        // Snapshots are expensive (GPU device init on first use), so capture
-        // once per preset/scale key and reuse the Arcs across frames.
-        // Captured inline via the RefCell cache: render may not reentrantly
-        // update its own entity, and no extra frame is needed since the
-        // fresh result displays immediately.
-        let key = (preset.to_string(), scale.to_bits());
-        let mut cache = self.backend_compare.borrow_mut();
-        if cache.key != Some(key.clone()) {
-            cache.key = Some(key);
-            if let Some(old) = cache.result.take() {
-                cache.stale_images.push(old.cpu);
-                if let Some(gpu) = old.gpu {
-                    cache.stale_images.push(gpu);
-                }
-                if let Some(diff) = old.diff {
-                    cache.stale_images.push(diff);
-                }
-            }
-            cache.result = Some(run_backend_compare(&preset, scale));
+        // Snapshots invoke offscreen GPU rasterization, readback, and pixel
+        // swizzling, so never run them synchronously inside `render()`. Look
+        // up the cache keyed by `(story_id, preset, props_revision, size, scale)`
+        // and offload misses to the background executor.
+        let key = BackendCompareKey::new(
+            &story.id,
+            &preset,
+            self.backend_compare_revision,
+            COMPARE_LOGICAL_W,
+            COMPARE_LOGICAL_H,
+            scale,
+        );
+        let (cached, spawn_generation) = {
+            let mut cache = self.backend_compare.borrow_mut();
+            let cached = cache.result_for(&key);
+            let spawn_generation = if cached.is_none() {
+                cache.request_snapshot(key.clone())
+            } else {
+                None
+            };
+            (cached, spawn_generation)
+        };
+        if let Some(generation) = spawn_generation {
+            let preset_for_task = preset.clone();
+            let key_for_task = key;
+            cx.spawn(async move |this: WeakEntity<Self>, cx| {
+                let result = cx
+                    .background_executor()
+                    .spawn(async move { run_backend_compare(&preset_for_task, scale) })
+                    .await;
+                let _ = this.update(cx, |lab, cx| {
+                    lab.finish_backend_compare(key_for_task, generation, result, cx);
+                });
+            })
+            .detach();
         }
-        let cached = cache.result.clone();
 
         let surface = theme.surface;
         let background = theme.background;
@@ -4648,18 +4907,20 @@ impl ComponentLab {
 
 impl Render for ComponentLab {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        for stale in self.backend_compare.borrow_mut().stale_images.drain(..) {
+        for stale in self.backend_compare.borrow_mut().drain_stale_images() {
             let _ = window.drop_image(stale);
         }
         let theme = cx.theme();
+        let sampling_enabled = self.alloc_sampling_enabled();
 
-        // Detect window resize and sample allocations triggered by it.
+        // Detect window resize and sample allocations triggered by it only
+        // when allocation sampling is active.
         let current_size = window.bounds().size;
         let resized = self
             .last_window_size
             .is_some_and(|last| last != current_size);
         self.last_window_size = Some(current_size);
-        if resized {
+        if resized && sampling_enabled {
             self.record_sample("resize");
         }
 
@@ -4693,7 +4954,9 @@ impl Render for ComponentLab {
                     )),
                 )
                 .into_any_element();
-            self.last_render_alloc = self.record_sample("visual-capture-render");
+            if sampling_enabled {
+                self.last_render_alloc = self.record_sample("visual-capture-render");
+            }
             return result;
         }
 
@@ -4763,6 +5026,7 @@ impl Render for ComponentLab {
             let theme_id = self.selected_theme_preset().id.as_ref();
             let motion_id = self.selected_motion_preset().id.as_ref();
             let constraints = self.layout_constraints;
+            let backend_compare_generation = self.backend_compare.borrow().completed_generation();
             if preview.story_id != story_id
                 || preview.viewport_id != viewport_id
                 || preview.theme_id != theme_id
@@ -4770,12 +5034,15 @@ impl Render for ComponentLab {
                 || preview.story_revision != self.story_revision
                 || preview.layout_constraints != constraints
                 || preview.matrix_mode != self.matrix_mode
+                || preview.matrix_page != self.matrix_page
+                || preview.backend_compare_generation != backend_compare_generation
             {
                 let story_id = story_id.to_owned();
                 let viewport_id = viewport_id.to_owned();
                 let theme_id = theme_id.to_owned();
                 let motion_id = motion_id.to_owned();
                 let story_revision = self.story_revision;
+                let matrix_page = self.matrix_page;
                 self.preview_area_entity.update(cx, |preview, _cx| {
                     preview.story_id = story_id;
                     preview.viewport_id = viewport_id;
@@ -4784,6 +5051,8 @@ impl Render for ComponentLab {
                     preview.story_revision = story_revision;
                     preview.layout_constraints = constraints;
                     preview.matrix_mode = self.matrix_mode;
+                    preview.matrix_page = matrix_page;
+                    preview.backend_compare_generation = backend_compare_generation;
                 });
             }
         }
@@ -4795,7 +5064,7 @@ impl Render for ComponentLab {
             .bg(theme.background)
             .text_color(theme.text_primary)
             .flex()
-            .when(cfg!(feature = "profiler"), |el| {
+            .when(cfg!(feature = "profiler") && sampling_enabled, |el| {
                 let entity = self.entity.clone();
                 el.on_mouse_move({
                     let entity = entity.clone();
@@ -4855,10 +5124,14 @@ impl Render for ComponentLab {
                     ),
             );
 
-        self.last_render_alloc = self.record_sample("render");
-        result
-            .child(self.render_alloc_overlay(cx))
-            .into_any_element()
+        if sampling_enabled {
+            self.last_render_alloc = self.record_sample("render");
+        }
+        if self.show_alloc_overlay {
+            result.child(self.render_alloc_overlay(cx)).into_any_element()
+        } else {
+            result.into_any_element()
+        }
     }
 }
 
@@ -4983,6 +5256,8 @@ struct LabPreviewArea {
     story_revision: u64,
     layout_constraints: PreviewLayoutConstraints,
     matrix_mode: bool,
+    matrix_page: usize,
+    backend_compare_generation: u64,
     parent: WeakEntity<ComponentLab>,
 }
 
@@ -4996,6 +5271,8 @@ impl LabPreviewArea {
             story_revision: 0,
             layout_constraints: PreviewLayoutConstraints::default(),
             matrix_mode: false,
+            matrix_page: 0,
+            backend_compare_generation: 0,
             parent,
         }
     }

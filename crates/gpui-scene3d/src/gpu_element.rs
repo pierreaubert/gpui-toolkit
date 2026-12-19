@@ -552,20 +552,25 @@ impl WgpuCustomDraw for SceneDraw {
         else {
             return;
         };
-        if resource
-            .quad
-            .as_ref()
-            .is_none_or(|(current, _)| *current != quad)
-        {
-            resource.quad = Some((
-                quad,
-                ctx.device
-                    .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                        label: Some("scene3d composite quad"),
-                        contents: bytemuck::cast_slice(&quad),
-                        usage: wgpu::BufferUsages::VERTEX,
-                    }),
-            ));
+        match &mut resource.quad {
+            Some((current, buffer)) => {
+                if *current != quad {
+                    ctx.queue
+                        .write_buffer(buffer, 0, bytemuck::cast_slice(&quad));
+                    *current = quad;
+                }
+            }
+            None => {
+                resource.quad = Some((
+                    quad,
+                    ctx.device
+                        .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                            label: Some("scene3d composite quad"),
+                            contents: bytemuck::cast_slice(&quad),
+                            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                        }),
+                ));
+            }
         }
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("scene3d composite"),

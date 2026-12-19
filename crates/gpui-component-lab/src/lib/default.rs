@@ -4,6 +4,7 @@ use super::rendered_preview_conformance::RenderedPreviewConformance;
 use super::story_metadata_item::StoryMetadataItem;
 use super::theme_preset::ThemePreset;
 use super::viewport_preset::ViewportPreset;
+use std::sync::OnceLock;
 
 pub(super) fn default_true() -> bool {
     true
@@ -28,31 +29,46 @@ pub(super) fn default_story_metadata(story_id: &str, crate_name: &str) -> Vec<St
 }
 
 pub fn default_viewports() -> Vec<ViewportPreset> {
-    vec![
-        ViewportPreset::new("mobile", "Mobile", 390.0, 844.0),
-        ViewportPreset::new("tablet", "Tablet", 834.0, 1112.0),
-        ViewportPreset::new("desktop", "Desktop", 1280.0, 800.0),
-        ViewportPreset::new("wide", "Wide", 1728.0, 1117.0),
-    ]
+    static VIEWPORTS: OnceLock<Vec<ViewportPreset>> = OnceLock::new();
+    VIEWPORTS
+        .get_or_init(|| {
+            vec![
+                ViewportPreset::new("mobile", "Mobile", 390.0, 844.0),
+                ViewportPreset::new("tablet", "Tablet", 834.0, 1112.0),
+                ViewportPreset::new("desktop", "Desktop", 1280.0, 800.0),
+                ViewportPreset::new("wide", "Wide", 1728.0, 1117.0),
+            ]
+        })
+        .clone()
 }
 
 pub fn default_theme_presets() -> Vec<ThemePreset> {
-    vec![
-        ThemePreset::new("neutral", "Neutral", "neutral", false),
-        ThemePreset::new("macos", "macOS", "macos", false),
-        ThemePreset::new("apple-hig", "Apple HIG", "apple_hig", false),
-        ThemePreset::new("material3", "Material 3", "material3", false),
-        ThemePreset::new("fluent", "Fluent", "fluent", false),
-        ThemePreset::new("adwaita", "Adwaita", "adwaita", false),
-        ThemePreset::new("breeze", "Breeze", "breeze", false),
-        ThemePreset::new("carbon", "Carbon", "carbon", false),
-        ThemePreset::new("reduced-motion", "Reduced Motion", "neutral", true),
-    ]
+    static THEMES: OnceLock<Vec<ThemePreset>> = OnceLock::new();
+    THEMES
+        .get_or_init(|| {
+            vec![
+                ThemePreset::new("neutral", "Neutral", "neutral", false),
+                ThemePreset::new("macos", "macOS", "macos", false),
+                ThemePreset::new("apple-hig", "Apple HIG", "apple_hig", false),
+                ThemePreset::new("material3", "Material 3", "material3", false),
+                ThemePreset::new("fluent", "Fluent", "fluent", false),
+                ThemePreset::new("adwaita", "Adwaita", "adwaita", false),
+                ThemePreset::new("breeze", "Breeze", "breeze", false),
+                ThemePreset::new("carbon", "Carbon", "carbon", false),
+                ThemePreset::new("reduced-motion", "Reduced Motion", "neutral", true),
+            ]
+        })
+        .clone()
 }
 
 pub fn default_motion_presets() -> Vec<MotionPreset> {
-    vec![
-        MotionPreset::new("system", "System", false),
-        MotionPreset::new("reduced", "Reduced", true),
-    ]
+    static MOTIONS: OnceLock<Vec<MotionPreset>> = OnceLock::new();
+    MOTIONS
+        .get_or_init(|| {
+            vec![
+                MotionPreset::new("system", "System", false),
+                MotionPreset::new("reduced", "Reduced", true),
+            ]
+        })
+        .clone()
 }

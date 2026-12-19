@@ -7,6 +7,7 @@
 
 // Rust guideline compliant 2026-02-21
 
+use crate::layout::{layout_expand_to_file_with_nodes, render_layout_expand_text_with_nodes};
 use crate::{
     COMPONENT_BATCH_TYPE, COMPONENT_DETAIL_TYPE, COMPONENT_LIST_TYPE, COMPONENT_PROPS_TYPE,
     DEFAULT_LAYOUT_FN, DOCTOR_TYPE, EJECT_TYPE, ErrorCode, GAP_REPORT_TYPE, InitOptions,
@@ -15,15 +16,14 @@ use crate::{
     THEME_BUILD_TYPE, THEME_CHECK_TYPE, THEME_LIST_TYPE, THEME_TARGETS_TYPE, ToolkitError,
     UPGRADE_DETECT_TYPE, UPGRADE_LIST_TYPE, build_manifest, component_batch, component_detail,
     component_list, component_props, eject_component, gap_report, layout_check, layout_expand,
-    layout_expand_to_file, layout_grammar, load_config, render_batch_text, render_detail_text,
-    render_doctor_text, render_eject_text, render_gap_text, render_json, render_json_compact,
-    render_layout_check_text, render_layout_expand_text, render_list_text, render_props_text,
-    render_search_text, render_template_copy_text, render_template_list_text,
-    render_theme_build_text, render_theme_check_text, render_theme_list_text,
-    render_theme_targets_text, render_upgrade_detect_text, render_upgrade_list_text, run_doctor,
-    run_init, search, success_envelope, template_copy, template_list, template_show,
-    template_skeleton, theme_build, theme_check, theme_list, theme_targets, upgrade_detect,
-    upgrade_list,
+    layout_grammar, load_config, render_batch_text, render_detail_text, render_doctor_text,
+    render_eject_text, render_gap_text, render_json, render_json_compact, render_layout_check_text,
+    render_list_text, render_props_text, render_search_text, render_template_copy_text,
+    render_template_list_text, render_theme_build_text, render_theme_check_text,
+    render_theme_list_text, render_theme_targets_text, render_upgrade_detect_text,
+    render_upgrade_list_text, run_doctor, run_init, search, success_envelope, template_copy,
+    template_list, template_show, template_skeleton, theme_build, theme_check, theme_list,
+    theme_targets, upgrade_detect, upgrade_list,
 };
 use crate::{DEFAULT_SEARCH_LIMIT, DetailLevel};
 use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
@@ -234,6 +234,32 @@ pub enum ThemeAction {
     },
 }
 
+/// Selects which representation(s) [`run_command_with_format`] renders.
+///
+/// Using [`OutputFormat::Text`] skips JSON serialization completely; using
+/// [`OutputFormat::Json`] skips human-readable text rendering completely.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OutputFormat {
+    /// Render only human-readable text; [`CommandOutput::json`] is left empty.
+    Text,
+    /// Render only the typed JSON envelope; [`CommandOutput::text`] is left empty.
+    Json,
+    /// Render both human-readable text and JSON (used by [`run_command`]).
+    Both,
+}
+
+impl OutputFormat {
+    /// Returns `true` when human-readable text must be rendered.
+    const fn wants_text(self) -> bool {
+        matches!(self, Self::Text | Self::Both)
+    }
+
+    /// Returns `true` when the typed JSON envelope must be rendered.
+    const fn wants_json(self) -> bool {
+        matches!(self, Self::Json | Self::Both)
+    }
+}
+
 /// Human-readable and JSON renderings of one command result.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CommandOutput {
@@ -246,15 +272,6 @@ pub struct CommandOutput {
 }
 
 impl CommandOutput {
-    /// Successful result exiting 0.
-    fn ok(text: String, json: String) -> Self {
-        Self {
-            text,
-            json,
-            exit_code: 0,
-        }
-    }
-
     /// Reported result with an explicit exit code.
     fn with_code(text: String, json: String, exit_code: i32) -> Self {
         Self {
@@ -294,7 +311,32 @@ fn render_typed<T: serde::Serialize>(
     })
 }
 
+/// Lazily renders only the representation(s) selected by `format`.
+fn format_output<T: serde::Serialize>(
+    format: OutputFormat,
+    dense: bool,
+    exit_code: i32,
+    kind: &str,
+    data: &T,
+    render_text: impl FnOnce() -> String,
+) -> Result<CommandOutput, ToolkitError> {
+    let text = if format.wants_text() {
+        render_text()
+    } else {
+        String::new()
+    };
+    let json = if format.wants_json() {
+        render_typed(kind, data, dense)?
+    } else {
+        String::new()
+    };
+    Ok(CommandOutput::with_code(text, json, exit_code))
+}
+
 /// Runs the parsed subcommand and renders both outputs.
+///
+/// For callers that only need one format (such as the CLI binary), prefer
+/// [`run_command_with_format`] to skip formatting the unused representation.
 ///
 /// # Errors
 ///
@@ -312,43 +354,66 @@ fn render_typed<T: serde::Serialize>(
 /// assert!(output.json.contains("\"type\": \"manifest\""));
 /// ```
 pub fn run_command(cli: &Cli) -> Result<CommandOutput, ToolkitError> {
+    run_command_with_format(cli, OutputFormat::Both)
+}
+
+/// Runs the parsed subcommand and renders only the requested [`OutputFormat`].
+///
+/// # Errors
+///
+/// Returns the subcommand's [`ToolkitError`] unchanged; callers decide
+/// how to present it (human text on stderr or a JSON error envelope).
+pub fn run_command_with_format(
+    cli: &Cli,
+    format: OutputFormat,
+) -> Result<CommandOutput, ToolkitError> {
     match &cli.command {
         Commands::Manifest => {
             let command = Cli::command();
             let manifest = build_manifest(&command);
-            let mut text = format!(
-                "{} {} — {}\n",
-                manifest.name, manifest.version, manifest.description
-            );
-            for entry in &manifest.commands {
-                text.push_str(&format!("\n{} — {}\n", entry.name, entry.description));
-                for example in &entry.examples {
-                    text.push_str(&format!("  {example}\n"));
-                }
-            }
-            let json = render_typed(crate::MANIFEST_TYPE, &manifest, cli.dense)?;
-            Ok(CommandOutput::ok(text, json))
+            format_output(
+                format,
+                cli.dense,
+                0,
+                crate::MANIFEST_TYPE,
+                &manifest,
+                || {
+                    use std::fmt::Write as _;
+
+                    let mut text = format!(
+                        "{} {} — {}\n",
+                        manifest.name, manifest.version, manifest.description
+                    );
+                    for entry in &manifest.commands {
+                        let _ = write!(text, "\n{} — {}\n", entry.name, entry.description);
+                        for example in &entry.examples {
+                            let _ = writeln!(text, "  {example}");
+                        }
+                    }
+                    text
+                },
+            )
         }
         Commands::Init { dir, agents_file } => {
             let receipt = run_init(&InitOptions {
                 dir: dir.clone(),
                 agents_file: agents_file.clone(),
             })?;
-            let action = if receipt.created {
-                "created"
-            } else if receipt.updated {
-                "refreshed managed block in"
-            } else {
-                "appended catalog to"
-            };
-            let text = format!(
-                "Wrote {} stories to {} ({})",
-                receipt.stories,
-                receipt.path.display(),
-                action,
-            );
-            let json = render_typed(crate::INIT_TYPE, &receipt, cli.dense)?;
-            Ok(CommandOutput::ok(text, json))
+            format_output(format, cli.dense, 0, crate::INIT_TYPE, &receipt, || {
+                let action = if receipt.created {
+                    "created"
+                } else if receipt.updated {
+                    "refreshed managed block in"
+                } else {
+                    "appended catalog to"
+                };
+                format!(
+                    "Wrote {} stories to {} ({})",
+                    receipt.stories,
+                    receipt.path.display(),
+                    action,
+                )
+            })
         }
         Commands::Component { names, props } => match names.as_slice() {
             [] if *props => Err(ToolkitError::new(
@@ -357,34 +422,34 @@ pub fn run_command(cli: &Cli) -> Result<CommandOutput, ToolkitError> {
             )),
             [] => {
                 let list = component_list(detail_level(cli.detail))?;
-                let text = render_list_text(&list, cli.dense);
-                let json = render_typed(COMPONENT_LIST_TYPE, &list, cli.dense)?;
-                Ok(CommandOutput::ok(text, json))
+                format_output(format, cli.dense, 0, COMPONENT_LIST_TYPE, &list, || {
+                    render_list_text(&list, cli.dense)
+                })
             }
             [name] if *props => {
                 let props = component_props(name)?;
-                let text = render_props_text(&props, cli.dense);
-                let json = render_typed(COMPONENT_PROPS_TYPE, &props, cli.dense)?;
-                Ok(CommandOutput::ok(text, json))
+                format_output(format, cli.dense, 0, COMPONENT_PROPS_TYPE, &props, || {
+                    render_props_text(&props, cli.dense)
+                })
             }
             [name] => {
                 let detail = component_detail(name)?;
-                let text = render_detail_text(&detail, cli.dense);
-                let json = render_typed(COMPONENT_DETAIL_TYPE, &detail, cli.dense)?;
-                Ok(CommandOutput::ok(text, json))
+                format_output(format, cli.dense, 0, COMPONENT_DETAIL_TYPE, &detail, || {
+                    render_detail_text(&detail, cli.dense)
+                })
             }
             _ => {
                 let batch = component_batch(names, *props)?;
-                let text = render_batch_text(&batch, cli.dense);
-                let json = render_typed(COMPONENT_BATCH_TYPE, &batch, cli.dense)?;
-                Ok(CommandOutput::ok(text, json))
+                format_output(format, cli.dense, 0, COMPONENT_BATCH_TYPE, &batch, || {
+                    render_batch_text(&batch, cli.dense)
+                })
             }
         },
         Commands::Search { query, limit } => {
             let results = search(query, limit.unwrap_or(DEFAULT_SEARCH_LIMIT))?;
-            let text = render_search_text(&results, cli.dense);
-            let json = render_typed(SEARCH_TYPE, &results, cli.dense)?;
-            Ok(CommandOutput::ok(text, json))
+            format_output(format, cli.dense, 0, SEARCH_TYPE, &results, || {
+                render_search_text(&results, cli.dense)
+            })
         }
         Commands::Template {
             id,
@@ -395,9 +460,9 @@ pub fn run_command(cli: &Cli) -> Result<CommandOutput, ToolkitError> {
         } => match (id, out) {
             (None, None) => {
                 let list = template_list(*all);
-                let text = render_template_list_text(&list, cli.dense);
-                let json = render_typed(TEMPLATE_LIST_TYPE, &list, cli.dense)?;
-                Ok(CommandOutput::ok(text, json))
+                format_output(format, cli.dense, 0, TEMPLATE_LIST_TYPE, &list, || {
+                    render_template_list_text(&list, cli.dense)
+                })
             }
             (None, Some(_)) => Err(ToolkitError::new(
                 ErrorCode::InvalidArgument,
@@ -405,33 +470,51 @@ pub fn run_command(cli: &Cli) -> Result<CommandOutput, ToolkitError> {
             )),
             (Some(id), Some(out)) => {
                 let copy = template_copy(id, out, file.as_deref())?;
-                let text = render_template_copy_text(&copy);
-                let json = render_typed(TEMPLATE_COPY_TYPE, &copy, cli.dense)?;
-                Ok(CommandOutput::ok(text, json))
+                format_output(format, cli.dense, 0, TEMPLATE_COPY_TYPE, &copy, || {
+                    render_template_copy_text(&copy)
+                })
             }
             (Some(id), None) if *skeleton => {
                 let skeleton = template_skeleton(id)?;
-                let json = render_typed(TEMPLATE_SKELETON_TYPE, &skeleton, cli.dense)?;
-                Ok(CommandOutput::ok(skeleton.skeleton.clone(), json))
+                let json = if format.wants_json() {
+                    render_typed(TEMPLATE_SKELETON_TYPE, &skeleton, cli.dense)?
+                } else {
+                    String::new()
+                };
+                let text = if format.wants_text() {
+                    skeleton.skeleton
+                } else {
+                    String::new()
+                };
+                Ok(CommandOutput::with_code(text, json, 0))
             }
             (Some(id), None) => {
                 let shown = template_show(id)?;
-                let json = render_typed(TEMPLATE_SHOW_TYPE, &shown, cli.dense)?;
-                Ok(CommandOutput::ok(shown.source.clone(), json))
+                let json = if format.wants_json() {
+                    render_typed(TEMPLATE_SHOW_TYPE, &shown, cli.dense)?
+                } else {
+                    String::new()
+                };
+                let text = if format.wants_text() {
+                    shown.source
+                } else {
+                    String::new()
+                };
+                Ok(CommandOutput::with_code(text, json, 0))
             }
         },
         Commands::Eject { component, into } => {
             let receipt = eject_component(component, into)?;
-            let text = render_eject_text(&receipt, cli.dense);
-            let json = render_typed(EJECT_TYPE, &receipt, cli.dense)?;
-            Ok(CommandOutput::ok(text, json))
+            format_output(format, cli.dense, 0, EJECT_TYPE, &receipt, || {
+                render_eject_text(&receipt, cli.dense)
+            })
         }
         Commands::Theme { action } => match action {
             ThemeAction::List => {
                 let list = theme_list();
-                let text = render_theme_list_text(&list, cli.dense);
-                let json = render_typed(THEME_LIST_TYPE, &list, cli.dense)?;
-                Ok(CommandOutput::ok(text, json))
+                format_output(format, cli.dense, 0, THEME_LIST_TYPE, &list, || {
+                    render_theme_list_text(&list, cli.dense)
+                })
             }
             ThemeAction::Build {
                 preset,
@@ -441,21 +524,21 @@ pub fn run_command(cli: &Cli) -> Result<CommandOutput, ToolkitError> {
             } => {
                 if *check {
                     let checked = theme_check(preset, out, file.as_deref())?;
-                    let text = render_theme_check_text(&checked);
-                    let json = render_typed(THEME_CHECK_TYPE, &checked, cli.dense)?;
-                    Ok(CommandOutput::ok(text, json))
+                    format_output(format, cli.dense, 0, THEME_CHECK_TYPE, &checked, || {
+                        render_theme_check_text(&checked)
+                    })
                 } else {
                     let build = theme_build(preset, out, file.as_deref())?;
-                    let text = render_theme_build_text(&build);
-                    let json = render_typed(THEME_BUILD_TYPE, &build, cli.dense)?;
-                    Ok(CommandOutput::ok(text, json))
+                    format_output(format, cli.dense, 0, THEME_BUILD_TYPE, &build, || {
+                        render_theme_build_text(&build)
+                    })
                 }
             }
             ThemeAction::Targets { preset } => {
                 let targets = theme_targets(preset)?;
-                let text = render_theme_targets_text(&targets, cli.dense);
-                let json = render_typed(THEME_TARGETS_TYPE, &targets, cli.dense)?;
-                Ok(CommandOutput::ok(text, json))
+                format_output(format, cli.dense, 0, THEME_TARGETS_TYPE, &targets, || {
+                    render_theme_targets_text(&targets, cli.dense)
+                })
             }
         },
         Commands::Doctor { dir } => {
@@ -469,10 +552,10 @@ pub fn run_command(cli: &Cli) -> Result<CommandOutput, ToolkitError> {
                 })?,
             };
             let report = run_doctor(&dir);
-            let text = render_doctor_text(&report, cli.dense);
-            let json = render_typed(DOCTOR_TYPE, &report, cli.dense)?;
             let exit_code = i32::from(report.failed());
-            Ok(CommandOutput::with_code(text, json, exit_code))
+            format_output(format, cli.dense, exit_code, DOCTOR_TYPE, &report, || {
+                render_doctor_text(&report, cli.dense)
+            })
         }
         Commands::Upgrade {
             detect,
@@ -481,9 +564,9 @@ pub fn run_command(cli: &Cli) -> Result<CommandOutput, ToolkitError> {
         } => {
             if !detect {
                 let list = upgrade_list();
-                let text = render_upgrade_list_text(&list, cli.dense);
-                let json = render_typed(UPGRADE_LIST_TYPE, &list, cli.dense)?;
-                return Ok(CommandOutput::ok(text, json));
+                return format_output(format, cli.dense, 0, UPGRADE_LIST_TYPE, &list, || {
+                    render_upgrade_list_text(&list, cli.dense)
+                });
             }
             let dir = match dir {
                 Some(dir) => dir.clone(),
@@ -496,10 +579,15 @@ pub fn run_command(cli: &Cli) -> Result<CommandOutput, ToolkitError> {
             };
             let loaded = load_config(config.as_deref())?;
             let report = upgrade_detect(&dir, &loaded.upgrade_rules()?)?;
-            let text = render_upgrade_detect_text(&report, cli.dense);
-            let json = render_typed(UPGRADE_DETECT_TYPE, &report, cli.dense)?;
             let exit_code = i32::from(report.count > 0);
-            Ok(CommandOutput::with_code(text, json, exit_code))
+            format_output(
+                format,
+                cli.dense,
+                exit_code,
+                UPGRADE_DETECT_TYPE,
+                &report,
+                || render_upgrade_detect_text(&report, cli.dense),
+            )
         }
         Commands::GapReport {
             area,
@@ -509,17 +597,17 @@ pub fn run_command(cli: &Cli) -> Result<CommandOutput, ToolkitError> {
             let loaded = load_config(config.as_deref())?;
             let issues_url = loaded.config.project.issues_url.as_deref();
             let report = gap_report(area, title, issues_url)?;
-            let text = render_gap_text(&report, cli.dense);
-            let json = render_typed(GAP_REPORT_TYPE, &report, cli.dense)?;
-            Ok(CommandOutput::ok(text, json))
+            format_output(format, cli.dense, 0, GAP_REPORT_TYPE, &report, || {
+                render_gap_text(&report, cli.dense)
+            })
         }
         Commands::Layout { action } => match action {
             LayoutAction::Check { expr, config } => {
                 let loaded = load_config(config.as_deref())?;
                 let checked = layout_check(expr, &loaded.customs()?)?;
-                let text = render_layout_check_text(&checked, cli.dense);
-                let json = render_typed(LAYOUT_CHECK_TYPE, &checked, cli.dense)?;
-                Ok(CommandOutput::ok(text, json))
+                format_output(format, cli.dense, 0, LAYOUT_CHECK_TYPE, &checked, || {
+                    render_layout_check_text(&checked, cli.dense)
+                })
             }
             LayoutAction::Expand {
                 expr,
@@ -531,35 +619,52 @@ pub fn run_command(cli: &Cli) -> Result<CommandOutput, ToolkitError> {
                 let loaded = load_config(config.as_deref())?;
                 let customs = loaded.customs()?;
                 if let Some(out) = out {
-                    let expanded = layout_expand_to_file(
+                    let (expanded, nodes) = layout_expand_to_file_with_nodes(
                         expr,
                         function.as_deref(),
                         out,
                         file.as_deref(),
                         &customs,
                     )?;
-                    let text = render_layout_expand_text(&expanded);
-                    let json = render_typed(LAYOUT_EXPAND_TYPE, &expanded, cli.dense)?;
-                    Ok(CommandOutput::ok(text, json))
+                    format_output(format, cli.dense, 0, LAYOUT_EXPAND_TYPE, &expanded, || {
+                        render_layout_expand_text_with_nodes(&expanded, nodes)
+                    })
                 } else {
                     let rust = layout_expand(expr, function.as_deref(), &customs)?;
+                    if !format.wants_json() {
+                        return Ok(CommandOutput::with_code(rust, String::new(), 0));
+                    }
                     let expanded = LayoutExpand {
                         expr: expr.clone(),
                         function: function
                             .clone()
                             .unwrap_or_else(|| DEFAULT_LAYOUT_FN.to_owned()),
                         bytes: rust.len(),
-                        rust: rust.clone(),
+                        rust,
                         path: None,
                     };
                     let json = render_typed(LAYOUT_EXPAND_TYPE, &expanded, cli.dense)?;
-                    Ok(CommandOutput::ok(rust, json))
+                    let text = if format.wants_text() {
+                        expanded.rust
+                    } else {
+                        String::new()
+                    };
+                    Ok(CommandOutput::with_code(text, json, 0))
                 }
             }
             LayoutAction::Grammar => {
                 let grammar = layout_grammar();
-                let json = render_typed(LAYOUT_GRAMMAR_TYPE, &grammar, cli.dense)?;
-                Ok(CommandOutput::ok(grammar.grammar.clone(), json))
+                let json = if format.wants_json() {
+                    render_typed(LAYOUT_GRAMMAR_TYPE, &grammar, cli.dense)?
+                } else {
+                    String::new()
+                };
+                let text = if format.wants_text() {
+                    grammar.grammar
+                } else {
+                    String::new()
+                };
+                Ok(CommandOutput::with_code(text, json, 0))
             }
         },
     }

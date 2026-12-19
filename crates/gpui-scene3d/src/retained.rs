@@ -275,6 +275,57 @@ impl SceneRevision {
     }
 }
 
+/// Static topology and geometric attributes of one prepared chunk,
+/// shared across scalar-only animation revisions via `Arc` so scalar
+/// updates never deep-clone positions, normals, indices, or edges.
+pub(crate) struct ChunkTopology {
+    pub(crate) bounds: Option<Bounds>,
+    pub(crate) origin: [f64; 3],
+    pub(crate) positions: Vec<f32>,
+    pub(crate) normals: Vec<f32>,
+    pub(crate) indices: Vec<u32>,
+    pub(crate) edges: Vec<u32>,
+}
+
+/// One retained scene chunk: `Arc`-shared static topology buffers plus
+/// per-revision packed scalars.
+pub(crate) struct RetainedChunk {
+    pub(crate) topology: Arc<ChunkTopology>,
+    pub(crate) scalars: Vec<f32>,
+}
+
+impl std::ops::Deref for RetainedChunk {
+    type Target = ChunkTopology;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.topology
+    }
+}
+
+impl From<GpuChunk> for RetainedChunk {
+    fn from(chunk: GpuChunk) -> Self {
+        Self {
+            topology: Arc::new(ChunkTopology {
+                bounds: chunk.bounds,
+                origin: chunk.origin,
+                positions: chunk.positions,
+                normals: chunk.normals,
+                indices: chunk.indices,
+                edges: chunk.edges,
+            }),
+            scalars: chunk.scalars,
+        }
+    }
+}
+
+impl RetainedChunk {
+    pub(crate) fn byte_len(&self) -> u64 {
+        ((self.positions.len() + self.normals.len() + self.scalars.len()) * 4
+            + (self.indices.len() + self.edges.len()) * 4) as u64
+    }
+}
+
 pub(crate) struct PreparedGeometry {
     identity: GeometryIdentity,
     /// Global point ids per chunk, retained for scalar-only rebuilds.
@@ -286,7 +337,7 @@ pub(crate) struct PreparedGeometry {
         expect(dead_code, reason = "pins allocations used by cache identities")
     )]
     source: GeometrySource,
-    pub(crate) chunks: Vec<GpuChunk>,
+    pub(crate) chunks: Vec<RetainedChunk>,
     pub(crate) primitives: crate::primitives::PrimitiveCells,
     pub(crate) bounds: Option<Bounds>,
     bytes: u64,
@@ -298,7 +349,7 @@ impl PreparedGeometry {
     }
 
     /// Rebuild only packed scalars from `actor`'s current field,
-    /// reusing this geometry's positions/normals/indices/edges.
+    /// sharing this geometry's positions/normals/indices/edges in O(1) via `Arc`.
     /// Callers must have verified equal topology and scalar pattern.
     fn with_updated_scalars(
         &self,
@@ -323,22 +374,16 @@ impl PreparedGeometry {
                     };
                 }
             }
-            chunks.push(GpuChunk {
-                bounds: chunk.bounds,
-                origin: chunk.origin,
-                positions: chunk.positions.clone(),
-                normals: chunk.normals.clone(),
+            chunks.push(RetainedChunk {
+                topology: Arc::clone(&chunk.topology),
                 scalars,
-                scalar_domain: transport.domain(),
-                indices: chunk.indices.clone(),
-                edges: chunk.edges.clone(),
             });
         }
         let primitives = crate::primitives::PrimitiveCells::prepare(
             &actor.dataset,
             selected_field(actor)?.map(|(_, field)| field),
         );
-        let bytes = chunks.iter().map(GpuChunk::byte_len).sum::<u64>()
+        let bytes = chunks.iter().map(RetainedChunk::byte_len).sum::<u64>()
             + primitives.byte_len()
             + self
                 .point_ids
@@ -515,11 +560,13 @@ impl PreparationCache {
                     DEFAULT_MAX_TRIANGLES,
                     scene.surface_limits,
                 )?;
+                let chunks: Vec<RetainedChunk> =
+                    chunks.into_iter().map(RetainedChunk::from).collect();
                 let primitives = crate::primitives::PrimitiveCells::prepare(
                     &actor.dataset,
                     selected_field(actor)?.map(|(_, field)| field),
                 );
-                let bytes = chunks.iter().map(GpuChunk::byte_len).sum::<u64>()
+                let bytes = chunks.iter().map(RetainedChunk::byte_len).sum::<u64>()
                     + primitives.byte_len()
                     + point_ids
                         .iter()
@@ -613,6 +660,10 @@ mod tests {
         assert_eq!(stats.scalar_updates, 1);
         let first_chunk = &first.actors[0].as_ref().unwrap().chunks[0];
         let updated_chunk = &updated.actors[0].as_ref().unwrap().chunks[0];
+        assert!(
+            Arc::ptr_eq(&first_chunk.topology, &updated_chunk.topology),
+            "scalar-only update must share static topology buffers in O(1) without cloning"
+        );
         assert_eq!(updated_chunk.positions, first_chunk.positions);
         assert_eq!(updated_chunk.normals, first_chunk.normals);
         assert_eq!(updated_chunk.indices, first_chunk.indices);

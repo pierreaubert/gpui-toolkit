@@ -18,6 +18,12 @@ crate-type = ["cdylib"]
 
 [features]
 default = ["embedded"]
+# Opt-in global counting allocator (`stats_alloc`); disabled by default so
+# production mobile builds avoid SeqCst atomic overhead on every allocation.
+alloc-profiling = [
+    "gpui-profiler/global-allocator",
+    "gpui-python-runtime/alloc-profiling",
+]
 # The shared host facade (bin/showcase.rs, included by path) gates its
 # embedded transport on this crate's `embedded` feature by the same name.
 embedded = ["gpui-python-runtime/embedded"]
@@ -34,7 +40,7 @@ gpui-design-tools = { workspace = true }
 gpui-mesh = { workspace = true }
 gpui-miniapp = { workspace = true }
 gpui-pretext = { workspace = true }
-gpui-profiler = { workspace = true, features = ["global-allocator"] }
+gpui-profiler = { workspace = true }
 gpui-px = { workspace = true, default-features = false }
 gpui-scaffolder = { workspace = true }
 gpui-themes = { workspace = true }

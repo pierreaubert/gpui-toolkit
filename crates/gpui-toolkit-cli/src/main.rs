@@ -8,12 +8,19 @@
 // Rust guideline compliant 2026-02-21
 
 use clap::Parser;
-use gpui_toolkit_cli::{Cli, error_envelope, render_json, render_json_compact, run_command};
+use gpui_toolkit_cli::{
+    Cli, OutputFormat, error_envelope, render_json, render_json_compact, run_command_with_format,
+};
 
 fn main() {
     let cli = Cli::parse();
     let json = cli.json;
-    match run_command(&cli) {
+    let format = if json {
+        OutputFormat::Json
+    } else {
+        OutputFormat::Text
+    };
+    match run_command_with_format(&cli, format) {
         Ok(output) => {
             if json {
                 println!("{}", output.json);

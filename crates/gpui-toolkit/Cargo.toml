@@ -15,7 +15,7 @@ publish = false
 workspace = true
 
 [features]
-default = ["ui"]
+default = ["ui", "release-gates"]
 ui = [
     "dep:gpui-builder",
     "dep:gpui-design",
@@ -25,32 +25,45 @@ ui = [
     "dep:gpui-ui-kit-macros",
 ]
 audio = ["ui", "dep:gpui-audio-kit"]
-charts = ["ui", "dep:gpui-d3rs", "dep:gpui-px"]
+charts-core = ["dep:gpui-d3rs", "dep:gpui-px"]
+charts = [
+    "ui",
+    "charts-core",
+    "gpui-d3rs/default",
+    "gpui-px/default",
+]
 themes = ["ui", "dep:gpui-themes"]
 core = [
     "audio",
     "charts",
     "themes",
 ]
+profiler = ["dep:gpui-profiler"]
+miniapp = ["dep:gpui-miniapp"]
+design-tools = ["dep:gpui-design-tools"]
+scaffolder = ["dep:gpui-scaffolder"]
+component-lab = ["dep:gpui-component-lab"]
+python-runtime = ["dep:gpui-python-runtime"]
 tooling = [
-    "dep:gpui-component-lab",
-    "dep:gpui-design-tools",
-    "dep:gpui-miniapp",
-    "dep:gpui-profiler",
-    "dep:gpui-python-runtime",
-    "dep:gpui-scaffolder",
+    "profiler",
+    "miniapp",
+    "design-tools",
+    "scaffolder",
+    "component-lab",
+    "python-runtime",
 ]
-platform = ["dep:gpui-au", "ios"]
-all = ["core", "tooling", "platform"]
+au = ["dep:gpui-au"]
 ios = ["dep:gpui-ios"]
+platform = ["au", "ios"]
+release-gates = ["dep:gpui-release-gates"]
+all = ["core", "tooling", "platform", "release-gates"]
 
 [dependencies]
-gpui-release-gates = { workspace = true }
-gpui-au = { workspace = true, optional = true }
+gpui-release-gates = { workspace = true, optional = true }
 gpui-audio-kit = { workspace = true, optional = true }
 gpui-builder = { workspace = true, optional = true }
 gpui-component-lab = { workspace = true, optional = true }
-gpui-d3rs = { workspace = true, default-features = true, optional = true }
+gpui-d3rs = { workspace = true, default-features = false, optional = true }
 gpui-design = { workspace = true, optional = true }
 gpui-design-tools = { workspace = true, optional = true }
 gpui-ios = { workspace = true, optional = true }
@@ -58,9 +71,12 @@ gpui-keybinding = { workspace = true, optional = true }
 gpui-miniapp = { workspace = true, optional = true }
 gpui-pretext = { workspace = true, optional = true }
 gpui-profiler = { workspace = true, optional = true }
-gpui-px = { workspace = true, default-features = true, optional = true }
+gpui-px = { workspace = true, default-features = false, optional = true }
 gpui-python-runtime = { workspace = true, optional = true }
 gpui-scaffolder = { workspace = true, optional = true }
 gpui-themes = { workspace = true, optional = true }
 gpui-ui-kit = { workspace = true, optional = true }
 gpui-ui-kit-macros = { workspace = true, optional = true }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+gpui-au = { workspace = true, optional = true }

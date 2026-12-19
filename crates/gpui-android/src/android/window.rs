@@ -55,7 +55,7 @@ use std::ptr::NonNull;
 use std::rc::Rc;
 use std::sync::{
     Arc, OnceLock,
-    atomic::{AtomicU64, Ordering},
+    atomic::{AtomicBool, AtomicU64, Ordering},
 };
 
 use super::{AndroidKeyEvent, Bounds, DevicePixels, Pixels, Point, Size, TouchPoint};
@@ -239,6 +239,24 @@ const ANDROID_MAX_TOUCHES: usize = 8;
 const ANDROID_PINCH_MIN_DISTANCE: f32 = 1.0;
 const ANDROID_SCROLL_SLOP: f32 = 8.0;
 static NEXT_ANDROID_WINDOW_ID: AtomicU64 = AtomicU64::new(1);
+static LOW_LATENCY_PRESENT_MODE: AtomicBool = AtomicBool::new(false);
+
+/// Opt into `wgpu::PresentMode::Mailbox` for low-latency presentation instead
+/// of the default VSync-paced `wgpu::PresentMode::Fifo`.
+pub fn set_low_latency_present_mode(enabled: bool) {
+    LOW_LATENCY_PRESENT_MODE.store(enabled, Ordering::Relaxed);
+}
+
+fn preferred_present_mode() -> wgpu::PresentMode {
+    if LOW_LATENCY_PRESENT_MODE.load(Ordering::Relaxed)
+        || std::env::var_os("GPUI_ANDROID_LOW_LATENCY_PRESENT")
+            .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+    {
+        wgpu::PresentMode::Mailbox
+    } else {
+        wgpu::PresentMode::Fifo
+    }
+}
 
 fn next_android_window_id() -> u64 {
     NEXT_ANDROID_WINDOW_ID.fetch_add(1, Ordering::Relaxed)
@@ -580,6 +598,9 @@ pub struct AndroidWindow {
     /// and dirtying refreshes). Part of the event loop's wake decision so
     /// a one-shot animation cannot stall in an indefinite poll.
     scheduled_frame: crate::event_stages::ScheduledFrame,
+    /// Dirty-gated, VSync-aligned frame pacer coordinating `AChoreographer`
+    /// callbacks, display refresh period tracking, and thermal throttling.
+    vsync_pacer: crate::event_stages::VsyncPacer,
     /// Latest Android thermal status (PowerManager), set from the JNI
     /// thermal callback; the event loop slows the frame pump as it rises.
     thermal_status: std::sync::atomic::AtomicU32,
@@ -655,6 +676,9 @@ impl AndroidWindow {
             active_status_callback: None,
         }));
 
+        let vsync_pacer = crate::event_stages::VsyncPacer::new();
+        vsync_pacer.mark_dirty();
+
         Ok(Arc::new(Self {
             state,
             id,
@@ -662,6 +686,7 @@ impl AndroidWindow {
             direct_contact_claims: Arc::new(Mutex::new(HashSet::new())),
             momentum: new_momentum_state(),
             scheduled_frame: crate::event_stages::ScheduledFrame::new(),
+            vsync_pacer,
             thermal_status: std::sync::atomic::AtomicU32::new(0),
         }))
     }
@@ -698,6 +723,7 @@ impl AndroidWindow {
             direct_contact_claims: Arc::new(Mutex::new(HashSet::new())),
             momentum: new_momentum_state(),
             scheduled_frame: crate::event_stages::ScheduledFrame::new(),
+            vsync_pacer: crate::event_stages::VsyncPacer::new(),
             thermal_status: std::sync::atomic::AtomicU32::new(0),
         })
     }
@@ -774,6 +800,8 @@ impl AndroidWindow {
         let scale_factor = state.scale_factor;
         self.active
             .store(true, std::sync::atomic::Ordering::Relaxed);
+        self.vsync_pacer.reset_vsync();
+        self.vsync_pacer.mark_dirty();
         drop(state);
 
         if recovered {
@@ -828,6 +856,7 @@ impl AndroidWindow {
         state.is_active = false;
         self.active
             .store(false, std::sync::atomic::Ordering::Relaxed);
+        self.vsync_pacer.reset_vsync();
 
         // NOTE: We intentionally do NOT fire the close callback here.
         // On Android, term_window means the surface is being destroyed
@@ -888,6 +917,7 @@ impl AndroidWindow {
 
         // Fire the resize callback outside the lock — GPUI's callback may
         // call bounds() / scale_factor() which need the state lock.
+        self.mark_dirty();
         self.fire_resize_callback(new_w, new_h, scale);
     }
 
@@ -1063,12 +1093,45 @@ impl AndroidWindow {
     /// Record GPUI's one-shot frame demand (`PlatformWindow::schedule_frame`).
     pub fn schedule_frame(&self) {
         self.scheduled_frame.schedule();
+        self.vsync_pacer.mark_dirty();
+    }
+
+    /// Mark the window dirty so the next VSync tick renders a frame.
+    pub fn mark_dirty(&self) {
+        self.vsync_pacer.mark_dirty();
+    }
+
+    /// Whether the window has pending visual work that requires a render pass.
+    pub fn needs_render(&self) -> bool {
+        if self.vsync_pacer.is_dirty() {
+            return true;
+        }
+        if self.needs_frame_pump() || crate::TEXT_INPUT_DIRTY.load(Ordering::Acquire) {
+            self.vsync_pacer.mark_dirty();
+            return true;
+        }
+        false
+    }
+
+    /// Access the window's dirty-gated VSync pacer.
+    pub fn vsync_pacer(&self) -> &crate::event_stages::VsyncPacer {
+        &self.vsync_pacer
+    }
+
+    /// Deliver a hardware VSync timestamp from `AChoreographer` and propagate
+    /// the observed refresh period to [`crate::android::display`].
+    pub fn on_vsync(&self, frame_time_nanos: i64) {
+        self.vsync_pacer.on_vsync(frame_time_nanos);
+        if let Some(interval) = self.vsync_pacer.refresh_interval() {
+            crate::android::display::set_display_refresh_interval(interval);
+        }
     }
 
     pub fn request_frame(&self) {
-        // Delivering a frame consumes the scheduled demand; a callback
-        // that re-schedules (continuous animation) sets it again below.
+        // Delivering a frame consumes the scheduled demand and dirty state; a
+        // callback that re-schedules (continuous animation) sets them again below.
         self.scheduled_frame.take();
+        self.vsync_pacer.consume_render();
         // Take the callback out of the lock so it can be invoked without
         // holding it.  This lets `draw()` (called from inside the callback)
         // acquire the lock for the renderer.
@@ -1098,22 +1161,25 @@ impl AndroidWindow {
     /// as `request_frame`) to avoid potential deadlocks if the callback
     /// re-enters any window method that needs the lock.
     pub fn handle_touch(&self, point: TouchPoint) {
+        self.mark_dirty();
         let cb = {
             let mut state = self.state.lock();
             state.touch_callback.take()
         };
         if let Some(mut cb) = cb {
-            let scale = self.scale_factor();
-            log::debug!(
-                "handle_touch: id={} action={} phys=({:.0},{:.0}) logical=({:.0},{:.0}) scale={:.1}",
-                point.id,
-                point.action,
-                point.x,
-                point.y,
-                point.x / scale,
-                point.y / scale,
-                scale,
-            );
+            if log::log_enabled!(log::Level::Debug) {
+                let scale = self.scale_factor();
+                log::debug!(
+                    "handle_touch: id={} action={} phys=({:.0},{:.0}) logical=({:.0},{:.0}) scale={:.1}",
+                    point.id,
+                    point.action,
+                    point.x,
+                    point.y,
+                    point.x / scale,
+                    point.y / scale,
+                    scale,
+                );
+            }
             cb(point);
             let mut state = self.state.lock();
             if state.touch_callback.is_none() {
@@ -1130,6 +1196,7 @@ impl AndroidWindow {
 
     /// Deliver a key event to the registered key callback.
     pub fn handle_key_event(&self, event: AndroidKeyEvent) {
+        self.mark_dirty();
         let cb = {
             let mut state = self.state.lock();
             state.key_callback.take()
@@ -1156,6 +1223,7 @@ impl AndroidWindow {
             true
         };
         if changed {
+            self.mark_dirty();
             // Fire callback outside the lock — it may call back into
             // GPUI which needs state access.
             let cb = {
@@ -1183,6 +1251,11 @@ impl AndroidWindow {
     pub fn set_active(&self, active: bool) {
         if active_state_changed(&self.active, active) {
             log::info!("AndroidWindow::set_active({}) — changed", active);
+            if active {
+                self.mark_dirty();
+            } else {
+                self.vsync_pacer.reset_vsync();
+            }
             // Take the callback out of the state so we can invoke it WITHOUT
             // holding the window state lock.  The callback wraps a GPUI
             // closure that acquires its own Mutex (and may call back into
@@ -1440,7 +1513,7 @@ impl AndroidWindow {
         let config = WgpuSurfaceConfig {
             size: gpui::size(gpui::DevicePixels(width), gpui::DevicePixels(height)),
             transparent,
-            preferred_present_mode: Some(wgpu::PresentMode::Mailbox),
+            preferred_present_mode: Some(preferred_present_mode()),
         };
 
         WgpuRenderer::new(gpu_context, &raw, config, None)

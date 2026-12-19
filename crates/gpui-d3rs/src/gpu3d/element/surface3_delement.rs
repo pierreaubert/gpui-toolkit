@@ -7,13 +7,12 @@ use super::super::renderer::Surface3DRenderer;
 use super::super::surface_wgpu_draw::{SurfaceWgpuDraw, SurfaceWgpuRegistration};
 use super::cartesian::cartesian_grid_lines;
 use super::consts::{MAX_SURFACE_RENDER_DIMENSION, MAX_SURFACE_RENDER_PIXELS};
-use super::image_frame::surface_image_frame;
+use super::image_frame::surface_image_frame_bgra;
 use super::misc::project_world_to_screen;
-use super::paint::paint_depth_clipped_stroke_segment;
-use super::paint::paint_stroke_segment;
+use super::paint::{push_depth_clipped_stroke_segment, push_stroke_segment};
 use super::projected_depth_buffer::ProjectedDepthBuffer;
 use super::surface3_dstate::Surface3DState;
-use super::ticks::cartesian_tick_plan;
+use super::ticks::{CartesianTickPlan, cartesian_tick_plan};
 use super::types::CartesianGridLineKind;
 use crate::color::D3Color;
 use crate::contour::ContourGenerator;
@@ -42,17 +41,28 @@ pub(super) struct SurfaceTextureCache {
     pub render_image: Arc<RenderImage>,
 }
 
-/// Cached paint-time geometry for isolines, depth buffer, and pre-formatted tick labels.
-pub(super) struct SurfaceGeometryCache {
+/// Camera-invariant paint geometry: 3D world-space isoline segments plus
+/// pre-computed tick plans and formatted label strings.
+///
+/// Keyed solely by `(data_revision, plot_type, isoline/tick config)` so camera
+/// orbit frames never re-run contour extraction or string formatting.
+pub(super) struct StaticSurfaceGeometryCache {
+    pub key: u64,
+    pub isoline_world_segments: Vec<(Vec3, Vec3)>,
+    pub tick_plan: CartesianTickPlan,
+    pub azimuth_ticks: Vec<f64>,
+    pub azimuth_labels: Vec<String>,
+    pub elevation_ticks: Vec<f64>,
+    pub elevation_labels: Vec<String>,
+    pub colorbar_labels: Vec<String>,
+}
+
+/// View-dependent projected geometry: screen-space isoline segments and the
+/// projected surface depth buffer for the current camera and bounds.
+pub(super) struct ProjectedSurfaceGeometryCache {
     pub key: u64,
     pub isoline_segments: Vec<(Vec3, Vec3)>,
     pub depth_buffer: Option<ProjectedDepthBuffer>,
-    pub x_labels: Vec<String>,
-    pub y_labels: Vec<String>,
-    pub z_labels: Vec<String>,
-    pub azimuth_labels: Vec<String>,
-    pub elevation_labels: Vec<String>,
-    pub colorbar_labels: Vec<String>,
 }
 
 /// GPUI Element for interactive 3D surface visualization
@@ -71,7 +81,8 @@ pub struct Surface3DElement {
     /// invalidate `surface_cache` outside `paint`, drained via `window.drop_image`.
     pub(super) stale_images: Rc<RefCell<Vec<Arc<RenderImage>>>>,
     gpu_draw: Rc<SurfaceWgpuRegistration>,
-    pub(super) geometry_cache: Rc<RefCell<Option<SurfaceGeometryCache>>>,
+    pub(super) static_geometry_cache: Rc<RefCell<Option<StaticSurfaceGeometryCache>>>,
+    pub(super) geometry_cache: Rc<RefCell<Option<ProjectedSurfaceGeometryCache>>>,
     /// World-anchored labels collected by the stage-4 axes painters and read
     /// by the wgpu custom draw after paint completes. Stage 2 (surface
     /// submit) only shares the cell; it never reads it, so collecting in
@@ -108,6 +119,7 @@ impl Surface3DElement {
             surface_cache: Rc::new(RefCell::new(None)),
             stale_images: Rc::new(RefCell::new(Vec::new())),
             gpu_draw,
+            static_geometry_cache: Rc::new(RefCell::new(None)),
             geometry_cache: Rc::new(RefCell::new(None)),
             labels_cell,
         }
@@ -126,6 +138,7 @@ impl Surface3DElement {
         // Clear cached mesh, surface render, and paint geometry to force regeneration
         *self.mesh.borrow_mut() = None;
         self.retire_cached_surface_image();
+        *self.static_geometry_cache.borrow_mut() = None;
         *self.geometry_cache.borrow_mut() = None;
     }
 
@@ -158,9 +171,14 @@ impl Surface3DElement {
             // The GPU reads these from uniforms, so it can keep the mesh and pipeline.
             self.retire_cached_surface_image();
         }
-        // Isoline / label settings may change independently; invalidate geometry cache.
+        // Projected isolines/depth depend on render/isoline settings; keep the
+        // camera-invariant static cache intact unless its key changes.
+        let prev_static_key = self.compute_static_geometry_cache_key();
         *self.geometry_cache.borrow_mut() = None;
         self.config = config;
+        if self.compute_static_geometry_cache_key() != prev_static_key {
+            *self.static_geometry_cache.borrow_mut() = None;
+        }
         if let Some(renderer) = self.renderer.borrow_mut().as_mut() {
             renderer.set_config(self.config.clone());
         }
@@ -265,34 +283,27 @@ impl Surface3DElement {
         hasher.finish()
     }
 
-    /// Compute a cache key for paint-time geometry (isolines, depth buffer, tick labels).
+    /// Compute a camera-invariant cache key for 3D world-space isolines and
+    /// formatted axis/colorbar tick labels.
     ///
-    /// Covers the surface render key plus isoline configuration and label data so that
-    /// changes to line appearance or data ranges invalidate the cache without recomputing
-    /// the offscreen surface texture.
-    pub fn compute_geometry_cache_key(
-        &self,
-        bounds: &Bounds<Pixels>,
-        scale_factor: f32,
-        camera: &Camera3D,
-    ) -> u64 {
+    /// Depends only on `data_revision`, `plot_type`, isoline extraction
+    /// parameters, and tick metadata — never on the camera or viewport bounds —
+    /// so orbiting the camera hits this cache on every frame.
+    pub fn compute_static_geometry_cache_key(&self) -> u64 {
         let mut hasher = DefaultHasher::new();
-        self.compute_surface_cache_key(bounds, scale_factor, camera)
-            .hash(&mut hasher);
 
-        // Isoline configuration
-        self.config.isoline_step.to_bits().hash(&mut hasher);
-        self.config.isoline_opacity.to_bits().hash(&mut hasher);
-        self.config.isoline_width_px.to_bits().hash(&mut hasher);
-        self.config.isoline_color[0].to_bits().hash(&mut hasher);
-        self.config.isoline_color[1].to_bits().hash(&mut hasher);
-        self.config.isoline_color[2].to_bits().hash(&mut hasher);
-        self.config.isoline_upsample_factor.hash(&mut hasher);
-        self.config.show_grid.hash(&mut hasher);
-        self.config.show_axes.hash(&mut hasher);
-        self.config.show_colorbar.hash(&mut hasher);
+        self.data_revision.hash(&mut hasher);
+        (self.config.plot_type as i32).hash(&mut hasher);
 
-        // Tick label data
+        let isolines_active = self.config.isolines
+            && self.config.isoline_opacity > 0.0
+            && self.config.isoline_width_px > 0.0;
+        isolines_active.hash(&mut hasher);
+        if isolines_active {
+            self.config.isoline_step.to_bits().hash(&mut hasher);
+            self.config.isoline_upsample_factor.hash(&mut hasher);
+        }
+
         if let Some(ticks) = &self.data.x_ticks {
             for v in ticks {
                 v.to_bits().hash(&mut hasher);
@@ -314,13 +325,147 @@ impl Surface3DElement {
         hasher.finish()
     }
 
-    /// Ensure the paint-time geometry cache is populated for the current
-    /// camera, bounds, scale factor, and configuration.
+    /// Compute a cache key for view-dependent paint-time geometry (projected
+    /// isolines and projected surface depth buffer).
     ///
-    /// This moves isoline contour generation, world-to-screen projection, depth
-    /// buffer construction, and tick-label formatting out of the hot `paint`
-    /// path. The cache is invalidated automatically when data or relevant config
-    /// changes.
+    /// Covers the surface render key plus camera-invariant geometry and isoline
+    /// appearance so that changes to camera, bounds, or line configuration
+    /// invalidate the projected cache without recomputing camera-invariant 3D
+    /// isolines or tick labels.
+    pub fn compute_geometry_cache_key(
+        &self,
+        bounds: &Bounds<Pixels>,
+        scale_factor: f32,
+        camera: &Camera3D,
+    ) -> u64 {
+        let mut hasher = DefaultHasher::new();
+        self.compute_surface_cache_key(bounds, scale_factor, camera)
+            .hash(&mut hasher);
+        self.compute_static_geometry_cache_key().hash(&mut hasher);
+
+        // Isoline appearance / overlay toggles
+        self.config.isolines.hash(&mut hasher);
+        self.config.isoline_step.to_bits().hash(&mut hasher);
+        self.config.isoline_opacity.to_bits().hash(&mut hasher);
+        self.config.isoline_width_px.to_bits().hash(&mut hasher);
+        self.config.isoline_color[0].to_bits().hash(&mut hasher);
+        self.config.isoline_color[1].to_bits().hash(&mut hasher);
+        self.config.isoline_color[2].to_bits().hash(&mut hasher);
+        self.config.isoline_upsample_factor.hash(&mut hasher);
+        self.config.show_grid.hash(&mut hasher);
+        self.config.show_axes.hash(&mut hasher);
+        self.config.show_colorbar.hash(&mut hasher);
+
+        hasher.finish()
+    }
+
+    /// Ensure the camera-invariant geometry cache (3D world-space isoline
+    /// segments, tick plans, and formatted label strings) is populated.
+    ///
+    /// Never invalidated by camera orbit or viewport resize.
+    pub(super) fn ensure_static_geometry_cache(&self) {
+        let key = self.compute_static_geometry_cache_key();
+        if self
+            .static_geometry_cache
+            .borrow()
+            .as_ref()
+            .is_some_and(|c| c.key == key)
+        {
+            return;
+        }
+
+        let isoline_world_segments = if self.config.isolines
+            && self.config.isoline_opacity > 0.0
+            && self.config.isoline_width_px > 0.0
+            && self.data.x_count() >= 2
+            && self.data.y_count() >= 2
+        {
+            let levels = self.isoline_levels();
+            self.ensure_mesh();
+            let mesh = self.mesh.borrow();
+            if let Some(mesh) = mesh.as_ref().filter(|mesh| mesh.has_gaps()) {
+                // Only draw isolines on triangles backed by measured samples.
+                mesh.isoline_segments(&levels).collect()
+            } else {
+                let values = self.normalized_z_grid();
+                let generator = ContourGenerator::new(self.data.x_count(), self.data.y_count())
+                    .x_values(self.data.x_values.clone())
+                    .y_values(self.data.y_values.clone())
+                    .x_log_interpolation(self.data.x_log)
+                    .y_log_interpolation(self.data.y_log)
+                    .upsample_factor(self.config.isoline_upsample_factor);
+                generator
+                    .contour_segments(&values, &levels)
+                    .into_iter()
+                    .map(|segment| {
+                        (
+                            self.isoline_world_position(
+                                segment.start.x,
+                                segment.start.y,
+                                segment.value,
+                            ),
+                            self.isoline_world_position(
+                                segment.end.x,
+                                segment.end.y,
+                                segment.value,
+                            ),
+                        )
+                    })
+                    .collect()
+            }
+        } else {
+            Vec::new()
+        };
+
+        // One plan feeds label strings, paint-loop positions, and grid
+        // majors alike, so the three can never drift apart.
+        let tick_plan = cartesian_tick_plan(&self.data);
+
+        let azimuth_ticks = self
+            .data
+            .y_ticks
+            .clone()
+            .unwrap_or_else(|| vec![-180.0, -90.0, 0.0, 90.0, 180.0]);
+        let azimuth_labels: Vec<String> =
+            azimuth_ticks.iter().map(|&az| format!("{az}°")).collect();
+
+        let elevation_ticks = self
+            .data
+            .x_ticks
+            .clone()
+            .unwrap_or_else(|| vec![-90.0, -45.0, 0.0, 45.0, 90.0]);
+        let elevation_labels: Vec<String> =
+            elevation_ticks.iter().map(|&el| format!("{el}°")).collect();
+
+        let (z_min, z_max) = (self.data.z_min, self.data.z_max);
+        let num_ticks = 5;
+        let colorbar_labels: Vec<String> = (0..=num_ticks)
+            .map(|i| {
+                let t = f64::from(i) / f64::from(num_ticks);
+                let value = z_min + t * (z_max - z_min);
+                format!("{value:.0}")
+            })
+            .collect();
+
+        *self.static_geometry_cache.borrow_mut() = Some(StaticSurfaceGeometryCache {
+            key,
+            isoline_world_segments,
+            tick_plan,
+            azimuth_ticks,
+            azimuth_labels,
+            elevation_ticks,
+            elevation_labels,
+            colorbar_labels,
+        });
+    }
+
+    /// Ensure the view-dependent projected geometry cache (projected isoline
+    /// segments and surface depth buffer) is populated for the current camera,
+    /// bounds, scale factor, and configuration.
+    ///
+    /// Reuses the camera-invariant 3D isoline segments from
+    /// [`Self::ensure_static_geometry_cache`] so orbiting the camera only runs
+    /// cheap world-to-screen projection instead of marching squares.
     pub(super) fn ensure_geometry_cache(
         &self,
         bounds: Bounds<Pixels>,
@@ -329,6 +474,8 @@ impl Surface3DElement {
         scale_factor: f32,
         camera: &Camera3D,
     ) {
+        self.ensure_static_geometry_cache();
+
         let key = self.compute_geometry_cache_key(&bounds, scale_factor, camera);
         if self
             .geometry_cache
@@ -341,51 +488,21 @@ impl Surface3DElement {
 
         let view_projection = camera.view_projection_matrix();
 
-        let isoline_segments = if self.config.isolines
-            && self.config.isoline_opacity > 0.0
-            && self.config.isoline_width_px > 0.0
-            && self.data.x_count() >= 2
-            && self.data.y_count() >= 2
-        {
-            let levels = self.isoline_levels();
-            let mut segments = Vec::new();
-            let mut project = |start_world, end_world| {
+        let isoline_segments = {
+            let static_cache = self.static_geometry_cache.borrow();
+            let world_segments = static_cache
+                .as_ref()
+                .map_or(&[][..], |c| c.isoline_world_segments.as_slice());
+            let mut segments = Vec::with_capacity(world_segments.len());
+            for &(start_world, end_world) in world_segments {
                 if let (Some(start), Some(end)) = (
                     project_world_to_screen(view_projection, start_world, width, height),
                     project_world_to_screen(view_projection, end_world, width, height),
                 ) {
                     segments.push((start, end));
                 }
-            };
-            self.ensure_mesh();
-            let mesh = self.mesh.borrow();
-            if let Some(mesh) = mesh.as_ref().filter(|mesh| mesh.has_gaps()) {
-                // Only draw isolines on triangles backed by measured samples.
-                for (start, end) in mesh.isoline_segments(&levels) {
-                    project(start, end);
-                }
-            } else {
-                let values = self.normalized_z_grid();
-                let generator = ContourGenerator::new(self.data.x_count(), self.data.y_count())
-                    .x_values(self.data.x_values.clone())
-                    .y_values(self.data.y_values.clone())
-                    .x_log_interpolation(self.data.x_log)
-                    .y_log_interpolation(self.data.y_log)
-                    .upsample_factor(self.config.isoline_upsample_factor);
-                for segment in generator.contour_segments(&values, &levels) {
-                    project(
-                        self.isoline_world_position(
-                            segment.start.x,
-                            segment.start.y,
-                            segment.value,
-                        ),
-                        self.isoline_world_position(segment.end.x, segment.end.y, segment.value),
-                    );
-                }
             }
             segments
-        } else {
-            Vec::new()
         };
 
         let depth_buffer = if self.config.isolines
@@ -402,48 +519,10 @@ impl Surface3DElement {
             None
         };
 
-        // One plan feeds label strings, paint-loop positions, and grid
-        // majors alike, so the three can never drift apart.
-        let plan = cartesian_tick_plan(&self.data);
-
-        let azimuth_labels: Vec<String> = self
-            .data
-            .y_ticks
-            .clone()
-            .unwrap_or_else(|| vec![-180.0, -90.0, 0.0, 90.0, 180.0])
-            .iter()
-            .map(|&az| format!("{az}°"))
-            .collect();
-
-        let elevation_labels: Vec<String> = self
-            .data
-            .x_ticks
-            .clone()
-            .unwrap_or_else(|| vec![-90.0, -45.0, 0.0, 45.0, 90.0])
-            .iter()
-            .map(|&el| format!("{el}°"))
-            .collect();
-
-        let (z_min, z_max) = (self.data.z_min, self.data.z_max);
-        let num_ticks = 5;
-        let colorbar_labels: Vec<String> = (0..=num_ticks)
-            .map(|i| {
-                let t = f64::from(i) / f64::from(num_ticks);
-                let value = z_min + t * (z_max - z_min);
-                format!("{value:.0}")
-            })
-            .collect();
-
-        *self.geometry_cache.borrow_mut() = Some(SurfaceGeometryCache {
+        *self.geometry_cache.borrow_mut() = Some(ProjectedSurfaceGeometryCache {
             key,
             isoline_segments,
             depth_buffer,
-            x_labels: plan.x_labels,
-            y_labels: plan.y_labels,
-            z_labels: plan.z_labels,
-            azimuth_labels,
-            elevation_labels,
-            colorbar_labels,
         });
     }
 
@@ -512,6 +591,10 @@ impl Surface3DElement {
         let cache = self.geometry_cache.borrow();
         let cache = cache.as_ref().expect("geometry cache just ensured");
 
+        if cache.isoline_segments.is_empty() {
+            return;
+        }
+
         let mut stroke_color = D3Color {
             r: self.config.isoline_color[0].clamp(0.0, 1.0),
             g: self.config.isoline_color[1].clamp(0.0, 1.0),
@@ -521,29 +604,35 @@ impl Surface3DElement {
         .to_rgba();
         stroke_color.a *= self.config.isoline_opacity.clamp(0.0, 1.0);
 
-        for &(start, end) in &cache.isoline_segments {
-            if let Some(depth_buffer) = cache.depth_buffer.as_ref() {
-                paint_depth_clipped_stroke_segment(
+        let mut builder = PathBuilder::stroke(px(self.config.isoline_width_px));
+        let mut has_segments = false;
+        if let Some(depth_buffer) = cache.depth_buffer.as_ref() {
+            let mut visible_run = Vec::new();
+            for &(start, end) in &cache.isoline_segments {
+                has_segments |= push_depth_clipped_stroke_segment(
+                    &mut builder,
                     start,
                     end,
                     depth_buffer,
                     bounds,
-                    self.config.isoline_width_px,
-                    stroke_color,
-                    window,
+                    &mut visible_run,
                 );
-            } else {
-                paint_stroke_segment(
+            }
+        } else {
+            for &(start, end) in &cache.isoline_segments {
+                has_segments |= push_stroke_segment(
+                    &mut builder,
                     &[
                         StrokePoint::new(start.x, start.y),
                         StrokePoint::new(end.x, end.y),
                     ],
                     bounds,
-                    self.config.isoline_width_px,
-                    stroke_color,
-                    window,
                 );
             }
+        }
+
+        if has_segments && let Ok(path) = builder.build() {
+            window.paint_path(path, stroke_color);
         }
     }
 
@@ -563,31 +652,47 @@ impl Surface3DElement {
             return;
         }
 
+        let mut minor_builder = PathBuilder::stroke(px(0.75));
+        let mut major_builder = PathBuilder::stroke(px(1.0));
+        let mut border_builder = PathBuilder::stroke(px(1.25));
+        let mut has_minor = false;
+        let mut has_major = false;
+        let mut has_border = false;
+
         for line in cartesian_grid_lines(&self.data, camera) {
-            let (stroke_width, alpha) = match line.kind {
-                CartesianGridLineKind::Minor => (0.75, 0.18),
-                CartesianGridLineKind::Major => (1.0, 0.36),
-                CartesianGridLineKind::Border => (1.25, 0.68),
-            };
             let Some(start) = camera.project_to_screen(line.start, width, height) else {
                 continue;
             };
             let Some(end) = camera.project_to_screen(line.end, width, height) else {
                 continue;
             };
+            let pts = [
+                StrokePoint::new(start.x, start.y),
+                StrokePoint::new(end.x, end.y),
+            ];
+            match line.kind {
+                CartesianGridLineKind::Minor => {
+                    has_minor |= push_stroke_segment(&mut minor_builder, &pts, bounds);
+                }
+                CartesianGridLineKind::Major => {
+                    has_major |= push_stroke_segment(&mut major_builder, &pts, bounds);
+                }
+                CartesianGridLineKind::Border => {
+                    has_border |= push_stroke_segment(&mut border_builder, &pts, bounds);
+                }
+            }
+        }
 
-            let mut color = overlay_color;
-            color.a *= alpha;
-            paint_stroke_segment(
-                &[
-                    StrokePoint::new(start.x, start.y),
-                    StrokePoint::new(end.x, end.y),
-                ],
-                bounds,
-                stroke_width,
-                color,
-                window,
-            );
+        for (has_any, builder, alpha) in [
+            (has_minor, minor_builder, 0.18_f32),
+            (has_major, major_builder, 0.36_f32),
+            (has_border, border_builder, 0.68_f32),
+        ] {
+            if has_any && let Ok(path) = builder.build() {
+                let mut color = overlay_color;
+                color.a *= alpha;
+                window.paint_path(path, color);
+            }
         }
     }
 
@@ -685,9 +790,10 @@ impl Surface3DElement {
             return false;
         };
         renderer.resize(width_u32, height_u32);
-        // The readback path uploads the mesh on each texture cache miss.
+        // Only upload mesh buffers to the GPU when `mesh_revision` changes,
+        // avoiding redundant buffer reallocations during camera orbit frames.
         if let Some(mesh) = self.mesh.borrow().as_ref() {
-            renderer.set_mesh(mesh);
+            renderer.sync_mesh(self.mesh_revision, mesh);
         }
 
         let log_settings = self
@@ -696,8 +802,8 @@ impl Surface3DElement {
             .then_some((self.data.x_min as f32, self.data.x_max as f32));
 
         let Some(frame) = renderer
-            .render_transparent(camera, log_settings)
-            .and_then(|pixels| surface_image_frame(width_u32, height_u32, pixels))
+            .render_transparent_bgra(camera, log_settings)
+            .and_then(|pixels| surface_image_frame_bgra(width_u32, height_u32, pixels))
         else {
             return false;
         };
@@ -908,7 +1014,7 @@ impl Surface3DElement {
         width: f32,
         height: f32,
         camera: &Camera3D,
-        cache: &SurfaceGeometryCache,
+        cache: &StaticSurfaceGeometryCache,
         overlay_color: Rgba,
         texture_scale: f32,
         window: &mut Window,
@@ -1151,7 +1257,7 @@ impl Surface3DElement {
             Vec3::new(best_y_x, 0.0, best_y_z),
         );
 
-        let ticks = cartesian_tick_plan(&self.data);
+        let ticks = &cache.tick_plan;
         // X axis tick labels (positions share the cache's tick plan)
         for (i, &tick) in ticks.x_ticks.iter().enumerate() {
             let x = self.data.normalize_x(tick);
@@ -1159,7 +1265,7 @@ impl Surface3DElement {
             let tick_dir_z = if best_x_z_val > 0.0 { 1.0 } else { -1.0 };
             let tick_vec = glam::Vec3::new(0.0, 0.0, 0.1 * tick_dir_z);
 
-            let label = cache
+            let label = ticks
                 .x_labels
                 .get(i)
                 .map_or("", std::string::String::as_str);
@@ -1173,7 +1279,7 @@ impl Surface3DElement {
             let tick_dir_x = if best_z_x_val > 0.0 { 1.0 } else { -1.0 };
             let tick_vec = glam::Vec3::new(0.1 * tick_dir_x, 0.0, 0.0);
 
-            let label = cache
+            let label = ticks
                 .y_labels
                 .get(i)
                 .map_or("", std::string::String::as_str);
@@ -1187,7 +1293,7 @@ impl Surface3DElement {
             let pos = glam::Vec3::new(best_y_x, y, best_y_z);
             let tick_vec = glam::Vec3::new(best_y_x * 0.1, 0.0, best_y_z * 0.1);
 
-            let label = cache
+            let label = ticks
                 .z_labels
                 .get(i)
                 .map_or("", std::string::String::as_str);
@@ -1207,7 +1313,7 @@ impl Surface3DElement {
         width: f32,
         height: f32,
         camera: &Camera3D,
-        cache: &SurfaceGeometryCache,
+        cache: &StaticSurfaceGeometryCache,
         overlay_color: Rgba,
         texture_scale: f32,
         window: &mut Window,
@@ -1304,13 +1410,7 @@ impl Surface3DElement {
 
         // Draw Azimuth Labels (Equator)
         // Y data is Azimuth (-180..180).
-        let az_ticks = self
-            .data
-            .y_ticks
-            .clone()
-            .unwrap_or_else(|| vec![-180.0, -90.0, 0.0, 90.0, 180.0]);
-
-        for (i, &az) in az_ticks.iter().enumerate() {
+        for (i, &az) in cache.azimuth_ticks.iter().enumerate() {
             // Convert Azimuth to 3D pos on sphere equator (Phi=0)
             // normalize_y maps Azimuth to [-1, 1]
             // mesh.rs: theta = ny * PI => [-PI, PI]
@@ -1333,15 +1433,8 @@ impl Surface3DElement {
 
         // Draw Elevation Labels (Meridian)
         // X data is Elevation (-90..90).
-        let el_ticks = self
-            .data
-            .x_ticks
-            .clone()
-            .unwrap_or_else(|| vec![-90.0, -45.0, 0.0, 45.0, 90.0]);
-
         // Draw on Prime Meridian (Theta=0 -> Y=0 in data, Z positive)
-
-        for (i, &el) in el_ticks.iter().enumerate() {
+        for (i, &el) in cache.elevation_ticks.iter().enumerate() {
             if el.abs() > 89.0 {
                 continue;
             } // Skip poles to avoid clutter
@@ -1377,7 +1470,7 @@ impl Surface3DElement {
         bounds: Bounds<Pixels>,
         width: f32,
         height: f32,
-        cache: &SurfaceGeometryCache,
+        cache: &StaticSurfaceGeometryCache,
         overlay_color: Rgba,
         window: &mut Window,
         cx: &mut App,
@@ -1581,15 +1674,14 @@ impl Element for Surface3DElement {
         // Projected isolines are depth-tested strokes drawn over the surface.
         self.paint_projected_isolines(bounds, width, height, scale_factor, &camera, window);
 
-        // Stage 3 (tessellate/cache): ensure paint-time geometry (isoline
-        // segments, depth buffer, tick labels) before drawing axes and colorbar.
-        if self.config.show_axes || self.config.show_colorbar {
-            self.ensure_geometry_cache(bounds, width, height, scale_factor, &camera);
-        }
+        // Stage 3 (tessellate/cache): ensure camera-invariant tick/colorbar
+        // labels before drawing overlays (camera orbit hits cache without
+        // recomputing isolines or depth buffer).
+        self.ensure_static_geometry_cache();
 
         // Stage 4 (overlays): axis labels and colorbar legend on top.
-        let geometry_cache = self.geometry_cache.borrow();
-        let cache = geometry_cache.as_ref().expect("geometry cache ensured");
+        let static_cache = self.static_geometry_cache.borrow();
+        let cache = static_cache.as_ref().expect("static geometry cache ensured");
 
         // Only render grid and labels if in Cartesian mode
         if self.config.plot_type == SurfacePlotType::Cartesian {
@@ -1622,5 +1714,61 @@ impl Element for Surface3DElement {
         if self.config.show_colorbar {
             self.paint_colorbar(bounds, width, height, cache, overlay_color, window, cx);
         }
+    }
+}
+
+impl Surface3DElement {
+    /// Integration-test hook verifying that camera orbit reuses the static
+    /// 3D isoline and tick-label allocations without recomputing them while
+    /// refreshing the projected cache key.
+    #[doc(hidden)]
+    pub fn verify_camera_orbit_reuses_static_cache_for_testing(
+        &self,
+        bounds: Bounds<Pixels>,
+        scale_factor: f32,
+        cam1: &Camera3D,
+        cam2: &Camera3D,
+    ) -> (bool, bool, usize) {
+        let width: f32 = bounds.size.width.into();
+        let height: f32 = bounds.size.height.into();
+        self.ensure_geometry_cache(bounds, width, height, scale_factor, cam1);
+        let (iso_ptr_1, labels_ptr_1, iso_count_1) = {
+            let static_cache = self.static_geometry_cache.borrow();
+            let cache = static_cache.as_ref().expect("static cache populated");
+            (
+                cache.isoline_world_segments.as_ptr(),
+                cache.tick_plan.x_labels.as_ptr(),
+                cache.isoline_world_segments.len(),
+            )
+        };
+        let proj_key_1 = self
+            .geometry_cache
+            .borrow()
+            .as_ref()
+            .expect("projected cache populated")
+            .key;
+
+        self.ensure_geometry_cache(bounds, width, height, scale_factor, cam2);
+        let (iso_ptr_2, labels_ptr_2, iso_count_2) = {
+            let static_cache = self.static_geometry_cache.borrow();
+            let cache = static_cache.as_ref().expect("static cache still populated");
+            (
+                cache.isoline_world_segments.as_ptr(),
+                cache.tick_plan.x_labels.as_ptr(),
+                cache.isoline_world_segments.len(),
+            )
+        };
+        let proj_key_2 = self
+            .geometry_cache
+            .borrow()
+            .as_ref()
+            .expect("projected cache updated")
+            .key;
+
+        (
+            iso_ptr_1 == iso_ptr_2 && labels_ptr_1 == labels_ptr_2 && iso_count_1 == iso_count_2,
+            proj_key_1 != proj_key_2,
+            iso_count_1,
+        )
     }
 }

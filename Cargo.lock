@@ -2633,7 +2633,7 @@ dependencies = [
 
 [[package]]
 name = "gpui-au"
-version = "0.12.0"
+version = "0.12.1"
 dependencies = [
  "anyhow",
  "core-foundation 0.10.1",
@@ -2657,7 +2657,7 @@ dependencies = [
 
 [[package]]
 name = "gpui-audio-kit"
-version = "0.12.0"
+version = "0.12.1"
 dependencies = [
  "gpui-d3rs",
  "gpui-design",
@@ -2861,7 +2861,7 @@ version = "0.12.0"
 
 [[package]]
 name = "gpui-linux-foreign"
-version = "0.12.0"
+version = "0.12.1"
 dependencies = [
  "gpui-foreign-parent",
  "log",

@@ -600,6 +600,11 @@ where
 }
 
 /// Build a backend-neutral Vello scene for a heatmap.
+///
+/// Cells are batched by quantized 8-bit RGBA color into shared `BezPath`s, and
+/// contiguous horizontal runs of equal quantized color are merged into wider
+/// rectangles, reducing `ChartScene` command counts from $O(W \cdot H)$ to at
+/// most the number of distinct quantized colors present in the heatmap.
 #[cfg(feature = "vello-gpui")]
 pub fn heatmap_chart_scene<XS, YS>(
     data: &HeatmapData,
@@ -613,8 +618,14 @@ where
     XS: Scale<f64, f64>,
     YS: Scale<f64, f64>,
 {
-    use crate::vello2d::kurbo::Rect;
+    use crate::vello2d::kurbo::{BezPath, PathEl};
     use crate::vello2d::peniko::{Brush, Color};
+    use std::collections::HashMap;
+
+    let mut scene = crate::vello2d::ChartScene::new();
+    if data.width == 0 || data.height == 0 {
+        return scene;
+    }
 
     let value_range = config.value_range.unwrap_or_else(|| {
         (
@@ -627,30 +638,91 @@ where
     });
     let (x0, x1) = x_scale.range();
     let (y0, y1) = y_scale.range();
+    let x_min_range = x0.min(x1);
+    let y_min_range = y0.min(y1);
     let x_span = (x1 - x0).abs().max(f64::EPSILON);
     let y_span = (y1 - y0).abs().max(f64::EPSILON);
     let value_span = (value_range.1 - value_range.0).abs();
-    let mut scene = crate::vello2d::ChartScene::new();
-    for row in 0..data.height {
-        for column in 0..data.width {
-            let Some(value) = data.get(column, row) else {
-                continue;
-            };
-            if !value.is_finite() {
-                continue;
-            }
+    let width_f64 = f64::from(width);
+    let height_f64 = f64::from(height);
+
+    // Precompute screen-space column and row edges once (W + H scale calls
+    // instead of 2 * W * H).
+    let x_edges: Vec<(f64, f64)> = (0..data.width)
+        .map(|column| {
             let x_data = data.x_values[column];
             let x_next = data
                 .x_values
                 .get(column + 1)
                 .copied()
                 .unwrap_or(x_data + 1.0);
+            let xa = ((x_scale.scale(x_data) - x_min_range) / x_span) * width_f64;
+            let xb = ((x_scale.scale(x_next) - x_min_range) / x_span) * width_f64;
+            (xa.min(xb), xa.max(xb))
+        })
+        .collect();
+
+    let y_edges: Vec<(f64, f64)> = (0..data.height)
+        .map(|row| {
             let y_data = data.y_values[row];
             let y_next = data.y_values.get(row + 1).copied().unwrap_or(y_data + 1.0);
-            let xa = ((x_scale.scale(x_data) - x0.min(x1)) / x_span) * f64::from(width);
-            let xb = ((x_scale.scale(x_next) - x0.min(x1)) / x_span) * f64::from(width);
-            let ya = ((y_scale.scale(y_data) - y0.min(y1)) / y_span) * f64::from(height);
-            let yb = ((y_scale.scale(y_next) - y0.min(y1)) / y_span) * f64::from(height);
+            let ya = ((y_scale.scale(y_data) - y_min_range) / y_span) * height_f64;
+            let yb = ((y_scale.scale(y_next) - y_min_range) / y_span) * height_f64;
+            (ya.min(yb), ya.max(yb))
+        })
+        .collect();
+
+    let quantize_rgba8 = |r: f32, g: f32, b: f32, a: f32| -> [u8; 4] {
+        [
+            (r.clamp(0.0, 1.0) * 255.0).round() as u8,
+            (g.clamp(0.0, 1.0) * 255.0).round() as u8,
+            (b.clamp(0.0, 1.0) * 255.0).round() as u8,
+            (a.clamp(0.0, 1.0) * 255.0).round() as u8,
+        ]
+    };
+
+    // Deterministic insertion-ordered color buckets: u32 key -> index in `batches`.
+    let mut bucket_index: HashMap<u32, usize> = HashMap::new();
+    let mut batches: Vec<([u8; 4], BezPath)> = Vec::new();
+
+    let mut flush_run = |rgba8: [u8; 4], x_lo: f64, y_lo: f64, x_hi: f64, y_hi: f64| {
+        let key = u32::from_ne_bytes(rgba8);
+        let idx = *bucket_index.entry(key).or_insert_with(|| {
+            let next = batches.len();
+            batches.push((rgba8, BezPath::new()));
+            next
+        });
+        // Expand by half a pixel on every side: exactly abutting rects leave
+        // anti-aliased hairline seams between cells, which reads as a fine mesh
+        // over smooth fields. Later cells simply paint over the overlap.
+        let rx0 = x_lo - 0.5;
+        let ry0 = y_lo - 0.5;
+        let rx1 = x_hi + 0.5;
+        let ry1 = y_hi + 0.5;
+        let path = &mut batches[idx].1;
+        path.push(PathEl::MoveTo((rx0, ry0).into()));
+        path.push(PathEl::LineTo((rx1, ry0).into()));
+        path.push(PathEl::LineTo((rx1, ry1).into()));
+        path.push(PathEl::LineTo((rx0, ry1).into()));
+        path.push(PathEl::ClosePath);
+    };
+
+    for (row, &(y_lo, y_hi)) in y_edges.iter().enumerate() {
+        let mut active_run: Option<([u8; 4], f64, f64)> = None;
+
+        for (column, &(x_lo, x_hi)) in x_edges.iter().enumerate() {
+            let Some(value) = data.get(column, row) else {
+                if let Some((run_color, rx0, rx1)) = active_run.take() {
+                    flush_run(run_color, rx0, y_lo, rx1, y_hi);
+                }
+                continue;
+            };
+            if !value.is_finite() {
+                if let Some((run_color, rx0, rx1)) = active_run.take() {
+                    flush_run(run_color, rx0, y_lo, rx1, y_hi);
+                }
+                continue;
+            }
             let t = if value_span < 1e-10 {
                 0.5
             } else {
@@ -661,22 +733,40 @@ where
                 .as_ref()
                 .map_or(config.fill_color, |scale| scale(t));
             let rgba = color.to_rgba();
-            // Expand by half a pixel on every side: exactly abutting
-            // rects leave anti-aliased hairline seams between cells,
-            // which reads as a fine mesh over smooth fields. Later
-            // cells simply paint over the overlap.
-            scene.fill_rect(
-                Rect::new(
-                    xa.min(xb) - 0.5,
-                    ya.min(yb) - 0.5,
-                    xa.max(xb) + 0.5,
-                    ya.max(yb) + 0.5,
-                ),
+            let rgba8 = quantize_rgba8(rgba.r, rgba.g, rgba.b, rgba.a * config.fill_opacity);
+            if rgba8[3] == 0 {
+                if let Some((run_color, rx0, rx1)) = active_run.take() {
+                    flush_run(run_color, rx0, y_lo, rx1, y_hi);
+                }
+                continue;
+            }
+
+            if let Some((run_color, rx0, rx1)) = active_run {
+                if run_color == rgba8 && x_lo <= rx1 + 1e-6 && x_hi >= rx0 - 1e-6 {
+                    active_run = Some((run_color, rx0.min(x_lo), rx1.max(x_hi)));
+                } else {
+                    flush_run(run_color, rx0, y_lo, rx1, y_hi);
+                    active_run = Some((rgba8, x_lo, x_hi));
+                }
+            } else {
+                active_run = Some((rgba8, x_lo, x_hi));
+            }
+        }
+
+        if let Some((run_color, rx0, rx1)) = active_run {
+            flush_run(run_color, rx0, y_lo, rx1, y_hi);
+        }
+    }
+
+    for (rgba8, path) in batches {
+        if !path.is_empty() {
+            scene.fill_path(
+                path,
                 Brush::Solid(Color::new([
-                    rgba.r,
-                    rgba.g,
-                    rgba.b,
-                    rgba.a * config.fill_opacity,
+                    f32::from(rgba8[0]) / 255.0,
+                    f32::from(rgba8[1]) / 255.0,
+                    f32::from(rgba8[2]) / 255.0,
+                    f32::from(rgba8[3]) / 255.0,
                 ])),
             );
         }

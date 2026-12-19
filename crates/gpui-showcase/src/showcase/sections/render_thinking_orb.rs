@@ -36,9 +36,18 @@ const ORB_GRID_SLOT_IDS: [&str; 9] = [
     "orb-grid-slot-8",
 ];
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CachedOrbGridLayout {
+    content_width_bits: u32,
+    card_width_bits: u32,
+    grid_columns: usize,
+    control_columns: usize,
+}
+
 /// Interactive lab for the `ThinkingOrb` component: all nine states in a 3×3
 /// grid with a shared density slider and a live-load stats line.
 pub(crate) struct ThinkingOrbsLab {
+    active: bool,
     orbs: Vec<(OrbState, Entity<ThinkingOrb>)>,
     points_per_sphere: f32,
     sphere_size_scale: f32,
@@ -49,6 +58,7 @@ pub(crate) struct ThinkingOrbsLab {
     /// Preset-native dot counts at t=0 (Px64 tuning), per state — the slider
     /// maps its absolute point target to a per-orb `count_scale` factor.
     base_counts: Vec<usize>,
+    cached_layout: Option<CachedOrbGridLayout>,
 }
 
 impl ThinkingOrbsLab {
@@ -80,6 +90,7 @@ impl ThinkingOrbsLab {
             this.apply_dot_color(picker.read(cx).color(), cx);
         });
         Self {
+            active: true,
             orbs,
             points_per_sphere: DEFAULT_POINTS_PER_SPHERE,
             sphere_size_scale: 1.0,
@@ -88,7 +99,47 @@ impl ThinkingOrbsLab {
             dot_color_picker,
             _dot_color_subscription: dot_color_subscription,
             base_counts,
+            cached_layout: None,
         }
+    }
+
+    /// Pause all nine orb animation timers while hidden and resume them when
+    /// the Thinking Orbs section is visible again.
+    pub(crate) fn set_active(&mut self, active: bool, cx: &mut Context<Self>) {
+        if self.active == active {
+            return;
+        }
+        self.active = active;
+        for (_state, orb) in &self.orbs {
+            orb.update(cx, |orb, cx| orb.set_paused(!active, cx));
+        }
+        cx.notify();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_active(&self) -> bool {
+        self.active
+    }
+
+    fn resolved_grid_layout(&mut self, content_width: f32, card_width: f32) -> (usize, usize) {
+        let content_width_bits = content_width.to_bits();
+        let card_width_bits = card_width.to_bits();
+        if let Some(cached) = self.cached_layout
+            && cached.content_width_bits == content_width_bits
+            && cached.card_width_bits == card_width_bits
+        {
+            return (cached.grid_columns, cached.control_columns);
+        }
+        let grid_columns =
+            orb_grid_columns_bounded(content_width, card_width, ORB_GRID_SLOT_IDS.len());
+        let control_columns = orb_grid_columns_bounded(content_width, 400.0, 2);
+        self.cached_layout = Some(CachedOrbGridLayout {
+            content_width_bits,
+            card_width_bits,
+            grid_columns,
+            control_columns,
+        });
+        (grid_columns, control_columns)
     }
 
     fn apply_density(&mut self, target: f32, cx: &mut Context<Self>) {
@@ -134,8 +185,9 @@ impl ThinkingOrbsLab {
     }
 }
 
-fn orb_grid_columns(available_width: f32, card_width: f32) -> usize {
-    (1..=ORB_GRID_SLOT_IDS.len())
+fn orb_grid_columns_bounded(available_width: f32, card_width: f32, max_columns: usize) -> usize {
+    let limit = max_columns.min(ORB_GRID_SLOT_IDS.len()).max(1);
+    (1..=limit)
         .rev()
         .find(|&columns| {
             let slots: Vec<LayoutNode<'_>> = ORB_GRID_SLOT_IDS[..columns]
@@ -160,6 +212,11 @@ fn orb_grid_columns(available_width: f32, card_width: f32) -> usize {
             .is_clean()
         })
         .unwrap_or(1)
+}
+
+#[cfg(test)]
+fn orb_grid_columns(available_width: f32, card_width: f32) -> usize {
+    orb_grid_columns_bounded(available_width, card_width, ORB_GRID_SLOT_IDS.len())
 }
 
 /// Capitalize the lowercase engine state key for display ("working" → "Working").
@@ -193,8 +250,7 @@ impl Render for ThinkingOrbsLab {
         } else {
             viewport_width - SHOWCASE_SIDEBAR_WIDTH - SHOWCASE_WIDE_CONTENT_PADDING
         };
-        let grid_columns = orb_grid_columns(content_width, card_width);
-        let control_columns = orb_grid_columns(content_width, 400.0).min(2);
+        let (grid_columns, control_columns) = self.resolved_grid_layout(content_width, card_width);
         let grid_width =
             card_width * grid_columns as f32 + ORB_GRID_GAP * grid_columns.saturating_sub(1) as f32;
 
@@ -394,11 +450,52 @@ impl Render for ThinkingOrbsLab {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use gpui_ui_kit::theme::{ThemeState, ThemeVariant};
 
     #[test]
     fn grid_column_count_tracks_fixed_card_capacity() {
         assert_eq!(orb_grid_columns(128.0, 128.0), 1);
         assert_eq!(orb_grid_columns(272.0, 128.0), 2);
         assert_eq!(orb_grid_columns(9.0 * 128.0 + 8.0 * ORB_GRID_GAP, 128.0), 9);
+    }
+
+    #[gpui::test]
+    fn layout_cache_reuses_and_invalidates_on_dimension_change(cx: &mut gpui::TestAppContext) {
+        use gpui::AppContext;
+        cx.update(|app| {
+            app.set_global(ThemeState::with_variant(ThemeVariant::Dark));
+        });
+        let lab = cx.new(ThinkingOrbsLab::new);
+        lab.update(cx, |lab, _cx| {
+            assert!(lab.cached_layout.is_none());
+            let first = lab.resolved_grid_layout(900.0, 128.0);
+            let cached = lab.cached_layout.expect("layout should be cached");
+            assert_eq!(first, (cached.grid_columns, cached.control_columns));
+            assert_eq!(first.1, 2);
+
+            let second = lab.resolved_grid_layout(900.0, 128.0);
+            assert_eq!(second, first);
+            assert_eq!(lab.cached_layout, Some(cached));
+
+            let narrow = lab.resolved_grid_layout(300.0, 128.0);
+            assert_ne!(narrow, first);
+            assert_eq!(narrow.1, 1);
+        });
+    }
+
+    #[gpui::test]
+    fn set_active_toggles_active_state_and_is_idempotent(cx: &mut gpui::TestAppContext) {
+        use gpui::AppContext;
+        cx.update(|app| {
+            app.set_global(ThemeState::with_variant(ThemeVariant::Dark));
+        });
+        let lab = cx.new(ThinkingOrbsLab::new);
+        lab.update(cx, |lab, cx| {
+            assert!(lab.is_active());
+            lab.set_active(false, cx);
+            assert!(!lab.is_active());
+            lab.set_active(true, cx);
+            assert!(lab.is_active());
+        });
     }
 }

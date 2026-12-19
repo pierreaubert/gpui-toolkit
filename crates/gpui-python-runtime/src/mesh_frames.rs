@@ -344,51 +344,118 @@ fn decode_floats(
             resource.payload.len()
         ));
     }
-    resource
-        .payload
-        .chunks_exact(bytes_per_value)
-        .map(|chunk| {
-            let value = match resource.dtype {
-                MeshDtype::F32LE => f64::from(f32::from_le_bytes(
-                    chunk.try_into().map_err(|_| "invalid f32 bytes")?,
-                )),
-                MeshDtype::F64LE => {
-                    f64::from_le_bytes(chunk.try_into().map_err(|_| "invalid f64 bytes")?)
+    let mut output = Vec::with_capacity(elements);
+    match resource.dtype {
+        MeshDtype::F32LE => {
+            for chunk in resource.payload.as_chunks::<4>().0 {
+                let value = f64::from(f32::from_le_bytes(*chunk));
+                if value.is_infinite() || (!allow_nan && value.is_nan()) {
+                    return Err(format!("{name} resource contains non-finite value"));
                 }
-                _ => unreachable!("dtype checked above"),
-            };
-            if value.is_infinite() || (!allow_nan && value.is_nan()) {
-                return Err(format!("{name} resource contains non-finite value"));
+                output.push(value);
             }
-            Ok(value)
-        })
-        .collect()
+        }
+        MeshDtype::F64LE => {
+            for chunk in resource.payload.as_chunks::<8>().0 {
+                let value = f64::from_le_bytes(*chunk);
+                if value.is_infinite() || (!allow_nan && value.is_nan()) {
+                    return Err(format!("{name} resource contains non-finite value"));
+                }
+                output.push(value);
+            }
+        }
+        _ => unreachable!("dtype checked above"),
+    }
+    Ok(output)
 }
 
-fn decode_u32s(resource: &RetainedMeshResource, name: &str) -> Result<Vec<u32>, String> {
+fn decode_positions(resource: &RetainedMeshResource) -> Result<Vec<[f64; 3]>, String> {
+    let elements = shape_elements(&resource.shape).map_err(|error| error.to_string())?;
+    let bytes_per_value = match resource.dtype {
+        MeshDtype::F32LE => 4,
+        MeshDtype::F64LE => 8,
+        _ => {
+            return Err(format!(
+                "geometry.positions resource dtype {:?} is not f32le/f64le",
+                resource.dtype
+            ));
+        }
+    };
+    let expected = elements
+        .checked_mul(bytes_per_value)
+        .ok_or_else(|| "geometry.positions resource payload is too large".to_string())?;
+    if resource.payload.len() != expected {
+        return Err(format!(
+            "geometry.positions resource payload {} bytes, expected {expected}",
+            resource.payload.len()
+        ));
+    }
+    let vertex_count = elements / 3;
+    let mut positions = Vec::with_capacity(vertex_count);
+    match resource.dtype {
+        MeshDtype::F32LE => {
+            for chunk in resource.payload.as_chunks::<12>().0 {
+                let x = f64::from(f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+                let y = f64::from(f32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]));
+                let z = f64::from(f32::from_le_bytes([
+                    chunk[8], chunk[9], chunk[10], chunk[11],
+                ]));
+                if !x.is_finite() || !y.is_finite() || !z.is_finite() {
+                    return Err("geometry.positions resource contains non-finite value".into());
+                }
+                positions.push([x, y, z]);
+            }
+        }
+        MeshDtype::F64LE => {
+            for chunk in resource.payload.as_chunks::<24>().0 {
+                let x = f64::from_le_bytes([
+                    chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
+                ]);
+                let y = f64::from_le_bytes([
+                    chunk[8], chunk[9], chunk[10], chunk[11], chunk[12], chunk[13], chunk[14],
+                    chunk[15],
+                ]);
+                let z = f64::from_le_bytes([
+                    chunk[16], chunk[17], chunk[18], chunk[19], chunk[20], chunk[21], chunk[22],
+                    chunk[23],
+                ]);
+                if !x.is_finite() || !y.is_finite() || !z.is_finite() {
+                    return Err("geometry.positions resource contains non-finite value".into());
+                }
+                positions.push([x, y, z]);
+            }
+        }
+        _ => unreachable!("dtype checked above"),
+    }
+    Ok(positions)
+}
+
+fn decode_triangles(resource: &RetainedMeshResource) -> Result<Vec<[u32; 3]>, String> {
     let elements = shape_elements(&resource.shape).map_err(|error| error.to_string())?;
     if resource.dtype != MeshDtype::U32LE {
         return Err(format!(
-            "{name} resource dtype {:?} is not u32le",
+            "geometry.triangles resource dtype {:?} is not u32le",
             resource.dtype
         ));
     }
     let expected = elements
         .checked_mul(4)
-        .ok_or_else(|| format!("{name} resource payload is too large"))?;
+        .ok_or_else(|| "geometry.triangles resource payload is too large".to_string())?;
     if resource.payload.len() != expected {
         return Err(format!(
-            "{name} resource payload {} bytes, expected {expected}",
+            "geometry.triangles resource payload {} bytes, expected {expected}",
             resource.payload.len()
         ));
     }
-    resource
-        .payload
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .map(|chunk| Ok(u32::from_le_bytes(*chunk)))
-        .collect()
+    let tri_count = elements / 3;
+    let mut triangles = Vec::with_capacity(tri_count);
+    for chunk in resource.payload.as_chunks::<12>().0 {
+        let a = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+        let b = u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
+        let c = u32::from_le_bytes([chunk[8], chunk[9], chunk[10], chunk[11]]);
+        triangles.push([a, b, c]);
+    }
+    Ok(triangles)
 }
 
 fn decode_mask(resource: &RetainedMeshResource, value_count: usize) -> Result<Vec<bool>, String> {
@@ -452,19 +519,21 @@ fn decode_ids(resource: &RetainedMeshResource, name: &str) -> Result<Vec<u64>, S
             resource.payload.len()
         ));
     }
-    resource
-        .payload
-        .chunks_exact(bytes_per_value)
-        .map(|chunk| match resource.dtype {
-            MeshDtype::U32LE => Ok(u64::from(u32::from_le_bytes(
-                chunk.try_into().map_err(|_| "invalid u32 bytes")?,
-            ))),
-            MeshDtype::U64LE => Ok(u64::from_le_bytes(
-                chunk.try_into().map_err(|_| "invalid u64 bytes")?,
-            )),
-            _ => unreachable!("dtype checked above"),
-        })
-        .collect()
+    let mut output = Vec::with_capacity(elements);
+    match resource.dtype {
+        MeshDtype::U32LE => {
+            for chunk in resource.payload.as_chunks::<4>().0 {
+                output.push(u64::from(u32::from_le_bytes(*chunk)));
+            }
+        }
+        MeshDtype::U64LE => {
+            for chunk in resource.payload.as_chunks::<8>().0 {
+                output.push(u64::from_le_bytes(*chunk));
+            }
+        }
+        _ => unreachable!("dtype checked above"),
+    }
+    Ok(output)
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -474,7 +543,7 @@ pub struct RetainedMeshResource {
     pub kind: MeshFrameKind,
     pub dtype: MeshDtype,
     pub shape: Vec<u32>,
-    pub payload: Vec<u8>,
+    pub payload: Arc<[u8]>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -631,14 +700,7 @@ impl MeshFrameStore {
         if resource.shape.len() != 2 || resource.shape[1] != 3 {
             return Err("geometry.positions resource shape must be [vertex_count, 3]".into());
         }
-        let values = decode_floats(resource, "geometry.positions", false)?;
-        let positions: Arc<[[f64; 3]]> = values
-            .as_chunks::<3>()
-            .0
-            .iter()
-            .map(|values| [values[0], values[1], values[2]])
-            .collect::<Vec<_>>()
-            .into();
+        let positions: Arc<[[f64; 3]]> = decode_positions(resource)?.into();
         self.decoded
             .borrow_mut()
             .positions
@@ -661,14 +723,7 @@ impl MeshFrameStore {
         if resource.shape.len() != 2 || resource.shape[1] != 3 {
             return Err("geometry.triangles resource shape must be [triangle_count, 3]".into());
         }
-        let values = decode_u32s(resource, "geometry.triangles")?;
-        let triangles: Arc<[[u32; 3]]> = values
-            .as_chunks::<3>()
-            .0
-            .iter()
-            .map(|values| [values[0], values[1], values[2]])
-            .collect::<Vec<_>>()
-            .into();
+        let triangles: Arc<[[u32; 3]]> = decode_triangles(resource)?.into();
         self.decoded
             .borrow_mut()
             .triangles
@@ -905,12 +960,15 @@ impl MeshFrameStore {
                 message: "mesh assembly disappeared before completion".into(),
             });
         };
-        let payload = assembly
-            .chunks
-            .iter_mut()
-            .filter_map(Option::take)
-            .flatten()
-            .collect::<Vec<_>>();
+        let payload: Arc<[u8]> = if assembly.chunks.len() == 1 {
+            Arc::from(assembly.chunks[0].take().unwrap_or_default())
+        } else {
+            let mut payload = Vec::with_capacity(expected);
+            for chunk in assembly.chunks.iter_mut().filter_map(Option::take) {
+                payload.extend_from_slice(&chunk);
+            }
+            Arc::from(payload)
+        };
         let resource = RetainedMeshResource {
             resource_id: frame.resource_id,
             generation: frame.generation,
@@ -1200,7 +1258,7 @@ mod tests {
         let MeshFrameOutcome::Assembled(resource) = store.ingest(frames[1].clone()).unwrap() else {
             panic!("three chunks should assemble");
         };
-        assert_eq!(resource.payload, payload);
+        assert_eq!(resource.payload.as_ref(), payload.as_slice());
     }
 
     #[test]
@@ -1390,7 +1448,7 @@ mod tests {
         else {
             panic!("corrected chunks should assemble");
         };
-        assert_eq!(resource.payload, vec![1; 8]);
+        assert_eq!(resource.payload.as_ref(), [1_u8; 8].as_slice());
     }
 
     #[test]
@@ -1593,5 +1651,17 @@ mod tests {
         let second = store.cached_scalar_field(11, make_field).unwrap();
         assert!(Arc::ptr_eq(&first, &second));
         assert_eq!(field_builds.get(), 1);
+    }
+
+    #[test]
+    fn assembled_resource_shares_payload_buffer_without_copying() {
+        let mut store = MeshFrameStore::new();
+        let MeshFrameOutcome::Assembled(assembled) = store.ingest(fixture()).unwrap() else {
+            panic!("single-chunk fixture should assemble");
+        };
+        let retained = store
+            .get(&assembled.resource_id, assembled.generation)
+            .expect("retained resource exists");
+        assert!(Arc::ptr_eq(&assembled.payload, &retained.payload));
     }
 }

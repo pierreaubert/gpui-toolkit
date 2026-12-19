@@ -29,10 +29,11 @@
 
 mod host;
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::{CString, c_char, c_void};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 pub use host::{
@@ -168,6 +169,22 @@ struct FrameRecord {
 /// stays thread-local: `ViewHandle` is `!Send` by design.
 static FRAMES: Mutex<BTreeMap<SharedString, FrameRecord>> = Mutex::new(BTreeMap::new());
 
+/// Monotonic revision bumped whenever the frame store actually changes
+/// (new frame, modified frame fields, removed/pruned/cleared frame).
+/// Allows `apply_snapshot` on 120 Hz ticks to skip locking, cloning, and
+/// sorting in O(1) when nothing changed.
+static FRAMES_REVISION: AtomicU64 = AtomicU64::new(1);
+
+fn bump_frames_revision() {
+    FRAMES_REVISION.fetch_add(1, Ordering::Release);
+}
+
+/// Current monotonic revision of the recorded frame store.
+#[must_use]
+pub fn frames_revision() -> u64 {
+    FRAMES_REVISION.load(Ordering::Acquire)
+}
+
 fn frames() -> std::sync::MutexGuard<'static, BTreeMap<SharedString, FrameRecord>> {
     FRAMES
         .lock()
@@ -179,9 +196,27 @@ thread_local! {
         const { RefCell::new(BTreeMap::new()) };
     static LAST_APPLIED: RefCell<HashMap<ViewHandle, (MacRect, bool)>> =
         RefCell::new(HashMap::new());
+    /// `(frames_revision, content_height.to_bits(), window_number)` last
+    /// applied on this thread by `apply_snapshot`.
+    static LAST_APPLIED_SNAPSHOT: Cell<Option<(u64, u32, isize)>> = const { Cell::new(None) };
+}
+
+fn invalidate_applied_snapshot() {
+    LAST_APPLIED_SNAPSHOT.with(|last| last.set(None));
+}
+
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn snapshot_is_current(revision: u64, height: f32, window_id: isize) -> bool {
+    LAST_APPLIED_SNAPSHOT.with(|last| last.get() == Some((revision, height.to_bits(), window_id)))
+}
+
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn mark_snapshot_applied(revision: u64, height: f32, window_id: isize) {
+    LAST_APPLIED_SNAPSHOT.with(|last| last.set(Some((revision, height.to_bits(), window_id))));
 }
 
 pub(crate) fn invalidate_applied_state(view: ViewHandle) {
+    invalidate_applied_snapshot();
     LAST_APPLIED.with(|applied| {
         applied.borrow_mut().remove(&view);
     });
@@ -216,7 +251,22 @@ fn record_frame(frame: MacPlatformViewFrame) {
 }
 
 fn record_frame_at(frame: MacPlatformViewFrame, painted_at: Instant) {
-    frames().insert(frame.id.clone(), FrameRecord { frame, painted_at });
+    let mut store = frames();
+    let changed = if let Some(existing) = store.get_mut(&frame.id) {
+        existing.painted_at = painted_at;
+        if existing.frame == frame {
+            false
+        } else {
+            existing.frame = frame;
+            true
+        }
+    } else {
+        store.insert(frame.id.clone(), FrameRecord { frame, painted_at });
+        true
+    };
+    if changed {
+        bump_frames_revision();
+    }
 }
 
 /// Register the native `view` for the [`MacPlatformView`] placeholder
@@ -252,18 +302,28 @@ pub fn registered_view(id: &str) -> Option<ViewHandle> {
 /// Forget the recorded frame for `id` (placeholder unmounted).
 /// Returns whether a frame was recorded.
 pub fn forget_frame(id: &str) -> bool {
-    frames().remove(id).is_some()
+    let mut store = frames();
+    if store.remove(id).is_some() {
+        bump_frames_revision();
+        true
+    } else {
+        false
+    }
 }
 
 /// Drop frames not repainted within `max_age` and return how many
 /// were dropped. Hosts driving views from [`snapshot_frames`] should
 /// call this once per tick so unmounted placeholders do not linger.
 pub fn prune_stale_frames(max_age: Duration) -> usize {
-    let mut frames = frames();
-    let before = frames.len();
+    let mut store = frames();
+    let before = store.len();
     let now = Instant::now();
-    frames.retain(|_, record| now.duration_since(record.painted_at) <= max_age);
-    before - frames.len()
+    store.retain(|_, record| now.duration_since(record.painted_at) <= max_age);
+    let dropped = before - store.len();
+    if dropped > 0 {
+        bump_frames_revision();
+    }
+    dropped
 }
 
 /// Frames of every live [`MacPlatformView`], sorted back-tofront
@@ -287,9 +347,13 @@ pub fn frame_for(id: &str) -> Option<MacPlatformViewFrame> {
 /// Drop all recorded frames and view registrations (host teardown;
 /// also used by tests).
 pub fn clear_frames() {
-    frames().clear();
+    let mut store = frames();
+    store.clear();
+    bump_frames_revision();
+    drop(store);
     REGISTRY.with(|registry| registry.borrow_mut().clear());
     LAST_APPLIED.with(|applied| applied.borrow_mut().clear());
+    invalidate_applied_snapshot();
 }
 
 /// A GPUI placeholder for a host-owned `NSView`.
@@ -418,10 +482,8 @@ impl RenderOnce for VerticalStack {
     }
 }
 
-#[derive(gpui::private::serde::Serialize)]
-#[serde(crate = "gpui::private::serde")]
-struct SnapshotJsonEntry<'a> {
-    id: &'a str,
+struct SnapshotJsonEntry {
+    id: SharedString,
     x: f32,
     y: f32,
     width: f32,
@@ -431,32 +493,70 @@ struct SnapshotJsonEntry<'a> {
     scale_factor: f32,
 }
 
-/// Serialize the current frames as JSON, or `None` on serialization failure.
-fn snapshot_json_string() -> Option<String> {
-    let frames = frames();
-    {
-        let mut sorted: Vec<&MacPlatformViewFrame> =
-            frames.values().map(|record| &record.frame).collect();
-        sorted.sort_by(|left, right| {
-            left.z_index
-                .cmp(&right.z_index)
-                .then_with(|| left.id.cmp(&right.id))
-        });
-        let entries: Vec<SnapshotJsonEntry<'_>> = sorted
-            .into_iter()
-            .map(|frame| SnapshotJsonEntry {
-                id: &frame.id,
-                x: frame.frame.x,
-                y: frame.frame.y,
-                width: frame.frame.width,
-                height: frame.frame.height,
-                z_index: frame.z_index,
-                visible: frame.visible,
-                scale_factor: frame.scale_factor,
-            })
-            .collect();
-        serde_json::to_string(&entries).ok()
+impl gpui::private::serde::Serialize for SnapshotJsonEntry {
+    fn serialize<S: gpui::private::serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        use gpui::private::serde::ser::SerializeStruct;
+        let mut state = serializer.serialize_struct("SnapshotJsonEntry", 8)?;
+        state.serialize_field("id", self.id.as_str())?;
+        state.serialize_field("x", &self.x)?;
+        state.serialize_field("y", &self.y)?;
+        state.serialize_field("width", &self.width)?;
+        state.serialize_field("height", &self.height)?;
+        state.serialize_field("z_index", &self.z_index)?;
+        state.serialize_field("visible", &self.visible)?;
+        state.serialize_field("scale_factor", &self.scale_factor)?;
+        state.end()
     }
+}
+
+/// Snapshot minimal entries under the lock, release the mutex, then sort and
+/// serialize directly into a single pre-sized buffer with one spare byte for
+/// `CString`'s NUL terminator.
+fn snapshot_json_bytes() -> Option<Vec<u8>> {
+    let mut entries: Vec<SnapshotJsonEntry> = {
+        let store = frames();
+        if store.is_empty() {
+            drop(store);
+            let mut buf = Vec::with_capacity(3);
+            buf.extend_from_slice(b"[]");
+            return Some(buf);
+        }
+        store
+            .values()
+            .map(|record| {
+                let frame = &record.frame;
+                SnapshotJsonEntry {
+                    id: frame.id.clone(),
+                    x: frame.frame.x,
+                    y: frame.frame.y,
+                    width: frame.frame.width,
+                    height: frame.frame.height,
+                    z_index: frame.z_index,
+                    visible: frame.visible,
+                    scale_factor: frame.scale_factor,
+                }
+            })
+            .collect()
+    };
+
+    entries.sort_by(|left, right| {
+        left.z_index
+            .cmp(&right.z_index)
+            .then_with(|| left.id.cmp(&right.id))
+    });
+
+    let mut buf = Vec::with_capacity(entries.len().saturating_mul(128).saturating_add(3));
+    serde_json::to_writer(&mut buf, &entries).ok()?;
+    Some(buf)
+}
+
+/// Serialize the current frames as JSON, or `None` on serialization failure.
+#[cfg(test)]
+fn snapshot_json_string() -> Option<String> {
+    snapshot_json_bytes().and_then(|bytes| String::from_utf8(bytes).ok())
 }
 
 /// JSON snapshot of [`snapshot_frames`] for Swift/ObjC hosts.
@@ -472,10 +572,10 @@ pub extern "C" fn gpui_macos_platform_views_snapshot_json() -> *mut c_char {
     if !is_main_thread() {
         return std::ptr::null_mut();
     }
-    let Some(json) = snapshot_json_string() else {
+    let Some(bytes) = snapshot_json_bytes() else {
         return std::ptr::null_mut();
     };
-    CString::new(json).map_or(std::ptr::null_mut(), CString::into_raw)
+    CString::new(bytes).map_or(std::ptr::null_mut(), CString::into_raw)
 }
 
 /// Free a string returned by `gpui_macos_platform_views_snapshot_json`.
@@ -725,6 +825,77 @@ mod tests {
         // Unregistering clears cached state so re-registering applies cleanly.
         assert_eq!(unregister_view("web"), Some(view));
         assert_eq!(claim_applied_state(view, rect_b, true), (true, true));
+        clear_frames();
+    }
+
+    #[test]
+    fn frames_revision_only_bumps_on_actual_changes_and_gates_snapshot_apply() {
+        let _serialized = serial();
+        clear_frames();
+        let rev0 = frames_revision();
+        assert!(!snapshot_is_current(rev0, 600.0, 1));
+        mark_snapshot_applied(rev0, 600.0, 1);
+        assert!(snapshot_is_current(rev0, 600.0, 1));
+        // Content height or window change must not hit the stale cache.
+        assert!(!snapshot_is_current(rev0, 620.0, 1));
+        assert!(!snapshot_is_current(rev0, 600.0, 2));
+
+        // Recording a new frame bumps the revision.
+        record_frame(test_frame("web"));
+        let rev1 = frames_revision();
+        assert!(rev1 > rev0);
+        assert!(!snapshot_is_current(rev1, 600.0, 1));
+        mark_snapshot_applied(rev1, 600.0, 1);
+        assert!(snapshot_is_current(rev1, 600.0, 1));
+
+        // Re-reporting an identical frame refreshes painted_at without bumping revision.
+        record_frame(test_frame("web"));
+        assert_eq!(frames_revision(), rev1);
+        assert!(snapshot_is_current(rev1, 600.0, 1));
+
+        // Modifying a field bumps the revision.
+        let mut moved = test_frame("web");
+        moved.frame.x = 42.0;
+        record_frame(moved);
+        let rev2 = frames_revision();
+        assert!(rev2 > rev1);
+        mark_snapshot_applied(rev2, 600.0, 1);
+
+        // Registering a view invalidates the cached applied snapshot even without a frame change.
+        // SAFETY: only pointer identity is used in tests; never dereferenced.
+        let view = unsafe { ViewHandle::from_ptr(std::ptr::dangling_mut::<c_void>()) }.unwrap();
+        register_view("web", view);
+        assert!(!snapshot_is_current(rev2, 600.0, 1));
+        mark_snapshot_applied(rev2, 600.0, 1);
+
+        // Forgetting a present frame bumps the revision; forgetting an absent one does not.
+        assert!(forget_frame("web"));
+        let rev3 = frames_revision();
+        assert!(rev3 > rev2);
+        assert!(!forget_frame("web"));
+        assert_eq!(frames_revision(), rev3);
+        clear_frames();
+    }
+
+    #[test]
+    fn snapshot_json_handles_empty_and_sorts_entries() {
+        let _serialized = serial();
+        clear_frames();
+        assert_eq!(snapshot_json_string().as_deref(), Some("[]"));
+
+        let mut front = test_frame("front");
+        front.z_index = 5;
+        let mut back = test_frame("back");
+        back.z_index = -2;
+        record_frame(front);
+        record_frame(back);
+
+        let json = snapshot_json_string().expect("snapshot serializes");
+        let parsed: serde_json::Value = serde_json::from_str(&json).expect("valid JSON");
+        let array = parsed.as_array().expect("JSON array");
+        assert_eq!(array.len(), 2);
+        assert_eq!(array[0]["id"], "back");
+        assert_eq!(array[1]["id"], "front");
         clear_frames();
     }
 }

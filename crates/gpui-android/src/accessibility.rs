@@ -1,37 +1,159 @@
 #![cfg_attr(not(target_os = "android"), allow(dead_code))]
 
-use accesskit::{Action, ActionRequest, Node, NodeId, TreeId, TreeUpdate};
+use accesskit::{Action, ActionRequest, Node, NodeId, Role, TreeId, TreeUpdate};
 use gpui::A11yCallbacks;
+use gpui::private::serde::{Serialize, Serializer};
 use parking_lot::Mutex;
-use serde_json::{Value, json};
 use std::{
     collections::{HashMap, HashSet},
     sync::OnceLock,
 };
+
+/// Threshold below which linear child-slice membership checks beat building a hash set.
+const LINEAR_CHILD_DIFF_THRESHOLD: usize = 8;
 
 #[derive(Default)]
 struct AccessibilityTree {
     nodes: HashMap<NodeId, Node>,
     root: Option<NodeId>,
     focus: Option<NodeId>,
+    /// Reusable scratch set for O(C) child diffs and reachability pruning.
+    scratch_nodes: HashSet<NodeId>,
     #[cfg(test)]
     prune_passes: usize,
 }
 
+#[cfg(test)]
 fn encode_node_id(id: NodeId) -> String {
     format!("{:016x}", id.0)
 }
 
-fn child_list_lost_member(old_children: &[NodeId], new_children: &[NodeId]) -> bool {
+#[derive(Clone, Copy)]
+struct HexNodeId(NodeId);
+
+impl Serialize for HexNodeId {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        let mut buf = [0u8; 16];
+        let mut value = self.0.0;
+        for slot in buf.iter_mut().rev() {
+            *slot = HEX[(value & 0xf) as usize];
+            value >>= 4;
+        }
+        let encoded = std::str::from_utf8(&buf).unwrap_or_default();
+        serializer.serialize_str(encoded)
+    }
+}
+
+#[derive(Clone, Copy)]
+struct DebugRole(Role);
+
+impl Serialize for DebugRole {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_str(&format_args!("{:?}", self.0))
+    }
+}
+
+struct SerializedChildren<'a>(&'a [NodeId]);
+
+impl Serialize for SerializedChildren<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_seq(self.0.iter().copied().map(HexNodeId))
+    }
+}
+
+#[derive(gpui::private::serde::Serialize)]
+#[serde(crate = "gpui::private::serde")]
+struct SerializedNode<'a> {
+    id: HexNodeId,
+    role: DebugRole,
+    label: Option<&'a str>,
+    value: Option<&'a str>,
+    description: Option<&'a str>,
+    disabled: bool,
+    selected: Option<bool>,
+    row_count: Option<usize>,
+    row_index: Option<usize>,
+    bounds: Option<[f64; 4]>,
+    children: SerializedChildren<'a>,
+    click: bool,
+    focus: bool,
+    increment: bool,
+    decrement: bool,
+}
+
+impl<'a> SerializedNode<'a> {
+    fn from_node(id: NodeId, node: &'a Node) -> Self {
+        Self {
+            id: HexNodeId(id),
+            role: DebugRole(node.role()),
+            label: node.label(),
+            value: node.value(),
+            description: node.description(),
+            disabled: node.is_disabled(),
+            selected: node.is_selected(),
+            row_count: node.row_count(),
+            row_index: node.row_index(),
+            bounds: node
+                .bounds()
+                .map(|bounds| [bounds.x0, bounds.y0, bounds.x1, bounds.y1]),
+            children: SerializedChildren(node.children()),
+            click: node.supports_action(Action::Click),
+            focus: node.supports_action(Action::Focus),
+            increment: node.supports_action(Action::Increment),
+            decrement: node.supports_action(Action::Decrement),
+        }
+    }
+}
+
+struct SerializedNodes<'a>(&'a HashMap<NodeId, Node>);
+
+impl Serialize for SerializedNodes<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_seq(
+            self.0
+                .iter()
+                .map(|(id, node)| SerializedNode::from_node(*id, node)),
+        )
+    }
+}
+
+#[derive(gpui::private::serde::Serialize)]
+#[serde(crate = "gpui::private::serde")]
+struct SerializedSnapshot<'a> {
+    root: Option<HexNodeId>,
+    focus: Option<HexNodeId>,
+    nodes: SerializedNodes<'a>,
+}
+
+fn child_list_lost_member(
+    old_children: &[NodeId],
+    new_children: &[NodeId],
+    scratch: &mut HashSet<NodeId>,
+) -> bool {
     if old_children.is_empty() || old_children == new_children {
         return false;
     }
     if new_children.len() < old_children.len() {
         return true;
     }
+    // Common purely-additive append case (`[a, b] -> [a, b, c]`): O(old.len()), zero alloc.
+    if new_children.starts_with(old_children) {
+        return false;
+    }
+    if old_children.len() <= LINEAR_CHILD_DIFF_THRESHOLD
+        && new_children.len() <= LINEAR_CHILD_DIFF_THRESHOLD * 2
+    {
+        return old_children
+            .iter()
+            .any(|old_child| !new_children.contains(old_child));
+    }
+    scratch.clear();
+    scratch.reserve(new_children.len().saturating_sub(scratch.capacity()));
+    scratch.extend(new_children.iter().copied());
     old_children
         .iter()
-        .any(|old_child| !new_children.contains(old_child))
+        .any(|old_child| !scratch.contains(old_child))
 }
 
 impl AccessibilityTree {
@@ -48,7 +170,11 @@ impl AccessibilityTree {
         for (id, new_node) in update.nodes {
             if !child_removed
                 && let Some(old_node) = self.nodes.get(&id)
-                && child_list_lost_member(old_node.children(), new_node.children())
+                && child_list_lost_member(
+                    old_node.children(),
+                    new_node.children(),
+                    &mut self.scratch_nodes,
+                )
             {
                 child_removed = true;
             }
@@ -78,7 +204,8 @@ impl AccessibilityTree {
             return;
         };
 
-        let mut reachable = HashSet::new();
+        let mut reachable = std::mem::take(&mut self.scratch_nodes);
+        reachable.clear();
         let mut pending = vec![root];
         while let Some(id) = pending.pop() {
             if !reachable.insert(id) {
@@ -89,41 +216,22 @@ impl AccessibilityTree {
             }
         }
         self.nodes.retain(|id, _| reachable.contains(id));
+        reachable.clear();
+        self.scratch_nodes = reachable;
     }
 
     fn snapshot(&self) -> String {
-        let nodes: Vec<Value> = self
-            .nodes
-            .iter()
-            .map(|(id, node)| {
-                let bounds = node
-                    .bounds()
-                    .map(|bounds| json!([bounds.x0, bounds.y0, bounds.x1, bounds.y1]));
-                json!({
-                    "id": encode_node_id(*id),
-                    "role": format!("{:?}", node.role()),
-                    "label": node.label(),
-                    "value": node.value(),
-                    "description": node.description(),
-                    "disabled": node.is_disabled(),
-                    "selected": node.is_selected(),
-                    "row_count": node.row_count(),
-                    "row_index": node.row_index(),
-                    "bounds": bounds,
-                    "children": node.children().iter().map(|child| encode_node_id(*child)).collect::<Vec<_>>(),
-                    "click": node.supports_action(Action::Click),
-                    "focus": node.supports_action(Action::Focus),
-                    "increment": node.supports_action(Action::Increment),
-                    "decrement": node.supports_action(Action::Decrement),
-                })
-            })
-            .collect();
-        json!({
-            "root": self.root.map(encode_node_id),
-            "focus": self.focus.map(encode_node_id),
-            "nodes": nodes,
-        })
-        .to_string()
+        let mut buf = Vec::with_capacity(self.nodes.len().saturating_mul(256).saturating_add(64));
+        let payload = SerializedSnapshot {
+            root: self.root.map(HexNodeId),
+            focus: self.focus.map(HexNodeId),
+            nodes: SerializedNodes(&self.nodes),
+        };
+        if serde_json::to_writer(&mut buf, &payload).is_ok() {
+            String::from_utf8(buf).unwrap_or_else(|_| String::from("{}"))
+        } else {
+            String::from("{}")
+        }
     }
 }
 
@@ -187,6 +295,7 @@ pub(crate) fn perform_action(node_id: u64, action_code: i32) -> bool {
 mod tests {
     use super::*;
     use accesskit::{Node, Rect, Role, TreeInfo};
+    use serde_json::{Value, json};
 
     #[test]
     fn snapshot_contains_gpui_nodes_actions_and_bounds() {
@@ -360,5 +469,80 @@ mod tests {
         assert_eq!(tree.prune_passes, 1);
         assert_eq!(tree.nodes.len(), 2);
         assert!(!tree.nodes.contains_key(&child_a));
+    }
+
+    #[test]
+    fn large_child_list_hash_diff_detects_reorders_appends_and_replacements() {
+        let root_id = NodeId(1);
+        let initial_children: Vec<NodeId> = (10..522).map(NodeId).collect();
+        let mut root = Node::new(Role::List);
+        root.set_children(initial_children.clone());
+        let mut nodes = vec![(root_id, root)];
+        for &child_id in &initial_children {
+            nodes.push((child_id, Node::new(Role::ListItem)));
+        }
+
+        let mut tree = AccessibilityTree::default();
+        tree.apply(TreeUpdate {
+            nodes,
+            tree: Some(TreeInfo::new(root_id)),
+            tree_id: TreeId::ROOT,
+            focus: root_id,
+        });
+        assert_eq!(tree.prune_passes, 0);
+
+        // Pure append (prefix fast-path): no prune pass.
+        let extra_a = NodeId(1000);
+        let mut appended_children = initial_children.clone();
+        appended_children.push(extra_a);
+        let mut appended_root = Node::new(Role::List);
+        appended_root.set_children(appended_children.clone());
+        tree.apply(TreeUpdate {
+            nodes: vec![
+                (root_id, appended_root),
+                (extra_a, Node::new(Role::ListItem)),
+            ],
+            tree: None,
+            tree_id: TreeId::ROOT,
+            focus: root_id,
+        });
+        assert_eq!(tree.prune_passes, 0);
+
+        // Reorder + insert in the middle (hash-indexed path, no member lost): no prune pass.
+        let extra_b = NodeId(1001);
+        let mut reordered_children = appended_children;
+        reordered_children.reverse();
+        reordered_children.insert(100, extra_b);
+        let mut reordered_root = Node::new(Role::List);
+        reordered_root.set_children(reordered_children.clone());
+        tree.apply(TreeUpdate {
+            nodes: vec![
+                (root_id, reordered_root),
+                (extra_b, Node::new(Role::ListItem)),
+            ],
+            tree: None,
+            tree_id: TreeId::ROOT,
+            focus: root_id,
+        });
+        assert_eq!(tree.prune_passes, 0);
+
+        // Replacing one child while keeping the same length must trigger a prune pass.
+        let removed_id = reordered_children[50];
+        let replacement_id = NodeId(2000);
+        reordered_children[50] = replacement_id;
+        let mut replaced_root = Node::new(Role::List);
+        replaced_root.set_children(reordered_children);
+        tree.apply(TreeUpdate {
+            nodes: vec![
+                (root_id, replaced_root),
+                (replacement_id, Node::new(Role::ListItem)),
+            ],
+            tree: None,
+            tree_id: TreeId::ROOT,
+            focus: root_id,
+        });
+        assert_eq!(tree.prune_passes, 1);
+        assert!(!tree.nodes.contains_key(&removed_id));
+        assert!(tree.nodes.contains_key(&replacement_id));
     }
 }

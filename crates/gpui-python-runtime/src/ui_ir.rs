@@ -420,24 +420,29 @@ fn apply_patch_op(tree: &mut Value, op: &crate::session::PatchOp) -> Result<(), 
                     message: format!("node {id:?} is not a scene2d surface"),
                 });
             }
-            let current: Scene2DScene = node
-                .get("scene")
-                .cloned()
-                .ok_or_else(|| UiIrError::InvalidPatch {
-                    message: format!("scene2d node {id:?} has no scene"),
-                })
-                .and_then(|value| {
-                    serde_json::from_value(value).map_err(|error| UiIrError::InvalidPatch {
-                        message: error.to_string(),
-                    })
-                })?;
-            let mut cache = Scene2DCache::default();
-            cache
-                .replace(current)
-                .and_then(|()| cache.replace(scene.clone()))
+            let current_value = node.get("scene").ok_or_else(|| UiIrError::InvalidPatch {
+                message: format!("scene2d node {id:?} has no scene"),
+            })?;
+            let current = Scene2DScene::deserialize(current_value).map_err(|error| {
+                UiIrError::InvalidPatch {
+                    message: error.to_string(),
+                }
+            })?;
+            current
+                .validate()
+                .and_then(|()| scene.validate())
                 .map_err(|error| UiIrError::InvalidPatch {
                     message: error.to_string(),
                 })?;
+            if scene.revision <= current.revision {
+                return Err(UiIrError::InvalidPatch {
+                    message: crate::scene2d::Scene2DError::StaleRevision {
+                        received: scene.revision,
+                        current: current.revision,
+                    }
+                    .to_string(),
+                });
+            }
             let object = node
                 .as_object_mut()
                 .ok_or_else(|| UiIrError::InvalidPatch {
@@ -457,17 +462,14 @@ fn apply_patch_op(tree: &mut Value, op: &crate::session::PatchOp) -> Result<(), 
                     message: format!("node {id:?} is not a scene2d surface"),
                 });
             }
-            let current: Scene2DScene = node
-                .get("scene")
-                .cloned()
-                .ok_or_else(|| UiIrError::InvalidPatch {
-                    message: format!("scene2d node {id:?} has no scene"),
-                })
-                .and_then(|value| {
-                    serde_json::from_value(value).map_err(|error| UiIrError::InvalidPatch {
-                        message: error.to_string(),
-                    })
-                })?;
+            let current_value = node.get("scene").ok_or_else(|| UiIrError::InvalidPatch {
+                message: format!("scene2d node {id:?} has no scene"),
+            })?;
+            let current = Scene2DScene::deserialize(current_value).map_err(|error| {
+                UiIrError::InvalidPatch {
+                    message: error.to_string(),
+                }
+            })?;
             let mut cache = Scene2DCache::default();
             cache
                 .replace(current)

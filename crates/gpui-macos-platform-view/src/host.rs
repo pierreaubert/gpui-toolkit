@@ -15,7 +15,10 @@ use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
 use crate::{MacRect, ViewHandle, assert_main_thread, invalidate_applied_state};
 #[cfg(target_os = "macos")]
-use crate::{claim_applied_state, registered_view, snapshot_frames};
+use crate::{
+    claim_applied_state, frames_revision, mark_snapshot_applied, registered_view, snapshot_frames,
+    snapshot_is_current,
+};
 
 #[cfg(target_os = "macos")]
 use objc2_app_kit::{NSView, NSWindow, NSWindowOrderingMode};
@@ -78,12 +81,15 @@ pub fn window_number(window: &Window) -> Option<isize> {
     }
 }
 
-/// Height of the window's content view in points (for
-/// [`MacRect::to_appkit`] conversion), if the window is AppKit-backed.
+/// Content view height (for [`MacRect::to_appkit`] conversion) and
+/// `windowNumber` for the hosting `AppKit` window, if any.
 #[cfg(target_os = "macos")]
-fn content_height(window: &Window) -> Option<f32> {
-    let content = ns_window_retained(window)?.contentView()?;
-    Some(content.bounds().size.height as f32)
+fn content_metrics(window: &Window) -> Option<(f32, isize)> {
+    let ns_window = ns_window_retained(window)?;
+    let content = ns_window.contentView()?;
+    #[allow(clippy::cast_possible_truncation)]
+    let height = content.bounds().size.height as f32;
+    Some((height, ns_window.windowNumber()))
 }
 
 #[cfg(target_os = "macos")]
@@ -210,9 +216,13 @@ pub fn make_first_responder(window: &Window, view: ViewHandle) -> bool {
 pub fn apply_snapshot(window: &Window) -> usize {
     #[cfg(target_os = "macos")]
     {
-        let Some(height) = content_height(window) else {
+        let Some((height, window_id)) = content_metrics(window) else {
             return 0;
         };
+        let revision = frames_revision();
+        if snapshot_is_current(revision, height, window_id) {
+            return 0;
+        }
         let mut applied = 0;
         for frame in snapshot_frames() {
             let Some(view) = registered_view(&frame.id) else {
@@ -231,6 +241,7 @@ pub fn apply_snapshot(window: &Window) -> usize {
                 applied += 1;
             }
         }
+        mark_snapshot_applied(revision, height, window_id);
         applied
     }
     #[cfg(not(target_os = "macos"))]

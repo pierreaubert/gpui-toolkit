@@ -59,65 +59,100 @@ impl GpuChunk {
     }
 }
 
-/// Face-normal sums per global point, accumulated across every chunk so
-/// vertices shared by chunk boundaries shade continuously instead of
-/// receiving independent per-chunk normals.
-struct GlobalNormals {
-    sums: Vec<[f32; 3]>,
+/// Face-normal sums accumulated across emitted surface chunks.
+///
+/// Single-chunk surfaces (the common case below the chunk triangle cap) store
+/// sums directly per chunk-local vertex (`point_ids.len() * 12` bytes),
+/// avoiding a full `dataset.point_count() * 12` allocation over interior
+/// volume points. Only when a second chunk is emitted does accumulation
+/// escalate to boundary-indexed global storage so vertices shared across
+/// chunk boundaries shade continuously without allocating interior points.
+enum NormalAccumulator {
+    Empty,
+    SingleChunk {
+        sums: Vec<[f32; 3]>,
+    },
+    MultiChunk {
+        point_to_slot: std::collections::HashMap<u32, usize>,
+        sums: Vec<[f32; 3]>,
+    },
 }
 
-impl GlobalNormals {
-    fn new(point_count: usize) -> Self {
-        Self {
-            sums: vec![[0.0; 3]; point_count],
-        }
+impl NormalAccumulator {
+    const fn new() -> Self {
+        Self::Empty
     }
 
     fn accumulate(
         &mut self,
+        first_chunk_point_ids: Option<&[u32]>,
         point_ids: &[u32],
         positions: &[f32],
         triangles: impl Iterator<Item = [u32; 3]>,
     ) {
-        for tri in triangles {
-            let [ia, ib, ic] = [tri[0] as usize, tri[1] as usize, tri[2] as usize];
-            let a = [
-                positions[ia * 3],
-                positions[ia * 3 + 1],
-                positions[ia * 3 + 2],
-            ];
-            let b = [
-                positions[ib * 3],
-                positions[ib * 3 + 1],
-                positions[ib * 3 + 2],
-            ];
-            let c = [
-                positions[ic * 3],
-                positions[ic * 3 + 1],
-                positions[ic * 3 + 2],
-            ];
-            let ab = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
-            let ac = [c[0] - a[0], c[1] - a[1], c[2] - a[2]];
-            let n = [
-                ab[1] * ac[2] - ab[2] * ac[1],
-                ab[2] * ac[0] - ab[0] * ac[2],
-                ab[0] * ac[1] - ab[1] * ac[0],
-            ];
-            for local in [ia, ib, ic] {
-                let sum = &mut self.sums[point_ids[local] as usize];
-                sum[0] += n[0];
-                sum[1] += n[1];
-                sum[2] += n[2];
+        match self {
+            Self::Empty => {
+                let mut sums = vec![[0.0f32; 3]; point_ids.len()];
+                accumulate_triangles(&mut sums, positions, triangles, |local| local);
+                *self = Self::SingleChunk { sums };
+            }
+            Self::SingleChunk { .. } => {
+                let Self::SingleChunk { mut sums } = std::mem::replace(self, Self::Empty) else {
+                    unreachable!("matched SingleChunk");
+                };
+                let first_ids = first_chunk_point_ids.expect("first chunk point_ids retained");
+                let mut point_to_slot = std::collections::HashMap::<u32, usize>::with_capacity(
+                    first_ids.len() + point_ids.len(),
+                );
+                for (slot, &pid) in first_ids.iter().enumerate() {
+                    if let Some(&existing) = point_to_slot.get(&pid) {
+                        let dup = sums[slot];
+                        sums[existing][0] += dup[0];
+                        sums[existing][1] += dup[1];
+                        sums[existing][2] += dup[2];
+                    } else {
+                        point_to_slot.insert(pid, slot);
+                    }
+                }
+                let local_to_slot = map_chunk_slots(&mut point_to_slot, &mut sums, point_ids);
+                accumulate_triangles(&mut sums, positions, triangles, |local| {
+                    local_to_slot[local]
+                });
+                *self = Self::MultiChunk {
+                    point_to_slot,
+                    sums,
+                };
+            }
+            Self::MultiChunk {
+                point_to_slot,
+                sums,
+            } => {
+                let local_to_slot = map_chunk_slots(point_to_slot, sums, point_ids);
+                accumulate_triangles(sums, positions, triangles, |local| local_to_slot[local]);
             }
         }
     }
 
-    /// Normalized global normal for `point`, when the accumulated sum is
+    #[inline]
+    fn sum_at(&self, local: usize, point: u32) -> [f32; 3] {
+        match self {
+            Self::Empty => [0.0; 3],
+            Self::SingleChunk { sums } => sums[local],
+            Self::MultiChunk {
+                point_to_slot,
+                sums,
+            } => point_to_slot
+                .get(&point)
+                .map_or([0.0; 3], |&slot| sums[slot]),
+        }
+    }
+
+    /// Normalized normal for `(local, point)`, when the accumulated sum is
     /// cleanly normalizable. Degenerate or extreme-scale sums return
     /// `None` so callers keep the per-chunk result (which already went
-    /// through the f64 reference fallback in `smooth_normals_for`).
-    fn finished(&self, point: u32) -> Option<[f32; 3]> {
-        let sum = self.sums[point as usize];
+    /// through the f64 reference fallback).
+    fn finished_at(&self, local: usize, point: u32) -> Option<[f32; 3]> {
+        let sum = self.sum_at(local, point);
         let squared = sum[0] * sum[0] + sum[1] * sum[1] + sum[2] * sum[2];
         if !squared.is_normal() {
             return None;
@@ -125,14 +160,79 @@ impl GlobalNormals {
         let len = squared.sqrt();
         Some([sum[0] / len, sum[1] / len, sum[2] / len])
     }
+
+    #[cfg(test)]
+    fn allocated_slots(&self) -> usize {
+        match self {
+            Self::Empty => 0,
+            Self::SingleChunk { sums } | Self::MultiChunk { sums, .. } => sums.len(),
+        }
+    }
+}
+
+fn map_chunk_slots(
+    point_to_slot: &mut std::collections::HashMap<u32, usize>,
+    sums: &mut Vec<[f32; 3]>,
+    point_ids: &[u32],
+) -> Vec<usize> {
+    let mut local_to_slot = Vec::with_capacity(point_ids.len());
+    for &pid in point_ids {
+        let slot = *point_to_slot.entry(pid).or_insert_with(|| {
+            let slot = sums.len();
+            sums.push([0.0; 3]);
+            slot
+        });
+        local_to_slot.push(slot);
+    }
+    local_to_slot
+}
+
+#[inline]
+fn accumulate_triangles(
+    sums: &mut [[f32; 3]],
+    positions: &[f32],
+    triangles: impl Iterator<Item = [u32; 3]>,
+    slot_of: impl Fn(usize) -> usize,
+) {
+    for tri in triangles {
+        let [ia, ib, ic] = [tri[0] as usize, tri[1] as usize, tri[2] as usize];
+        let a = [
+            positions[ia * 3],
+            positions[ia * 3 + 1],
+            positions[ia * 3 + 2],
+        ];
+        let b = [
+            positions[ib * 3],
+            positions[ib * 3 + 1],
+            positions[ib * 3 + 2],
+        ];
+        let c = [
+            positions[ic * 3],
+            positions[ic * 3 + 1],
+            positions[ic * 3 + 2],
+        ];
+        let ab = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+        let ac = [c[0] - a[0], c[1] - a[1], c[2] - a[2]];
+        let n = [
+            ab[1] * ac[2] - ab[2] * ac[1],
+            ab[2] * ac[0] - ab[0] * ac[2],
+            ab[0] * ac[1] - ab[1] * ac[0],
+        ];
+        for local in [ia, ib, ic] {
+            let sum = &mut sums[slot_of(local)];
+            sum[0] += n[0];
+            sum[1] += n[1];
+            sum[2] += n[2];
+        }
+    }
 }
 
 /// Replace chunk-local normals with global ones wherever the global sum
 /// finished cleanly, keeping the local (reference-fallback) result
 /// otherwise.
-fn scatter_global_normals(global: &GlobalNormals, point_ids: &[u32], normals: &mut [f32]) {
+fn scatter_global_normals(global: &NormalAccumulator, point_ids: &[u32], normals: &mut [f32]) {
     for (local, &point) in point_ids.iter().enumerate() {
-        if let Some(n) = global.finished(point) {
+        if let Some(n) = global.finished_at(local, point) {
             normals[local * 3..local * 3 + 3].copy_from_slice(&n);
         }
     }
@@ -307,12 +407,12 @@ pub(crate) fn prepare_chunks_with_bounds_and_limits(
         .and_then(|(association, name)| dataset.field(*association, name))
         .and_then(|field| field.valid.as_deref());
     let max_triangles = max_triangles.clamp(1, DEFAULT_MAX_TRIANGLES);
-    let mut global = GlobalNormals::new(dataset.point_count());
+    let mut global = NormalAccumulator::new();
     let mut out = Vec::new();
     let mut out_point_ids: Vec<std::sync::Arc<[u32]>> = Vec::new();
 
     if let Some((Association::Cell, values)) = scalar_lookup {
-        // Single-pass cell-scalar extraction: accumulate GlobalNormals while building
+        // Single-pass cell-scalar extraction: accumulate normals while building
         // discontinuity-split chunks and tracking pre-split local vertex provenance.
         let mut split_provenance: Vec<Vec<u32>> = Vec::new();
         let mut seen = actor.wireframe.then(std::collections::HashSet::new);
@@ -321,6 +421,7 @@ pub(crate) fn prepare_chunks_with_bounds_and_limits(
             max_triangles,
             limits,
             |chunk, owners| {
+                let first_ids = out_point_ids.first().map(std::sync::Arc::as_ref);
                 if let Some((gpu_chunk, point_ids, split_orig)) = cell_chunk(
                     dataset,
                     origin,
@@ -332,6 +433,7 @@ pub(crate) fn prepare_chunks_with_bounds_and_limits(
                         transport,
                     },
                     &mut global,
+                    first_ids,
                     seen.as_mut(),
                 )? {
                     out.push(gpu_chunk);
@@ -360,7 +462,7 @@ pub(crate) fn prepare_chunks_with_bounds_and_limits(
 
     let point_scalars = scalar_lookup.map(|(_, values)| values);
     // Single-pass point-scalar / uncolored extraction: extract chunks ONCE while
-    // accumulating GlobalNormals, then finalize normals in one linear pass.
+    // accumulating normals, then finalize normals in one linear pass.
     let mut seen_edges = actor.wireframe.then(std::collections::HashSet::new);
     gpui_mesh::try_for_each_surface_chunk_with_limits(
         checked,
@@ -376,7 +478,9 @@ pub(crate) fn prepare_chunks_with_bounds_and_limits(
                 valid,
                 transport,
             )?;
+            let first_ids = out_point_ids.first().map(std::sync::Arc::as_ref);
             global.accumulate(
+                first_ids,
                 &chunk.point_ids,
                 &positions,
                 indices.as_chunks::<3>().0.iter().copied(),
@@ -413,12 +517,12 @@ pub(crate) fn prepare_chunks_with_bounds_and_limits(
     Ok((bounds, out, out_point_ids))
 }
 
-/// Finalizes per-vertex normals for a chunk from `GlobalNormals` directly in one linear pass,
+/// Finalizes per-vertex normals for a chunk from `NormalAccumulator` directly in one linear pass,
 /// invoking the `f64` `reference_normals` fallback only when `f32` accumulation overflowed or
 /// lost a non-degenerate tiny face.
 fn finalize_chunk_normals(
     dataset: &gpui_mesh::DataSet,
-    global: &GlobalNormals,
+    global: &NormalAccumulator,
     orig_point_ids: &[u32],
     positions: &[f32],
     indices: &[u32],
@@ -444,8 +548,8 @@ fn finalize_chunk_normals(
     };
     let mut needs_reference = false;
     let mut has_zero = false;
-    for &point in orig_point_ids {
-        let sum = global.sums[point as usize];
+    for (local, &point) in orig_point_ids.iter().enumerate() {
+        let sum = global.sum_at(local, point);
         if sum == [0.0; 3] {
             has_zero = true;
         } else {
@@ -462,7 +566,7 @@ fn finalize_chunk_normals(
             let orig_tri = tri.map(map_orig);
             orig_tri
                 .iter()
-                .any(|&i| global.sums[orig_point_ids[i as usize] as usize] == [0.0; 3])
+                .any(|&i| global.sum_at(i as usize, orig_point_ids[i as usize]) == [0.0; 3])
                 && face_normal_f64(dataset, orig_point_ids, orig_tri) != [0.0; 3]
         });
 
@@ -494,7 +598,7 @@ fn finalize_chunk_normals(
 
     let mut normals = vec![0.0f32; total_vertices * 3];
     for (local, &point) in orig_point_ids.iter().enumerate() {
-        if let Some(n) = global.finished(point) {
+        if let Some(n) = global.finished_at(local, point) {
             normals[local * 3..local * 3 + 3].copy_from_slice(&n);
         }
     }
@@ -514,13 +618,18 @@ struct CellScalars<'a> {
 
 type CellChunkParts = (GpuChunk, Vec<u32>, Vec<u32>);
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "internal cell-chunk assembly helper"
+)]
 fn cell_chunk(
     dataset: &gpui_mesh::DataSet,
     origin: [f64; 3],
     mut chunk: gpui_mesh::SurfaceChunk,
     owners: &[usize],
     scalar_input: CellScalars<'_>,
-    global: &mut GlobalNormals,
+    global: &mut NormalAccumulator,
+    first_chunk_point_ids: Option<&[u32]>,
     seen_edges: Option<&mut std::collections::HashSet<u64>>,
 ) -> Result<Option<CellChunkParts>, SceneError> {
     let CellScalars {
@@ -552,6 +661,7 @@ fn cell_chunk(
         positions.extend((0..3).map(|axis| (p[axis] - origin[axis]) as f32));
     }
     global.accumulate(
+        first_chunk_point_ids,
         &chunk.point_ids,
         &positions,
         chunk
@@ -995,5 +1105,72 @@ mod tests {
             );
             assert!(chunks.iter().all(|chunk| chunk.indices.is_empty()));
         }
+    }
+
+    #[test]
+    fn normal_accumulator_avoids_interior_points_on_single_and_multi_chunk_volumes() {
+        // 10^3 = 1000 points, only 1000 - 8^3 = 488 boundary points.
+        let volume = DataSet::structured_grid("vol", [10, 10, 10], [-1.0; 3], [0.2; 3]).unwrap();
+        let checked = volume.validated().unwrap();
+        let mut single = NormalAccumulator::new();
+        let mut first_ids: Option<Vec<u32>> = None;
+        gpui_mesh::try_for_each_surface_chunk_with_limits(
+            checked,
+            DEFAULT_MAX_TRIANGLES,
+            gpui_mesh::SurfaceExtractionLimits::default(),
+            |chunk, _| {
+                let positions: Vec<f32> = chunk
+                    .point_ids
+                    .iter()
+                    .flat_map(|&p| volume.positions[p as usize].map(|v| v as f32))
+                    .collect();
+                single.accumulate(
+                    first_ids.as_deref(),
+                    &chunk.point_ids,
+                    &positions,
+                    chunk.indices.as_chunks::<3>().0.iter().copied(),
+                );
+                if first_ids.is_none() {
+                    first_ids = Some(chunk.point_ids);
+                }
+                Ok::<(), SceneError>(())
+            },
+        )
+        .unwrap();
+        assert!(matches!(single, NormalAccumulator::SingleChunk { .. }));
+        assert_eq!(single.allocated_slots(), 488);
+        assert!(single.allocated_slots() < volume.point_count());
+
+        // Multi-chunk escalation only allocates boundary vertices, never interior points.
+        let mut multi = NormalAccumulator::new();
+        let mut first_ids: Option<Vec<u32>> = None;
+        let mut chunk_count = 0usize;
+        gpui_mesh::try_for_each_surface_chunk_with_limits(
+            checked,
+            64,
+            gpui_mesh::SurfaceExtractionLimits::default(),
+            |chunk, _| {
+                chunk_count += 1;
+                let positions: Vec<f32> = chunk
+                    .point_ids
+                    .iter()
+                    .flat_map(|&p| volume.positions[p as usize].map(|v| v as f32))
+                    .collect();
+                multi.accumulate(
+                    first_ids.as_deref(),
+                    &chunk.point_ids,
+                    &positions,
+                    chunk.indices.as_chunks::<3>().0.iter().copied(),
+                );
+                if first_ids.is_none() {
+                    first_ids = Some(chunk.point_ids);
+                }
+                Ok::<(), SceneError>(())
+            },
+        )
+        .unwrap();
+        assert!(chunk_count > 1);
+        assert!(matches!(multi, NormalAccumulator::MultiChunk { .. }));
+        assert_eq!(multi.allocated_slots(), 488);
     }
 }

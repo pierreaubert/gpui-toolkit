@@ -1,7 +1,10 @@
 #![forbid(unsafe_code)]
 
 use anyhow::{Context, Result, bail};
+use std::borrow::Cow;
+use std::collections::HashSet;
 use std::ffi::OsString;
+use std::fmt::Write as _;
 use std::fs;
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};
@@ -190,10 +193,11 @@ pub fn scaffold_app_with_flags(
 
     check_existing_app_dir(&app_dir, options.force, options.dry_run)?;
 
-    // Single source of truth: the same plan backs dry-run validation,
-    // `preview_scaffold`, and the files written below, so the three can never
-    // diverge.
-    let plan = build_scaffold_plan(&names, &app_dir, flags)?;
+    let toolkit_root = toolkit_root()?;
+    #[cfg(not(feature = "mobile"))]
+    if !flags.no_android {
+        validate_android_java_sources_exist(&toolkit_root)?;
+    }
 
     if options.dry_run {
         return Ok(ScaffoldedApp {
@@ -203,9 +207,29 @@ pub fn scaffold_app_with_flags(
         });
     }
 
-    create_scaffold_directories(&app_dir, &names, flags)?;
-    for (path, contents) in &plan {
-        write_file(path, contents)?;
+    let entries = plan_scaffold_entries(&names, &app_dir, flags);
+    let toolkit_relative = relative_path(&app_dir, &toolkit_root);
+    let dependencies =
+        (!flags.is_python_mobile()).then(|| toolkit_dependency_paths_from_base(&toolkit_relative));
+    #[cfg(not(feature = "mobile"))]
+    let java_sources = if flags.no_android {
+        None
+    } else {
+        Some(android_java_sources(&toolkit_root)?)
+    };
+
+    let mut created_dirs = create_scaffold_directories(&app_dir, &names, flags)?;
+    for (path, template) in &entries {
+        let contents = render_template_file(
+            *template,
+            &names,
+            flags,
+            &toolkit_relative,
+            dependencies.as_ref(),
+            #[cfg(not(feature = "mobile"))]
+            java_sources.as_deref(),
+        )?;
+        write_file_with_dirs(path, &contents, &mut created_dirs)?;
     }
 
     Ok(ScaffoldedApp {
@@ -239,16 +263,24 @@ pub fn preview_scaffold_with_flags(
     // delete.
     check_existing_app_dir(&app_dir, options.force, true)?;
 
-    let plan = build_scaffold_plan(&names, &app_dir, flags)?;
+    let toolkit_root = toolkit_root()?;
+    #[cfg(not(feature = "mobile"))]
+    if !flags.no_android {
+        validate_android_java_sources_exist(&toolkit_root)?;
+    }
+    #[cfg(feature = "mobile")]
+    let _ = toolkit_root;
+
+    let files = plan_scaffold_entries(&names, &app_dir, flags)
+        .into_iter()
+        .map(|(path, _)| path)
+        .collect();
     let app = ScaffoldedApp {
         app_dir,
         package_name: names.package_name,
         title: names.title,
     };
-    Ok(ScaffoldPreview {
-        files: plan.into_iter().map(|(path, _)| path).collect(),
-        app,
-    })
+    Ok(ScaffoldPreview { app, files })
 }
 
 /// Enforce `--force` collision rules. `dry_run` only validates; otherwise an
@@ -273,224 +305,336 @@ fn check_existing_app_dir(app_dir: &Path, force: bool, dry_run: bool) -> Result<
     Ok(())
 }
 
-/// Compute every file a scaffold with these names and flags generates.
-/// Absolute paths are anchored at `app_dir`; this is the single plan consumed
-/// by both `scaffold_app` and `preview_scaffold`.
-fn build_scaffold_plan(
-    names: &AppNames,
-    app_dir: &Path,
-    flags: &ScaffoldFlags,
-) -> Result<Vec<(PathBuf, String)>> {
-    let toolkit_root = toolkit_root()?;
-    if flags.is_python_mobile() {
-        return build_python_mobile_plan(names, app_dir, flags, &toolkit_root);
-    }
-    let dependencies = toolkit_dependency_paths(app_dir, &toolkit_root);
-    // Lazily loaded only when the Android host is actually generated.
-    let java = if flags.no_android {
-        None
-    } else {
-        Some(android_java_sources(&toolkit_root)?)
-    };
-
-    let mut plan = vec![
-        (
-            app_dir.join("Cargo.toml"),
-            cargo_toml(names, &dependencies, flags, app_dir, &toolkit_root),
-        ),
-        (
-            app_dir.join("gpui-scaffold.toml"),
-            scaffold_metadata(names, flags),
-        ),
-        (app_dir.join(".gitignore"), SCAFFOLD_GITIGNORE.to_owned()),
-        (app_dir.join("Justfile"), justfile(names, flags)),
-        (app_dir.join("README.md"), readme(names, flags)),
-        (app_dir.join("src/app.rs"), app_rs(names)),
-        (app_dir.join("src/lib.rs"), lib_rs(names, flags)),
-        (app_dir.join("src/main.rs"), main_rs(names)),
-    ];
-
-    if !flags.no_ios {
-        let ios_source = app_dir.join("ios").join(&names.ios_source_dir);
-        plan.extend([
-            (app_dir.join("ios/project.yml"), xcode_project_yml(names)),
-            (
-                ios_source.join("AppDelegate.swift"),
-                swift_app_delegate(names),
-            ),
-            (
-                ios_source.join("SceneDelegate.swift"),
-                swift_scene_delegate(),
-            ),
-            (ios_source.join("BridgingHeader.h"), bridging_header(names)),
-            (ios_source.join("Info.plist"), info_plist(names)),
-            (ios_source.join("Entitlements.plist"), entitlements_plist()),
-            (ios_source.join("PrivacyInfo.xcprivacy"), privacy_info()),
-        ]);
-    }
-
-    if !flags.no_android {
-        let java_sources =
-            java.context("android sources must be loaded when the android host is generated")?;
-        plan.extend([
-            (
-                app_dir.join("android/gradle/settings.gradle.kts"),
-                android_settings_gradle(names),
-            ),
-            (
-                app_dir.join("android/gradle/build.gradle.kts"),
-                android_root_build_gradle(),
-            ),
-            (
-                app_dir.join("android/gradle/gradle.properties"),
-                android_gradle_properties(),
-            ),
-            (
-                app_dir.join("android/gradle/app/build.gradle.kts"),
-                android_app_build_gradle(names),
-            ),
-            (
-                app_dir.join("android/gradle/app/src/main/AndroidManifest.xml"),
-                android_manifest(),
-            ),
-            (
-                app_dir.join("android/gradle/app/src/main/res/values/strings.xml"),
-                android_strings(names),
-            ),
-            (
-                app_dir.join("android/gradle/app/src/main/res/values/styles.xml"),
-                android_styles(),
-            ),
-        ]);
-        let java_dir = app_dir.join("android/gradle/app/src/main/java/dev/gpui/mobile");
-        plan.extend(
-            java_sources
-                .into_iter()
-                .map(|(file_name, contents)| (java_dir.join(file_name), contents)),
-        );
-    }
-
-    Ok(plan)
+/// Lightweight tag identifying each planned scaffold file so dry-run and
+/// preview enumerate exact paths without allocating or formatting any
+/// template file contents.
+#[derive(Debug, Clone, Copy)]
+enum TemplateFile {
+    CargoToml,
+    ScaffoldMetadata,
+    Gitignore,
+    Justfile,
+    Readme,
+    AppRs,
+    LibRs,
+    MainRs,
+    XcodeProjectYml,
+    SwiftAppDelegate,
+    SwiftSceneDelegate,
+    BridgingHeader,
+    InfoPlist,
+    EntitlementsPlist,
+    PrivacyInfo,
+    AndroidSettingsGradle,
+    AndroidRootBuildGradle,
+    AndroidGradleProperties,
+    AndroidAppBuildGradle,
+    AndroidManifest,
+    AndroidStrings,
+    AndroidStyles,
+    AndroidJava(usize),
+    PythonMobileManifest,
+    PythonMobileGitignore,
+    PythonMobileJustfile,
+    PythonMobileReadme,
+    PythonMobileAppPy,
+    EmptyGitkeep,
+    PythonXcodeProjectYml,
+    PythonSwiftAppDelegate,
+    PythonBridgingHeader,
+    AppIconContentsJson,
+    PythonAndroidAppBuildGradle,
+    PythonAndroidManifest,
 }
 
-/// File plan for a Python-authored mobile project: tracked Python sources
-/// under `app/`, platform shells under `ios/` and `android/gradle/`, and a
-/// `gpui-mobile.toml` manifest. No Rust crate is generated — the toolkit's
-/// `gpui-python-mobile-ios` / `gpui-python-mobile-android` hosts are built
-/// by the generated Just recipes via the toolkit's own stage scripts.
-fn build_python_mobile_plan(
+/// Compute every planned file path and its template tag without rendering any
+/// file contents. Single source of truth for both `scaffold_app` and
+/// `preview_scaffold`.
+fn plan_scaffold_entries(
     names: &AppNames,
     app_dir: &Path,
     flags: &ScaffoldFlags,
-    toolkit_root: &Path,
-) -> Result<Vec<(PathBuf, String)>> {
-    let toolkit_relative = relative_path(app_dir, toolkit_root);
-    let java = if flags.no_android {
-        None
-    } else {
-        Some(android_java_sources(toolkit_root)?)
-    };
+) -> Vec<(PathBuf, TemplateFile)> {
+    if flags.is_python_mobile() {
+        return plan_python_mobile_entries(names, app_dir, flags);
+    }
 
-    let mut plan = vec![
-        (
-            app_dir.join("gpui-mobile.toml"),
-            python_mobile_manifest(names, &toolkit_relative),
-        ),
+    let mut plan = Vec::with_capacity(28);
+    plan.extend([
+        (app_dir.join("Cargo.toml"), TemplateFile::CargoToml),
         (
             app_dir.join("gpui-scaffold.toml"),
-            scaffold_metadata(names, flags),
+            TemplateFile::ScaffoldMetadata,
         ),
-        (
-            app_dir.join(".gitignore"),
-            PYTHON_MOBILE_GITIGNORE.to_owned(),
-        ),
-        (
-            app_dir.join("Justfile"),
-            python_mobile_justfile(names, flags, &toolkit_relative),
-        ),
-        (
-            app_dir.join("README.md"),
-            python_mobile_readme(names, flags),
-        ),
-        (app_dir.join("app/main_app.py"), python_mobile_app_py(names)),
-        (app_dir.join("app/.gitkeep"), String::new()),
-    ];
+        (app_dir.join(".gitignore"), TemplateFile::Gitignore),
+        (app_dir.join("Justfile"), TemplateFile::Justfile),
+        (app_dir.join("README.md"), TemplateFile::Readme),
+        (app_dir.join("src/app.rs"), TemplateFile::AppRs),
+        (app_dir.join("src/lib.rs"), TemplateFile::LibRs),
+        (app_dir.join("src/main.rs"), TemplateFile::MainRs),
+    ]);
 
     if !flags.no_ios {
         let ios_source = app_dir.join("ios").join(&names.ios_source_dir);
         plan.extend([
             (
                 app_dir.join("ios/project.yml"),
-                python_xcode_project_yml(names),
+                TemplateFile::XcodeProjectYml,
             ),
             (
                 ios_source.join("AppDelegate.swift"),
-                python_swift_app_delegate(),
+                TemplateFile::SwiftAppDelegate,
             ),
             (
                 ios_source.join("SceneDelegate.swift"),
-                swift_scene_delegate(),
+                TemplateFile::SwiftSceneDelegate,
             ),
             (
                 ios_source.join("BridgingHeader.h"),
-                python_bridging_header(names),
+                TemplateFile::BridgingHeader,
             ),
-            (ios_source.join("Info.plist"), info_plist(names)),
-            (ios_source.join("Entitlements.plist"), entitlements_plist()),
-            (ios_source.join("PrivacyInfo.xcprivacy"), privacy_info()),
+            (ios_source.join("Info.plist"), TemplateFile::InfoPlist),
             (
-                ios_source.join("Assets.xcassets/AppIcon.appiconset/Contents.json"),
-                app_icon_contents_json(),
+                ios_source.join("Entitlements.plist"),
+                TemplateFile::EntitlementsPlist,
+            ),
+            (
+                ios_source.join("PrivacyInfo.xcprivacy"),
+                TemplateFile::PrivacyInfo,
             ),
         ]);
     }
 
     if !flags.no_android {
-        let java_sources =
-            java.context("android sources must be loaded when the android host is generated")?;
         plan.extend([
             (
                 app_dir.join("android/gradle/settings.gradle.kts"),
-                android_settings_gradle(names),
+                TemplateFile::AndroidSettingsGradle,
             ),
             (
                 app_dir.join("android/gradle/build.gradle.kts"),
-                android_root_build_gradle(),
+                TemplateFile::AndroidRootBuildGradle,
             ),
             (
                 app_dir.join("android/gradle/gradle.properties"),
-                android_gradle_properties(),
+                TemplateFile::AndroidGradleProperties,
             ),
             (
                 app_dir.join("android/gradle/app/build.gradle.kts"),
-                python_android_app_build_gradle(names),
+                TemplateFile::AndroidAppBuildGradle,
             ),
             (
                 app_dir.join("android/gradle/app/src/main/AndroidManifest.xml"),
-                python_android_manifest(),
+                TemplateFile::AndroidManifest,
             ),
             (
                 app_dir.join("android/gradle/app/src/main/res/values/strings.xml"),
-                android_strings(names),
+                TemplateFile::AndroidStrings,
             ),
             (
                 app_dir.join("android/gradle/app/src/main/res/values/styles.xml"),
-                android_styles(),
-            ),
-            (
-                app_dir.join("android/gradle/app/src/main/assets/.gitkeep"),
-                String::new(),
+                TemplateFile::AndroidStyles,
             ),
         ]);
         let java_dir = app_dir.join("android/gradle/app/src/main/java/dev/gpui/mobile");
         plan.extend(
-            java_sources
-                .into_iter()
-                .map(|(file_name, contents)| (java_dir.join(file_name), contents)),
+            GPUI_ANDROID_JAVA_FILES
+                .iter()
+                .enumerate()
+                .map(|(index, file_name)| {
+                    (java_dir.join(file_name), TemplateFile::AndroidJava(index))
+                }),
         );
     }
 
-    Ok(plan)
+    plan
+}
+
+/// Planned paths and template tags for a Python-authored mobile project:
+/// tracked Python sources under `app/`, platform shells under `ios/` and
+/// `android/gradle/`, and a `gpui-mobile.toml` manifest.
+fn plan_python_mobile_entries(
+    names: &AppNames,
+    app_dir: &Path,
+    flags: &ScaffoldFlags,
+) -> Vec<(PathBuf, TemplateFile)> {
+    let mut plan = Vec::with_capacity(29);
+    plan.extend([
+        (
+            app_dir.join("gpui-mobile.toml"),
+            TemplateFile::PythonMobileManifest,
+        ),
+        (
+            app_dir.join("gpui-scaffold.toml"),
+            TemplateFile::ScaffoldMetadata,
+        ),
+        (
+            app_dir.join(".gitignore"),
+            TemplateFile::PythonMobileGitignore,
+        ),
+        (app_dir.join("Justfile"), TemplateFile::PythonMobileJustfile),
+        (app_dir.join("README.md"), TemplateFile::PythonMobileReadme),
+        (
+            app_dir.join("app/main_app.py"),
+            TemplateFile::PythonMobileAppPy,
+        ),
+        (app_dir.join("app/.gitkeep"), TemplateFile::EmptyGitkeep),
+    ]);
+
+    if !flags.no_ios {
+        let ios_source = app_dir.join("ios").join(&names.ios_source_dir);
+        plan.extend([
+            (
+                app_dir.join("ios/project.yml"),
+                TemplateFile::PythonXcodeProjectYml,
+            ),
+            (
+                ios_source.join("AppDelegate.swift"),
+                TemplateFile::PythonSwiftAppDelegate,
+            ),
+            (
+                ios_source.join("SceneDelegate.swift"),
+                TemplateFile::SwiftSceneDelegate,
+            ),
+            (
+                ios_source.join("BridgingHeader.h"),
+                TemplateFile::PythonBridgingHeader,
+            ),
+            (ios_source.join("Info.plist"), TemplateFile::InfoPlist),
+            (
+                ios_source.join("Entitlements.plist"),
+                TemplateFile::EntitlementsPlist,
+            ),
+            (
+                ios_source.join("PrivacyInfo.xcprivacy"),
+                TemplateFile::PrivacyInfo,
+            ),
+            (
+                ios_source.join("Assets.xcassets/AppIcon.appiconset/Contents.json"),
+                TemplateFile::AppIconContentsJson,
+            ),
+        ]);
+    }
+
+    if !flags.no_android {
+        plan.extend([
+            (
+                app_dir.join("android/gradle/settings.gradle.kts"),
+                TemplateFile::AndroidSettingsGradle,
+            ),
+            (
+                app_dir.join("android/gradle/build.gradle.kts"),
+                TemplateFile::AndroidRootBuildGradle,
+            ),
+            (
+                app_dir.join("android/gradle/gradle.properties"),
+                TemplateFile::AndroidGradleProperties,
+            ),
+            (
+                app_dir.join("android/gradle/app/build.gradle.kts"),
+                TemplateFile::PythonAndroidAppBuildGradle,
+            ),
+            (
+                app_dir.join("android/gradle/app/src/main/AndroidManifest.xml"),
+                TemplateFile::PythonAndroidManifest,
+            ),
+            (
+                app_dir.join("android/gradle/app/src/main/res/values/strings.xml"),
+                TemplateFile::AndroidStrings,
+            ),
+            (
+                app_dir.join("android/gradle/app/src/main/res/values/styles.xml"),
+                TemplateFile::AndroidStyles,
+            ),
+            (
+                app_dir.join("android/gradle/app/src/main/assets/.gitkeep"),
+                TemplateFile::EmptyGitkeep,
+            ),
+        ]);
+        let java_dir = app_dir.join("android/gradle/app/src/main/java/dev/gpui/mobile");
+        plan.extend(
+            GPUI_ANDROID_JAVA_FILES
+                .iter()
+                .enumerate()
+                .map(|(index, file_name)| {
+                    (java_dir.join(file_name), TemplateFile::AndroidJava(index))
+                }),
+        );
+    }
+
+    plan
+}
+
+/// Renders one planned template file on demand when actually writing a scaffold.
+#[allow(clippy::unnecessary_wraps)]
+fn render_template_file<'a>(
+    template: TemplateFile,
+    names: &AppNames,
+    flags: &ScaffoldFlags,
+    toolkit_relative: &Path,
+    dependencies: Option<&DependencyPaths>,
+    #[cfg(not(feature = "mobile"))] java_sources: Option<&'a [(&'static str, String)]>,
+) -> Result<Cow<'a, str>> {
+    let contents = match template {
+        TemplateFile::CargoToml => Cow::Owned(cargo_toml_with_base(
+            names,
+            dependencies.context("native scaffold must compute dependency paths")?,
+            flags,
+            toolkit_relative,
+        )),
+        TemplateFile::ScaffoldMetadata => Cow::Owned(scaffold_metadata(names, flags)),
+        TemplateFile::Gitignore => Cow::Borrowed(SCAFFOLD_GITIGNORE),
+        TemplateFile::Justfile => Cow::Owned(justfile(names, flags)),
+        TemplateFile::Readme => Cow::Owned(readme(names, flags)),
+        TemplateFile::AppRs => Cow::Owned(app_rs(names)),
+        TemplateFile::LibRs => Cow::Owned(lib_rs(names, flags)),
+        TemplateFile::MainRs => Cow::Owned(main_rs(names)),
+        TemplateFile::XcodeProjectYml => Cow::Owned(xcode_project_yml(names)),
+        TemplateFile::SwiftAppDelegate => Cow::Owned(swift_app_delegate(names)),
+        TemplateFile::SwiftSceneDelegate => Cow::Owned(swift_scene_delegate()),
+        TemplateFile::BridgingHeader => Cow::Owned(bridging_header(names)),
+        TemplateFile::InfoPlist => Cow::Owned(info_plist(names)),
+        TemplateFile::EntitlementsPlist => Cow::Owned(entitlements_plist()),
+        TemplateFile::PrivacyInfo => Cow::Owned(privacy_info()),
+        TemplateFile::AndroidSettingsGradle => Cow::Owned(android_settings_gradle(names)),
+        TemplateFile::AndroidRootBuildGradle => Cow::Owned(android_root_build_gradle()),
+        TemplateFile::AndroidGradleProperties => Cow::Owned(android_gradle_properties()),
+        TemplateFile::AndroidAppBuildGradle => Cow::Owned(android_app_build_gradle(names)),
+        TemplateFile::AndroidManifest => Cow::Owned(android_manifest()),
+        TemplateFile::AndroidStrings => Cow::Owned(android_strings(names)),
+        TemplateFile::AndroidStyles => Cow::Owned(android_styles()),
+        TemplateFile::AndroidJava(index) => {
+            #[cfg(feature = "mobile")]
+            {
+                Cow::Borrowed(GPUI_ANDROID_JAVA_EMBEDDED[index])
+            }
+            #[cfg(not(feature = "mobile"))]
+            {
+                let sources = java_sources
+                    .context("android sources must be loaded when the android host is generated")?;
+                Cow::Borrowed(sources[index].1.as_str())
+            }
+        }
+        TemplateFile::PythonMobileManifest => {
+            Cow::Owned(python_mobile_manifest(names, toolkit_relative))
+        }
+        TemplateFile::PythonMobileGitignore => Cow::Borrowed(PYTHON_MOBILE_GITIGNORE),
+        TemplateFile::PythonMobileJustfile => {
+            Cow::Owned(python_mobile_justfile(names, flags, toolkit_relative))
+        }
+        TemplateFile::PythonMobileReadme => Cow::Owned(python_mobile_readme(names, flags)),
+        TemplateFile::PythonMobileAppPy => Cow::Owned(python_mobile_app_py(names)),
+        TemplateFile::EmptyGitkeep => Cow::Borrowed(""),
+        TemplateFile::PythonXcodeProjectYml => Cow::Owned(python_xcode_project_yml(names)),
+        TemplateFile::PythonSwiftAppDelegate => Cow::Owned(python_swift_app_delegate()),
+        TemplateFile::PythonBridgingHeader => Cow::Owned(python_bridging_header(names)),
+        TemplateFile::AppIconContentsJson => Cow::Owned(app_icon_contents_json()),
+        TemplateFile::PythonAndroidAppBuildGradle => {
+            Cow::Owned(python_android_app_build_gradle(names))
+        }
+        TemplateFile::PythonAndroidManifest => Cow::Owned(python_android_manifest()),
+    };
+    Ok(contents)
 }
 
 fn python_mobile_manifest(names: &AppNames, toolkit_relative: &Path) -> String {
@@ -972,49 +1116,75 @@ android {{
     )
 }
 
+/// Record `dir` and every ancestor down to `stop_at` as already created so
+/// subsequent file writes skip redundant `create_dir_all` syscalls.
+fn record_created_ancestors(dir: &Path, stop_at: &Path, created: &mut HashSet<PathBuf>) {
+    let mut current = Some(dir);
+    while let Some(path) = current {
+        if !created.insert(path.to_path_buf()) || path == stop_at {
+            break;
+        }
+        current = path.parent();
+    }
+}
+
 /// Create the scaffold directory tree (parents of every planned file plus the
-/// empty `ios/lib` and JNI staging directories the Just recipes expect).
+/// empty `ios/lib` and JNI staging directories the Just recipes expect) and
+/// return the set of already-created directories to deduplicate later writes.
 fn create_scaffold_directories(
     app_dir: &Path,
     names: &AppNames,
     flags: &ScaffoldFlags,
-) -> Result<()> {
+) -> Result<HashSet<PathBuf>> {
+    let mut created = HashSet::new();
+    let create_and_record =
+        |dir: PathBuf, label: &Path, created: &mut HashSet<PathBuf>| -> Result<()> {
+            fs::create_dir_all(&dir)
+                .with_context(|| format!("failed to create {}", label.display()))?;
+            record_created_ancestors(&dir, app_dir, created);
+            Ok(())
+        };
+
     if flags.is_python_mobile() {
-        fs::create_dir_all(app_dir.join("app"))
-            .with_context(|| format!("failed to create {}", app_dir.display()))?;
+        create_and_record(app_dir.join("app"), app_dir, &mut created)?;
     } else {
-        fs::create_dir_all(app_dir.join("src"))
-            .with_context(|| format!("failed to create {}", app_dir.display()))?;
+        create_and_record(app_dir.join("src"), app_dir, &mut created)?;
     }
     if !flags.no_ios {
-        fs::create_dir_all(app_dir.join("ios").join(&names.ios_source_dir))
-            .with_context(|| format!("failed to create {}", app_dir.join("ios").display()))?;
-        fs::create_dir_all(app_dir.join("ios/lib"))
-            .with_context(|| format!("failed to create {}", app_dir.join("ios").display()))?;
+        let ios_label = app_dir.join("ios");
+        create_and_record(
+            ios_label.join(&names.ios_source_dir),
+            &ios_label,
+            &mut created,
+        )?;
+        create_and_record(app_dir.join("ios/lib"), &ios_label, &mut created)?;
         if flags.is_python_mobile() {
             // Staged bundle resources land here at build time; xcodegen
             // needs the folder-reference path to exist when generating.
-            fs::create_dir_all(app_dir.join("ios/app"))
-                .with_context(|| format!("failed to create {}", app_dir.join("ios").display()))?;
+            create_and_record(app_dir.join("ios/app"), &ios_label, &mut created)?;
         }
     }
     if !flags.no_android {
+        let android_label = app_dir.join("android");
         for dir in [
             "android/gradle/app/src/main/res/values",
             "android/gradle/app/src/main/java/dev/gpui/mobile",
             "android/gradle/app/src/main/jniLibs/arm64-v8a",
         ] {
-            fs::create_dir_all(app_dir.join(dir)).with_context(|| {
-                format!("failed to create {}", app_dir.join("android").display())
-            })?;
+            create_and_record(app_dir.join(dir), &android_label, &mut created)?;
         }
     }
-    Ok(())
+    Ok(created)
 }
 
 /// Derive toolkit and shared fork dependency paths relative to the scaffold.
+#[cfg(test)]
 fn toolkit_dependency_paths(app_dir: &Path, toolkit_root: &Path) -> DependencyPaths {
-    let base = relative_path(app_dir, toolkit_root);
+    toolkit_dependency_paths_from_base(&relative_path(app_dir, toolkit_root))
+}
+
+/// Derive toolkit dependency paths from a precomputed `relative_path(app_dir, toolkit_root)`.
+fn toolkit_dependency_paths_from_base(base: &Path) -> DependencyPaths {
     // Joining onto "." would produce "./crates/..." while the direct walk
     // produces "crates/..."; normalize so both spellings agree exactly.
     let join = |sub: &str| {
@@ -1038,7 +1208,7 @@ fn toolkit_dependency_paths(app_dir: &Path, toolkit_root: &Path) -> DependencyPa
 // The `Result` mirrors the non-`mobile` implementation (which reads from
 // disk) so the shared call site keeps a single `?`-based shape.
 #[allow(clippy::unnecessary_wraps)]
-#[cfg(feature = "mobile")]
+#[cfg(all(feature = "mobile", test))]
 fn android_java_sources(_toolkit_root: &Path) -> Result<Vec<(&'static str, String)>> {
     Ok(GPUI_ANDROID_JAVA_FILES
         .iter()
@@ -1049,6 +1219,20 @@ fn android_java_sources(_toolkit_root: &Path) -> Result<Vec<(&'static str, Strin
                 .map(|source| (*source).to_owned()),
         )
         .collect())
+}
+
+/// Validate that all Android Java host sources exist in `toolkit_root` without
+/// reading their contents (used by dry-run and preview when `mobile` is off).
+#[cfg(not(feature = "mobile"))]
+fn validate_android_java_sources_exist(toolkit_root: &Path) -> Result<()> {
+    let java_dir = toolkit_root.join(GPUI_ANDROID_JAVA_DIR);
+    for file_name in GPUI_ANDROID_JAVA_FILES {
+        let path = java_dir.join(file_name);
+        if !path.is_file() {
+            bail!("missing Android Java source {}", path.display());
+        }
+    }
+    Ok(())
 }
 
 /// Android Java host sources: embedded at compile time with the default
@@ -1110,25 +1294,45 @@ fn is_ignored_system_entry(path: &Path) -> bool {
     )
 }
 
+/// Write a scaffold file atomically into `parent`, deduplicating parent
+/// directory creation via `created_dirs` and skipping redundant per-file
+/// `fsync` calls during local scaffolding.
+fn write_file_with_dirs(
+    path: &Path,
+    contents: &str,
+    created_dirs: &mut HashSet<PathBuf>,
+) -> Result<()> {
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    if !created_dirs.contains(parent) {
+        fs::create_dir_all(parent)
+            .with_context(|| format!("failed to create {}", parent.display()))?;
+        created_dirs.insert(parent.to_path_buf());
+    }
+    write_file_atomic_in_dir(parent, path, contents)
+}
+
 /// Write a scaffold file atomically: the contents land in a same-directory
-/// temporary file (fsynced) that is then renamed over the destination, so a
-/// crash can never leave a half-written project behind.
+/// temporary file that is then renamed over the destination, so readers never
+/// observe a half-written file.
+#[cfg(test)]
 fn write_file(path: &Path, contents: &str) -> Result<()> {
     let parent = path
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
     fs::create_dir_all(parent).with_context(|| format!("failed to create {}", parent.display()))?;
+    write_file_atomic_in_dir(parent, path, contents)
+}
 
+fn write_file_atomic_in_dir(parent: &Path, path: &Path, contents: &str) -> Result<()> {
     let mut temporary = tempfile::NamedTempFile::new_in(parent)
         .with_context(|| format!("failed to create temporary file next to {}", path.display()))?;
     temporary
         .write_all(contents.as_bytes())
         .with_context(|| format!("failed to write temporary file for {}", path.display()))?;
-    temporary
-        .as_file()
-        .sync_all()
-        .with_context(|| format!("failed to sync temporary file for {}", path.display()))?;
     temporary
         .persist(path)
         .map_err(|error| error.error)
@@ -1368,12 +1572,23 @@ fn rust_string(value: &str) -> String {
     value.replace('\\', "\\\\").replace('"', "\\\"")
 }
 
+#[cfg(test)]
 fn cargo_toml(
     names: &AppNames,
     dependencies: &DependencyPaths,
     flags: &ScaffoldFlags,
     app_dir: &Path,
     toolkit_root: &Path,
+) -> String {
+    let toolkit_relative = relative_path(app_dir, toolkit_root);
+    cargo_toml_with_base(names, dependencies, flags, &toolkit_relative)
+}
+
+fn cargo_toml_with_base(
+    names: &AppNames,
+    dependencies: &DependencyPaths,
+    flags: &ScaffoldFlags,
+    toolkit_relative: &Path,
 ) -> String {
     let mut manifest = format!(
         r#"[package]
@@ -1409,17 +1624,19 @@ libc = "0.2.191"
     );
 
     if !flags.no_ios {
-        manifest.push_str(&format!(
+        let _ = write!(
+            manifest,
             r#"
 [target.'cfg(any(target_os = "ios", target_os = "tvos"))'.dependencies]
 gpui-ios = {{ path = "{ios_path}" }}
 "#,
             ios_path = cargo_path(&dependencies.ios),
-        ));
+        );
     }
 
     if !flags.no_android {
-        manifest.push_str(&format!(
+        let _ = write!(
+            manifest,
             r#"
 [target.'cfg(target_os = "android")'.dependencies]
 android-activity = {{ version = "0.6", features = ["native-activity"] }}
@@ -1428,7 +1645,7 @@ gpui-android = {{ path = "{android_path}" }}
 log = "0.4"
 "#,
             android_path = cargo_path(&dependencies.android),
-        ));
+        );
     }
 
     // Patch every toolkit crate this app can reach to the same checkout as
@@ -1440,17 +1657,32 @@ log = "0.4"
     manifest.push_str(
         "\n# Keep every toolkit crate on this checkout; see gpui-scaffolder.\n[patch.crates-io]\n",
     );
+    let is_cur_dir = toolkit_relative == Path::new(".");
+    let base_prefix = if is_cur_dir {
+        String::new()
+    } else {
+        cargo_path(toolkit_relative)
+    };
+    let trailing_slash = base_prefix.ends_with('/');
     for (package, crate_dir) in TOOLKIT_PATCH_CRATES {
         if (flags.no_ios && *package == "gpui-ios")
             || (flags.no_android && *package == "gpui-android")
         {
             continue;
         }
-        let path = relative_path(app_dir, &toolkit_root.join(crate_dir));
-        manifest.push_str(&format!(
-            "{package} = {{ path = \"{}\" }}\n",
-            cargo_path(&path)
-        ));
+        if is_cur_dir {
+            let _ = writeln!(manifest, "{package} = {{ path = \"{crate_dir}\" }}");
+        } else if trailing_slash {
+            let _ = writeln!(
+                manifest,
+                "{package} = {{ path = \"{base_prefix}{crate_dir}\" }}"
+            );
+        } else {
+            let _ = writeln!(
+                manifest,
+                "{package} = {{ path = \"{base_prefix}/{crate_dir}\" }}"
+            );
+        }
     }
     manifest
 }
@@ -2801,8 +3033,7 @@ mod tests {
         // builds a second `gpui` crate and splits every shared type, and
         // the smoke tests used to patch the shipped line away so nothing
         // caught the mismatch.
-        let workspace_manifest: toml::Value =
-            toml::from_str(include_str!("../../../Cargo.toml"))?;
+        let workspace_manifest: toml::Value = toml::from_str(include_str!("../../../Cargo.toml"))?;
         let workspace_gpui = workspace_manifest
             .get("workspace")
             .and_then(|workspace| workspace.get("dependencies"))
@@ -3553,6 +3784,54 @@ mod tests {
                 fs::read_to_string(root.join(GPUI_ANDROID_JAVA_DIR).join(file_name))?
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn cargo_toml_patch_paths_match_direct_relative_paths() -> Result<()> {
+        let names = AppNames::new("patch-check")?;
+        let flags = ScaffoldFlags::default();
+        for (from, root) in [
+            ("/toolkit/out/patch-check", "/toolkit"),
+            ("/other/out/patch-check", "/toolkit"),
+            ("/toolkit", "/toolkit"),
+        ] {
+            let from = Path::new(from);
+            let root = Path::new(root);
+            let deps = toolkit_dependency_paths(from, root);
+            let rendered = cargo_toml(&names, &deps, &flags, from, root);
+            let parsed: toml::Value = toml::from_str(&rendered)?;
+            let patches = parsed["patch"]["crates-io"]
+                .as_table()
+                .context("generated Cargo.toml must have [patch.crates-io]")?;
+            for (package, crate_dir) in TOOLKIT_PATCH_CRATES {
+                let expected = cargo_path(&relative_path(from, &root.join(crate_dir)));
+                let actual = patches
+                    .get(*package)
+                    .and_then(|entry| entry.get("path"))
+                    .and_then(toml::Value::as_str);
+                assert_eq!(actual, Some(expected.as_str()), "package {package}");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn create_scaffold_directories_tracks_ancestors_for_deduplication() -> Result<()> {
+        let dir = tempdir()?;
+        let app_dir = dir.path().join("dedup-app");
+        let names = AppNames::new("dedup-app")?;
+        let flags = ScaffoldFlags::default();
+        let created = create_scaffold_directories(&app_dir, &names, &flags)?;
+
+        assert!(created.contains(&app_dir));
+        assert!(created.contains(&app_dir.join("src")));
+        assert!(created.contains(&app_dir.join("ios")));
+        assert!(created.contains(&app_dir.join("ios").join(&names.ios_source_dir)));
+        assert!(created.contains(&app_dir.join("android/gradle")));
+        assert!(
+            created.contains(&app_dir.join("android/gradle/app/src/main/java/dev/gpui/mobile"))
+        );
         Ok(())
     }
 }

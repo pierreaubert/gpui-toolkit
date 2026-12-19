@@ -351,7 +351,7 @@ pub fn android_foreign_touch(
         timestamp_ns,
         tool,
         pressure: pressure.filter(|value| value.is_finite()),
-        history: Vec::new(),
+        history: smallvec::SmallVec::new(),
     });
 }
 

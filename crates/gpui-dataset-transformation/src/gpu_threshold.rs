@@ -82,15 +82,20 @@ struct Uniforms {
 
 var<workgroup> thread_sums: array<u32, 256>;
 
-// Block-local exclusive scan: thread-serial chunks of 16, then a serial
-// scan of the 256 thread sums by thread 0. Block totals go to block_sums.
+// Block-local exclusive scan: thread-serial chunks of 16, then a parallel
+// 256-lane Hillis-Steele scan across the workgroup. Block totals go to block_sums.
 @compute @workgroup_size(256)
 fn main(
     @builtin(workgroup_id) workgroup_id: vec3<u32>,
     @builtin(local_invocation_id) local_id: vec3<u32>,
 ) {
     let block = workgroup_id.x + workgroup_id.y * uniforms.grid_stride;
-    let base = block * 4096u + local_id.x * 16u;
+    let block_count = (uniforms.count + 4095u) / 4096u;
+    if (block >= block_count) {
+        return;
+    }
+    let tid = local_id.x;
+    let base = block * 4096u + tid * 16u;
     var sum = 0u;
     for (var k: u32 = 0u; k < 16u; k = k + 1u) {
         let i = base + k;
@@ -99,23 +104,25 @@ fn main(
             sum = sum + flags[i];
         }
     }
-    thread_sums[local_id.x] = sum;
+    thread_sums[tid] = sum;
     workgroupBarrier();
-    if (local_id.x == 0u) {
-        var acc = 0u;
-        for (var t: u32 = 0u; t < 256u; t = t + 1u) {
-            let s = thread_sums[t];
-            thread_sums[t] = acc;
-            acc = acc + s;
+    for (var offset: u32 = 1u; offset < 256u; offset = offset << 1u) {
+        var addend = 0u;
+        if (tid >= offset) {
+            addend = thread_sums[tid - offset];
         }
-        block_sums[block] = acc;
+        workgroupBarrier();
+        thread_sums[tid] = thread_sums[tid] + addend;
+        workgroupBarrier();
     }
-    workgroupBarrier();
-    let offset = thread_sums[local_id.x];
+    if (tid == 255u) {
+        block_sums[block] = thread_sums[255u];
+    }
+    let excl = thread_sums[tid] - sum;
     for (var k: u32 = 0u; k < 16u; k = k + 1u) {
         let i = base + k;
         if (i < uniforms.count) {
-            scanned[i] = scanned[i] + offset;
+            scanned[i] = scanned[i] + excl;
         }
     }
 }
@@ -235,69 +242,304 @@ fn bind(index: u32, buffer: &wgpu::Buffer) -> wgpu::BindGroupEntry<'_> {
     }
 }
 
-fn read_u32_buffer(
-    device: &wgpu::Device,
-    queue: &wgpu::Queue,
-    buffer: &wgpu::Buffer,
-    count: usize,
-) -> Result<Vec<u32>, GpuError> {
-    // Synchronous readback traps on the wasm main thread; there is no
-    // async threshold path yet, so fail loud instead of trapping.
-    #[cfg(target_family = "wasm")]
-    {
-        let _ = (device, queue, buffer, count);
-        return Err(GpuError::Readback(
-            "blocking GPU readback unsupported on wasm".to_string(),
-        ));
-    }
-    if count == 0 {
-        return Ok(Vec::new());
-    }
-    let size = (count * 4) as u64;
-    let staging = device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("gpu threshold readback"),
-        size,
-        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-        mapped_at_creation: false,
-    });
-    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-        label: Some("gpu threshold readback"),
-    });
-    encoder.copy_buffer_to_buffer(buffer, 0, &staging, 0, size);
-    queue.submit(std::iter::once(encoder.finish()));
-    let slice = staging.slice(..);
-    let (tx, rx) = std::sync::mpsc::channel();
-    slice.map_async(wgpu::MapMode::Read, move |result| {
-        let _ = tx.send(result);
-    });
-    device
-        .poll(wgpu::PollType::Wait {
-            submission_index: None,
-            timeout: Some(std::time::Duration::from_secs(10)),
-        })
-        .map_err(|e| GpuError::Readback(e.to_string()))?;
-    rx.recv()
-        .map_err(|e| GpuError::Readback(e.to_string()))?
-        .map_err(|e| GpuError::Readback(e.to_string()))?;
-    let data = slice.get_mapped_range();
-    let values: Vec<u32> = bytemuck::cast_slice(&data[..count * 4]).to_vec();
-    drop(data);
-    staging.unmap();
-    Ok(values)
+/// Rounds `required` bytes up to the next power of two (minimum 256 bytes),
+/// clamped to `max_limit` (which is already verified `>= required`).
+fn next_power_of_two_capacity(required: u64, max_limit: u64) -> u64 {
+    let required = required.max(4);
+    let target = required
+        .max(256)
+        .checked_next_power_of_two()
+        .unwrap_or(max_limit);
+    target.min(max_limit).max(required)
 }
 
-/// Compiled threshold pipelines, built once per [`GpuFlow`] instead of
-/// per call (pipeline creation dominated small problems entirely).
+#[derive(Debug)]
+struct PooledBuffer {
+    buffer: wgpu::Buffer,
+    capacity: u64,
+}
+
+impl PooledBuffer {
+    fn new(device: &wgpu::Device, label: &str, capacity: u64, usage: wgpu::BufferUsages) -> Self {
+        let capacity = capacity.max(4);
+        let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some(label),
+            size: capacity,
+            usage,
+            mapped_at_creation: false,
+        });
+        Self { buffer, capacity }
+    }
+
+    /// Grows this buffer by power-of-two capacity when `required > self.capacity`.
+    /// Returns `true` iff a new buffer was allocated.
+    fn ensure(
+        &mut self,
+        device: &wgpu::Device,
+        label: &str,
+        required: u64,
+        max_limit: u64,
+        usage: wgpu::BufferUsages,
+    ) -> bool {
+        if self.capacity >= required {
+            return false;
+        }
+        let capacity = next_power_of_two_capacity(required, max_limit);
+        self.buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some(label),
+            size: capacity,
+            usage,
+            mapped_at_creation: false,
+        });
+        self.capacity = capacity;
+        true
+    }
+}
+
+/// Retained GPU buffer pool and cached bind groups for [`GpuFlow::threshold_cells`].
+#[derive(Debug)]
+struct ThresholdBufferPool {
+    classify_uniforms: wgpu::Buffer,
+    scan_uniforms: wgpu::Buffer,
+    totals_uniforms: wgpu::Buffer,
+    total_buffer: wgpu::Buffer,
+    values: PooledBuffer,
+    offsets: PooledBuffer,
+    connectivity: PooledBuffer,
+    flags: PooledBuffer,
+    scanned: PooledBuffer,
+    kept: PooledBuffer,
+    block_sums: PooledBuffer,
+    block_offsets: PooledBuffer,
+    readback_staging: PooledBuffer,
+    classify_group: wgpu::BindGroup,
+    scan_group: wgpu::BindGroup,
+    totals_group: wgpu::BindGroup,
+    scatter_group: wgpu::BindGroup,
+    #[cfg(test)]
+    reallocations: u64,
+    #[cfg(test)]
+    connectivity_uploads: u64,
+}
+
+impl ThresholdBufferPool {
+    fn make_classify_group(
+        device: &wgpu::Device,
+        layout: &wgpu::BindGroupLayout,
+        uniforms: &wgpu::Buffer,
+        values: &wgpu::Buffer,
+        offsets: &wgpu::Buffer,
+        connectivity: &wgpu::Buffer,
+        flags: &wgpu::Buffer,
+    ) -> wgpu::BindGroup {
+        device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("threshold classify bind group"),
+            layout,
+            entries: &[
+                bind(0, uniforms),
+                bind(1, values),
+                bind(2, offsets),
+                bind(3, connectivity),
+                bind(4, flags),
+            ],
+        })
+    }
+
+    fn make_scan_group(
+        device: &wgpu::Device,
+        layout: &wgpu::BindGroupLayout,
+        uniforms: &wgpu::Buffer,
+        flags: &wgpu::Buffer,
+        scanned: &wgpu::Buffer,
+        block_sums: &wgpu::Buffer,
+    ) -> wgpu::BindGroup {
+        device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("threshold scan bind group"),
+            layout,
+            entries: &[
+                bind(0, uniforms),
+                bind(1, flags),
+                bind(2, scanned),
+                bind(3, block_sums),
+            ],
+        })
+    }
+
+    fn make_totals_group(
+        device: &wgpu::Device,
+        layout: &wgpu::BindGroupLayout,
+        uniforms: &wgpu::Buffer,
+        block_sums: &wgpu::Buffer,
+        block_offsets: &wgpu::Buffer,
+        total_buffer: &wgpu::Buffer,
+    ) -> wgpu::BindGroup {
+        device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("threshold totals bind group"),
+            layout,
+            entries: &[
+                bind(0, uniforms),
+                bind(1, block_sums),
+                bind(2, block_offsets),
+                bind(3, total_buffer),
+            ],
+        })
+    }
+
+    fn make_scatter_group(
+        device: &wgpu::Device,
+        layout: &wgpu::BindGroupLayout,
+        uniforms: &wgpu::Buffer,
+        flags: &wgpu::Buffer,
+        scanned: &wgpu::Buffer,
+        block_offsets: &wgpu::Buffer,
+        kept: &wgpu::Buffer,
+    ) -> wgpu::BindGroup {
+        device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("threshold scatter bind group"),
+            layout,
+            entries: &[
+                bind(0, uniforms),
+                bind(1, flags),
+                bind(2, scanned),
+                bind(3, block_offsets),
+                bind(4, kept),
+            ],
+        })
+    }
+
+    fn new(
+        device: &wgpu::Device,
+        classify_layout: &wgpu::BindGroupLayout,
+        scan_layout: &wgpu::BindGroupLayout,
+        totals_layout: &wgpu::BindGroupLayout,
+        scatter_layout: &wgpu::BindGroupLayout,
+    ) -> Self {
+        let uniform_usage = wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST;
+        let make_uniform = |label: &str| {
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(label),
+                size: 32,
+                usage: uniform_usage,
+                mapped_at_creation: false,
+            })
+        };
+        let classify_uniforms = make_uniform("threshold classify uniforms");
+        let scan_uniforms = make_uniform("threshold scan uniforms");
+        let totals_uniforms = make_uniform("threshold totals uniforms");
+        let total_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("threshold total"),
+            size: 4,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+
+        let in_usage = wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST;
+        let scratch_usage = wgpu::BufferUsages::STORAGE;
+        let kept_usage = wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC;
+        let staging_usage = wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ;
+
+        let values = PooledBuffer::new(device, "threshold values", 4, in_usage);
+        let offsets = PooledBuffer::new(device, "threshold offsets", 4, in_usage);
+        let connectivity = PooledBuffer::new(device, "threshold connectivity", 4, in_usage);
+        let flags = PooledBuffer::new(device, "threshold flags", 4, scratch_usage);
+        let scanned = PooledBuffer::new(device, "threshold scan", 4, scratch_usage);
+        let kept = PooledBuffer::new(device, "threshold kept", 4, kept_usage);
+        let block_sums = PooledBuffer::new(device, "threshold block sums", 4, scratch_usage);
+        let block_offsets = PooledBuffer::new(device, "threshold block offsets", 4, scratch_usage);
+        let readback_staging = PooledBuffer::new(device, "threshold readback", 8, staging_usage);
+
+        let classify_group = Self::make_classify_group(
+            device,
+            classify_layout,
+            &classify_uniforms,
+            &values.buffer,
+            &offsets.buffer,
+            &connectivity.buffer,
+            &flags.buffer,
+        );
+        let scan_group = Self::make_scan_group(
+            device,
+            scan_layout,
+            &scan_uniforms,
+            &flags.buffer,
+            &scanned.buffer,
+            &block_sums.buffer,
+        );
+        let totals_group = Self::make_totals_group(
+            device,
+            totals_layout,
+            &totals_uniforms,
+            &block_sums.buffer,
+            &block_offsets.buffer,
+            &total_buffer,
+        );
+        let scatter_group = Self::make_scatter_group(
+            device,
+            scatter_layout,
+            &scan_uniforms,
+            &flags.buffer,
+            &scanned.buffer,
+            &block_offsets.buffer,
+            &kept.buffer,
+        );
+
+        Self {
+            classify_uniforms,
+            scan_uniforms,
+            totals_uniforms,
+            total_buffer,
+            values,
+            offsets,
+            connectivity,
+            flags,
+            scanned,
+            kept,
+            block_sums,
+            block_offsets,
+            readback_staging,
+            classify_group,
+            scan_group,
+            totals_group,
+            scatter_group,
+            #[cfg(test)]
+            reallocations: 0,
+            #[cfg(test)]
+            connectivity_uploads: 0,
+        }
+    }
+
+    #[cfg(test)]
+    fn record_reallocations(&mut self, count: u64) {
+        self.reallocations = self.reallocations.saturating_add(count);
+    }
+
+    #[cfg(test)]
+    fn record_connectivity_upload(&mut self) {
+        self.connectivity_uploads = self.connectivity_uploads.saturating_add(1);
+    }
+}
+
+fn write_uniform_words(queue: &wgpu::Queue, buffer: &wgpu::Buffer, words: &[u32]) {
+    let mut bytes = [0u8; 32];
+    for (i, &word) in words.iter().enumerate() {
+        bytes[i * 4..(i + 1) * 4].copy_from_slice(&word.to_le_bytes());
+    }
+    queue.write_buffer(buffer, 0, &bytes[..words.len() * 4]);
+}
+
+/// Compiled threshold pipelines and retained buffer pool, built once per
+/// [`GpuFlow`] instead of per call.
 #[derive(Debug)]
 pub(crate) struct ThresholdPipelines {
-    pub(crate) classify_layout: wgpu::BindGroupLayout,
-    pub(crate) classify: wgpu::ComputePipeline,
-    pub(crate) scan_layout: wgpu::BindGroupLayout,
-    pub(crate) scan: wgpu::ComputePipeline,
-    pub(crate) totals_layout: wgpu::BindGroupLayout,
-    pub(crate) totals: wgpu::ComputePipeline,
-    pub(crate) scatter_layout: wgpu::BindGroupLayout,
-    pub(crate) scatter: wgpu::ComputePipeline,
+    classify_layout: wgpu::BindGroupLayout,
+    classify: wgpu::ComputePipeline,
+    scan_layout: wgpu::BindGroupLayout,
+    scan: wgpu::ComputePipeline,
+    totals_layout: wgpu::BindGroupLayout,
+    totals: wgpu::ComputePipeline,
+    scatter_layout: wgpu::BindGroupLayout,
+    scatter: wgpu::ComputePipeline,
+    pool: std::sync::Mutex<ThresholdBufferPool>,
 }
 
 impl ThresholdPipelines {
@@ -377,6 +619,13 @@ impl ThresholdPipelines {
                 storage_binding(4, false),
             ],
         );
+        let pool = ThresholdBufferPool::new(
+            device,
+            &classify_layout,
+            &scan_layout,
+            &totals_layout,
+            &scatter_layout,
+        );
         Self {
             classify_layout,
             classify,
@@ -386,7 +635,17 @@ impl ThresholdPipelines {
             totals,
             scatter_layout,
             scatter,
+            pool: std::sync::Mutex::new(pool),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn stats(&self) -> (u64, u64) {
+        let pool = self
+            .pool
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        (pool.reallocations, pool.connectivity_uploads)
     }
 }
 
@@ -427,191 +686,342 @@ impl GpuFlow {
         if cell_count == 0 {
             return Ok(Vec::new());
         }
-        let packed: Vec<f32> = values
-            .iter()
-            .enumerate()
-            .map(|(index, value)| {
-                if field.is_valid(index) {
-                    *value as f32
-                } else {
-                    f32::NAN
-                }
-            })
-            .collect();
-        let device = &**self.device();
-        let queue = &**self.queue();
-        let too_large = |e: GpuError| TransformError::Degenerate(e.to_string());
-        for (label, elements) in [
-            ("threshold values", packed.len()),
-            ("threshold offsets", dataset.cells.offsets.len()),
-            ("threshold connectivity", dataset.cells.connectivity.len()),
-            ("threshold flags", cell_count),
-        ] {
-            checked_storage_bytes(elements, 4, device, label).map_err(too_large)?;
+
+        // Synchronous readback traps on the wasm main thread; fail before
+        // allocating/uploading buffers on wasm.
+        #[cfg(target_family = "wasm")]
+        {
+            let _ = (values, mode);
+            return Err(TransformError::Degenerate(
+                GpuError::Readback("blocking GPU readback unsupported on wasm".to_string())
+                    .to_string(),
+            ));
         }
-        let storage = wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST;
-        let make = |label: &str, bytes: &[u8], usage: wgpu::BufferUsages| {
-            let buffer = device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some(label),
-                size: (bytes.len() as u64).max(4),
-                usage,
-                mapped_at_creation: false,
-            });
-            queue.write_buffer(&buffer, 0, bytes);
-            buffer
-        };
-        let make_sized = |label: &str, size: u64, usage: wgpu::BufferUsages| {
-            device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some(label),
-                size: size.max(4),
-                usage,
-                mapped_at_creation: false,
-            })
-        };
-        let values_buffer = make("threshold values", bytemuck::cast_slice(&packed), storage);
-        // Cell offsets are u64 on the CPU; the kernel indexes u32.
-        let offsets32: Vec<u32> = dataset
-            .cells
-            .offsets
-            .iter()
-            .map(|&offset| {
-                u32::try_from(offset).map_err(|_| {
-                    TransformError::Degenerate("connectivity exceeds GPU u32 indexing".into())
+
+        #[cfg(not(target_family = "wasm"))]
+        {
+            let packed: Vec<f32> = values
+                .iter()
+                .enumerate()
+                .map(|(index, value)| {
+                    if field.is_valid(index) {
+                        *value as f32
+                    } else {
+                        f32::NAN
+                    }
                 })
-            })
-            .collect::<Result<_, _>>()?;
-        let offsets_buffer = make(
-            "threshold offsets",
-            bytemuck::cast_slice(&offsets32),
-            storage,
-        );
-        let connectivity_buffer = make(
-            "threshold connectivity",
-            bytemuck::cast_slice(&dataset.cells.connectivity),
-            storage,
-        );
-        let out_usage = wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC;
-        let flags_buffer = make_sized("threshold flags", (cell_count * 4) as u64, out_usage);
-        let scanned_buffer = make_sized("threshold scan", (cell_count * 4) as u64, out_usage);
-        let kept_buffer = make_sized("threshold kept", (cell_count * 4) as u64, out_usage);
-        let blocks = cell_count.div_ceil(4096);
-        let block_sums = make_sized("threshold block sums", (blocks * 4) as u64, out_usage);
-        let block_offsets = make_sized("threshold block offsets", (blocks * 4) as u64, out_usage);
-        let total_buffer = make_sized("threshold total", 4, out_usage);
-        let pipelines = &self.threshold;
-        let (classify_layout, classify_pipeline) =
-            (&pipelines.classify_layout, &pipelines.classify);
-        let (scan_layout, scan_pipeline) = (&pipelines.scan_layout, &pipelines.scan);
-        let (totals_layout, totals_pipeline) = (&pipelines.totals_layout, &pipelines.totals);
-        let (scatter_layout, scatter_pipeline) = (&pipelines.scatter_layout, &pipelines.scatter);
-        let (classify_x, classify_y, classify_stride) =
-            dispatch_plan(cell_count, device).map_err(too_large)?;
-        let max_dim = device.limits().max_compute_workgroups_per_dimension;
-        let scan_x = (blocks as u32).min(max_dim);
-        let scan_y = (blocks as u32).div_ceil(scan_x.max(1));
-        if scan_y > max_dim {
-            return Err(TransformError::Degenerate(
-                "threshold scan grid exceeded".into(),
-            ));
-        }
-
-        // One uniform buffer per stage so all four dispatches can ride
-        // a single encoder/submission (queue writes between passes of
-        // one encoder would not be ordered per-pass).
-        let make_uniforms = |words: &[u32]| {
-            let buffer = device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("threshold uniforms"),
-                size: 32,
-                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            });
-            let mut bytes = Vec::with_capacity(32);
-            for word in words {
-                bytes.extend_from_slice(&word.to_le_bytes());
+                .collect();
+            let device = &**self.device();
+            let queue = &**self.queue();
+            let too_large = |e: GpuError| TransformError::Degenerate(e.to_string());
+            let values_bytes =
+                checked_storage_bytes(packed.len(), 4, device, "threshold values")
+                    .map_err(too_large)?;
+            let cell_bytes = checked_storage_bytes(cell_count, 4, device, "threshold flags")
+                .map_err(too_large)?;
+            let blocks = cell_count.div_ceil(4096);
+            let block_bytes =
+                checked_storage_bytes(blocks, 4, device, "threshold block sums")
+                    .map_err(too_large)?;
+            let limits = device.limits();
+            let max_storage = limits
+                .max_buffer_size
+                .min(limits.max_storage_buffer_binding_size);
+            let readback_bytes = cell_count
+                .checked_add(1)
+                .and_then(|words| words.checked_mul(4))
+                .and_then(|bytes| u64::try_from(bytes).ok())
+                .ok_or_else(|| {
+                    TransformError::Degenerate("threshold readback: size overflow".into())
+                })?;
+            if readback_bytes > limits.max_buffer_size {
+                return Err(TransformError::Degenerate(format!(
+                    "threshold readback: {readback_bytes} bytes exceeds device limit {}",
+                    limits.max_buffer_size
+                )));
             }
-            queue.write_buffer(&buffer, 0, &bytes);
-            buffer
-        };
-        let classify_uniforms = make_uniforms(&[
-            cell_count as u32,
-            classify_stride,
-            (lower as f32).to_bits(),
-            (upper as f32).to_bits(),
-            u32::from(mode == ThresholdMode::Any),
-            u32::from(association == Association::Cell),
-        ]);
-        let scan_uniforms = make_uniforms(&[cell_count as u32, scan_x]);
-        let totals_uniforms = make_uniforms(&[blocks as u32]);
-        let classify_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("threshold classify bind group"),
-            layout: classify_layout,
-            entries: &[
-                bind(0, &classify_uniforms),
-                bind(1, &values_buffer),
-                bind(2, &offsets_buffer),
-                bind(3, &connectivity_buffer),
-                bind(4, &flags_buffer),
-            ],
-        });
-        let scan_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("threshold scan bind group"),
-            layout: scan_layout,
-            entries: &[
-                bind(0, &scan_uniforms),
-                bind(1, &flags_buffer),
-                bind(2, &scanned_buffer),
-                bind(3, &block_sums),
-            ],
-        });
-        let totals_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("threshold totals bind group"),
-            layout: totals_layout,
-            entries: &[
-                bind(0, &totals_uniforms),
-                bind(1, &block_sums),
-                bind(2, &block_offsets),
-                bind(3, &total_buffer),
-            ],
-        });
-        let scatter_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("threshold scatter bind group"),
-            layout: scatter_layout,
-            entries: &[
-                bind(0, &scan_uniforms),
-                bind(1, &flags_buffer),
-                bind(2, &scanned_buffer),
-                bind(3, &block_offsets),
-                bind(4, &kept_buffer),
-            ],
-        });
-        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("gpu threshold"),
-        });
-        for (pipeline, group, x, y) in [
-            (classify_pipeline, &classify_group, classify_x, classify_y),
-            (scan_pipeline, &scan_group, scan_x, scan_y),
-            (totals_pipeline, &totals_group, 1, 1),
-            (scatter_pipeline, &scatter_group, scan_x, scan_y),
-        ] {
-            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("gpu threshold pass"),
-                timestamp_writes: None,
-            });
-            pass.set_pipeline(pipeline);
-            pass.set_bind_group(0, group, &[]);
-            pass.dispatch_workgroups(x, y, 1);
-        }
-        queue.submit([encoder.finish()]);
 
-        let total = read_u32_buffer(device, queue, &total_buffer, 1).map_err(too_large)?;
-        let kept = total.first().copied().unwrap_or(0) as usize;
-        if kept > cell_count {
-            return Err(TransformError::Degenerate(
-                "GPU threshold produced an out-of-range count".into(),
-            ));
+            // Only point-associated thresholds consult cell offsets and connectivity.
+            let point_topology = if association == Association::Point {
+                let offsets_bytes = checked_storage_bytes(
+                    dataset.cells.offsets.len(),
+                    4,
+                    device,
+                    "threshold offsets",
+                )
+                .map_err(too_large)?;
+                let connectivity_bytes = checked_storage_bytes(
+                    dataset.cells.connectivity.len(),
+                    4,
+                    device,
+                    "threshold connectivity",
+                )
+                .map_err(too_large)?;
+                let offsets32: Vec<u32> = dataset
+                    .cells
+                    .offsets
+                    .iter()
+                    .map(|&offset| {
+                        u32::try_from(offset).map_err(|_| {
+                            TransformError::Degenerate(
+                                "connectivity exceeds GPU u32 indexing".into(),
+                            )
+                        })
+                    })
+                    .collect::<Result<_, _>>()?;
+                Some((offsets_bytes, connectivity_bytes, offsets32))
+            } else {
+                None
+            };
+
+            let (classify_x, classify_y, classify_stride) =
+                dispatch_plan(cell_count, device).map_err(too_large)?;
+            let max_dim = limits.max_compute_workgroups_per_dimension;
+            let scan_x = (blocks as u32).min(max_dim);
+            let scan_y = (blocks as u32).div_ceil(scan_x.max(1));
+            if scan_y > max_dim {
+                return Err(TransformError::Degenerate(
+                    "threshold scan grid exceeded".into(),
+                ));
+            }
+
+            let pipelines = &self.threshold;
+            let mut pool = pipelines
+                .pool
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+            let in_usage = wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST;
+            let scratch_usage = wgpu::BufferUsages::STORAGE;
+            let kept_usage = wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC;
+            let staging_usage = wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ;
+
+            let values_grew = pool.values.ensure(
+                device,
+                "threshold values",
+                values_bytes,
+                max_storage,
+                in_usage,
+            );
+            let (offsets_grew, conn_grew) =
+                if let Some((offsets_bytes, connectivity_bytes, _)) = &point_topology {
+                    (
+                        pool.offsets.ensure(
+                            device,
+                            "threshold offsets",
+                            *offsets_bytes,
+                            max_storage,
+                            in_usage,
+                        ),
+                        pool.connectivity.ensure(
+                            device,
+                            "threshold connectivity",
+                            *connectivity_bytes,
+                            max_storage,
+                            in_usage,
+                        ),
+                    )
+                } else {
+                    (false, false)
+                };
+            let flags_grew = pool.flags.ensure(
+                device,
+                "threshold flags",
+                cell_bytes,
+                max_storage,
+                scratch_usage,
+            );
+            let scanned_grew = pool.scanned.ensure(
+                device,
+                "threshold scan",
+                cell_bytes,
+                max_storage,
+                scratch_usage,
+            );
+            let kept_grew = pool.kept.ensure(
+                device,
+                "threshold kept",
+                cell_bytes,
+                max_storage,
+                kept_usage,
+            );
+            let block_sums_grew = pool.block_sums.ensure(
+                device,
+                "threshold block sums",
+                block_bytes,
+                max_storage,
+                scratch_usage,
+            );
+            let block_offsets_grew = pool.block_offsets.ensure(
+                device,
+                "threshold block offsets",
+                block_bytes,
+                max_storage,
+                scratch_usage,
+            );
+            let staging_grew = pool.readback_staging.ensure(
+                device,
+                "threshold readback",
+                readback_bytes,
+                limits.max_buffer_size,
+                staging_usage,
+            );
+
+            #[cfg(test)]
+            let grew_count = u64::from(values_grew)
+                + u64::from(offsets_grew)
+                + u64::from(conn_grew)
+                + u64::from(flags_grew)
+                + u64::from(scanned_grew)
+                + u64::from(kept_grew)
+                + u64::from(block_sums_grew)
+                + u64::from(block_offsets_grew)
+                + u64::from(staging_grew);
+            #[cfg(test)]
+            pool.record_reallocations(grew_count);
+            let _ = staging_grew;
+
+            if values_grew || offsets_grew || conn_grew || flags_grew {
+                pool.classify_group = ThresholdBufferPool::make_classify_group(
+                    device,
+                    &pipelines.classify_layout,
+                    &pool.classify_uniforms,
+                    &pool.values.buffer,
+                    &pool.offsets.buffer,
+                    &pool.connectivity.buffer,
+                    &pool.flags.buffer,
+                );
+            }
+            if flags_grew || scanned_grew || block_sums_grew {
+                pool.scan_group = ThresholdBufferPool::make_scan_group(
+                    device,
+                    &pipelines.scan_layout,
+                    &pool.scan_uniforms,
+                    &pool.flags.buffer,
+                    &pool.scanned.buffer,
+                    &pool.block_sums.buffer,
+                );
+            }
+            if block_sums_grew || block_offsets_grew {
+                pool.totals_group = ThresholdBufferPool::make_totals_group(
+                    device,
+                    &pipelines.totals_layout,
+                    &pool.totals_uniforms,
+                    &pool.block_sums.buffer,
+                    &pool.block_offsets.buffer,
+                    &pool.total_buffer,
+                );
+            }
+            if flags_grew || scanned_grew || block_offsets_grew || kept_grew {
+                pool.scatter_group = ThresholdBufferPool::make_scatter_group(
+                    device,
+                    &pipelines.scatter_layout,
+                    &pool.scan_uniforms,
+                    &pool.flags.buffer,
+                    &pool.scanned.buffer,
+                    &pool.block_offsets.buffer,
+                    &pool.kept.buffer,
+                );
+            }
+
+            if !packed.is_empty() {
+                queue.write_buffer(&pool.values.buffer, 0, bytemuck::cast_slice(&packed));
+            }
+            if let Some((_, _, offsets32)) = &point_topology {
+                if !offsets32.is_empty() {
+                    queue.write_buffer(&pool.offsets.buffer, 0, bytemuck::cast_slice(offsets32));
+                }
+                if !dataset.cells.connectivity.is_empty() {
+                    queue.write_buffer(
+                        &pool.connectivity.buffer,
+                        0,
+                        bytemuck::cast_slice(&dataset.cells.connectivity),
+                    );
+                }
+                #[cfg(test)]
+                pool.record_connectivity_upload();
+            }
+
+            write_uniform_words(
+                queue,
+                &pool.classify_uniforms,
+                &[
+                    cell_count as u32,
+                    classify_stride,
+                    (lower as f32).to_bits(),
+                    (upper as f32).to_bits(),
+                    u32::from(mode == ThresholdMode::Any),
+                    u32::from(association == Association::Cell),
+                ],
+            );
+            write_uniform_words(queue, &pool.scan_uniforms, &[cell_count as u32, scan_x]);
+            write_uniform_words(queue, &pool.totals_uniforms, &[blocks as u32]);
+
+            let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("gpu threshold"),
+            });
+            for (pipeline, group, x, y) in [
+                (&pipelines.classify, &pool.classify_group, classify_x, classify_y),
+                (&pipelines.scan, &pool.scan_group, scan_x, scan_y),
+                (&pipelines.totals, &pool.totals_group, 1, 1),
+                (&pipelines.scatter, &pool.scatter_group, scan_x, scan_y),
+            ] {
+                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("gpu threshold pass"),
+                    timestamp_writes: None,
+                });
+                pass.set_pipeline(pipeline);
+                pass.set_bind_group(0, group, &[]);
+                pass.dispatch_workgroups(x, y, 1);
+            }
+            // Fuse total_count (4 bytes at offset 0) and compacted cell indices
+            // (cell_count * 4 bytes at offset 4) into ONE submission and ONE readback.
+            encoder.copy_buffer_to_buffer(
+                &pool.total_buffer,
+                0,
+                &pool.readback_staging.buffer,
+                0,
+                4,
+            );
+            encoder.copy_buffer_to_buffer(
+                &pool.kept.buffer,
+                0,
+                &pool.readback_staging.buffer,
+                4,
+                (cell_count * 4) as u64,
+            );
+            queue.submit([encoder.finish()]);
+
+            let slice = pool.readback_staging.buffer.slice(..readback_bytes);
+            let (tx, rx) = std::sync::mpsc::channel();
+            slice.map_async(wgpu::MapMode::Read, move |result| {
+                let _ = tx.send(result);
+            });
+            device
+                .poll(wgpu::PollType::Wait {
+                    submission_index: None,
+                    timeout: Some(std::time::Duration::from_secs(10)),
+                })
+                .map_err(|e| too_large(GpuError::Readback(e.to_string())))?;
+            rx.recv()
+                .map_err(|e| too_large(GpuError::Readback(e.to_string())))?
+                .map_err(|e| too_large(GpuError::Readback(e.to_string())))?;
+
+            let result = {
+                let data = slice.get_mapped_range();
+                let words: &[u32] = bytemuck::cast_slice(&data[..readback_bytes as usize]);
+                let kept = words[0] as usize;
+                if kept > cell_count {
+                    Err(TransformError::Degenerate(
+                        "GPU threshold produced an out-of-range count".into(),
+                    ))
+                } else {
+                    Ok(words[1..=kept].iter().map(|&cell| cell as usize).collect())
+                }
+            };
+            pool.readback_staging.buffer.unmap();
+            result
         }
-        let indices = read_u32_buffer(device, queue, &kept_buffer, kept).map_err(too_large)?;
-        Ok(indices.iter().map(|&cell| cell as usize).collect())
     }
 }
 
@@ -811,5 +1221,55 @@ mod tests {
             .filter(|&i| (1..=3).contains(&(i % 5)))
             .collect();
         assert_eq!(kept_gpu, kept_cpu);
+    }
+
+    #[test]
+    fn pooled_capacity_grows_by_power_of_two_and_clamps_to_limit() {
+        assert_eq!(next_power_of_two_capacity(0, 1024), 256);
+        assert_eq!(next_power_of_two_capacity(4, 1024), 256);
+        assert_eq!(next_power_of_two_capacity(256, 1024), 256);
+        assert_eq!(next_power_of_two_capacity(257, 1024), 512);
+        assert_eq!(next_power_of_two_capacity(700, 1000), 1000);
+        assert_eq!(next_power_of_two_capacity(1000, 1000), 1000);
+        assert_eq!(next_power_of_two_capacity(12, 64), 64);
+    }
+
+    #[test]
+    fn gpu_threshold_reuses_pooled_buffers_and_skips_cell_connectivity_uploads() {
+        let Some(gpu) = gpu() else { return };
+        let ds = grid();
+        // Cell-associated threshold must never upload offsets or connectivity.
+        let first = gpu
+            .threshold_cells(&ds, "c", Association::Cell, -0.3, 0.1, ThresholdMode::All)
+            .unwrap();
+        let (reallocs_after_first, conn_after_first) = gpu.threshold.stats();
+        assert_eq!(
+            conn_after_first, 0,
+            "Association::Cell must skip connectivity uploads"
+        );
+        assert!(reallocs_after_first > 0);
+
+        // Repeating on the same size must reuse all pooled buffers with zero reallocations.
+        let second = gpu
+            .threshold_cells(&ds, "c", Association::Cell, -0.3, 0.1, ThresholdMode::All)
+            .unwrap();
+        assert_eq!(first, second);
+        let (reallocs_after_second, conn_after_second) = gpu.threshold.stats();
+        assert_eq!(reallocs_after_second, reallocs_after_first);
+        assert_eq!(conn_after_second, 0);
+
+        // Point-associated threshold uploads topology, then reuses buffers on repeat calls.
+        let pt1 = gpu
+            .threshold_cells(&ds, "p", Association::Point, -0.2, 0.6, ThresholdMode::All)
+            .unwrap();
+        let (reallocs_pt1, conn_pt1) = gpu.threshold.stats();
+        assert_eq!(conn_pt1, 1);
+        let pt2 = gpu
+            .threshold_cells(&ds, "p", Association::Point, -0.2, 0.6, ThresholdMode::Any)
+            .unwrap();
+        let (reallocs_pt2, conn_pt2) = gpu.threshold.stats();
+        assert_eq!(reallocs_pt2, reallocs_pt1);
+        assert_eq!(conn_pt2, 2);
+        assert!(pt2.len() >= pt1.len());
     }
 }

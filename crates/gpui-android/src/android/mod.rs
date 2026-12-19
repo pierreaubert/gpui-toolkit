@@ -235,8 +235,12 @@ pub enum TouchTool {
     Other,
 }
 
+/// Inline capacity for coalesced historical motion samples on the 120–240 Hz
+/// touch input path, eliminating per-event heap allocations for typical batches.
+pub type TouchHistory = smallvec::SmallVec<[HistoricalTouchPoint; 8]>;
+
 /// A coalesced historical sample for one Android pointer.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default)]
 pub struct HistoricalTouchPoint {
     /// Monotonic sample timestamp in nanoseconds.
     pub timestamp_ns: u64,
@@ -263,7 +267,7 @@ pub struct TouchPoint {
     /// Current contact pressure when supported.
     pub pressure: Option<f32>,
     /// Historical motion samples preserved from this MotionEvent.
-    pub history: Vec<HistoricalTouchPoint>,
+    pub history: TouchHistory,
 }
 
 // ── shared logging helper ─────────────────────────────────────────────────────

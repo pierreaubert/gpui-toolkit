@@ -23,6 +23,40 @@ use std::time::Instant;
 pub(super) const COMPARE_LOGICAL_W: f32 = 160.0;
 pub(super) const COMPARE_LOGICAL_H: f32 = 120.0;
 
+/// Cache key identifying one CPU-vs-GPU backend comparison snapshot.
+///
+/// Captures story identity, preset, prop revision, logical dimensions, and
+/// pixel scale so snapshots are recomputed only when any visible input changes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct BackendCompareKey {
+    pub story_id: String,
+    pub preset: String,
+    pub props_revision: u64,
+    pub width_bits: u32,
+    pub height_bits: u32,
+    pub scale_bits: u32,
+}
+
+impl BackendCompareKey {
+    pub(super) fn new(
+        story_id: &str,
+        preset: &str,
+        props_revision: u64,
+        logical_width: f32,
+        logical_height: f32,
+        scale: f32,
+    ) -> Self {
+        Self {
+            story_id: story_id.to_owned(),
+            preset: preset.to_owned(),
+            props_revision,
+            width_bits: logical_width.to_bits(),
+            height_bits: logical_height.to_bits(),
+            scale_bits: scale.to_bits(),
+        }
+    }
+}
+
 /// Display-ready result of one CPU-vs-GPU comparison.
 #[derive(Clone)]
 pub(super) struct BackendCompareResult {
@@ -33,6 +67,95 @@ pub(super) struct BackendCompareResult {
     pub gpu_error: Option<String>,
     pub cpu_ms: f64,
     pub gpu_ms: f64,
+}
+
+/// Keyed asynchronous snapshot cache for the backend-compare story.
+///
+/// Tracks the last completed snapshot and any in-flight background capture so
+/// `render()` never blocks on GPU readback or pixel swizzling, deduplicates
+/// concurrent requests for the same key (e.g. across matrix cells), discards
+/// stale out-of-order completions, and queues replaced `RenderImage`s for
+/// `window.drop_image(...)`.
+#[derive(Default)]
+pub(super) struct BackendCompareCache {
+    completed_key: Option<BackendCompareKey>,
+    pending_key: Option<BackendCompareKey>,
+    generation: u64,
+    completed_generation: u64,
+    result: Option<BackendCompareResult>,
+    stale_images: Vec<Arc<RenderImage>>,
+}
+
+impl BackendCompareCache {
+    /// Returns the cached snapshot when it matches `key`.
+    pub(super) fn result_for(&self, key: &BackendCompareKey) -> Option<BackendCompareResult> {
+        if self.completed_key.as_ref() == Some(key) {
+            self.result.clone()
+        } else {
+            None
+        }
+    }
+
+    /// Registers a background capture request for `key`.
+    ///
+    /// Returns `Some(generation)` only when the caller should spawn a new
+    /// background task; returns `None` if `key` is already cached or in flight.
+    pub(super) fn request_snapshot(&mut self, key: BackendCompareKey) -> Option<u64> {
+        if self.completed_key.as_ref() == Some(&key) || self.pending_key.as_ref() == Some(&key) {
+            return None;
+        }
+        self.generation = self.generation.wrapping_add(1);
+        self.pending_key = Some(key);
+        Some(self.generation)
+    }
+
+    /// Applies a finished background capture if its generation and key still
+    /// match the active pending request.
+    ///
+    /// Returns `true` when the cache updated and the UI should be notified.
+    pub(super) fn finish_snapshot(
+        &mut self,
+        key: BackendCompareKey,
+        generation: u64,
+        result: BackendCompareResult,
+    ) -> bool {
+        if self.generation != generation || self.pending_key.as_ref() != Some(&key) {
+            return false;
+        }
+        if let Some(old) = self.result.replace(result) {
+            self.stale_images.push(old.cpu);
+            if let Some(gpu) = old.gpu {
+                self.stale_images.push(gpu);
+            }
+            if let Some(diff) = old.diff {
+                self.stale_images.push(diff);
+            }
+        }
+        self.completed_key = Some(key);
+        self.pending_key = None;
+        self.completed_generation = generation;
+        true
+    }
+
+    /// Invalidates any in-flight request when the comparison panel is hidden
+    /// so its eventual completion will not trigger an unnecessary redraw.
+    pub(super) fn cancel_pending(&mut self) {
+        if self.pending_key.take().is_some() {
+            self.generation = self.generation.wrapping_add(1);
+        }
+    }
+
+    /// Drains previously displayed images that have been replaced and must be
+    /// evicted from the window's image atlas via `window.drop_image(...)`.
+    pub(super) fn drain_stale_images(&mut self) -> std::vec::Drain<'_, Arc<RenderImage>> {
+        self.stale_images.drain(..)
+    }
+
+    /// Monotonic generation of the last completed snapshot, used to notify
+    /// `LabPreviewArea` when background results arrive.
+    pub(super) const fn completed_generation(&self) -> u64 {
+        self.completed_generation
+    }
 }
 
 /// One of the `preset` story choices.
@@ -201,13 +324,13 @@ pub(super) fn run_backend_compare(preset: &str, scale: f32) -> BackendCompareRes
     let gpu_pixels = snapshot_for_compare(&scene, width, height, scale);
     let gpu_ms = gpu_start.elapsed().as_secs_f64() * 1000.0;
 
-    let cpu = display_image(cpu_pixels.clone(), width, height);
     match gpu_pixels {
         Ok(pixels) => {
             let stats = compare_rgba(&cpu_pixels, &pixels, 8);
             let diff = stats
                 .and(diff_image_rgba(&cpu_pixels, &pixels, 4.0))
                 .map(|rgba| display_image(rgba, width, height));
+            let cpu = display_image(cpu_pixels, width, height);
             BackendCompareResult {
                 cpu,
                 gpu: Some(display_image(pixels, width, height)),
@@ -219,7 +342,7 @@ pub(super) fn run_backend_compare(preset: &str, scale: f32) -> BackendCompareRes
             }
         }
         Err(err) => BackendCompareResult {
-            cpu,
+            cpu: display_image(cpu_pixels, width, height),
             gpu: None,
             diff: None,
             stats: None,
@@ -232,9 +355,29 @@ pub(super) fn run_backend_compare(preset: &str, scale: f32) -> BackendCompareRes
 
 #[cfg(test)]
 mod backend_compare_tests {
-    use super::{FORCE_NO_GPU_SNAPSHOT, compare_preset_scene, run_backend_compare};
+    use super::{
+        BackendCompareCache, BackendCompareKey, BackendCompareResult, COMPARE_LOGICAL_H,
+        COMPARE_LOGICAL_W, FORCE_NO_GPU_SNAPSHOT, compare_preset_scene, display_image,
+        run_backend_compare,
+    };
     use d3rs::vello2d::CpuRasterizer;
+    use std::sync::Arc;
     use std::sync::atomic::Ordering;
+
+    fn dummy_result(with_gpu: bool) -> BackendCompareResult {
+        let cpu = display_image(vec![255, 0, 0, 255], 1, 1);
+        let gpu = with_gpu.then(|| display_image(vec![0, 255, 0, 255], 1, 1));
+        let diff = with_gpu.then(|| display_image(vec![0, 0, 255, 255], 1, 1));
+        BackendCompareResult {
+            cpu,
+            gpu,
+            diff,
+            stats: None,
+            gpu_error: None,
+            cpu_ms: 1.0,
+            gpu_ms: 2.0,
+        }
+    }
 
     #[test]
     fn presets_build_non_empty_scenes() {
@@ -271,5 +414,104 @@ mod backend_compare_tests {
         let result = run_backend_compare("strokes", 1.0);
         FORCE_NO_GPU_SNAPSHOT.store(false, Ordering::Relaxed);
         assert!(result.stats.is_some() || result.gpu_error.is_some());
+    }
+
+    #[test]
+    fn cache_deduplicates_pending_and_reuses_completed_snapshots() {
+        let mut cache = BackendCompareCache::default();
+        let key = BackendCompareKey::new(
+            "audio-kit.backend-compare",
+            "knob",
+            0,
+            COMPARE_LOGICAL_W,
+            COMPARE_LOGICAL_H,
+            2.0,
+        );
+        assert!(cache.result_for(&key).is_none());
+
+        let gen1 = cache
+            .request_snapshot(key.clone())
+            .expect("first request spawns background capture");
+        assert!(
+            cache.request_snapshot(key.clone()).is_none(),
+            "duplicate request while pending must not respawn"
+        );
+
+        let result = dummy_result(true);
+        assert!(cache.finish_snapshot(key.clone(), gen1, result));
+        assert_eq!(cache.completed_generation(), gen1);
+        assert!(cache.result_for(&key).is_some());
+        assert!(
+            cache.request_snapshot(key).is_none(),
+            "completed key must not respawn"
+        );
+    }
+
+    #[test]
+    fn cache_discards_stale_completion_and_queues_replaced_images_for_drop() {
+        let mut cache = BackendCompareCache::default();
+        let key_knob = BackendCompareKey::new(
+            "audio-kit.backend-compare",
+            "knob",
+            1,
+            COMPARE_LOGICAL_W,
+            COMPARE_LOGICAL_H,
+            2.0,
+        );
+        let key_spectrum = BackendCompareKey::new(
+            "audio-kit.backend-compare",
+            "spectrum",
+            2,
+            COMPARE_LOGICAL_W,
+            COMPARE_LOGICAL_H,
+            2.0,
+        );
+
+        let gen1 = cache.request_snapshot(key_knob.clone()).unwrap();
+        let first = dummy_result(true);
+        let first_cpu = Arc::clone(&first.cpu);
+        assert!(cache.finish_snapshot(key_knob, gen1, first));
+
+        let gen2 = cache.request_snapshot(key_spectrum.clone()).unwrap();
+        let key_strokes = BackendCompareKey::new(
+            "audio-kit.backend-compare",
+            "strokes",
+            3,
+            COMPARE_LOGICAL_W,
+            COMPARE_LOGICAL_H,
+            1.0,
+        );
+        let gen3 = cache.request_snapshot(key_strokes.clone()).unwrap();
+
+        // Out-of-order completion for superseded gen2 is ignored.
+        assert!(!cache.finish_snapshot(key_spectrum, gen2, dummy_result(true)));
+        assert_eq!(cache.drain_stale_images().count(), 0);
+
+        // Current gen3 completes and queues all three images from `first` as stale.
+        assert!(cache.finish_snapshot(key_strokes.clone(), gen3, dummy_result(false)));
+        let stale: Vec<_> = cache.drain_stale_images().collect();
+        assert_eq!(stale.len(), 3);
+        assert!(Arc::ptr_eq(&stale[0], &first_cpu));
+        assert!(cache.result_for(&key_strokes).is_some());
+    }
+
+    #[test]
+    fn cache_cancel_pending_ignores_hidden_panel_completion() {
+        let mut cache = BackendCompareCache::default();
+        let key = BackendCompareKey::new(
+            "audio-kit.backend-compare",
+            "knob",
+            0,
+            COMPARE_LOGICAL_W,
+            COMPARE_LOGICAL_H,
+            2.0,
+        );
+        let gen1 = cache.request_snapshot(key.clone()).unwrap();
+        cache.cancel_pending();
+        assert!(!cache.finish_snapshot(key.clone(), gen1, dummy_result(true)));
+        assert!(cache.result_for(&key).is_none());
+        // Requesting again after panel becomes visible spawns a fresh generation.
+        let gen2 = cache.request_snapshot(key).unwrap();
+        assert_ne!(gen1, gen2);
     }
 }

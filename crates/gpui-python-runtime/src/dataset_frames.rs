@@ -1,14 +1,19 @@
 //! Bounded binary Arrow-IPC frames for revisioned dataset resources.
-use arrow_array::RecordBatch;
+use arrow_array::{
+    Array, BooleanArray, Float32Array, Float64Array, Int8Array, Int16Array, Int32Array,
+    Int64Array, LargeStringArray, RecordBatch, StringArray, StringViewArray, UInt8Array,
+    UInt16Array, UInt32Array, UInt64Array,
+};
 use arrow_cast::display::{ArrayFormatter, FormatOptions};
 use arrow_ipc::reader::StreamReader;
 use memmap2::{Mmap, MmapOptions};
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use thiserror::Error;
 
 pub const MAX_DATASET_FRAME_BYTES: usize = 16 * 1024 * 1024;
@@ -473,10 +478,330 @@ impl PendingDataset {
     }
 }
 
+#[derive(Debug)]
+struct StoredDatasetFrame {
+    frame: DatasetFrame,
+    decoded: OnceLock<Result<Arc<Vec<RecordBatch>>, String>>,
+}
+
+impl StoredDatasetFrame {
+    fn new(frame: DatasetFrame) -> Self {
+        Self {
+            frame,
+            decoded: OnceLock::new(),
+        }
+    }
+
+    fn with_batches(frame: DatasetFrame, batches: Vec<RecordBatch>) -> Self {
+        let decoded = OnceLock::new();
+        let _ = decoded.set(Ok(Arc::new(batches)));
+        Self { frame, decoded }
+    }
+}
+
+fn decode_arrow_ipc_batches(bytes: &[u8]) -> Result<Vec<RecordBatch>, DatasetFrameError> {
+    let reader = StreamReader::try_new(Cursor::new(bytes), None)
+        .map_err(|error| DatasetFrameError::Decode(error.to_string()))?;
+    reader
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|error| DatasetFrameError::Decode(error.to_string()))
+}
+
+enum NumericColumn<'a> {
+    Float64(&'a Float64Array),
+    Float32(&'a Float32Array),
+    Int64(&'a Int64Array),
+    Int32(&'a Int32Array),
+    Int16(&'a Int16Array),
+    Int8(&'a Int8Array),
+    UInt64(&'a UInt64Array),
+    UInt32(&'a UInt32Array),
+    UInt16(&'a UInt16Array),
+    UInt8(&'a UInt8Array),
+    Utf8(&'a StringArray),
+    LargeUtf8(&'a LargeStringArray),
+    Utf8View(&'a StringViewArray),
+    Fallback(&'a dyn Array, ArrayFormatter<'a>),
+}
+
+impl<'a> NumericColumn<'a> {
+    fn try_new(array: &'a dyn Array) -> Result<Self, DatasetFrameError> {
+        let any = array.as_any();
+        if let Some(arr) = any.downcast_ref::<Float64Array>() {
+            Ok(Self::Float64(arr))
+        } else if let Some(arr) = any.downcast_ref::<Float32Array>() {
+            Ok(Self::Float32(arr))
+        } else if let Some(arr) = any.downcast_ref::<Int64Array>() {
+            Ok(Self::Int64(arr))
+        } else if let Some(arr) = any.downcast_ref::<Int32Array>() {
+            Ok(Self::Int32(arr))
+        } else if let Some(arr) = any.downcast_ref::<Int16Array>() {
+            Ok(Self::Int16(arr))
+        } else if let Some(arr) = any.downcast_ref::<Int8Array>() {
+            Ok(Self::Int8(arr))
+        } else if let Some(arr) = any.downcast_ref::<UInt64Array>() {
+            Ok(Self::UInt64(arr))
+        } else if let Some(arr) = any.downcast_ref::<UInt32Array>() {
+            Ok(Self::UInt32(arr))
+        } else if let Some(arr) = any.downcast_ref::<UInt16Array>() {
+            Ok(Self::UInt16(arr))
+        } else if let Some(arr) = any.downcast_ref::<UInt8Array>() {
+            Ok(Self::UInt8(arr))
+        } else if let Some(arr) = any.downcast_ref::<StringArray>() {
+            Ok(Self::Utf8(arr))
+        } else if let Some(arr) = any.downcast_ref::<LargeStringArray>() {
+            Ok(Self::LargeUtf8(arr))
+        } else if let Some(arr) = any.downcast_ref::<StringViewArray>() {
+            Ok(Self::Utf8View(arr))
+        } else {
+            let formatter = ArrayFormatter::try_new(array, &FormatOptions::default())
+                .map_err(|error| DatasetFrameError::Decode(error.to_string()))?;
+            Ok(Self::Fallback(array, formatter))
+        }
+    }
+
+    fn is_native_numeric(&self) -> bool {
+        matches!(
+            self,
+            Self::Float64(_)
+                | Self::Float32(_)
+                | Self::Int64(_)
+                | Self::Int32(_)
+                | Self::Int16(_)
+                | Self::Int8(_)
+                | Self::UInt64(_)
+                | Self::UInt32(_)
+                | Self::UInt16(_)
+                | Self::UInt8(_)
+        )
+    }
+
+    #[allow(clippy::cast_precision_loss)]
+    fn value(&self, row: usize) -> Option<f64> {
+        match self {
+            Self::Float64(arr) => (!arr.is_null(row)).then(|| arr.value(row)),
+            Self::Float32(arr) => (!arr.is_null(row)).then(|| f64::from(arr.value(row))),
+            Self::Int64(arr) => (!arr.is_null(row)).then(|| arr.value(row) as f64),
+            Self::Int32(arr) => (!arr.is_null(row)).then(|| f64::from(arr.value(row))),
+            Self::Int16(arr) => (!arr.is_null(row)).then(|| f64::from(arr.value(row))),
+            Self::Int8(arr) => (!arr.is_null(row)).then(|| f64::from(arr.value(row))),
+            Self::UInt64(arr) => (!arr.is_null(row)).then(|| arr.value(row) as f64),
+            Self::UInt32(arr) => (!arr.is_null(row)).then(|| f64::from(arr.value(row))),
+            Self::UInt16(arr) => (!arr.is_null(row)).then(|| f64::from(arr.value(row))),
+            Self::UInt8(arr) => (!arr.is_null(row)).then(|| f64::from(arr.value(row))),
+            Self::Utf8(arr) => (!arr.is_null(row))
+                .then(|| arr.value(row).parse::<f64>().ok())
+                .flatten(),
+            Self::LargeUtf8(arr) => (!arr.is_null(row))
+                .then(|| arr.value(row).parse::<f64>().ok())
+                .flatten(),
+            Self::Utf8View(arr) => (!arr.is_null(row))
+                .then(|| arr.value(row).parse::<f64>().ok())
+                .flatten(),
+            Self::Fallback(arr, formatter) => (!arr.is_null(row))
+                .then(|| formatter.value(row).to_string().parse::<f64>().ok())
+                .flatten(),
+        }
+    }
+}
+
+enum PredicateColumn<'a> {
+    Boolean(&'a BooleanArray),
+    Int64(&'a Int64Array),
+    Int32(&'a Int32Array),
+    Int16(&'a Int16Array),
+    Int8(&'a Int8Array),
+    UInt64(&'a UInt64Array),
+    UInt32(&'a UInt32Array),
+    UInt16(&'a UInt16Array),
+    UInt8(&'a UInt8Array),
+    Utf8(&'a StringArray),
+    LargeUtf8(&'a LargeStringArray),
+    Utf8View(&'a StringViewArray),
+    Fallback(&'a dyn Array, ArrayFormatter<'a>),
+}
+
+impl<'a> PredicateColumn<'a> {
+    fn try_new(array: &'a dyn Array) -> Result<Self, DatasetFrameError> {
+        let any = array.as_any();
+        if let Some(arr) = any.downcast_ref::<BooleanArray>() {
+            Ok(Self::Boolean(arr))
+        } else if let Some(arr) = any.downcast_ref::<Int64Array>() {
+            Ok(Self::Int64(arr))
+        } else if let Some(arr) = any.downcast_ref::<Int32Array>() {
+            Ok(Self::Int32(arr))
+        } else if let Some(arr) = any.downcast_ref::<Int16Array>() {
+            Ok(Self::Int16(arr))
+        } else if let Some(arr) = any.downcast_ref::<Int8Array>() {
+            Ok(Self::Int8(arr))
+        } else if let Some(arr) = any.downcast_ref::<UInt64Array>() {
+            Ok(Self::UInt64(arr))
+        } else if let Some(arr) = any.downcast_ref::<UInt32Array>() {
+            Ok(Self::UInt32(arr))
+        } else if let Some(arr) = any.downcast_ref::<UInt16Array>() {
+            Ok(Self::UInt16(arr))
+        } else if let Some(arr) = any.downcast_ref::<UInt8Array>() {
+            Ok(Self::UInt8(arr))
+        } else if let Some(arr) = any.downcast_ref::<StringArray>() {
+            Ok(Self::Utf8(arr))
+        } else if let Some(arr) = any.downcast_ref::<LargeStringArray>() {
+            Ok(Self::LargeUtf8(arr))
+        } else if let Some(arr) = any.downcast_ref::<StringViewArray>() {
+            Ok(Self::Utf8View(arr))
+        } else {
+            let formatter = ArrayFormatter::try_new(array, &FormatOptions::default())
+                .map_err(|error| DatasetFrameError::Decode(error.to_string()))?;
+            Ok(Self::Fallback(array, formatter))
+        }
+    }
+
+    fn is_truthy_str(value: &str) -> bool {
+        let trimmed = value.trim();
+        trimmed.eq_ignore_ascii_case("true") || trimmed == "1"
+    }
+
+    fn is_truthy(&self, row: usize) -> bool {
+        match self {
+            Self::Boolean(arr) => !arr.is_null(row) && arr.value(row),
+            Self::Int64(arr) => !arr.is_null(row) && arr.value(row) == 1,
+            Self::Int32(arr) => !arr.is_null(row) && arr.value(row) == 1,
+            Self::Int16(arr) => !arr.is_null(row) && arr.value(row) == 1,
+            Self::Int8(arr) => !arr.is_null(row) && arr.value(row) == 1,
+            Self::UInt64(arr) => !arr.is_null(row) && arr.value(row) == 1,
+            Self::UInt32(arr) => !arr.is_null(row) && arr.value(row) == 1,
+            Self::UInt16(arr) => !arr.is_null(row) && arr.value(row) == 1,
+            Self::UInt8(arr) => !arr.is_null(row) && arr.value(row) == 1,
+            Self::Utf8(arr) => !arr.is_null(row) && Self::is_truthy_str(arr.value(row)),
+            Self::LargeUtf8(arr) => !arr.is_null(row) && Self::is_truthy_str(arr.value(row)),
+            Self::Utf8View(arr) => !arr.is_null(row) && Self::is_truthy_str(arr.value(row)),
+            Self::Fallback(arr, formatter) => {
+                !arr.is_null(row) && Self::is_truthy_str(&formatter.value(row).to_string())
+            }
+        }
+    }
+}
+
+enum StringColumn<'a> {
+    Utf8(&'a StringArray),
+    LargeUtf8(&'a LargeStringArray),
+    Utf8View(&'a StringViewArray),
+    Fallback(&'a dyn Array, ArrayFormatter<'a>),
+}
+
+impl<'a> StringColumn<'a> {
+    fn try_new(array: &'a dyn Array) -> Result<Self, DatasetFrameError> {
+        let any = array.as_any();
+        if let Some(arr) = any.downcast_ref::<StringArray>() {
+            Ok(Self::Utf8(arr))
+        } else if let Some(arr) = any.downcast_ref::<LargeStringArray>() {
+            Ok(Self::LargeUtf8(arr))
+        } else if let Some(arr) = any.downcast_ref::<StringViewArray>() {
+            Ok(Self::Utf8View(arr))
+        } else {
+            let formatter = ArrayFormatter::try_new(array, &FormatOptions::default())
+                .map_err(|error| DatasetFrameError::Decode(error.to_string()))?;
+            Ok(Self::Fallback(array, formatter))
+        }
+    }
+
+    fn is_null(&self, row: usize) -> bool {
+        match self {
+            Self::Utf8(arr) => arr.is_null(row),
+            Self::LargeUtf8(arr) => arr.is_null(row),
+            Self::Utf8View(arr) => arr.is_null(row),
+            Self::Fallback(arr, _) => arr.is_null(row),
+        }
+    }
+
+    fn value_cow(&self, row: usize) -> Cow<'a, str> {
+        match self {
+            Self::Utf8(arr) => {
+                if arr.is_null(row) {
+                    Cow::Borrowed("")
+                } else {
+                    Cow::Borrowed(arr.value(row))
+                }
+            }
+            Self::LargeUtf8(arr) => {
+                if arr.is_null(row) {
+                    Cow::Borrowed("")
+                } else {
+                    Cow::Borrowed(arr.value(row))
+                }
+            }
+            Self::Utf8View(arr) => {
+                if arr.is_null(row) {
+                    Cow::Borrowed("")
+                } else {
+                    Cow::Borrowed(arr.value(row))
+                }
+            }
+            Self::Fallback(_, formatter) => Cow::Owned(formatter.value(row).to_string()),
+        }
+    }
+
+    fn value_string(&self, row: usize) -> String {
+        self.value_cow(row).into_owned()
+    }
+}
+
+enum SortKey {
+    Numeric(Option<f64>),
+    Text { text: String, parsed: Option<f64> },
+}
+
+impl SortKey {
+    fn cmp_key(&self, other: &Self) -> std::cmp::Ordering {
+        match (self, other) {
+            (Self::Numeric(left), Self::Numeric(right)) => match (left, right) {
+                (Some(left), Some(right)) => left.total_cmp(right),
+                (None, None) => std::cmp::Ordering::Equal,
+                (None, Some(_)) => std::cmp::Ordering::Less,
+                (Some(_), None) => std::cmp::Ordering::Greater,
+            },
+            (
+                Self::Text {
+                    text: left_text,
+                    parsed: left_parsed,
+                },
+                Self::Text {
+                    text: right_text,
+                    parsed: right_parsed,
+                },
+            ) => match (left_parsed, right_parsed) {
+                (Some(left), Some(right)) => left.total_cmp(right),
+                _ => left_text.cmp(right_text),
+            },
+            (
+                Self::Numeric(left),
+                Self::Text {
+                    text: right_text,
+                    parsed: right_parsed,
+                },
+            ) => match (left, right_parsed) {
+                (Some(left), Some(right)) => left.total_cmp(right),
+                (None, _) => "".cmp(right_text.as_str()),
+                (Some(left), None) => left.to_string().cmp(right_text),
+            },
+            (
+                Self::Text {
+                    text: left_text,
+                    parsed: left_parsed,
+                },
+                Self::Numeric(right),
+            ) => match (left_parsed, right) {
+                (Some(left), Some(right)) => left.total_cmp(right),
+                (_, None) => left_text.as_str().cmp(""),
+                (None, Some(right)) => left_text.cmp(&right.to_string()),
+            },
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct DatasetFrameStore {
-    frames: HashMap<String, DatasetFrame>,
-    retired_frames: HashMap<DatasetKey, DatasetFrame>,
+    frames: HashMap<String, StoredDatasetFrame>,
+    retired_frames: HashMap<DatasetKey, StoredDatasetFrame>,
     mapped_payloads: HashMap<DatasetKey, Arc<MappedDatasetPayload>>,
     pending: HashMap<String, PendingDataset>,
     latest_generations: HashMap<String, u64>,
@@ -738,20 +1063,129 @@ impl DatasetFilter {
         })
     }
 
-    fn batch_mask(&self, batch: &RecordBatch) -> Result<Vec<bool>, DatasetFrameError> {
-        let mut fields = Vec::new();
-        self.fields(&mut fields);
-        let mut values = HashMap::<String, Vec<DatasetFilterValue>>::new();
-        for field in fields {
-            let index = batch
-                .schema()
-                .index_of(&field)
-                .map_err(|_| DatasetFrameError::InvalidMetadata)?;
-            let column = batch.column(index);
-            let formatter = ArrayFormatter::try_new(column.as_ref(), &FormatOptions::default())
+    #[allow(clippy::cast_precision_loss)]
+    fn extract_filter_column(
+        column: &dyn Array,
+        num_rows: usize,
+    ) -> Result<Vec<DatasetFilterValue>, DatasetFrameError> {
+        let mut column_values = Vec::with_capacity(num_rows);
+        let any = column.as_any();
+        if let Some(arr) = any.downcast_ref::<BooleanArray>() {
+            for row in 0..num_rows {
+                column_values.push(if arr.is_null(row) {
+                    DatasetFilterValue::Null
+                } else {
+                    DatasetFilterValue::Bool(arr.value(row))
+                });
+            }
+        } else if let Some(arr) = any.downcast_ref::<Float64Array>() {
+            for row in 0..num_rows {
+                column_values.push(if arr.is_null(row) {
+                    DatasetFilterValue::Null
+                } else {
+                    DatasetFilterValue::Number(arr.value(row))
+                });
+            }
+        } else if let Some(arr) = any.downcast_ref::<Float32Array>() {
+            for row in 0..num_rows {
+                column_values.push(if arr.is_null(row) {
+                    DatasetFilterValue::Null
+                } else {
+                    DatasetFilterValue::Number(f64::from(arr.value(row)))
+                });
+            }
+        } else if let Some(arr) = any.downcast_ref::<Int64Array>() {
+            for row in 0..num_rows {
+                column_values.push(if arr.is_null(row) {
+                    DatasetFilterValue::Null
+                } else {
+                    DatasetFilterValue::Number(arr.value(row) as f64)
+                });
+            }
+        } else if let Some(arr) = any.downcast_ref::<Int32Array>() {
+            for row in 0..num_rows {
+                column_values.push(if arr.is_null(row) {
+                    DatasetFilterValue::Null
+                } else {
+                    DatasetFilterValue::Number(f64::from(arr.value(row)))
+                });
+            }
+        } else if let Some(arr) = any.downcast_ref::<Int16Array>() {
+            for row in 0..num_rows {
+                column_values.push(if arr.is_null(row) {
+                    DatasetFilterValue::Null
+                } else {
+                    DatasetFilterValue::Number(f64::from(arr.value(row)))
+                });
+            }
+        } else if let Some(arr) = any.downcast_ref::<Int8Array>() {
+            for row in 0..num_rows {
+                column_values.push(if arr.is_null(row) {
+                    DatasetFilterValue::Null
+                } else {
+                    DatasetFilterValue::Number(f64::from(arr.value(row)))
+                });
+            }
+        } else if let Some(arr) = any.downcast_ref::<UInt64Array>() {
+            for row in 0..num_rows {
+                column_values.push(if arr.is_null(row) {
+                    DatasetFilterValue::Null
+                } else {
+                    DatasetFilterValue::Number(arr.value(row) as f64)
+                });
+            }
+        } else if let Some(arr) = any.downcast_ref::<UInt32Array>() {
+            for row in 0..num_rows {
+                column_values.push(if arr.is_null(row) {
+                    DatasetFilterValue::Null
+                } else {
+                    DatasetFilterValue::Number(f64::from(arr.value(row)))
+                });
+            }
+        } else if let Some(arr) = any.downcast_ref::<UInt16Array>() {
+            for row in 0..num_rows {
+                column_values.push(if arr.is_null(row) {
+                    DatasetFilterValue::Null
+                } else {
+                    DatasetFilterValue::Number(f64::from(arr.value(row)))
+                });
+            }
+        } else if let Some(arr) = any.downcast_ref::<UInt8Array>() {
+            for row in 0..num_rows {
+                column_values.push(if arr.is_null(row) {
+                    DatasetFilterValue::Null
+                } else {
+                    DatasetFilterValue::Number(f64::from(arr.value(row)))
+                });
+            }
+        } else if let Some(arr) = any.downcast_ref::<StringArray>() {
+            for row in 0..num_rows {
+                column_values.push(if arr.is_null(row) {
+                    DatasetFilterValue::Null
+                } else {
+                    Self::parse_str_filter_value(arr.value(row))
+                });
+            }
+        } else if let Some(arr) = any.downcast_ref::<LargeStringArray>() {
+            for row in 0..num_rows {
+                column_values.push(if arr.is_null(row) {
+                    DatasetFilterValue::Null
+                } else {
+                    Self::parse_str_filter_value(arr.value(row))
+                });
+            }
+        } else if let Some(arr) = any.downcast_ref::<StringViewArray>() {
+            for row in 0..num_rows {
+                column_values.push(if arr.is_null(row) {
+                    DatasetFilterValue::Null
+                } else {
+                    Self::parse_str_filter_value(arr.value(row))
+                });
+            }
+        } else {
+            let formatter = ArrayFormatter::try_new(column, &FormatOptions::default())
                 .map_err(|error| DatasetFrameError::Decode(error.to_string()))?;
-            let mut column_values = Vec::with_capacity(batch.num_rows());
-            for row in 0..batch.num_rows() {
+            for row in 0..num_rows {
                 let value = if column.is_null(row) {
                     DatasetFilterValue::Null
                 } else {
@@ -767,6 +1201,32 @@ impl DatasetFilter {
                 };
                 column_values.push(value);
             }
+        }
+        Ok(column_values)
+    }
+
+    fn parse_str_filter_value(value: &str) -> DatasetFilterValue {
+        match value {
+            "true" => DatasetFilterValue::Bool(true),
+            "false" => DatasetFilterValue::Bool(false),
+            _ => value.parse::<f64>().map_or_else(
+                |_| DatasetFilterValue::String(value.to_owned()),
+                DatasetFilterValue::Number,
+            ),
+        }
+    }
+
+    fn batch_mask(&self, batch: &RecordBatch) -> Result<Vec<bool>, DatasetFrameError> {
+        let mut fields = Vec::new();
+        self.fields(&mut fields);
+        let mut values = HashMap::<String, Vec<DatasetFilterValue>>::with_capacity(fields.len());
+        for field in fields {
+            let index = batch
+                .schema()
+                .index_of(&field)
+                .map_err(|_| DatasetFrameError::InvalidMetadata)?;
+            let column = batch.column(index);
+            let column_values = Self::extract_filter_column(column.as_ref(), batch.num_rows())?;
             values.insert(field, column_values);
         }
         (0..batch.num_rows())
@@ -799,54 +1259,45 @@ impl AggregationState {
         }
     }
 
-    fn update(
-        &mut self,
-        _operation: DatasetAggregationOp,
-        value: Option<String>,
-    ) -> Result<(), DatasetFrameError> {
+    fn update_count(&mut self, present: bool) {
+        if let Self::Count(count) = self
+            && present
+        {
+            *count = count.saturating_add(1);
+        }
+    }
+
+    fn update_number(&mut self, number: f64) -> Result<(), DatasetFrameError> {
+        if !number.is_finite() {
+            return Err(DatasetFrameError::InvalidMetadata);
+        }
         match self {
-            Self::Count(count) => {
-                if value.is_some() {
-                    *count = count.saturating_add(1);
-                }
+            Self::Sum(sum) => *sum += number,
+            Self::Mean { sum, count } => {
+                *sum += number;
+                *count = count.saturating_add(1);
             }
-            Self::First(first) => {
-                if first.is_none() {
-                    *first = value;
-                }
+            Self::Min(minimum) => {
+                *minimum = Some(minimum.map_or(number, |current| current.min(number)));
             }
-            Self::Last(last) => {
-                if value.is_some() {
-                    *last = value;
-                }
+            Self::Max(maximum) => {
+                *maximum = Some(maximum.map_or(number, |current| current.max(number)));
             }
-            state => {
-                let Some(value) = value else {
-                    return Ok(());
-                };
-                let number = value
-                    .parse::<f64>()
-                    .map_err(|_| DatasetFrameError::InvalidMetadata)?;
-                if !number.is_finite() {
-                    return Err(DatasetFrameError::InvalidMetadata);
-                }
-                match state {
-                    Self::Sum(sum) => *sum += number,
-                    Self::Mean { sum, count } => {
-                        *sum += number;
-                        *count = count.saturating_add(1);
-                    }
-                    Self::Min(minimum) => {
-                        *minimum = Some(minimum.map_or(number, |current| current.min(number)));
-                    }
-                    Self::Max(maximum) => {
-                        *maximum = Some(maximum.map_or(number, |current| current.max(number)));
-                    }
-                    _ => return Err(DatasetFrameError::InvalidMetadata),
-                }
-            }
+            _ => return Err(DatasetFrameError::InvalidMetadata),
         }
         Ok(())
+    }
+
+    fn update_string(&mut self, value: Option<String>) {
+        match self {
+            Self::First(first) if first.is_none() => {
+                *first = value;
+            }
+            Self::Last(last) if value.is_some() => {
+                *last = value;
+            }
+            _ => {}
+        }
     }
 
     fn finish(self) -> String {
@@ -1056,6 +1507,24 @@ impl DatasetFrameStore {
             .map_or_else(|| frame.payload.as_slice(), |payload| payload.as_slice())
     }
 
+    fn decoded_batches(
+        &self,
+        stored: &StoredDatasetFrame,
+    ) -> Result<Arc<Vec<RecordBatch>>, DatasetFrameError> {
+        let cached = stored.decoded.get_or_init(|| {
+            decode_arrow_ipc_batches(self.payload_bytes(&stored.frame))
+                .map(Arc::new)
+                .map_err(|error| match error {
+                    DatasetFrameError::Decode(message) => message,
+                    other => other.to_string(),
+                })
+        });
+        match cached {
+            Ok(batches) => Ok(Arc::clone(batches)),
+            Err(message) => Err(DatasetFrameError::Decode(message.clone())),
+        }
+    }
+
     pub fn stats(&self) -> DatasetFrameStats {
         DatasetFrameStats {
             resources: self.frames.len() + self.retired_frames.len(),
@@ -1071,19 +1540,19 @@ impl DatasetFrameStore {
     pub fn raw_payload(&self, resource_id: &str) -> Option<&[u8]> {
         self.frames
             .get(resource_id)
-            .map(|frame| self.payload_bytes(frame))
+            .map(|stored| self.payload_bytes(&stored.frame))
     }
 
     /// Return a completed dense payload only when its generation matches.
     pub fn raw_payload_at(&self, resource_id: &str, generation: u64) -> Option<&[u8]> {
         self.frames
             .get(resource_id)
-            .filter(|frame| frame.generation == generation)
+            .filter(|stored| stored.frame.generation == generation)
             .or_else(|| {
                 self.retired_frames
                     .get(&(resource_id.to_owned(), generation))
             })
-            .map(|frame| self.payload_bytes(frame))
+            .map(|stored| self.payload_bytes(&stored.frame))
     }
 
     /// Retain one completed generation for a native consumer. A retained old
@@ -1094,7 +1563,7 @@ impl DatasetFrameStore {
         let exists = self
             .frames
             .get(resource_id)
-            .is_some_and(|frame| frame.generation == generation)
+            .is_some_and(|stored| stored.frame.generation == generation)
             || self.retired_frames.contains_key(&key);
         if !exists {
             return false;
@@ -1115,11 +1584,11 @@ impl DatasetFrameStore {
             return true;
         }
         self.references.remove(&key);
-        if let Some(frame) = self.retired_frames.remove(&key) {
+        if let Some(stored) = self.retired_frames.remove(&key) {
             let bytes = self
                 .mapped_payloads
                 .remove(&key)
-                .map_or(frame.payload.len(), |payload| payload.len());
+                .map_or(stored.frame.payload.len(), |payload| payload.len());
             self.bytes_used = self.bytes_used.saturating_sub(bytes);
         }
         true
@@ -1128,17 +1597,17 @@ impl DatasetFrameStore {
     /// Move a still-referenced current generation to the retired set, or
     /// reclaim it immediately. Returns the number of reclaimed bytes.
     fn retire_or_remove_current(&mut self, resource_id: &str) -> usize {
-        let Some(frame) = self.frames.remove(resource_id) else {
+        let Some(stored) = self.frames.remove(resource_id) else {
             return 0;
         };
-        let key = (resource_id.to_owned(), frame.generation);
+        let key = (resource_id.to_owned(), stored.frame.generation);
         if self.references.contains_key(&key) {
-            self.retired_frames.insert(key, frame);
+            self.retired_frames.insert(key, stored);
             0
         } else {
             self.mapped_payloads
                 .remove(&key)
-                .map_or(frame.payload.len(), |payload| payload.len())
+                .map_or(stored.frame.payload.len(), |payload| payload.len())
         }
     }
 
@@ -1163,11 +1632,11 @@ impl DatasetFrameStore {
             .take()
             .ok_or(DatasetFrameError::InvalidMetadata)?;
         let old_bytes = self.frames.get(&resource_id).map_or(0, |old| {
-            let key = (resource_id.clone(), old.generation);
+            let key = (resource_id.clone(), old.frame.generation);
             if self.references.contains_key(&key) {
                 0
             } else {
-                self.payload_bytes(old).len()
+                self.payload_bytes(&old.frame).len()
             }
         });
         let pending_bytes = self
@@ -1186,7 +1655,7 @@ impl DatasetFrameStore {
         self.retire_or_remove_current(&resource_id);
         self.frames.insert(
             resource_id.clone(),
-            DatasetFrame {
+            StoredDatasetFrame::new(DatasetFrame {
                 resource_id: resource_id.clone(),
                 generation: frame.generation,
                 sequence: 0,
@@ -1195,7 +1664,7 @@ impl DatasetFrameStore {
                 schema_fingerprint: frame.schema_fingerprint,
                 checksum: frame.checksum,
                 payload: Vec::new(),
-            },
+            }),
         );
         self.mapped_payloads
             .insert((resource_id.clone(), frame.generation), payload);
@@ -1207,6 +1676,14 @@ impl DatasetFrameStore {
 
     /// Returns true only when this call makes a completed generation available.
     pub fn ingest(&mut self, frame: DatasetFrame) -> Result<bool, DatasetFrameError> {
+        self.ingest_inner(frame, None)
+    }
+
+    fn ingest_inner(
+        &mut self,
+        frame: DatasetFrame,
+        predecoded: Option<Vec<RecordBatch>>,
+    ) -> Result<bool, DatasetFrameError> {
         frame.validate()?;
         let resource_id = frame.resource_id.clone();
         let latest = self
@@ -1284,7 +1761,11 @@ impl DatasetFrameStore {
         let completed = pending.assemble(resource_id.clone());
         let reclaimed = self.retire_or_remove_current(&resource_id);
         self.bytes_used = self.bytes_used.saturating_sub(reclaimed);
-        self.frames.insert(resource_id, completed);
+        let stored = match predecoded {
+            Some(batches) => StoredDatasetFrame::with_batches(completed, batches),
+            None => StoredDatasetFrame::new(completed),
+        };
+        self.frames.insert(resource_id, stored);
         Ok(true)
     }
 
@@ -1304,24 +1785,23 @@ impl DatasetFrameStore {
         if ipc.len() > MAX_DATASET_FRAME_BYTES {
             return Err(DatasetFrameError::TooLarge);
         }
-        let reader = StreamReader::try_new(Cursor::new(ipc), None)
-            .map_err(|error| DatasetFrameError::Decode(error.to_string()))?;
-        for batch in reader {
-            batch.map_err(|error| DatasetFrameError::Decode(error.to_string()))?;
-        }
-        self.ingest(DatasetFrame {
-            resource_id: resource_id.into(),
-            generation,
-            sequence: 0,
-            chunk_count: 1,
-            byte_length: ipc.len(),
-            schema_fingerprint: schema_fingerprint.into(),
-            checksum: DatasetFrame::checksum(ipc),
-            payload: ipc.to_vec(),
-        })
+        let batches = decode_arrow_ipc_batches(ipc)?;
+        self.ingest_inner(
+            DatasetFrame {
+                resource_id: resource_id.into(),
+                generation,
+                sequence: 0,
+                chunk_count: 1,
+                byte_length: ipc.len(),
+                schema_fingerprint: schema_fingerprint.into(),
+                checksum: DatasetFrame::checksum(ipc),
+                payload: ipc.to_vec(),
+            },
+            Some(batches),
+        )
     }
     pub fn get(&self, resource_id: &str) -> Option<&DatasetFrame> {
-        self.frames.get(resource_id)
+        self.frames.get(resource_id).map(|stored| &stored.frame)
     }
 
     /// Read a bounded row window from completed Arrow IPC. Values remain in
@@ -1337,15 +1817,13 @@ impl DatasetFrameStore {
         if count > MAX_DATASET_PREVIEW_ROWS {
             return Err(DatasetFrameError::InvalidMetadata);
         }
-        let Some(frame) = self.frames.get(resource_id) else {
+        let Some(stored) = self.frames.get(resource_id) else {
             return Ok(None);
         };
-        let reader = StreamReader::try_new(Cursor::new(self.payload_bytes(frame)), None)
-            .map_err(|error| DatasetFrameError::Decode(error.to_string()))?;
+        let batches = self.decoded_batches(stored)?;
         let mut skipped = 0_usize;
         let mut output = Vec::with_capacity(count);
-        for batch in reader {
-            let batch = batch.map_err(|error| DatasetFrameError::Decode(error.to_string()))?;
+        for batch in batches.iter() {
             let selected = if fields.is_empty() {
                 (0..batch.num_columns()).collect::<Vec<_>>()
             } else {
@@ -1359,28 +1837,25 @@ impl DatasetFrameStore {
                     })
                     .collect::<Result<Vec<_>, _>>()?
             };
-            let formatters = selected
+            let batch_rows = batch.num_rows();
+            if skipped.saturating_add(batch_rows) <= start {
+                skipped += batch_rows;
+                continue;
+            }
+            let columns = selected
                 .iter()
-                .map(|index| {
-                    ArrayFormatter::try_new(
-                        batch.column(*index).as_ref(),
-                        &FormatOptions::default(),
-                    )
-                    .map_err(|error| DatasetFrameError::Decode(error.to_string()))
-                })
+                .map(|index| StringColumn::try_new(batch.column(*index).as_ref()))
                 .collect::<Result<Vec<_>, _>>()?;
-            for row_index in 0..batch.num_rows() {
-                if skipped < start {
-                    skipped += 1;
-                    continue;
-                }
+            let first_row = start.saturating_sub(skipped);
+            skipped += first_row;
+            for row_index in first_row..batch_rows {
                 if output.len() == count {
                     return Ok(Some(output));
                 }
                 output.push(
-                    formatters
+                    columns
                         .iter()
-                        .map(|formatter| formatter.value(row_index).to_string())
+                        .map(|column| column.value_string(row_index))
                         .collect(),
                 );
             }
@@ -1393,17 +1868,15 @@ impl DatasetFrameStore {
         resource_id: &str,
         filter: &DatasetFilter,
     ) -> Result<Option<usize>, DatasetFrameError> {
-        let Some(frame) = self.frames.get(resource_id) else {
+        let Some(stored) = self.frames.get(resource_id) else {
             return Ok(None);
         };
-        let reader = StreamReader::try_new(Cursor::new(self.payload_bytes(frame)), None)
-            .map_err(|error| DatasetFrameError::Decode(error.to_string()))?;
+        let batches = self.decoded_batches(stored)?;
         let mut count = 0_usize;
-        for batch in reader {
-            let batch = batch.map_err(|error| DatasetFrameError::Decode(error.to_string()))?;
+        for batch in batches.iter() {
             count = count.saturating_add(
                 filter
-                    .batch_mask(&batch)?
+                    .batch_mask(batch)?
                     .into_iter()
                     .filter(|matches| *matches)
                     .count(),
@@ -1423,15 +1896,13 @@ impl DatasetFrameStore {
         if count > MAX_DATASET_PREVIEW_ROWS {
             return Err(DatasetFrameError::InvalidMetadata);
         }
-        let Some(frame) = self.frames.get(resource_id) else {
+        let Some(stored) = self.frames.get(resource_id) else {
             return Ok(None);
         };
-        let reader = StreamReader::try_new(Cursor::new(self.payload_bytes(frame)), None)
-            .map_err(|error| DatasetFrameError::Decode(error.to_string()))?;
+        let batches = self.decoded_batches(stored)?;
         let mut output = Vec::with_capacity(count);
         let mut skipped = 0_usize;
-        for batch in reader {
-            let batch = batch.map_err(|error| DatasetFrameError::Decode(error.to_string()))?;
+        for batch in batches.iter() {
             let selected = fields
                 .iter()
                 .map(|field| {
@@ -1441,17 +1912,11 @@ impl DatasetFrameStore {
                         .map_err(|_| DatasetFrameError::InvalidMetadata)
                 })
                 .collect::<Result<Vec<_>, _>>()?;
-            let formatters = selected
+            let columns = selected
                 .iter()
-                .map(|index| {
-                    ArrayFormatter::try_new(
-                        batch.column(*index).as_ref(),
-                        &FormatOptions::default(),
-                    )
-                    .map_err(|error| DatasetFrameError::Decode(error.to_string()))
-                })
+                .map(|index| StringColumn::try_new(batch.column(*index).as_ref()))
                 .collect::<Result<Vec<_>, _>>()?;
-            for (row, matches) in filter.batch_mask(&batch)?.into_iter().enumerate() {
+            for (row, matches) in filter.batch_mask(batch)?.into_iter().enumerate() {
                 if !matches {
                     continue;
                 }
@@ -1463,9 +1928,9 @@ impl DatasetFrameStore {
                     return Ok(Some(output));
                 }
                 output.push(
-                    formatters
+                    columns
                         .iter()
-                        .map(|formatter| formatter.value(row).to_string())
+                        .map(|column| column.value_string(row))
                         .collect(),
                 );
             }
@@ -1481,26 +1946,19 @@ impl DatasetFrameStore {
         resource_id: &str,
         predicate_field: &str,
     ) -> Result<Option<usize>, DatasetFrameError> {
-        let Some(frame) = self.frames.get(resource_id) else {
+        let Some(stored) = self.frames.get(resource_id) else {
             return Ok(None);
         };
-        let reader = StreamReader::try_new(Cursor::new(self.payload_bytes(frame)), None)
-            .map_err(|error| DatasetFrameError::Decode(error.to_string()))?;
+        let batches = self.decoded_batches(stored)?;
         let mut count = 0_usize;
-        for batch in reader {
-            let batch = batch.map_err(|error| DatasetFrameError::Decode(error.to_string()))?;
+        for batch in batches.iter() {
             let predicate_index = batch
                 .schema()
                 .index_of(predicate_field)
                 .map_err(|_| DatasetFrameError::InvalidMetadata)?;
-            let predicate_formatter = ArrayFormatter::try_new(
-                batch.column(predicate_index).as_ref(),
-                &FormatOptions::default(),
-            )
-            .map_err(|error| DatasetFrameError::Decode(error.to_string()))?;
+            let predicate = PredicateColumn::try_new(batch.column(predicate_index).as_ref())?;
             for row_index in 0..batch.num_rows() {
-                let predicate = predicate_formatter.value(row_index).to_string();
-                if matches!(predicate.trim().to_ascii_lowercase().as_str(), "true" | "1") {
+                if predicate.is_truthy(row_index) {
                     count = count.saturating_add(1);
                 }
             }
@@ -1523,15 +1981,13 @@ impl DatasetFrameStore {
         if count > MAX_DATASET_PREVIEW_ROWS {
             return Err(DatasetFrameError::InvalidMetadata);
         }
-        let Some(frame) = self.frames.get(resource_id) else {
+        let Some(stored) = self.frames.get(resource_id) else {
             return Ok(None);
         };
-        let reader = StreamReader::try_new(Cursor::new(self.payload_bytes(frame)), None)
-            .map_err(|error| DatasetFrameError::Decode(error.to_string()))?;
+        let batches = self.decoded_batches(stored)?;
         let mut output = Vec::with_capacity(count);
         let mut skipped = 0_usize;
-        for batch in reader {
-            let batch = batch.map_err(|error| DatasetFrameError::Decode(error.to_string()))?;
+        for batch in batches.iter() {
             let selected = if fields.is_empty() {
                 (0..batch.num_columns()).collect::<Vec<_>>()
             } else {
@@ -1545,28 +2001,17 @@ impl DatasetFrameStore {
                     })
                     .collect::<Result<Vec<_>, _>>()?
             };
-            let formatters = selected
+            let columns = selected
                 .iter()
-                .map(|index| {
-                    ArrayFormatter::try_new(
-                        batch.column(*index).as_ref(),
-                        &FormatOptions::default(),
-                    )
-                    .map_err(|error| DatasetFrameError::Decode(error.to_string()))
-                })
+                .map(|index| StringColumn::try_new(batch.column(*index).as_ref()))
                 .collect::<Result<Vec<_>, _>>()?;
             let predicate_index = batch
                 .schema()
                 .index_of(predicate_field)
                 .map_err(|_| DatasetFrameError::InvalidMetadata)?;
-            let predicate_formatter = ArrayFormatter::try_new(
-                batch.column(predicate_index).as_ref(),
-                &FormatOptions::default(),
-            )
-            .map_err(|error| DatasetFrameError::Decode(error.to_string()))?;
+            let predicate = PredicateColumn::try_new(batch.column(predicate_index).as_ref())?;
             for row_index in 0..batch.num_rows() {
-                let predicate = predicate_formatter.value(row_index).to_string();
-                if !matches!(predicate.trim().to_ascii_lowercase().as_str(), "true" | "1") {
+                if !predicate.is_truthy(row_index) {
                     continue;
                 }
                 if skipped < start {
@@ -1577,14 +2022,72 @@ impl DatasetFrameStore {
                     return Ok(Some(output));
                 }
                 output.push(
-                    formatters
+                    columns
                         .iter()
-                        .map(|formatter| formatter.value(row_index).to_string())
+                        .map(|column| column.value_string(row_index))
                         .collect(),
                 );
             }
         }
         Ok(Some(output))
+    }
+
+    fn materialize_sorted_window(
+        batches: &[RecordBatch],
+        fields: &[String],
+        mut keyed_rows: Vec<(SortKey, usize, usize)>,
+        descending: bool,
+        start: usize,
+        count: usize,
+    ) -> Result<Vec<Vec<String>>, DatasetFrameError> {
+        keyed_rows.sort_by(|left, right| {
+            let ordering = left.0.cmp_key(&right.0);
+            if descending {
+                ordering.reverse()
+            } else {
+                ordering
+            }
+        });
+        let window = keyed_rows
+            .into_iter()
+            .skip(start)
+            .take(count)
+            .collect::<Vec<_>>();
+        let mut batch_columns = HashMap::<usize, Vec<StringColumn<'_>>>::new();
+        let mut output = Vec::with_capacity(window.len());
+        for (_, batch_idx, row_idx) in window {
+            let columns = match batch_columns.entry(batch_idx) {
+                std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+                std::collections::hash_map::Entry::Vacant(entry) => {
+                    let batch = &batches[batch_idx];
+                    let selected = if fields.is_empty() {
+                        (0..batch.num_columns()).collect::<Vec<_>>()
+                    } else {
+                        fields
+                            .iter()
+                            .map(|field| {
+                                batch
+                                    .schema()
+                                    .index_of(field)
+                                    .map_err(|_| DatasetFrameError::InvalidMetadata)
+                            })
+                            .collect::<Result<Vec<_>, _>>()?
+                    };
+                    let cols = selected
+                        .iter()
+                        .map(|index| StringColumn::try_new(batch.column(*index).as_ref()))
+                        .collect::<Result<Vec<_>, _>>()?;
+                    entry.insert(cols)
+                }
+            };
+            output.push(
+                columns
+                    .iter()
+                    .map(|column| column.value_string(row_idx))
+                    .collect(),
+            );
+        }
+        Ok(output)
     }
 
     /// Sort a visible table window in the host without materializing rows in
@@ -1603,97 +2106,57 @@ impl DatasetFrameStore {
         if count > MAX_DATASET_PREVIEW_ROWS || sort_field.is_empty() {
             return Err(DatasetFrameError::InvalidMetadata);
         }
-        let Some(frame) = self.frames.get(resource_id) else {
+        let Some(stored) = self.frames.get(resource_id) else {
             return Ok(None);
         };
-        let reader = StreamReader::try_new(Cursor::new(self.payload_bytes(frame)), None)
-            .map_err(|error| DatasetFrameError::Decode(error.to_string()))?;
-        let mut rows = Vec::<(String, Vec<String>)>::new();
-        for batch in reader {
-            let batch = batch.map_err(|error| DatasetFrameError::Decode(error.to_string()))?;
-            let selected = if fields.is_empty() {
-                (0..batch.num_columns()).collect::<Vec<_>>()
-            } else {
-                fields
-                    .iter()
-                    .map(|field| {
-                        batch
-                            .schema()
-                            .index_of(field)
-                            .map_err(|_| DatasetFrameError::InvalidMetadata)
-                    })
-                    .collect::<Result<Vec<_>, _>>()?
-            };
-            let formatters = selected
-                .iter()
-                .map(|index| {
-                    ArrayFormatter::try_new(
-                        batch.column(*index).as_ref(),
-                        &FormatOptions::default(),
-                    )
-                    .map_err(|error| DatasetFrameError::Decode(error.to_string()))
-                })
-                .collect::<Result<Vec<_>, _>>()?;
+        let batches = self.decoded_batches(stored)?;
+        let total_rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
+        let mut rows = Vec::<(SortKey, usize, usize)>::with_capacity(total_rows);
+        for (batch_idx, batch) in batches.iter().enumerate() {
+            for field in fields {
+                batch
+                    .schema()
+                    .index_of(field)
+                    .map_err(|_| DatasetFrameError::InvalidMetadata)?;
+            }
             let sort_index = batch
                 .schema()
                 .index_of(sort_field)
                 .map_err(|_| DatasetFrameError::InvalidMetadata)?;
-            let sort_formatter = ArrayFormatter::try_new(
-                batch.column(sort_index).as_ref(),
-                &FormatOptions::default(),
-            )
-            .map_err(|error| DatasetFrameError::Decode(error.to_string()))?;
-            let predicate_formatter = predicate_field
+            let sort_array = batch.column(sort_index).as_ref();
+            let sort_numeric = NumericColumn::try_new(sort_array)?;
+            let sort_strings = if sort_numeric.is_native_numeric() {
+                None
+            } else {
+                Some(StringColumn::try_new(sort_array)?)
+            };
+            let predicate = predicate_field
                 .map(|field| {
                     let index = batch
                         .schema()
                         .index_of(field)
                         .map_err(|_| DatasetFrameError::InvalidMetadata)?;
-                    ArrayFormatter::try_new(batch.column(index).as_ref(), &FormatOptions::default())
-                        .map_err(|error| DatasetFrameError::Decode(error.to_string()))
+                    PredicateColumn::try_new(batch.column(index).as_ref())
                 })
                 .transpose()?;
             for row_index in 0..batch.num_rows() {
-                if predicate_formatter.as_ref().is_some_and(|formatter| {
-                    !matches!(
-                        formatter
-                            .value(row_index)
-                            .to_string()
-                            .trim()
-                            .to_ascii_lowercase()
-                            .as_str(),
-                        "true" | "1"
-                    )
-                }) {
+                if predicate
+                    .as_ref()
+                    .is_some_and(|column| !column.is_truthy(row_index))
+                {
                     continue;
                 }
-                rows.push((
-                    sort_formatter.value(row_index).to_string(),
-                    formatters
-                        .iter()
-                        .map(|formatter| formatter.value(row_index).to_string())
-                        .collect(),
-                ));
+                let key = if let Some(strings) = &sort_strings {
+                    let text = strings.value_string(row_index);
+                    let parsed = text.parse::<f64>().ok();
+                    SortKey::Text { text, parsed }
+                } else {
+                    SortKey::Numeric(sort_numeric.value(row_index))
+                };
+                rows.push((key, batch_idx, row_index));
             }
         }
-        rows.sort_by(|left, right| {
-            let ordering = match (left.0.parse::<f64>(), right.0.parse::<f64>()) {
-                (Ok(left), Ok(right)) => left.total_cmp(&right),
-                _ => left.0.cmp(&right.0),
-            };
-            if descending {
-                ordering.reverse()
-            } else {
-                ordering
-            }
-        });
-        Ok(Some(
-            rows.into_iter()
-                .skip(start)
-                .take(count)
-                .map(|(_, row)| row)
-                .collect(),
-        ))
+        Self::materialize_sorted_window(&batches, fields, rows, descending, start, count).map(Some)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1710,72 +2173,43 @@ impl DatasetFrameStore {
         if count > MAX_DATASET_PREVIEW_ROWS || sort_field.is_empty() {
             return Err(DatasetFrameError::InvalidMetadata);
         }
-        let Some(frame) = self.frames.get(resource_id) else {
+        let Some(stored) = self.frames.get(resource_id) else {
             return Ok(None);
         };
-        let reader = StreamReader::try_new(Cursor::new(self.payload_bytes(frame)), None)
-            .map_err(|error| DatasetFrameError::Decode(error.to_string()))?;
-        let mut rows = Vec::<(String, Vec<String>)>::new();
-        for batch in reader {
-            let batch = batch.map_err(|error| DatasetFrameError::Decode(error.to_string()))?;
-            let selected = fields
-                .iter()
-                .map(|field| {
-                    batch
-                        .schema()
-                        .index_of(field)
-                        .map_err(|_| DatasetFrameError::InvalidMetadata)
-                })
-                .collect::<Result<Vec<_>, _>>()?;
-            let formatters = selected
-                .iter()
-                .map(|index| {
-                    ArrayFormatter::try_new(
-                        batch.column(*index).as_ref(),
-                        &FormatOptions::default(),
-                    )
-                    .map_err(|error| DatasetFrameError::Decode(error.to_string()))
-                })
-                .collect::<Result<Vec<_>, _>>()?;
+        let batches = self.decoded_batches(stored)?;
+        let mut rows = Vec::<(SortKey, usize, usize)>::new();
+        for (batch_idx, batch) in batches.iter().enumerate() {
+            for field in fields {
+                batch
+                    .schema()
+                    .index_of(field)
+                    .map_err(|_| DatasetFrameError::InvalidMetadata)?;
+            }
             let sort_index = batch
                 .schema()
                 .index_of(sort_field)
                 .map_err(|_| DatasetFrameError::InvalidMetadata)?;
-            let sort_formatter = ArrayFormatter::try_new(
-                batch.column(sort_index).as_ref(),
-                &FormatOptions::default(),
-            )
-            .map_err(|error| DatasetFrameError::Decode(error.to_string()))?;
-            for (row, matches) in filter.batch_mask(&batch)?.into_iter().enumerate() {
+            let sort_array = batch.column(sort_index).as_ref();
+            let sort_numeric = NumericColumn::try_new(sort_array)?;
+            let sort_strings = if sort_numeric.is_native_numeric() {
+                None
+            } else {
+                Some(StringColumn::try_new(sort_array)?)
+            };
+            for (row, matches) in filter.batch_mask(batch)?.into_iter().enumerate() {
                 if matches {
-                    rows.push((
-                        sort_formatter.value(row).to_string(),
-                        formatters
-                            .iter()
-                            .map(|formatter| formatter.value(row).to_string())
-                            .collect(),
-                    ));
+                    let key = if let Some(strings) = &sort_strings {
+                        let text = strings.value_string(row);
+                        let parsed = text.parse::<f64>().ok();
+                        SortKey::Text { text, parsed }
+                    } else {
+                        SortKey::Numeric(sort_numeric.value(row))
+                    };
+                    rows.push((key, batch_idx, row));
                 }
             }
         }
-        rows.sort_by(|left, right| {
-            let ordering = match (left.0.parse::<f64>(), right.0.parse::<f64>()) {
-                (Ok(left), Ok(right)) => left.total_cmp(&right),
-                _ => left.0.cmp(&right.0),
-            };
-            if descending {
-                ordering.reverse()
-            } else {
-                ordering
-            }
-        });
-        Ok(Some(
-            rows.into_iter()
-                .skip(start)
-                .take(count)
-                .map(|(_, row)| row)
-                .collect(),
-        ))
+        Self::materialize_sorted_window(&batches, fields, rows, descending, start, count).map(Some)
     }
 
     /// Execute one declarative grouping/aggregation stage directly over Arrow
@@ -1841,65 +2275,74 @@ impl DatasetFrameStore {
             return Err(DatasetFrameError::InvalidMetadata);
         }
 
-        let Some(frame) = self.frames.get(resource_id) else {
+        let Some(stored) = self.frames.get(resource_id) else {
             return Ok(None);
         };
-        let reader = StreamReader::try_new(Cursor::new(self.payload_bytes(frame)), None)
-            .map_err(|error| DatasetFrameError::Decode(error.to_string()))?;
+        let batches = self.decoded_batches(stored)?;
         let mut group_indexes = HashMap::<Vec<Option<String>>, usize>::new();
         let mut groups = Vec::<(Vec<Option<String>>, Vec<AggregationState>)>::new();
 
-        for batch in reader {
-            let batch = batch.map_err(|error| DatasetFrameError::Decode(error.to_string()))?;
+        enum AggColumn<'a> {
+            CountAll,
+            CountField(&'a dyn Array),
+            Numeric(&'a dyn Array, NumericColumn<'a>),
+            String(StringColumn<'a>),
+        }
+
+        for batch in batches.iter() {
             let group_columns = group_fields
                 .iter()
                 .map(|field| {
-                    batch
+                    let index = batch
                         .schema()
                         .index_of(field)
-                        .map_err(|_| DatasetFrameError::InvalidMetadata)
+                        .map_err(|_| DatasetFrameError::InvalidMetadata)?;
+                    StringColumn::try_new(batch.column(index).as_ref())
                 })
                 .collect::<Result<Vec<_>, _>>()?;
-            let group_formatters = group_columns
+            let agg_columns = aggregations
                 .iter()
-                .map(|index| {
-                    ArrayFormatter::try_new(
-                        batch.column(*index).as_ref(),
-                        &FormatOptions::default(),
-                    )
-                    .map_err(|error| DatasetFrameError::Decode(error.to_string()))
-                })
-                .collect::<Result<Vec<_>, _>>()?;
-            let aggregation_columns = aggregations
-                .iter()
-                .map(|aggregation| {
-                    aggregation
-                        .field
-                        .as_deref()
-                        .map(|field| {
-                            batch
+                .map(|aggregation| -> Result<AggColumn<'_>, DatasetFrameError> {
+                    match (aggregation.operation, aggregation.field.as_deref()) {
+                        (DatasetAggregationOp::Count, None) => Ok(AggColumn::CountAll),
+                        (DatasetAggregationOp::Count, Some(field)) => {
+                            let index = batch
                                 .schema()
                                 .index_of(field)
-                                .map_err(|_| DatasetFrameError::InvalidMetadata)
-                        })
-                        .transpose()
-                })
-                .collect::<Result<Vec<_>, _>>()?;
-            let aggregation_formatters = aggregation_columns
-                .iter()
-                .map(|index| {
-                    index
-                        .map(|index| {
-                            ArrayFormatter::try_new(
+                                .map_err(|_| DatasetFrameError::InvalidMetadata)?;
+                            Ok(AggColumn::CountField(batch.column(index).as_ref()))
+                        }
+                        (
+                            DatasetAggregationOp::Sum
+                            | DatasetAggregationOp::Mean
+                            | DatasetAggregationOp::Min
+                            | DatasetAggregationOp::Max,
+                            Some(field),
+                        ) => {
+                            let index = batch
+                                .schema()
+                                .index_of(field)
+                                .map_err(|_| DatasetFrameError::InvalidMetadata)?;
+                            let array = batch.column(index).as_ref();
+                            Ok(AggColumn::Numeric(array, NumericColumn::try_new(array)?))
+                        }
+                        (
+                            DatasetAggregationOp::First | DatasetAggregationOp::Last,
+                            Some(field),
+                        ) => {
+                            let index = batch
+                                .schema()
+                                .index_of(field)
+                                .map_err(|_| DatasetFrameError::InvalidMetadata)?;
+                            Ok(AggColumn::String(StringColumn::try_new(
                                 batch.column(index).as_ref(),
-                                &FormatOptions::default(),
-                            )
-                            .map_err(|error| DatasetFrameError::Decode(error.to_string()))
-                        })
-                        .transpose()
+                            )?))
+                        }
+                        (_, None) => Err(DatasetFrameError::InvalidMetadata),
+                    }
                 })
                 .collect::<Result<Vec<_>, _>>()?;
-            let filter_mask = filter.map(|filter| filter.batch_mask(&batch)).transpose()?;
+            let filter_mask = filter.map(|filter| filter.batch_mask(batch)).transpose()?;
 
             for row_index in 0..batch.num_rows() {
                 if filter_mask
@@ -1910,10 +2353,8 @@ impl DatasetFrameStore {
                 }
                 let key = group_columns
                     .iter()
-                    .zip(&group_formatters)
-                    .map(|(index, formatter)| {
-                        (!batch.column(*index).is_null(row_index))
-                            .then(|| formatter.value(row_index).to_string())
+                    .map(|column| {
+                        (!column.is_null(row_index)).then(|| column.value_string(row_index))
                     })
                     .collect::<Vec<_>>();
                 let group_index = *group_indexes.entry(key.clone()).or_insert_with(|| {
@@ -1927,22 +2368,33 @@ impl DatasetFrameStore {
                     ));
                     index
                 });
-                for (((aggregation, column), formatter), state) in aggregations
-                    .iter()
-                    .zip(&aggregation_columns)
-                    .zip(&aggregation_formatters)
-                    .zip(&mut groups[group_index].1)
-                {
-                    let value = match (column, formatter) {
-                        (Some(column), Some(formatter))
-                            if !batch.column(*column).is_null(row_index) =>
-                        {
-                            Some(formatter.value(row_index).to_string())
+                for (column, state) in agg_columns.iter().zip(&mut groups[group_index].1) {
+                    match column {
+                        AggColumn::CountAll => state.update_count(true),
+                        AggColumn::CountField(array) => {
+                            state.update_count(!array.is_null(row_index));
                         }
-                        (None, None) => Some(String::new()),
-                        _ => None,
-                    };
-                    state.update(aggregation.operation, value)?;
+                        AggColumn::Numeric(array, numeric) => {
+                            if !array.is_null(row_index) {
+                                let number = numeric
+                                    .value(row_index)
+                                    .ok_or(DatasetFrameError::InvalidMetadata)?;
+                                state.update_number(number)?;
+                            }
+                        }
+                        AggColumn::String(strings) => {
+                            if !strings.is_null(row_index) {
+                                let needs_value = match state {
+                                    AggregationState::First(first) => first.is_none(),
+                                    AggregationState::Last(_) => true,
+                                    _ => false,
+                                };
+                                if needs_value {
+                                    state.update_string(Some(strings.value_string(row_index)));
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -2009,18 +2461,16 @@ impl DatasetFrameStore {
         {
             return Err(DatasetFrameError::InvalidMetadata);
         }
-        let Some(frame) = self.frames.get(resource_id) else {
+        let Some(stored) = self.frames.get(resource_id) else {
             return Ok(None);
         };
-        let reader = StreamReader::try_new(Cursor::new(self.payload_bytes(frame)), None)
-            .map_err(|error| DatasetFrameError::Decode(error.to_string()))?;
+        let batches = self.decoded_batches(stored)?;
         let (range_start, range_stop) = row_range.unwrap_or((0, usize::MAX));
         let mut matching_index = 0_usize;
         let mut sampled_count = 0_u64;
         let mut total_rows = 0_usize;
         let mut rows = Vec::<Vec<String>>::with_capacity(max_rows);
-        'batches: for batch in reader {
-            let batch = batch.map_err(|error| DatasetFrameError::Decode(error.to_string()))?;
+        'batches: for batch in batches.iter() {
             let selected = fields
                 .iter()
                 .map(|field| {
@@ -2030,17 +2480,11 @@ impl DatasetFrameStore {
                         .map_err(|_| DatasetFrameError::InvalidMetadata)
                 })
                 .collect::<Result<Vec<_>, _>>()?;
-            let formatters = selected
+            let columns = selected
                 .iter()
-                .map(|index| {
-                    ArrayFormatter::try_new(
-                        batch.column(*index).as_ref(),
-                        &FormatOptions::default(),
-                    )
-                    .map_err(|error| DatasetFrameError::Decode(error.to_string()))
-                })
+                .map(|index| StringColumn::try_new(batch.column(*index).as_ref()))
                 .collect::<Result<Vec<_>, _>>()?;
-            for (row, matches) in filter.batch_mask(&batch)?.into_iter().enumerate() {
+            for (row, matches) in filter.batch_mask(batch)?.into_iter().enumerate() {
                 if !matches {
                     continue;
                 }
@@ -2054,17 +2498,21 @@ impl DatasetFrameStore {
                 }
                 total_rows = total_rows.saturating_add(1);
                 sampled_count = sampled_count.saturating_add(1);
-                let values = formatters
-                    .iter()
-                    .map(|formatter| formatter.value(row).to_string())
-                    .collect::<Vec<_>>();
                 if rows.len() < max_rows {
-                    rows.push(values);
+                    rows.push(
+                        columns
+                            .iter()
+                            .map(|column| column.value_string(row))
+                            .collect(),
+                    );
                     continue;
                 }
                 let slot = sampled_count.wrapping_mul(0x9e37_79b9_7f4a_7c15) % sampled_count;
                 if (slot as usize) < max_rows {
-                    rows[slot as usize] = values;
+                    rows[slot as usize] = columns
+                        .iter()
+                        .map(|column| column.value_string(row))
+                        .collect();
                 }
             }
         }
@@ -2088,16 +2536,14 @@ impl DatasetFrameStore {
         if max_points == 0 || max_points > MAX_DATASET_CHART_POINTS {
             return Err(DatasetFrameError::InvalidMetadata);
         }
-        let Some(frame) = self.frames.get(resource_id) else {
+        let Some(stored) = self.frames.get(resource_id) else {
             return Ok(None);
         };
-        let reader = StreamReader::try_new(Cursor::new(self.payload_bytes(frame)), None)
-            .map_err(|error| DatasetFrameError::Decode(error.to_string()))?;
+        let batches = self.decoded_batches(stored)?;
         let mut x = Vec::with_capacity(max_points);
         let mut y = Vec::with_capacity(max_points);
         let mut seen = 0_u64;
-        for batch in reader {
-            let batch = batch.map_err(|error| DatasetFrameError::Decode(error.to_string()))?;
+        for batch in batches.iter() {
             let x_index = batch
                 .schema()
                 .index_of(x_field)
@@ -2106,17 +2552,12 @@ impl DatasetFrameStore {
                 .schema()
                 .index_of(y_field)
                 .map_err(|_| DatasetFrameError::InvalidMetadata)?;
-            let x_formatter =
-                ArrayFormatter::try_new(batch.column(x_index).as_ref(), &FormatOptions::default())
-                    .map_err(|error| DatasetFrameError::Decode(error.to_string()))?;
-            let y_formatter =
-                ArrayFormatter::try_new(batch.column(y_index).as_ref(), &FormatOptions::default())
-                    .map_err(|error| DatasetFrameError::Decode(error.to_string()))?;
+            let x_column = NumericColumn::try_new(batch.column(x_index).as_ref())?;
+            let y_column = NumericColumn::try_new(batch.column(y_index).as_ref())?;
             for row_index in 0..batch.num_rows() {
-                let (Ok(x_value), Ok(y_value)) = (
-                    x_formatter.value(row_index).to_string().parse::<f64>(),
-                    y_formatter.value(row_index).to_string().parse::<f64>(),
-                ) else {
+                let (Some(x_value), Some(y_value)) =
+                    (x_column.value(row_index), y_column.value(row_index))
+                else {
                     continue;
                 };
                 if !x_value.is_finite() || !y_value.is_finite() {
@@ -2155,16 +2596,14 @@ impl DatasetFrameStore {
         if max_points == 0 || max_points > MAX_DATASET_CHART_POINTS {
             return Err(DatasetFrameError::InvalidMetadata);
         }
-        let Some(frame) = self.frames.get(resource_id) else {
+        let Some(stored) = self.frames.get(resource_id) else {
             return Ok(None);
         };
-        let reader = StreamReader::try_new(Cursor::new(self.payload_bytes(frame)), None)
-            .map_err(|error| DatasetFrameError::Decode(error.to_string()))?;
+        let batches = self.decoded_batches(stored)?;
         let mut x = Vec::with_capacity(max_points);
         let mut y = Vec::with_capacity(max_points);
         let mut seen = 0_u64;
-        for batch in reader {
-            let batch = batch.map_err(|error| DatasetFrameError::Decode(error.to_string()))?;
+        for batch in batches.iter() {
             let x_index = batch
                 .schema()
                 .index_of(x_field)
@@ -2177,26 +2616,16 @@ impl DatasetFrameStore {
                 .schema()
                 .index_of(predicate_field)
                 .map_err(|_| DatasetFrameError::InvalidMetadata)?;
-            let x_formatter =
-                ArrayFormatter::try_new(batch.column(x_index).as_ref(), &FormatOptions::default())
-                    .map_err(|error| DatasetFrameError::Decode(error.to_string()))?;
-            let y_formatter =
-                ArrayFormatter::try_new(batch.column(y_index).as_ref(), &FormatOptions::default())
-                    .map_err(|error| DatasetFrameError::Decode(error.to_string()))?;
-            let predicate_formatter = ArrayFormatter::try_new(
-                batch.column(predicate_index).as_ref(),
-                &FormatOptions::default(),
-            )
-            .map_err(|error| DatasetFrameError::Decode(error.to_string()))?;
+            let x_column = NumericColumn::try_new(batch.column(x_index).as_ref())?;
+            let y_column = NumericColumn::try_new(batch.column(y_index).as_ref())?;
+            let predicate = PredicateColumn::try_new(batch.column(predicate_index).as_ref())?;
             for row_index in 0..batch.num_rows() {
-                let predicate = predicate_formatter.value(row_index).to_string();
-                if !matches!(predicate.trim().to_ascii_lowercase().as_str(), "true" | "1") {
+                if !predicate.is_truthy(row_index) {
                     continue;
                 }
-                let (Ok(x_value), Ok(y_value)) = (
-                    x_formatter.value(row_index).to_string().parse::<f64>(),
-                    y_formatter.value(row_index).to_string().parse::<f64>(),
-                ) else {
+                let (Some(x_value), Some(y_value)) =
+                    (x_column.value(row_index), y_column.value(row_index))
+                else {
                     continue;
                 };
                 if !x_value.is_finite() || !y_value.is_finite() {
@@ -2234,17 +2663,15 @@ impl DatasetFrameStore {
         if max_points == 0 || max_points > MAX_DATASET_CHART_POINTS || start > stop {
             return Err(DatasetFrameError::InvalidMetadata);
         }
-        let Some(frame) = self.frames.get(resource_id) else {
+        let Some(stored) = self.frames.get(resource_id) else {
             return Ok(None);
         };
-        let reader = StreamReader::try_new(Cursor::new(self.payload_bytes(frame)), None)
-            .map_err(|error| DatasetFrameError::Decode(error.to_string()))?;
+        let batches = self.decoded_batches(stored)?;
         let mut x = Vec::with_capacity(max_points);
         let mut y = Vec::with_capacity(max_points);
         let mut eligible = 0_usize;
         let mut seen = 0_u64;
-        for batch in reader {
-            let batch = batch.map_err(|error| DatasetFrameError::Decode(error.to_string()))?;
+        for batch in batches.iter() {
             let x_index = batch
                 .schema()
                 .index_of(x_field)
@@ -2253,28 +2680,23 @@ impl DatasetFrameStore {
                 .schema()
                 .index_of(y_field)
                 .map_err(|_| DatasetFrameError::InvalidMetadata)?;
-            let x_formatter =
-                ArrayFormatter::try_new(batch.column(x_index).as_ref(), &FormatOptions::default())
-                    .map_err(|error| DatasetFrameError::Decode(error.to_string()))?;
-            let y_formatter =
-                ArrayFormatter::try_new(batch.column(y_index).as_ref(), &FormatOptions::default())
-                    .map_err(|error| DatasetFrameError::Decode(error.to_string()))?;
-            let predicate_formatter = predicate_field
+            let x_column = NumericColumn::try_new(batch.column(x_index).as_ref())?;
+            let y_column = NumericColumn::try_new(batch.column(y_index).as_ref())?;
+            let predicate = predicate_field
                 .map(|field| {
                     let index = batch
                         .schema()
                         .index_of(field)
                         .map_err(|_| DatasetFrameError::InvalidMetadata)?;
-                    ArrayFormatter::try_new(batch.column(index).as_ref(), &FormatOptions::default())
-                        .map_err(|error| DatasetFrameError::Decode(error.to_string()))
+                    PredicateColumn::try_new(batch.column(index).as_ref())
                 })
                 .transpose()?;
             for row_index in 0..batch.num_rows() {
-                if let Some(formatter) = &predicate_formatter {
-                    let predicate = formatter.value(row_index).to_string();
-                    if !matches!(predicate.trim().to_ascii_lowercase().as_str(), "true" | "1") {
-                        continue;
-                    }
+                if predicate
+                    .as_ref()
+                    .is_some_and(|column| !column.is_truthy(row_index))
+                {
+                    continue;
                 }
                 if eligible < start {
                     eligible += 1;
@@ -2284,10 +2706,9 @@ impl DatasetFrameStore {
                     return Ok(Some((x, y)));
                 }
                 eligible += 1;
-                let (Ok(x_value), Ok(y_value)) = (
-                    x_formatter.value(row_index).to_string().parse::<f64>(),
-                    y_formatter.value(row_index).to_string().parse::<f64>(),
-                ) else {
+                let (Some(x_value), Some(y_value)) =
+                    (x_column.value(row_index), y_column.value(row_index))
+                else {
                     continue;
                 };
                 if !x_value.is_finite() || !y_value.is_finite() {
@@ -2329,19 +2750,17 @@ impl DatasetFrameStore {
         {
             return Err(DatasetFrameError::InvalidMetadata);
         }
-        let Some(frame) = self.frames.get(resource_id) else {
+        let Some(stored) = self.frames.get(resource_id) else {
             return Ok(None);
         };
-        let reader = StreamReader::try_new(Cursor::new(self.payload_bytes(frame)), None)
-            .map_err(|error| DatasetFrameError::Decode(error.to_string()))?;
+        let batches = self.decoded_batches(stored)?;
         let (range_start, range_stop) = row_range.unwrap_or((0, usize::MAX));
         let mut labels = Vec::with_capacity(max_points);
         let mut values = Vec::with_capacity(max_points);
         let mut eligible = 0_usize;
         let mut seen = 0_u64;
 
-        for batch in reader {
-            let batch = batch.map_err(|error| DatasetFrameError::Decode(error.to_string()))?;
+        for batch in batches.iter() {
             let label_index = batch
                 .schema()
                 .index_of(label_field)
@@ -2350,33 +2769,24 @@ impl DatasetFrameStore {
                 .schema()
                 .index_of(value_field)
                 .map_err(|_| DatasetFrameError::InvalidMetadata)?;
-            let label_formatter = ArrayFormatter::try_new(
-                batch.column(label_index).as_ref(),
-                &FormatOptions::default(),
-            )
-            .map_err(|error| DatasetFrameError::Decode(error.to_string()))?;
-            let value_formatter = ArrayFormatter::try_new(
-                batch.column(value_index).as_ref(),
-                &FormatOptions::default(),
-            )
-            .map_err(|error| DatasetFrameError::Decode(error.to_string()))?;
-            let predicate_formatter = predicate_field
+            let label_column = StringColumn::try_new(batch.column(label_index).as_ref())?;
+            let value_column = NumericColumn::try_new(batch.column(value_index).as_ref())?;
+            let predicate = predicate_field
                 .map(|field| {
                     let index = batch
                         .schema()
                         .index_of(field)
                         .map_err(|_| DatasetFrameError::InvalidMetadata)?;
-                    ArrayFormatter::try_new(batch.column(index).as_ref(), &FormatOptions::default())
-                        .map_err(|error| DatasetFrameError::Decode(error.to_string()))
+                    PredicateColumn::try_new(batch.column(index).as_ref())
                 })
                 .transpose()?;
 
             for row_index in 0..batch.num_rows() {
-                if let Some(formatter) = &predicate_formatter {
-                    let predicate = formatter.value(row_index).to_string();
-                    if !matches!(predicate.trim().to_ascii_lowercase().as_str(), "1" | "true") {
-                        continue;
-                    }
+                if predicate
+                    .as_ref()
+                    .is_some_and(|column| !column.is_truthy(row_index))
+                {
+                    continue;
                 }
                 if eligible < range_start {
                     eligible += 1;
@@ -2387,23 +2797,26 @@ impl DatasetFrameStore {
                 }
                 eligible += 1;
 
-                let label = label_formatter.value(row_index).to_string();
-                let Ok(value) = value_formatter.value(row_index).to_string().parse::<f64>() else {
+                let Some(value) = value_column.value(row_index) else {
                     continue;
                 };
-                if label.trim().is_empty() || !value.is_finite() {
+                if !value.is_finite() {
+                    continue;
+                }
+                let label = label_column.value_cow(row_index);
+                if label.trim().is_empty() {
                     continue;
                 }
 
                 seen = seen.saturating_add(1);
                 if labels.len() < max_points {
-                    labels.push(label);
+                    labels.push(label.into_owned());
                     values.push(value);
                     continue;
                 }
                 let slot = seen.wrapping_mul(0x9e37_79b9_7f4a_7c15).rotate_left(17) % seen;
                 if slot < max_points as u64 {
-                    labels[slot as usize] = label;
+                    labels[slot as usize] = label.into_owned();
                     values[slot as usize] = value;
                 }
             }
@@ -2434,39 +2847,48 @@ impl DatasetFrameStore {
         {
             return Err(DatasetFrameError::InvalidMetadata);
         }
-        let Some(frame) = self.frames.get(resource_id) else {
+        let Some(stored) = self.frames.get(resource_id) else {
             return Ok(None);
         };
-        let reader = StreamReader::try_new(Cursor::new(self.payload_bytes(frame)), None)
-            .map_err(|error| DatasetFrameError::Decode(error.to_string()))?;
+        let batches = self.decoded_batches(stored)?;
         let (range_start, range_stop) = row_range.unwrap_or((0, usize::MAX));
         let mut sampled: Vec<(String, String, Option<String>, f64)> =
             Vec::with_capacity(max_points);
         let mut eligible = 0_usize;
         let mut seen = 0_u64;
 
-        'batches: for batch in reader {
-            let batch = batch.map_err(|error| DatasetFrameError::Decode(error.to_string()))?;
-            let formatter = |field: &str| -> Result<ArrayFormatter<'_>, DatasetFrameError> {
+        'batches: for batch in batches.iter() {
+            let string_col = |field: &str| -> Result<StringColumn<'_>, DatasetFrameError> {
                 let index = batch
                     .schema()
                     .index_of(field)
                     .map_err(|_| DatasetFrameError::InvalidMetadata)?;
-                ArrayFormatter::try_new(batch.column(index).as_ref(), &FormatOptions::default())
-                    .map_err(|error| DatasetFrameError::Decode(error.to_string()))
+                StringColumn::try_new(batch.column(index).as_ref())
             };
-            let category_formatter = formatter(category_field)?;
-            let value_formatter = formatter(value_field)?;
-            let series_formatter = series_field.map(formatter).transpose()?;
-            let color_formatter = color_field.map(formatter).transpose()?;
-            let predicate_formatter = predicate_field.map(formatter).transpose()?;
+            let value_index = batch
+                .schema()
+                .index_of(value_field)
+                .map_err(|_| DatasetFrameError::InvalidMetadata)?;
+            let category_column = string_col(category_field)?;
+            let value_column = NumericColumn::try_new(batch.column(value_index).as_ref())?;
+            let series_column = series_field.map(string_col).transpose()?;
+            let color_column = color_field.map(string_col).transpose()?;
+            let predicate = predicate_field
+                .map(|field| {
+                    let index = batch
+                        .schema()
+                        .index_of(field)
+                        .map_err(|_| DatasetFrameError::InvalidMetadata)?;
+                    PredicateColumn::try_new(batch.column(index).as_ref())
+                })
+                .transpose()?;
 
             for row_index in 0..batch.num_rows() {
-                if let Some(formatter) = &predicate_formatter {
-                    let predicate = formatter.value(row_index).to_string();
-                    if !matches!(predicate.trim().to_ascii_lowercase().as_str(), "1" | "true") {
-                        continue;
-                    }
+                if predicate
+                    .as_ref()
+                    .is_some_and(|column| !column.is_truthy(row_index))
+                {
+                    continue;
                 }
                 if eligible < range_start {
                     eligible += 1;
@@ -2477,36 +2899,44 @@ impl DatasetFrameStore {
                 }
                 eligible += 1;
 
-                let category = category_formatter.value(row_index).to_string();
-                let Ok(value) = value_formatter.value(row_index).to_string().parse::<f64>() else {
+                let Some(value) = value_column.value(row_index) else {
                     continue;
                 };
-                if category.trim().is_empty() || !value.is_finite() {
+                if !value.is_finite() {
                     continue;
                 }
-                let label = series_formatter
+                let category = category_column.value_cow(row_index);
+                if category.trim().is_empty() {
+                    continue;
+                }
+                let label = series_column
                     .as_ref()
-                    .or(color_formatter.as_ref())
-                    .map_or_else(
-                        || "Series".into(),
-                        |formatter| formatter.value(row_index).to_string(),
-                    );
+                    .or(color_column.as_ref())
+                    .map_or(Cow::Borrowed("Series"), |column| column.value_cow(row_index));
                 if label.trim().is_empty() {
                     continue;
                 }
-                let color = color_formatter
-                    .as_ref()
-                    .map(|formatter| formatter.value(row_index).to_string())
-                    .filter(|value| !value.trim().is_empty());
-                let row = (category, label, color, value);
                 seen = seen.saturating_add(1);
-                if sampled.len() < max_points {
+                let target_slot = if sampled.len() < max_points {
+                    None
+                } else {
+                    let slot = seen.wrapping_mul(0x9e37_79b9_7f4a_7c15).rotate_left(17) % seen;
+                    if slot < max_points as u64 {
+                        Some(slot as usize)
+                    } else {
+                        continue;
+                    }
+                };
+                let color = color_column
+                    .as_ref()
+                    .map(|column| column.value_cow(row_index))
+                    .filter(|value| !value.trim().is_empty())
+                    .map(Cow::into_owned);
+                let row = (category.into_owned(), label.into_owned(), color, value);
+                if let Some(slot) = target_slot {
+                    sampled[slot] = row;
+                } else {
                     sampled.push(row);
-                    continue;
-                }
-                let slot = seen.wrapping_mul(0x9e37_79b9_7f4a_7c15).rotate_left(17) % seen;
-                if slot < max_points as u64 {
-                    sampled[slot as usize] = row;
                 }
             }
         }
@@ -2615,41 +3045,53 @@ impl DatasetFrameStore {
         {
             return Err(DatasetFrameError::InvalidMetadata);
         }
-        let Some(frame) = self.frames.get(resource_id) else {
+        let Some(stored) = self.frames.get(resource_id) else {
             return Ok(None);
         };
-        let reader = StreamReader::try_new(Cursor::new(self.payload_bytes(frame)), None)
-            .map_err(|error| DatasetFrameError::Decode(error.to_string()))?;
+        let batches = self.decoded_batches(stored)?;
         let (range_start, range_stop) = row_range.unwrap_or((0, usize::MAX));
         let mut sampled: Vec<SampledTableRow> = Vec::with_capacity(max_points);
         let mut eligible = 0_usize;
         let mut seen = 0_u64;
 
-        for batch in reader {
-            let batch = batch.map_err(|error| DatasetFrameError::Decode(error.to_string()))?;
-            let formatter = |field: &str| -> Result<ArrayFormatter<'_>, DatasetFrameError> {
+        for batch in batches.iter() {
+            let numeric_col = |field: &str| -> Result<NumericColumn<'_>, DatasetFrameError> {
                 let index = batch
                     .schema()
                     .index_of(field)
                     .map_err(|_| DatasetFrameError::InvalidMetadata)?;
-                ArrayFormatter::try_new(batch.column(index).as_ref(), &FormatOptions::default())
-                    .map_err(|error| DatasetFrameError::Decode(error.to_string()))
+                NumericColumn::try_new(batch.column(index).as_ref())
             };
-            let x_formatter = formatter(x_field)?;
-            let y_formatter = formatter(y_field)?;
-            let series_formatter = series_field.map(formatter).transpose()?;
-            let color_formatter = color_field.map(formatter).transpose()?;
-            let key_formatter = key_field.map(formatter).transpose()?;
-            let dash_formatter = dash_field.map(formatter).transpose()?;
-            let y0_formatter = y0_field.map(formatter).transpose()?;
-            let predicate_formatter = predicate_field.map(formatter).transpose()?;
+            let string_col = |field: &str| -> Result<StringColumn<'_>, DatasetFrameError> {
+                let index = batch
+                    .schema()
+                    .index_of(field)
+                    .map_err(|_| DatasetFrameError::InvalidMetadata)?;
+                StringColumn::try_new(batch.column(index).as_ref())
+            };
+            let x_column = numeric_col(x_field)?;
+            let y_column = numeric_col(y_field)?;
+            let series_column = series_field.map(string_col).transpose()?;
+            let color_column = color_field.map(string_col).transpose()?;
+            let key_column = key_field.map(string_col).transpose()?;
+            let dash_column = dash_field.map(string_col).transpose()?;
+            let y0_column = y0_field.map(numeric_col).transpose()?;
+            let predicate = predicate_field
+                .map(|field| {
+                    let index = batch
+                        .schema()
+                        .index_of(field)
+                        .map_err(|_| DatasetFrameError::InvalidMetadata)?;
+                    PredicateColumn::try_new(batch.column(index).as_ref())
+                })
+                .transpose()?;
 
             for row_index in 0..batch.num_rows() {
-                if let Some(formatter) = &predicate_formatter {
-                    let predicate = formatter.value(row_index).to_string();
-                    if !matches!(predicate.trim().to_ascii_lowercase().as_str(), "1" | "true") {
-                        continue;
-                    }
+                if predicate
+                    .as_ref()
+                    .is_some_and(|column| !column.is_truthy(row_index))
+                {
+                    continue;
                 }
                 if eligible < range_start {
                     eligible += 1;
@@ -2659,56 +3101,60 @@ impl DatasetFrameStore {
                     break;
                 }
                 eligible += 1;
-                let (Ok(x), Ok(y)) = (
-                    x_formatter.value(row_index).to_string().parse::<f64>(),
-                    y_formatter.value(row_index).to_string().parse::<f64>(),
-                ) else {
+                let (Some(x), Some(y)) = (x_column.value(row_index), y_column.value(row_index))
+                else {
                     continue;
                 };
                 if !x.is_finite() || !y.is_finite() {
                     continue;
                 }
-                let y0 = y0_formatter
+                let y0 = y0_column
                     .as_ref()
-                    .map(|formatter| formatter.value(row_index).to_string().parse::<f64>())
-                    .transpose()
-                    .ok()
-                    .flatten();
+                    .and_then(|column| column.value(row_index));
                 if y0_field.is_some() && y0.is_none_or(|value| !value.is_finite()) {
                     continue;
                 }
-                let label = series_formatter
+                let label = series_column
                     .as_ref()
-                    .or(color_formatter.as_ref())
-                    .map_or_else(
-                        || "Series".into(),
-                        |formatter| formatter.value(row_index).to_string(),
-                    );
+                    .or(color_column.as_ref())
+                    .map_or(Cow::Borrowed("Series"), |column| column.value_cow(row_index));
                 if label.trim().is_empty() {
                     continue;
                 }
-                let color = color_formatter
+                let dash_cow = dash_column
                     .as_ref()
-                    .map(|formatter| formatter.value(row_index).to_string())
+                    .map(|column| column.value_cow(row_index))
                     .filter(|value| !value.trim().is_empty());
-                let key = key_formatter
-                    .as_ref()
-                    .map_or_default(|formatter| formatter.value(row_index).to_string());
-                let dash = validate_series_dash(
-                    dash_formatter
-                        .as_ref()
-                        .map(|formatter| formatter.value(row_index).to_string())
-                        .filter(|value| !value.trim().is_empty()),
-                )?;
-                let point = (x, y, y0, label, color, dash, key);
-                seen = seen.saturating_add(1);
-                if sampled.len() < max_points {
-                    sampled.push(point);
-                    continue;
+                if let Some(dash) = dash_cow.as_deref()
+                    && !matches!(dash, "solid" | "dashed" | "dotted" | "dash_dot")
+                {
+                    return Err(DatasetFrameError::InvalidMetadata);
                 }
-                let slot = seen.wrapping_mul(0x9e37_79b9_7f4a_7c15).rotate_left(17) % seen;
-                if slot < max_points as u64 {
-                    sampled[slot as usize] = point;
+                seen = seen.saturating_add(1);
+                let target_slot = if sampled.len() < max_points {
+                    None
+                } else {
+                    let slot = seen.wrapping_mul(0x9e37_79b9_7f4a_7c15).rotate_left(17) % seen;
+                    if slot < max_points as u64 {
+                        Some(slot as usize)
+                    } else {
+                        continue;
+                    }
+                };
+                let color = color_column
+                    .as_ref()
+                    .map(|column| column.value_cow(row_index))
+                    .filter(|value| !value.trim().is_empty())
+                    .map(Cow::into_owned);
+                let key = key_column
+                    .as_ref()
+                    .map_or_default(|column| column.value_string(row_index));
+                let dash = dash_cow.map(Cow::into_owned);
+                let point = (x, y, y0, label.into_owned(), color, dash, key);
+                if let Some(slot) = target_slot {
+                    sampled[slot] = point;
+                } else {
+                    sampled.push(point);
                 }
             }
         }
@@ -2749,42 +3195,42 @@ impl DatasetFrameStore {
         parent_field: &str,
         value_field: &str,
     ) -> Result<Option<Vec<TreemapResourceRow>>, DatasetFrameError> {
-        let Some(frame) = self.frames.get(resource_id) else {
+        let Some(stored) = self.frames.get(resource_id) else {
             return Ok(None);
         };
-        let reader = StreamReader::try_new(Cursor::new(self.payload_bytes(frame)), None)
-            .map_err(|error| DatasetFrameError::Decode(error.to_string()))?;
+        let batches = self.decoded_batches(stored)?;
         let mut rows = Vec::new();
-        for batch in reader {
-            let batch = batch.map_err(|error| DatasetFrameError::Decode(error.to_string()))?;
-            let formatter = |field: &str| -> Result<ArrayFormatter<'_>, DatasetFrameError> {
+        for batch in batches.iter() {
+            let string_col = |field: &str| -> Result<StringColumn<'_>, DatasetFrameError> {
                 let index = batch
                     .schema()
                     .index_of(field)
                     .map_err(|_| DatasetFrameError::InvalidMetadata)?;
-                ArrayFormatter::try_new(batch.column(index).as_ref(), &FormatOptions::default())
-                    .map_err(|error| DatasetFrameError::Decode(error.to_string()))
+                StringColumn::try_new(batch.column(index).as_ref())
             };
-            let id_formatter = formatter(id_field)?;
-            let parent_formatter = formatter(parent_field)?;
-            let value_formatter = formatter(value_field)?;
+            let value_index = batch
+                .schema()
+                .index_of(value_field)
+                .map_err(|_| DatasetFrameError::InvalidMetadata)?;
+            let id_column = string_col(id_field)?;
+            let parent_column = string_col(parent_field)?;
+            let value_column = NumericColumn::try_new(batch.column(value_index).as_ref())?;
             for row_index in 0..batch.num_rows() {
                 if rows.len() == MAX_DATASET_CHART_POINTS {
                     return Err(DatasetFrameError::TooLarge);
                 }
-                let id = id_formatter.value(row_index).to_string();
-                let parent = parent_formatter.value(row_index).to_string();
-                let value = value_formatter
+                let id = id_column.value_cow(row_index);
+                let parent = parent_column.value_cow(row_index);
+                let value = value_column
                     .value(row_index)
-                    .to_string()
-                    .parse::<f64>()
-                    .map_err(|_| DatasetFrameError::InvalidMetadata)?;
+                    .ok_or(DatasetFrameError::InvalidMetadata)?;
                 if id.trim().is_empty() || !value.is_finite() || value < 0.0 {
                     return Err(DatasetFrameError::InvalidMetadata);
                 }
-                let parent = (!parent.trim().is_empty()
-                    && !parent.trim().eq_ignore_ascii_case("null"))
-                .then(|| parent.trim().to_owned());
+                let parent_trimmed = parent.trim();
+                let parent = (!parent_trimmed.is_empty()
+                    && !parent_trimmed.eq_ignore_ascii_case("null"))
+                .then(|| parent_trimmed.to_owned());
                 rows.push(TreemapResourceRow {
                     id: id.trim().to_owned(),
                     parent,
@@ -2813,21 +3259,21 @@ impl DatasetFrameStore {
         if self
             .frames
             .get(resource_id)
-            .is_some_and(|frame| frame.generation == generation)
+            .is_some_and(|stored| stored.frame.generation == generation)
         {
-            let frame = self.frames.remove(resource_id).expect("frame exists");
+            let stored = self.frames.remove(resource_id).expect("frame exists");
             let bytes = self
                 .mapped_payloads
                 .remove(&key)
-                .map_or(frame.payload.len(), |payload| payload.len());
+                .map_or(stored.frame.payload.len(), |payload| payload.len());
             self.bytes_used = self.bytes_used.saturating_sub(bytes);
             released = true;
         }
-        if let Some(frame) = self.retired_frames.remove(&key) {
+        if let Some(stored) = self.retired_frames.remove(&key) {
             let bytes = self
                 .mapped_payloads
                 .remove(&key)
-                .map_or(frame.payload.len(), |payload| payload.len());
+                .map_or(stored.frame.payload.len(), |payload| payload.len());
             self.bytes_used = self.bytes_used.saturating_sub(bytes);
             released = true;
         }
@@ -4001,5 +4447,76 @@ mod tests {
             MappedDatasetPayload::map_file(&path, 7),
             Err(DatasetFrameError::InsecureMappedFile)
         ));
+    }
+
+    #[test]
+    fn decoded_arrow_batches_are_cached_per_generation_and_typed_columns_extract_accurately() {
+        let batch = RecordBatch::try_from_iter(vec![
+            (
+                "x",
+                Arc::new(Float64Array::from(vec![Some(1.5), None, Some(3.25), Some(2.0)]))
+                    as ArrayRef,
+            ),
+            (
+                "y",
+                Arc::new(Float32Array::from(vec![Some(10.0), Some(20.0), Some(30.0), Some(40.0)]))
+                    as ArrayRef,
+            ),
+            (
+                "flag",
+                Arc::new(BooleanArray::from(vec![Some(true), Some(true), Some(false), Some(true)]))
+                    as ArrayRef,
+            ),
+            (
+                "label",
+                Arc::new(StringArray::from(vec![Some("a"), Some("b"), Some("c"), Some("d")]))
+                    as ArrayRef,
+            ),
+        ])
+        .unwrap();
+        let mut ipc = Vec::new();
+        let mut writer = StreamWriter::try_new(&mut ipc, &batch.schema()).unwrap();
+        writer.write(&batch).unwrap();
+        writer.finish().unwrap();
+
+        let mut store = DatasetFrameStore::default();
+        assert!(store.ingest(frame(1, 0, 1, &ipc)).unwrap());
+        // Not yet decoded until first Arrow query.
+        assert!(store.frames.get("events").unwrap().decoded.get().is_none());
+
+        let xy = store.sample_xy("events", "x", "y", 8).unwrap().unwrap();
+        assert_eq!(xy.0, vec![1.5, 3.25, 2.0]);
+        assert_eq!(xy.1, vec![10.0, 30.0, 40.0]);
+
+        // Subsequent queries reuse the exact same Arc<Vec<RecordBatch>>.
+        let cached_first = store
+            .decoded_batches(store.frames.get("events").unwrap())
+            .unwrap();
+        let filtered_xy = store
+            .sample_xy_where_truthy("events", "x", "y", "flag", 8)
+            .unwrap()
+            .unwrap();
+        assert_eq!(filtered_xy.0, vec![1.5, 2.0]);
+        assert_eq!(filtered_xy.1, vec![10.0, 40.0]);
+        let sorted = store
+            .preview_rows_sorted("events", &["label".into()], None, "x", false, 0, 4)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            sorted,
+            vec![vec!["b"], vec!["a"], vec!["d"], vec!["c"]]
+        );
+        let cached_second = store
+            .decoded_batches(store.frames.get("events").unwrap())
+            .unwrap();
+        assert!(Arc::ptr_eq(&cached_first, &cached_second));
+
+        // ingest_arrow_ipc pre-populates the decoded cache immediately.
+        assert!(store.ingest_arrow_ipc("events", 2, "schema", &ipc).unwrap());
+        assert!(store.frames.get("events").unwrap().decoded.get().is_some());
+        let cached_gen2 = store
+            .decoded_batches(store.frames.get("events").unwrap())
+            .unwrap();
+        assert!(!Arc::ptr_eq(&cached_first, &cached_gen2));
     }
 }

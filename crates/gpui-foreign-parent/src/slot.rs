@@ -65,26 +65,36 @@ impl<A, R> CallbackSlot<A, R> {
     }
 }
 
+struct RestoreGuard<'a, A, R> {
+    slot: &'a CallbackSlot<A, R>,
+    callback: Option<Box<dyn FnMut(A) -> R>>,
+}
+
+impl<A, R> Drop for RestoreGuard<'_, A, R> {
+    fn drop(&mut self) {
+        if let Some(callback) = self.callback.take() {
+            self.slot.restore(callback);
+        }
+    }
+}
+
 /// Invoke a taken callback, restoring it (unless replaced
 /// re-entrantly) on both the normal and the panicking path, so one
 /// panicking notification cannot silently unregister the callback
 /// for every later emit. The panic itself propagates unchanged.
 fn invoke_restoring<A, R>(
     slot: &CallbackSlot<A, R>,
-    mut callback: Box<dyn FnMut(A) -> R>,
+    callback: Box<dyn FnMut(A) -> R>,
     arg: A,
 ) -> R {
-    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| callback(arg)));
-    match result {
-        Ok(value) => {
-            slot.restore(callback);
-            value
-        }
-        Err(payload) => {
-            slot.restore(callback);
-            std::panic::resume_unwind(payload);
-        }
-    }
+    let mut guard = RestoreGuard {
+        slot,
+        callback: Some(callback),
+    };
+    let Some(callback) = guard.callback.as_mut() else {
+        unreachable!("RestoreGuard is initialized with Some(callback)");
+    };
+    callback(arg)
 }
 
 impl<A> CallbackSlot<A, ()> {
@@ -213,6 +223,23 @@ mod tests {
         // not overwrite it on restore.
         slot.emit(());
         assert_eq!(*second_calls.borrow(), 1);
+    }
+
+    #[test]
+    fn panicking_callback_preserves_reentrant_replacement() {
+        let slot = Rc::new(CallbackSlot::new());
+        let capture = Rc::clone(&slot);
+        let replacement_calls = Rc::new(RefCell::new(0u32));
+        let replacement_capture = Rc::clone(&replacement_calls);
+        slot.set(move |(): ()| {
+            let value = Rc::clone(&replacement_capture);
+            capture.set(move |(): ()| *value.borrow_mut() += 1);
+            panic!("boom after reentrant set");
+        });
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| slot.emit(())));
+        assert!(result.is_err(), "panic must propagate");
+        slot.emit(());
+        assert_eq!(*replacement_calls.borrow(), 1);
     }
 
     #[test]

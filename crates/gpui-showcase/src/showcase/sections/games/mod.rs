@@ -244,26 +244,53 @@ enum GameSelect {
     QueensSize,
 }
 
+struct ZipSlot {
+    game: ZipGame,
+    surface: Scene2DState,
+}
+
+struct QueensSlot {
+    game: QueensGame,
+    surface: Scene2DState,
+}
+
+struct SudokuSlot {
+    game: SudokuGame,
+    surface: Scene2DState,
+}
+
+struct TetrisSlot {
+    game: TetrisGame,
+    surface: Scene2DState,
+    preview: Scene2DState,
+    controls: Scene2DState,
+}
+
+struct ChessSlot {
+    game: ChessGame,
+    surface: Scene2DState,
+}
+
+struct OthelloSlot {
+    game: OthelloGame,
+    surface: Scene2DState,
+}
+
 /// Persistent game state and the native scenes used by the Games showcase.
+///
+/// Each game and its retained `Scene2DState` surface(s) are lazily initialized
+/// on first visit so opening unrelated showcase sections pays zero setup cost.
 pub(crate) struct GamesShowcase {
     active: bool,
     active_game: GameKind,
     help_open: bool,
     status: String,
-    zip: ZipGame,
-    queens: QueensGame,
-    sudoku: SudokuGame,
-    tetris: TetrisGame,
-    chess: ChessGame,
-    othello: OthelloGame,
-    zip_surface: Scene2DState,
-    queens_surface: Scene2DState,
-    sudoku_surface: Scene2DState,
-    tetris_surface: Scene2DState,
-    tetris_preview: Scene2DState,
-    tetris_controls: Scene2DState,
-    chess_surface: Scene2DState,
-    othello_surface: Scene2DState,
+    zip: Option<ZipSlot>,
+    queens: Option<QueensSlot>,
+    sudoku: Option<SudokuSlot>,
+    tetris: Option<TetrisSlot>,
+    chess: Option<ChessSlot>,
+    othello: Option<OthelloSlot>,
     select_open: HashMap<GameSelect, bool>,
     select_highlighted: HashMap<GameSelect, Option<usize>>,
     light_palette: bool,
@@ -275,43 +302,23 @@ pub(crate) struct GamesShowcase {
 }
 
 impl GamesShowcase {
-    /// Creates fresh deterministic boards and their validated native scenes.
+    /// Creates an empty games host; each game and its native scene(s) are built
+    /// lazily when first visited or interacted with.
     pub(crate) fn new(_cx: &mut Context<Self>) -> Self {
         let active_game = super::super::initial_game_name()
             .and_then(|value| GameKind::from_name(&value))
             .unwrap_or(GameKind::Zip);
-        let zip = ZipGame::default();
-        let queens = QueensGame::default();
-        let sudoku = SudokuGame::default();
-        let tetris = TetrisGame::default();
-        let chess = ChessGame::default();
-        let othello = OthelloGame::default();
         Self {
-            zip_surface: Scene2DState::new(zip.scene(1)).expect("built-in Zip scene is valid"),
-            queens_surface: Scene2DState::new(queens.scene(1))
-                .expect("built-in Queens scene is valid"),
-            sudoku_surface: Scene2DState::new(sudoku.scene(1))
-                .expect("built-in Sudoku scene is valid"),
-            tetris_surface: Scene2DState::new(tetris.scene(1))
-                .expect("built-in Tetris scene is valid"),
-            tetris_preview: Scene2DState::new(tetris.preview_scene(1))
-                .expect("built-in Tetris preview is valid"),
-            tetris_controls: Scene2DState::new(tetris.controls_scene(1))
-                .expect("built-in Tetris controls are valid"),
-            chess_surface: Scene2DState::new(chess.scene(1))
-                .expect("built-in Chess scene is valid"),
-            othello_surface: Scene2DState::new(othello.scene(1))
-                .expect("built-in Othello scene is valid"),
             active: false,
             active_game,
             help_open: false,
             status: "Ready when you are.".to_owned(),
-            zip,
-            queens,
-            sudoku,
-            tetris,
-            chess,
-            othello,
+            zip: None,
+            queens: None,
+            sudoku: None,
+            tetris: None,
+            chess: None,
+            othello: None,
             select_open: HashMap::new(),
             select_highlighted: HashMap::new(),
             light_palette: false,
@@ -323,14 +330,106 @@ impl GamesShowcase {
         }
     }
 
+    fn init_surface(&self, scene: Scene2DScene, msg: &str) -> Scene2DState {
+        let surface = Scene2DState::new(self.palette_scene(scene)).expect(msg);
+        surface.set_suspended(!(self.active && self.window_active));
+        surface
+    }
+
+    fn ensure_zip(&mut self) -> &mut ZipSlot {
+        if self.zip.is_none() {
+            let game = ZipGame::default();
+            let surface = self.init_surface(game.scene(1), "built-in Zip scene is valid");
+            self.zip = Some(ZipSlot { game, surface });
+        }
+        self.zip.as_mut().expect("zip slot initialized")
+    }
+
+    fn ensure_queens(&mut self) -> &mut QueensSlot {
+        if self.queens.is_none() {
+            let game = QueensGame::default();
+            let surface = self.init_surface(game.scene(1), "built-in Queens scene is valid");
+            self.queens = Some(QueensSlot { game, surface });
+        }
+        self.queens.as_mut().expect("queens slot initialized")
+    }
+
+    fn ensure_sudoku(&mut self) -> &mut SudokuSlot {
+        if self.sudoku.is_none() {
+            let game = SudokuGame::default();
+            let surface = self.init_surface(game.scene(1), "built-in Sudoku scene is valid");
+            self.sudoku = Some(SudokuSlot { game, surface });
+        }
+        self.sudoku.as_mut().expect("sudoku slot initialized")
+    }
+
+    fn ensure_tetris(&mut self) -> &mut TetrisSlot {
+        if self.tetris.is_none() {
+            let game = TetrisGame::default();
+            let surface = self.init_surface(game.scene(1), "built-in Tetris scene is valid");
+            let preview =
+                self.init_surface(game.preview_scene(1), "built-in Tetris preview is valid");
+            let controls =
+                self.init_surface(game.controls_scene(1), "built-in Tetris controls are valid");
+            self.tetris = Some(TetrisSlot {
+                game,
+                surface,
+                preview,
+                controls,
+            });
+        }
+        self.tetris.as_mut().expect("tetris slot initialized")
+    }
+
+    fn ensure_chess(&mut self) -> &mut ChessSlot {
+        if self.chess.is_none() {
+            let game = ChessGame::default();
+            let surface = self.init_surface(game.scene(1), "built-in Chess scene is valid");
+            self.chess = Some(ChessSlot { game, surface });
+        }
+        self.chess.as_mut().expect("chess slot initialized")
+    }
+
+    fn ensure_othello(&mut self) -> &mut OthelloSlot {
+        if self.othello.is_none() {
+            let game = OthelloGame::default();
+            let surface = self.init_surface(game.scene(1), "built-in Othello scene is valid");
+            self.othello = Some(OthelloSlot { game, surface });
+        }
+        self.othello.as_mut().expect("othello slot initialized")
+    }
+
+    fn ensure_game(&mut self, game: GameKind) {
+        match game {
+            GameKind::Zip => {
+                let _ = self.ensure_zip();
+            }
+            GameKind::Queens => {
+                let _ = self.ensure_queens();
+            }
+            GameKind::Sudoku => {
+                let _ = self.ensure_sudoku();
+            }
+            GameKind::Tetris => {
+                let _ = self.ensure_tetris();
+            }
+            GameKind::Chess => {
+                let _ = self.ensure_chess();
+            }
+            GameKind::Othello => {
+                let _ = self.ensure_othello();
+            }
+        }
+    }
+
     /// Pauses native timers and clears held controls when the showcase hides.
     pub(crate) fn set_active(&mut self, active: bool, cx: &mut Context<Self>) {
         if self.active == active {
             return;
         }
         self.active = active;
-        if !active {
-            self.tetris.release_all();
+        if !active && let Some(tetris) = &mut self.tetris {
+            tetris.game.release_all();
         }
         self.set_scene_suspension();
         self.sync_ticker(cx);
@@ -342,10 +441,12 @@ impl GamesShowcase {
             return;
         }
         self.window_active = active;
-        if !active {
-            self.tetris.release_all();
+        if let Some(tetris) = &mut self.tetris {
+            if !active {
+                tetris.game.release_all();
+            }
+            tetris.game.reset_clock();
         }
-        self.tetris.reset_clock();
         self.set_scene_suspension();
         self.sync_ticker(cx);
         cx.notify();
@@ -353,35 +454,44 @@ impl GamesShowcase {
 
     fn set_scene_suspension(&self) {
         let suspended = !(self.active && self.window_active);
-        for scene in [
-            &self.zip_surface,
-            &self.queens_surface,
-            &self.sudoku_surface,
-            &self.tetris_surface,
-            &self.tetris_preview,
-            &self.tetris_controls,
-            &self.chess_surface,
-            &self.othello_surface,
-        ] {
-            scene.set_suspended(suspended);
+        if let Some(slot) = &self.zip {
+            slot.surface.set_suspended(suspended);
+        }
+        if let Some(slot) = &self.queens {
+            slot.surface.set_suspended(suspended);
+        }
+        if let Some(slot) = &self.sudoku {
+            slot.surface.set_suspended(suspended);
+        }
+        if let Some(slot) = &self.tetris {
+            slot.surface.set_suspended(suspended);
+            slot.preview.set_suspended(suspended);
+            slot.controls.set_suspended(suspended);
+        }
+        if let Some(slot) = &self.chess {
+            slot.surface.set_suspended(suspended);
+        }
+        if let Some(slot) = &self.othello {
+            slot.surface.set_suspended(suspended);
         }
     }
 
-    /// Retained input state for a game's board surface.
-    pub(crate) fn surface_state(&self, game: GameKind) -> Scene2DState {
+    /// Retained input state for a game's board surface, lazily constructed on
+    /// first request.
+    pub(crate) fn surface_state(&mut self, game: GameKind) -> Scene2DState {
         match game {
-            GameKind::Zip => self.zip_surface.clone(),
-            GameKind::Queens => self.queens_surface.clone(),
-            GameKind::Sudoku => self.sudoku_surface.clone(),
-            GameKind::Tetris => self.tetris_surface.clone(),
-            GameKind::Chess => self.chess_surface.clone(),
-            GameKind::Othello => self.othello_surface.clone(),
+            GameKind::Zip => self.ensure_zip().surface.clone(),
+            GameKind::Queens => self.ensure_queens().surface.clone(),
+            GameKind::Sudoku => self.ensure_sudoku().surface.clone(),
+            GameKind::Tetris => self.ensure_tetris().surface.clone(),
+            GameKind::Chess => self.ensure_chess().surface.clone(),
+            GameKind::Othello => self.ensure_othello().surface.clone(),
         }
     }
 
     /// Retained input state for the board a sidebar section renders, if any.
     pub(crate) fn surface_state_for_section(
-        &self,
+        &mut self,
         section: super::super::ShowcaseSection,
     ) -> Option<Scene2DState> {
         game_kind_for_section(section).map(|game| self.surface_state(game))
@@ -389,22 +499,62 @@ impl GamesShowcase {
 
     fn surface(&self, game: GameKind, handle: WeakEntity<Self>) -> GameSurface {
         let (id, aria_label, state) = match game {
-            GameKind::Zip => ("native-zip", "Zip board", self.zip_surface.clone()),
-            GameKind::Queens => ("native-queens", "Queens board", self.queens_surface.clone()),
-            GameKind::Sudoku => ("native-sudoku", "Sudoku board", self.sudoku_surface.clone()),
+            GameKind::Zip => (
+                "native-zip",
+                "Zip board",
+                self.zip
+                    .as_ref()
+                    .expect("zip initialized before render")
+                    .surface
+                    .clone(),
+            ),
+            GameKind::Queens => (
+                "native-queens",
+                "Queens board",
+                self.queens
+                    .as_ref()
+                    .expect("queens initialized before render")
+                    .surface
+                    .clone(),
+            ),
+            GameKind::Sudoku => (
+                "native-sudoku",
+                "Sudoku board",
+                self.sudoku
+                    .as_ref()
+                    .expect("sudoku initialized before render")
+                    .surface
+                    .clone(),
+            ),
             GameKind::Tetris => (
                 "native-tetris",
                 "Tetris playfield",
-                self.tetris_surface.clone(),
+                self.tetris
+                    .as_ref()
+                    .expect("tetris initialized before render")
+                    .surface
+                    .clone(),
             ),
-            GameKind::Chess => ("native-chess", "Chess board", self.chess_surface.clone()),
+            GameKind::Chess => (
+                "native-chess",
+                "Chess board",
+                self.chess
+                    .as_ref()
+                    .expect("chess initialized before render")
+                    .surface
+                    .clone(),
+            ),
             GameKind::Othello => (
                 "native-othello",
                 "Othello board",
-                self.othello_surface.clone(),
+                self.othello
+                    .as_ref()
+                    .expect("othello initialized before render")
+                    .surface
+                    .clone(),
             ),
         };
-        GameSurface::from_state(id, state.clone())
+        GameSurface::from_state(id, state)
             .aria_label(aria_label)
             .on_input(move |event, _window, app| {
                 let _ = handle.update(app, |this, cx| this.handle_input(game, event, cx));
@@ -412,7 +562,13 @@ impl GamesShowcase {
     }
 
     fn control_surface(&self, handle: WeakEntity<Self>) -> GameSurface {
-        GameSurface::from_state("native-tetris-touch-controls", self.tetris_controls.clone())
+        let controls = self
+            .tetris
+            .as_ref()
+            .expect("tetris initialized before render")
+            .controls
+            .clone();
+        GameSurface::from_state("native-tetris-touch-controls", controls)
             .aria_label("Tetris touch controls. Hold left, right, or soft drop; tap rotate.")
             .on_input(move |event, _window, app| {
                 let _ = handle.update(app, |this, cx| {
@@ -426,7 +582,9 @@ impl GamesShowcase {
         if self.active_game == game {
             return;
         }
-        self.tetris.release_all();
+        if let Some(tetris) = &mut self.tetris {
+            tetris.game.release_all();
+        }
         self.active_game = game;
         self.help_open = false;
         "Ready when you are.".clone_into(&mut self.status);
@@ -438,14 +596,19 @@ impl GamesShowcase {
         let should_tick = self.active
             && self.window_active
             && self.active_game == GameKind::Tetris
-            && self.tetris.needs_ticks();
+            && self
+                .tetris
+                .as_ref()
+                .is_some_and(|slot| slot.game.needs_ticks());
         if should_tick == self.tick_active {
             return;
         }
         self.tick_active = should_tick;
         self.tick_generation = self.tick_generation.wrapping_add(1);
         if !should_tick {
-            self.tetris.reset_clock();
+            if let Some(tetris) = &mut self.tetris {
+                tetris.game.reset_clock();
+            }
             return;
         }
         let generation = self.tick_generation;
@@ -463,7 +626,9 @@ impl GamesShowcase {
                         .min(Duration::from_millis(250));
                     this.last_tick = now;
                     this.advance_tetris(elapsed, cx);
-                    this.tetris.needs_ticks()
+                    this.tetris
+                        .as_ref()
+                        .is_some_and(|slot| slot.game.needs_ticks())
                 });
                 if !matches!(result, Ok(true)) {
                     break;
@@ -474,13 +639,21 @@ impl GamesShowcase {
     }
 
     fn advance_tetris(&mut self, elapsed: Duration, cx: &mut Context<Self>) {
-        let scene_changed = self.tetris.advance(elapsed);
+        if !self.active || self.active_game != GameKind::Tetris {
+            self.sync_ticker(cx);
+            return;
+        }
+        let scene_changed = self
+            .tetris
+            .as_mut()
+            .is_some_and(|slot| slot.game.advance(elapsed));
         if scene_changed {
+            if let Some(slot) = &self.tetris {
+                self.status = slot.game.status();
+            }
             self.refresh_tetris_scenes(cx);
-            self.status = self.tetris.status();
         }
         self.sync_ticker(cx);
-        cx.notify();
     }
 
     fn handle_input(&mut self, game: GameKind, event: Scene2DInput, cx: &mut Context<Self>) {
@@ -498,65 +671,76 @@ impl GamesShowcase {
             }
         }
         let changed = match game {
-            GameKind::Zip => self.zip.handle(event),
-            GameKind::Queens => self.queens.handle(event),
-            GameKind::Sudoku => self.sudoku.handle(event),
-            GameKind::Tetris => self.tetris.handle(event),
-            GameKind::Chess => self.chess.handle(event),
-            GameKind::Othello => self.othello.handle(event),
+            GameKind::Zip => self.ensure_zip().game.handle(event),
+            GameKind::Queens => self.ensure_queens().game.handle(event),
+            GameKind::Sudoku => self.ensure_sudoku().game.handle(event),
+            GameKind::Tetris => self.ensure_tetris().game.handle(event),
+            GameKind::Chess => self.ensure_chess().game.handle(event),
+            GameKind::Othello => self.ensure_othello().game.handle(event),
         };
         if !changed {
             self.sync_ticker(cx);
             return;
         }
+        self.refresh_game_surface(game, cx);
+        self.sync_ticker(cx);
+        cx.notify();
+    }
+
+    fn refresh_game_surface(&mut self, game: GameKind, cx: &mut Context<Self>) {
         match game {
             GameKind::Zip => {
-                self.status = self.zip.status();
-                self.replace_surface(
-                    &self.zip_surface.clone(),
-                    self.zip.scene(self.zip_revision()),
-                    cx,
-                );
+                if let Some(slot) = &self.zip {
+                    self.status = slot.game.status();
+                    let next_rev = slot.surface.scene().revision.saturating_add(1);
+                    let scene = slot.game.scene(next_rev);
+                    let surface = slot.surface.clone();
+                    self.replace_surface(&surface, scene, cx);
+                }
             }
             GameKind::Queens => {
-                self.status = self.queens.status();
-                self.replace_surface(
-                    &self.queens_surface.clone(),
-                    self.queens.scene(self.queens_revision()),
-                    cx,
-                );
+                if let Some(slot) = &self.queens {
+                    self.status = slot.game.status();
+                    let next_rev = slot.surface.scene().revision.saturating_add(1);
+                    let scene = slot.game.scene(next_rev);
+                    let surface = slot.surface.clone();
+                    self.replace_surface(&surface, scene, cx);
+                }
             }
             GameKind::Sudoku => {
-                self.status = self.sudoku.status();
-                self.replace_surface(
-                    &self.sudoku_surface.clone(),
-                    self.sudoku.scene(self.sudoku_revision()),
-                    cx,
-                );
+                if let Some(slot) = &self.sudoku {
+                    self.status = slot.game.status();
+                    let next_rev = slot.surface.scene().revision.saturating_add(1);
+                    let scene = slot.game.scene(next_rev);
+                    let surface = slot.surface.clone();
+                    self.replace_surface(&surface, scene, cx);
+                }
             }
             GameKind::Tetris => {
-                self.status = self.tetris.status();
+                if let Some(slot) = &self.tetris {
+                    self.status = slot.game.status();
+                }
                 self.refresh_tetris_scenes(cx);
             }
             GameKind::Chess => {
-                self.status = self.chess.status();
-                self.replace_surface(
-                    &self.chess_surface.clone(),
-                    self.chess.scene(self.chess_revision()),
-                    cx,
-                );
+                if let Some(slot) = &self.chess {
+                    self.status = slot.game.status();
+                    let next_rev = slot.surface.scene().revision.saturating_add(1);
+                    let scene = slot.game.scene(next_rev);
+                    let surface = slot.surface.clone();
+                    self.replace_surface(&surface, scene, cx);
+                }
             }
             GameKind::Othello => {
-                self.status = self.othello.status();
-                self.replace_surface(
-                    &self.othello_surface.clone(),
-                    self.othello.scene(self.othello_revision()),
-                    cx,
-                );
+                if let Some(slot) = &self.othello {
+                    self.status = slot.game.status();
+                    let next_rev = slot.surface.scene().revision.saturating_add(1);
+                    let scene = slot.game.scene(next_rev);
+                    let surface = slot.surface.clone();
+                    self.replace_surface(&surface, scene, cx);
+                }
             }
         }
-        self.sync_ticker(cx);
-        cx.notify();
     }
 
     fn replace_surface(&self, state: &Scene2DState, scene: Scene2DScene, cx: &mut Context<Self>) {
@@ -574,77 +758,70 @@ impl GamesShowcase {
             return;
         }
         self.light_palette = light;
-        let _ = self.zip_surface.replace_scene(
-            self.palette_scene(
-                self.zip
-                    .scene(self.zip_surface.scene().revision.saturating_add(1)),
-            ),
-        );
-        let _ = self.queens_surface.replace_scene(
-            self.palette_scene(
-                self.queens
-                    .scene(self.queens_surface.scene().revision.saturating_add(1)),
-            ),
-        );
-        let _ = self.sudoku_surface.replace_scene(
-            self.palette_scene(
-                self.sudoku
-                    .scene(self.sudoku_surface.scene().revision.saturating_add(1)),
-            ),
-        );
-        let _ = self.chess_surface.replace_scene(
-            self.palette_scene(
-                self.chess
-                    .scene(self.chess_surface.scene().revision.saturating_add(1)),
-            ),
-        );
-        let _ = self.othello_surface.replace_scene(
-            self.palette_scene(
-                self.othello
-                    .scene(self.othello_surface.scene().revision.saturating_add(1)),
-            ),
-        );
+        if let Some(slot) = &self.zip {
+            let _ = slot.surface.replace_scene(
+                self.palette_scene(
+                    slot.game
+                        .scene(slot.surface.scene().revision.saturating_add(1)),
+                ),
+            );
+        }
+        if let Some(slot) = &self.queens {
+            let _ = slot.surface.replace_scene(
+                self.palette_scene(
+                    slot.game
+                        .scene(slot.surface.scene().revision.saturating_add(1)),
+                ),
+            );
+        }
+        if let Some(slot) = &self.sudoku {
+            let _ = slot.surface.replace_scene(
+                self.palette_scene(
+                    slot.game
+                        .scene(slot.surface.scene().revision.saturating_add(1)),
+                ),
+            );
+        }
+        if let Some(slot) = &self.chess {
+            let _ = slot.surface.replace_scene(
+                self.palette_scene(
+                    slot.game
+                        .scene(slot.surface.scene().revision.saturating_add(1)),
+                ),
+            );
+        }
+        if let Some(slot) = &self.othello {
+            let _ = slot.surface.replace_scene(
+                self.palette_scene(
+                    slot.game
+                        .scene(slot.surface.scene().revision.saturating_add(1)),
+                ),
+            );
+        }
         self.refresh_tetris_scenes(cx);
         cx.notify();
     }
 
-    fn zip_revision(&self) -> u64 {
-        self.zip_surface.scene().revision.saturating_add(1)
-    }
-
-    fn chess_revision(&self) -> u64 {
-        self.chess_surface.scene().revision.saturating_add(1)
-    }
-
-    fn othello_revision(&self) -> u64 {
-        self.othello_surface.scene().revision.saturating_add(1)
-    }
-
-    fn queens_revision(&self) -> u64 {
-        self.queens_surface.scene().revision.saturating_add(1)
-    }
-
-    fn sudoku_revision(&self) -> u64 {
-        self.sudoku_surface.scene().revision.saturating_add(1)
-    }
-
     fn refresh_tetris_scenes(&self, cx: &mut Context<Self>) {
-        let _ = self.tetris_surface.replace_scene(
+        let Some(slot) = &self.tetris else {
+            return;
+        };
+        let _ = slot.surface.replace_scene(
             self.palette_scene(
-                self.tetris
-                    .scene(self.tetris_surface.scene().revision.saturating_add(1)),
+                slot.game
+                    .scene(slot.surface.scene().revision.saturating_add(1)),
             ),
         );
-        let _ = self.tetris_preview.replace_scene(
+        let _ = slot.preview.replace_scene(
             self.palette_scene(
-                self.tetris
-                    .preview_scene(self.tetris_preview.scene().revision.saturating_add(1)),
+                slot.game
+                    .preview_scene(slot.preview.scene().revision.saturating_add(1)),
             ),
         );
-        let _ = self.tetris_controls.replace_scene(
+        let _ = slot.controls.replace_scene(
             self.palette_scene(
-                self.tetris
-                    .controls_scene(self.tetris_controls.scene().revision.saturating_add(1)),
+                slot.game
+                    .controls_scene(slot.controls.scene().revision.saturating_add(1)),
             ),
         );
         cx.notify();
@@ -657,65 +834,35 @@ impl GamesShowcase {
             return;
         }
         let changed = match (game, action) {
-            (GameKind::Zip, GameAction::New) => self.zip.reset(),
-            (GameKind::Zip, GameAction::Undo) => self.zip.undo(),
-            (GameKind::Zip, GameAction::Hint) => self.zip.hint(),
-            (GameKind::Zip, GameAction::NextLevel) => self.zip.next_level(),
-            (GameKind::Queens, GameAction::New) => self.queens.reset(),
-            (GameKind::Queens, GameAction::Undo) => self.queens.undo(),
-            (GameKind::Queens, GameAction::Hint) => self.queens.hint(),
-            (GameKind::Queens, GameAction::NewPuzzle) => self.queens.new_puzzle(),
-            (GameKind::Sudoku, GameAction::New) => self.sudoku.reset(),
-            (GameKind::Sudoku, GameAction::Undo) => self.sudoku.undo(),
-            (GameKind::Sudoku, GameAction::Hint) => self.sudoku.hint(),
-            (GameKind::Sudoku, GameAction::Check) => self.sudoku.check(),
-            (GameKind::Tetris, GameAction::New) => self.tetris.new_game(),
-            (GameKind::Tetris, GameAction::Pause) => self.tetris.toggle_pause(),
-            (GameKind::Tetris, GameAction::Drop) => self.tetris.hard_drop(),
-            (GameKind::Chess, GameAction::New) => self.chess.reset(),
-            (GameKind::Chess, GameAction::Undo) => self.chess.undo(),
-            (GameKind::Chess, GameAction::Hint) => self.chess.hint(),
-            (GameKind::Chess, GameAction::Flip) => self.chess.flip(),
-            (GameKind::Chess, GameAction::AiMove) => self.chess.ai_move(),
-            (GameKind::Othello, GameAction::New) => self.othello.reset(),
-            (GameKind::Othello, GameAction::Undo) => self.othello.undo(),
-            (GameKind::Othello, GameAction::Hint) => self.othello.hint(),
-            (GameKind::Othello, GameAction::Pass) => self.othello.pass_move(),
-            (GameKind::Othello, GameAction::AiMove) => self.othello.ai_move(),
+            (GameKind::Zip, GameAction::New) => self.ensure_zip().game.reset(),
+            (GameKind::Zip, GameAction::Undo) => self.ensure_zip().game.undo(),
+            (GameKind::Zip, GameAction::Hint) => self.ensure_zip().game.hint(),
+            (GameKind::Zip, GameAction::NextLevel) => self.ensure_zip().game.next_level(),
+            (GameKind::Queens, GameAction::New) => self.ensure_queens().game.reset(),
+            (GameKind::Queens, GameAction::Undo) => self.ensure_queens().game.undo(),
+            (GameKind::Queens, GameAction::Hint) => self.ensure_queens().game.hint(),
+            (GameKind::Queens, GameAction::NewPuzzle) => self.ensure_queens().game.new_puzzle(),
+            (GameKind::Sudoku, GameAction::New) => self.ensure_sudoku().game.reset(),
+            (GameKind::Sudoku, GameAction::Undo) => self.ensure_sudoku().game.undo(),
+            (GameKind::Sudoku, GameAction::Hint) => self.ensure_sudoku().game.hint(),
+            (GameKind::Sudoku, GameAction::Check) => self.ensure_sudoku().game.check(),
+            (GameKind::Tetris, GameAction::New) => self.ensure_tetris().game.new_game(),
+            (GameKind::Tetris, GameAction::Pause) => self.ensure_tetris().game.toggle_pause(),
+            (GameKind::Tetris, GameAction::Drop) => self.ensure_tetris().game.hard_drop(),
+            (GameKind::Chess, GameAction::New) => self.ensure_chess().game.reset(),
+            (GameKind::Chess, GameAction::Undo) => self.ensure_chess().game.undo(),
+            (GameKind::Chess, GameAction::Hint) => self.ensure_chess().game.hint(),
+            (GameKind::Chess, GameAction::Flip) => self.ensure_chess().game.flip(),
+            (GameKind::Chess, GameAction::AiMove) => self.ensure_chess().game.ai_move(),
+            (GameKind::Othello, GameAction::New) => self.ensure_othello().game.reset(),
+            (GameKind::Othello, GameAction::Undo) => self.ensure_othello().game.undo(),
+            (GameKind::Othello, GameAction::Hint) => self.ensure_othello().game.hint(),
+            (GameKind::Othello, GameAction::Pass) => self.ensure_othello().game.pass_move(),
+            (GameKind::Othello, GameAction::AiMove) => self.ensure_othello().game.ai_move(),
             _ => false,
         };
         if changed {
-            match game {
-                GameKind::Zip => {
-                    self.status = self.zip.status();
-                    let scene = self.zip.scene(self.zip_revision());
-                    self.replace_surface(&self.zip_surface.clone(), scene, cx);
-                }
-                GameKind::Queens => {
-                    self.status = self.queens.status();
-                    let scene = self.queens.scene(self.queens_revision());
-                    self.replace_surface(&self.queens_surface.clone(), scene, cx);
-                }
-                GameKind::Sudoku => {
-                    self.status = self.sudoku.status();
-                    let scene = self.sudoku.scene(self.sudoku_revision());
-                    self.replace_surface(&self.sudoku_surface.clone(), scene, cx);
-                }
-                GameKind::Tetris => {
-                    self.status = self.tetris.status();
-                    self.refresh_tetris_scenes(cx);
-                }
-                GameKind::Chess => {
-                    self.status = self.chess.status();
-                    let scene = self.chess.scene(self.chess_revision());
-                    self.replace_surface(&self.chess_surface.clone(), scene, cx);
-                }
-                GameKind::Othello => {
-                    self.status = self.othello.status();
-                    let scene = self.othello.scene(self.othello_revision());
-                    self.replace_surface(&self.othello_surface.clone(), scene, cx);
-                }
-            }
+            self.refresh_game_surface(game, cx);
         }
         self.sync_ticker(cx);
         cx.notify();
@@ -756,7 +903,12 @@ impl GamesShowcase {
                     SelectOption::new(ChessMode::TwoPlayer.value(), ChessMode::TwoPlayer.label()),
                     SelectOption::new(ChessMode::VsAi.value(), ChessMode::VsAi.label()),
                 ],
-                self.chess.mode.value(),
+                self.chess
+                    .as_ref()
+                    .expect("chess initialized before render")
+                    .game
+                    .mode
+                    .value(),
             ),
             GameSelect::ChessDifficulty => (
                 vec![
@@ -771,7 +923,12 @@ impl GamesShowcase {
                     ),
                     SelectOption::new(ChessDifficulty::Hard.value(), ChessDifficulty::Hard.label()),
                 ],
-                self.chess.difficulty.value(),
+                self.chess
+                    .as_ref()
+                    .expect("chess initialized before render")
+                    .game
+                    .difficulty
+                    .value(),
             ),
             GameSelect::ChessPromotion => (
                 vec![
@@ -780,7 +937,11 @@ impl GamesShowcase {
                     SelectOption::new("B", "Bishop"),
                     SelectOption::new("N", "Knight"),
                 ],
-                self.chess.promotion_value(),
+                self.chess
+                    .as_ref()
+                    .expect("chess initialized before render")
+                    .game
+                    .promotion_value(),
             ),
             GameSelect::OthelloMode => (
                 vec![
@@ -790,7 +951,12 @@ impl GamesShowcase {
                     ),
                     SelectOption::new(OthelloMode::VsAi.value(), OthelloMode::VsAi.label()),
                 ],
-                self.othello.mode.value(),
+                self.othello
+                    .as_ref()
+                    .expect("othello initialized before render")
+                    .game
+                    .mode
+                    .value(),
             ),
             GameSelect::OthelloDifficulty => (
                 vec![
@@ -811,7 +977,12 @@ impl GamesShowcase {
                         OthelloDifficulty::Hard.label(),
                     ),
                 ],
-                self.othello.difficulty.value(),
+                self.othello
+                    .as_ref()
+                    .expect("othello initialized before render")
+                    .game
+                    .difficulty
+                    .value(),
             ),
             GameSelect::QueensSize => (
                 vec![
@@ -819,7 +990,13 @@ impl GamesShowcase {
                     SelectOption::new("7", "7 x 7"),
                     SelectOption::new("8", "8 x 8"),
                 ],
-                match self.queens.size {
+                match self
+                    .queens
+                    .as_ref()
+                    .expect("queens initialized before render")
+                    .game
+                    .size
+                {
                     6 => "6",
                     7 => "7",
                     _ => "8",
@@ -858,33 +1035,22 @@ impl GamesShowcase {
         self.select_open.insert(kind, false);
         self.select_highlighted.insert(kind, None);
         let changed = match kind {
-            GameSelect::ChessMode => self.chess.select_mode(value),
-            GameSelect::ChessDifficulty => self.chess.select_difficulty(value),
-            GameSelect::ChessPromotion => self.chess.select_promotion(value),
-            GameSelect::OthelloMode => self.othello.select_mode(value),
-            GameSelect::OthelloDifficulty => self.othello.select_difficulty(value),
-            GameSelect::QueensSize => self.queens.select_size(value),
+            GameSelect::ChessMode => self.ensure_chess().game.select_mode(value),
+            GameSelect::ChessDifficulty => self.ensure_chess().game.select_difficulty(value),
+            GameSelect::ChessPromotion => self.ensure_chess().game.select_promotion(value),
+            GameSelect::OthelloMode => self.ensure_othello().game.select_mode(value),
+            GameSelect::OthelloDifficulty => self.ensure_othello().game.select_difficulty(value),
+            GameSelect::QueensSize => self.ensure_queens().game.select_size(value),
         };
         if changed {
-            match kind {
+            let game = match kind {
                 GameSelect::ChessMode
                 | GameSelect::ChessDifficulty
-                | GameSelect::ChessPromotion => {
-                    self.status = self.chess.status();
-                    let scene = self.chess.scene(self.chess_revision());
-                    self.replace_surface(&self.chess_surface.clone(), scene, cx);
-                }
-                GameSelect::OthelloMode | GameSelect::OthelloDifficulty => {
-                    self.status = self.othello.status();
-                    let scene = self.othello.scene(self.othello_revision());
-                    self.replace_surface(&self.othello_surface.clone(), scene, cx);
-                }
-                GameSelect::QueensSize => {
-                    self.status = self.queens.status();
-                    let scene = self.queens.scene(self.queens_revision());
-                    self.replace_surface(&self.queens_surface.clone(), scene, cx);
-                }
-            }
+                | GameSelect::ChessPromotion => GameKind::Chess,
+                GameSelect::OthelloMode | GameSelect::OthelloDifficulty => GameKind::Othello,
+                GameSelect::QueensSize => GameKind::Queens,
+            };
+            self.refresh_game_surface(game, cx);
         }
         cx.notify();
     }
@@ -971,10 +1137,8 @@ impl GamesShowcase {
                     .variant(ButtonVariant::Ghost)
                     .on_click(move |window, app| {
                         let board = handle.update(app, |this, cx| {
-                            if this.sudoku.erase() {
-                                this.status = this.sudoku.status();
-                                let scene = this.sudoku.scene(this.sudoku_revision());
-                                this.replace_surface(&this.sudoku_surface.clone(), scene, cx);
+                            if this.ensure_sudoku().game.erase() {
+                                this.refresh_game_surface(GameKind::Sudoku, cx);
                                 cx.notify();
                             }
                             this.surface_state(GameKind::Sudoku)
@@ -993,10 +1157,8 @@ impl GamesShowcase {
             .aria_label(format!("Enter {digit}"))
             .on_click(move |window, app| {
                 let board = handle.update(app, |this, cx| {
-                    if this.sudoku.enter(digit) {
-                        this.status = this.sudoku.status();
-                        let scene = this.sudoku.scene(this.sudoku_revision());
-                        this.replace_surface(&this.sudoku_surface.clone(), scene, cx);
+                    if this.ensure_sudoku().game.enter(digit) {
+                        this.refresh_game_surface(GameKind::Sudoku, cx);
                         cx.notify();
                     }
                     this.surface_state(GameKind::Sudoku)
@@ -1008,10 +1170,15 @@ impl GamesShowcase {
     }
 
     fn sudoku_selected_cell_preview(&self) -> impl IntoElement {
-        let (label, value) = self.sudoku.selected.map_or_else(
+        let sudoku = &self
+            .sudoku
+            .as_ref()
+            .expect("sudoku initialized before render")
+            .game;
+        let (label, value) = sudoku.selected.map_or_else(
             || ("Select a cell on the board".to_owned(), "·".to_owned()),
             |(row, col)| {
-                let value = self.sudoku.values[row][col];
+                let value = sudoku.values[row][col];
                 (
                     format!("Selected cell · Row {}, column {}", row + 1, col + 1),
                     if value == 0 {
@@ -1121,6 +1288,11 @@ impl GamesShowcase {
                 }
             }
             GameKind::Tetris => {
+                let tetris = &self
+                    .tetris
+                    .as_ref()
+                    .expect("tetris initialized before render")
+                    .game;
                 actions = actions
                     .child(self.action_button(
                         game,
@@ -1133,7 +1305,7 @@ impl GamesShowcase {
                         game,
                         GameAction::Pause,
                         "native-tetris-pause",
-                        if self.tetris.running && !self.tetris.paused {
+                        if tetris.running && !tetris.paused {
                             "Pause"
                         } else {
                             "Start / resume"
@@ -1229,40 +1401,66 @@ impl GamesShowcase {
         let compact_landscape = viewport_width >= 600.0 && viewport_height < 600.0;
         let phone_portrait = viewport_width < 600.0;
         let details: AnyElement = match game {
-            GameKind::Zip => VStack::new()
-                .spacing(StackSpacing::Md)
-                .child(Text::new(self.zip.status()).weight(TextWeight::Medium))
-                .child(Text::new(self.zip.level_data().label))
-                .child(Text::new(format!(
-                    "Path: {}/{} cells · next checkpoint {}",
-                    self.zip.path.len(),
-                    self.zip.level_data().cell_count(),
-                    self.zip.next_checkpoint()
-                )))
-                .into_any_element(),
-            GameKind::Queens => VStack::new()
-                .spacing(StackSpacing::Md)
-                .child(Text::new(self.queens.status()).weight(TextWeight::Medium))
-                .child(Text::new(format!(
-                    "{} of {} crowns",
-                    self.queens.count(),
-                    self.queens.size
-                )))
-                .child(self.game_select(
-                    "native-queens-size",
-                    "Board size",
-                    GameSelect::QueensSize,
-                    handle.clone(),
-                ))
-                .into_any_element(),
-            GameKind::Sudoku => VStack::new()
-                .spacing(StackSpacing::Sm)
-                .child(Text::new(self.sudoku.status()).weight(TextWeight::Medium))
-                .child(self.sudoku_selected_cell_preview().into_any_element())
-                .child(Text::new(self.sudoku.preview()))
-                .child(self.sudoku_keypad(handle.clone()).into_any_element())
-                .into_any_element(),
+            GameKind::Zip => {
+                let zip = &self
+                    .zip
+                    .as_ref()
+                    .expect("zip initialized before render")
+                    .game;
+                VStack::new()
+                    .spacing(StackSpacing::Md)
+                    .child(Text::new(zip.status()).weight(TextWeight::Medium))
+                    .child(Text::new(zip.level_data().label))
+                    .child(Text::new(format!(
+                        "Path: {}/{} cells · next checkpoint {}",
+                        zip.path.len(),
+                        zip.level_data().cell_count(),
+                        zip.next_checkpoint()
+                    )))
+                    .into_any_element()
+            }
+            GameKind::Queens => {
+                let queens = &self
+                    .queens
+                    .as_ref()
+                    .expect("queens initialized before render")
+                    .game;
+                VStack::new()
+                    .spacing(StackSpacing::Md)
+                    .child(Text::new(queens.status()).weight(TextWeight::Medium))
+                    .child(Text::new(format!(
+                        "{} of {} crowns",
+                        queens.count(),
+                        queens.size
+                    )))
+                    .child(self.game_select(
+                        "native-queens-size",
+                        "Board size",
+                        GameSelect::QueensSize,
+                        handle.clone(),
+                    ))
+                    .into_any_element()
+            }
+            GameKind::Sudoku => {
+                let sudoku = &self
+                    .sudoku
+                    .as_ref()
+                    .expect("sudoku initialized before render")
+                    .game;
+                VStack::new()
+                    .spacing(StackSpacing::Sm)
+                    .child(Text::new(sudoku.status()).weight(TextWeight::Medium))
+                    .child(self.sudoku_selected_cell_preview().into_any_element())
+                    .child(Text::new(sudoku.preview()))
+                    .child(self.sudoku_keypad(handle.clone()).into_any_element())
+                    .into_any_element()
+            }
             GameKind::Tetris => {
+                let tetris_slot = self
+                    .tetris
+                    .as_ref()
+                    .expect("tetris initialized before render");
+                let tetris = &tetris_slot.game;
                 let preview_size = if compact_landscape {
                     72.0
                 } else if phone_portrait {
@@ -1276,14 +1474,14 @@ impl GamesShowcase {
                     .child(
                         VStack::new()
                             .spacing(StackSpacing::Xs)
-                            .child(Text::new(self.tetris.status()).weight(TextWeight::Medium))
+                            .child(Text::new(tetris.status()).weight(TextWeight::Medium))
                             .child(Text::new(format!(
                                 "Score {} · Lines {} · Level {}",
-                                self.tetris.score,
-                                self.tetris.lines,
-                                self.tetris.level()
+                                tetris.score,
+                                tetris.lines,
+                                tetris.level()
                             )))
-                            .child(Text::new(format!("Next: {}", self.tetris.next.label()))),
+                            .child(Text::new(format!("Next: {}", tetris.next.label()))),
                     )
                     .child(
                         div()
@@ -1293,55 +1491,69 @@ impl GamesShowcase {
                             .child(
                                 GameSurface::from_state(
                                     "native-tetris-preview",
-                                    self.tetris_preview.clone(),
+                                    tetris_slot.preview.clone(),
                                 )
                                 .aria_label("Next Tetris piece preview"),
                             ),
                     )
                     .into_any_element()
             }
-            GameKind::Chess => VStack::new()
-                .spacing(StackSpacing::Sm)
-                .child(Text::new(self.chess.status()).weight(TextWeight::Medium))
-                .child(Text::new(self.chess.details()))
-                .child(Text::new(self.chess.moves_text()))
-                .child(self.game_select(
-                    "native-chess-mode",
-                    "Opponent",
-                    GameSelect::ChessMode,
-                    handle.clone(),
-                ))
-                .child(self.game_select(
-                    "native-chess-difficulty",
-                    "AI strength",
-                    GameSelect::ChessDifficulty,
-                    handle.clone(),
-                ))
-                .child(self.game_select(
-                    "native-chess-promotion",
-                    "Promote to",
-                    GameSelect::ChessPromotion,
-                    handle.clone(),
-                ))
-                .into_any_element(),
-            GameKind::Othello => VStack::new()
-                .spacing(StackSpacing::Sm)
-                .child(Text::new(self.othello.status()).weight(TextWeight::Medium))
-                .child(Text::new(self.othello.details()))
-                .child(Text::new(self.othello.moves_text()))
-                .child(self.game_select(
-                    "native-othello-mode",
-                    "Opponent",
-                    GameSelect::OthelloMode,
-                    handle.clone(),
-                ))
-                .child(self.game_select(
-                    "native-othello-difficulty",
-                    "AI strength",
-                    GameSelect::OthelloDifficulty,
-                    handle.clone(),
-                ))
-                .into_any_element(),
+            GameKind::Chess => {
+                let chess = &self
+                    .chess
+                    .as_ref()
+                    .expect("chess initialized before render")
+                    .game;
+                VStack::new()
+                    .spacing(StackSpacing::Sm)
+                    .child(Text::new(chess.status()).weight(TextWeight::Medium))
+                    .child(Text::new(chess.details()))
+                    .child(Text::new(chess.moves_text()))
+                    .child(self.game_select(
+                        "native-chess-mode",
+                        "Opponent",
+                        GameSelect::ChessMode,
+                        handle.clone(),
+                    ))
+                    .child(self.game_select(
+                        "native-chess-difficulty",
+                        "AI strength",
+                        GameSelect::ChessDifficulty,
+                        handle.clone(),
+                    ))
+                    .child(self.game_select(
+                        "native-chess-promotion",
+                        "Promote to",
+                        GameSelect::ChessPromotion,
+                        handle.clone(),
+                    ))
+                    .into_any_element()
+            }
+            GameKind::Othello => {
+                let othello = &self
+                    .othello
+                    .as_ref()
+                    .expect("othello initialized before render")
+                    .game;
+                VStack::new()
+                    .spacing(StackSpacing::Sm)
+                    .child(Text::new(othello.status()).weight(TextWeight::Medium))
+                    .child(Text::new(othello.details()))
+                    .child(Text::new(othello.moves_text()))
+                    .child(self.game_select(
+                        "native-othello-mode",
+                        "Opponent",
+                        GameSelect::OthelloMode,
+                        handle.clone(),
+                    ))
+                    .child(self.game_select(
+                        "native-othello-difficulty",
+                        "AI strength",
+                        GameSelect::OthelloDifficulty,
+                        handle.clone(),
+                    ))
+                    .into_any_element()
+            }
         };
         let body = if game == GameKind::Tetris {
             // Touch holds are distinct captured Scene2D contacts. Keep them on
@@ -1453,6 +1665,7 @@ impl Render for GamesShowcase {
                     games.set_window_active(window.is_window_active(), cx);
                 }));
         }
+        self.ensure_game(self.active_game);
         let handle = cx.entity().downgrade();
         self.render_body(
             window.viewport_size().width.as_f32(),
@@ -3786,14 +3999,25 @@ mod tests {
         games.update(cx, |games, cx| {
             games.select_open.insert(GameSelect::OthelloMode, true);
             games.apply_select(GameSelect::OthelloMode, "two", cx);
-            assert_eq!(games.othello.mode, OthelloMode::TwoPlayer);
+            assert_eq!(
+                games.othello.as_ref().expect("othello initialized").game.mode,
+                OthelloMode::TwoPlayer
+            );
             assert_eq!(
                 games.select_open.get(&GameSelect::OthelloMode),
                 Some(&false)
             );
             games.select_open.insert(GameSelect::ChessDifficulty, true);
             games.apply_select(GameSelect::ChessDifficulty, "hard", cx);
-            assert_eq!(games.chess.difficulty, ChessDifficulty::Hard);
+            assert_eq!(
+                games
+                    .chess
+                    .as_ref()
+                    .expect("chess initialized")
+                    .game
+                    .difficulty,
+                ChessDifficulty::Hard
+            );
             assert_eq!(
                 games.select_open.get(&GameSelect::ChessDifficulty),
                 Some(&false)
@@ -3801,14 +4025,20 @@ mod tests {
             // Unknown values still close the dropdown without touching the game.
             games.select_open.insert(GameSelect::OthelloMode, true);
             games.apply_select(GameSelect::OthelloMode, "unknown", cx);
-            assert_eq!(games.othello.mode, OthelloMode::TwoPlayer);
+            assert_eq!(
+                games.othello.as_ref().expect("othello initialized").game.mode,
+                OthelloMode::TwoPlayer
+            );
             assert_eq!(
                 games.select_open.get(&GameSelect::OthelloMode),
                 Some(&false)
             );
             games.select_open.insert(GameSelect::QueensSize, true);
             games.apply_select(GameSelect::QueensSize, "6", cx);
-            assert_eq!(games.queens.size, 6);
+            assert_eq!(
+                games.queens.as_ref().expect("queens initialized").game.size,
+                6
+            );
             assert_eq!(games.select_open.get(&GameSelect::QueensSize), Some(&false));
         });
     }
@@ -3890,16 +4120,134 @@ mod tests {
         use gpui::AppContext;
         let games = cx.new(GamesShowcase::new);
         games.update(cx, |games, cx| {
-            assert!(!games.tetris.running);
+            assert!(!games.tetris.as_ref().is_some_and(|slot| slot.game.running));
             games.apply_action(GameKind::Tetris, GameAction::Pause, cx);
-            assert!(games.tetris.running);
-            assert!(!games.tetris.paused);
+            assert!(
+                games
+                    .tetris
+                    .as_ref()
+                    .expect("tetris initialized")
+                    .game
+                    .running
+            );
+            assert!(
+                !games
+                    .tetris
+                    .as_ref()
+                    .expect("tetris initialized")
+                    .game
+                    .paused
+            );
             games.apply_action(GameKind::Tetris, GameAction::Drop, cx);
-            assert!(games.tetris.running);
+            assert!(
+                games
+                    .tetris
+                    .as_ref()
+                    .expect("tetris initialized")
+                    .game
+                    .running
+            );
             games.apply_action(GameKind::Tetris, GameAction::New, cx);
-            assert!(games.tetris.running);
-            assert_eq!(games.tetris.score, 0);
+            assert!(
+                games
+                    .tetris
+                    .as_ref()
+                    .expect("tetris initialized")
+                    .game
+                    .running
+            );
+            assert_eq!(
+                games.tetris.as_ref().expect("tetris initialized").game.score,
+                0
+            );
         });
+    }
+
+    #[gpui::test]
+    fn games_are_lazily_initialized_on_first_visit(cx: &mut gpui::TestAppContext) {
+        use gpui::AppContext;
+        let games = cx.new(GamesShowcase::new);
+        games.update(cx, |games, _cx| {
+            assert!(games.zip.is_none());
+            assert!(games.queens.is_none());
+            assert!(games.sudoku.is_none());
+            assert!(games.tetris.is_none());
+            assert!(games.chess.is_none());
+            assert!(games.othello.is_none());
+
+            let _ = games.surface_state(GameKind::Chess);
+            assert!(games.chess.is_some());
+            assert!(games.zip.is_none());
+            assert!(games.queens.is_none());
+            assert!(games.sudoku.is_none());
+            assert!(games.tetris.is_none());
+            assert!(games.othello.is_none());
+        });
+    }
+
+    #[gpui::test]
+    fn tetris_ticker_only_notifies_when_active_and_board_changes(cx: &mut gpui::TestAppContext) {
+        use gpui::AppContext;
+        use std::cell::Cell;
+        use std::rc::Rc;
+
+        let games = cx.new(GamesShowcase::new);
+        let notifications = Rc::new(Cell::new(0usize));
+        let counter = Rc::clone(&notifications);
+        let _sub = cx.update(|app| {
+            app.observe(&games, move |_entity, _cx| {
+                counter.set(counter.get() + 1);
+            })
+        });
+
+        games.update(cx, |games, cx| {
+            games.set_active(true, cx);
+            games.set_game(GameKind::Tetris, cx);
+            games.apply_action(GameKind::Tetris, GameAction::New, cx);
+        });
+        cx.run_until_parked();
+        notifications.set(0);
+
+        // A single 50 ms tick is below level-1 gravity (650 ms), so the board
+        // is unchanged and GPUI must not be notified.
+        games.update(cx, |games, cx| {
+            games.advance_tetris(TICK_INTERVAL, cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            notifications.get(),
+            0,
+            "unchanged Tetris tick must not notify GPUI"
+        );
+
+        // Accumulated gravity past the drop interval moves the piece and
+        // notifies GPUI.
+        games.update(cx, |games, cx| {
+            for _ in 0..4 {
+                games.advance_tetris(Duration::from_millis(200), cx);
+            }
+        });
+        cx.run_until_parked();
+        assert!(
+            notifications.get() > 0,
+            "gravity step that moves the Tetris piece must notify GPUI"
+        );
+
+        // When hidden, advance_tetris must neither mutate the board nor notify.
+        games.update(cx, |games, cx| {
+            games.set_active(false, cx);
+        });
+        cx.run_until_parked();
+        notifications.set(0);
+        games.update(cx, |games, cx| {
+            games.advance_tetris(Duration::from_millis(250), cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            notifications.get(),
+            0,
+            "hidden Tetris tick must not notify GPUI"
+        );
     }
 
     #[test]

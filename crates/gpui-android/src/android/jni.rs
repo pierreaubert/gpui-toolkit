@@ -629,15 +629,21 @@ fn process_input_events(app: &AndroidApp) {
                                 };
                                 let pointer = motion_event.pointer_at_index(i);
 
-                                let history = pointer
-                                    .history()
-                                    .map(|sample| crate::android::HistoricalTouchPoint {
-                                        timestamp_ns: sample.event_time().max(0) as u64,
-                                        x: sample.x(),
-                                        y: sample.y(),
-                                        pressure: finite_pressure(sample.pressure()),
-                                    })
-                                    .collect();
+                                let history = if touch_action
+                                    == crate::event_stages::TOUCH_ACTION_MOVE
+                                {
+                                    pointer
+                                        .history()
+                                        .map(|sample| crate::android::HistoricalTouchPoint {
+                                            timestamp_ns: sample.event_time().max(0) as u64,
+                                            x: sample.x(),
+                                            y: sample.y(),
+                                            pressure: finite_pressure(sample.pressure()),
+                                        })
+                                        .collect()
+                                } else {
+                                    crate::android::TouchHistory::new()
+                                };
                                 let tool = match pointer.tool_type() {
                                     android_activity::input::ToolType::Finger => {
                                         crate::android::TouchTool::Finger
@@ -728,6 +734,139 @@ fn process_input_events(app: &AndroidApp) {
     }
 }
 
+// ── AChoreographer dynamic VSync binding (API 24+ / 29+) ─────────────────────
+
+#[repr(C)]
+struct AChoreographer {
+    _private: [u8; 0],
+}
+
+type ChoreographerGetInstanceFn = unsafe extern "C" fn() -> *mut AChoreographer;
+type ChoreographerFrameCallbackFn = unsafe extern "C" fn(libc::c_long, *mut c_void);
+type ChoreographerFrameCallback64Fn = unsafe extern "C" fn(i64, *mut c_void);
+type ChoreographerPostFrameCallbackFn =
+    unsafe extern "C" fn(*mut AChoreographer, ChoreographerFrameCallbackFn, *mut c_void);
+type ChoreographerPostFrameCallback64Fn =
+    unsafe extern "C" fn(*mut AChoreographer, ChoreographerFrameCallback64Fn, *mut c_void);
+
+struct ChoreographerApi {
+    get_instance: ChoreographerGetInstanceFn,
+    post_64: Option<ChoreographerPostFrameCallback64Fn>,
+    post_32: Option<ChoreographerPostFrameCallbackFn>,
+}
+
+fn load_choreographer_api() -> Option<&'static ChoreographerApi> {
+    static API: OnceLock<Option<ChoreographerApi>> = OnceLock::new();
+    API.get_or_init(|| {
+        // SAFETY: `dlsym` with `RTLD_DEFAULT` and NUL-terminated symbol names
+        // is safe to query optional NDK symbols from `libandroid.so`.
+        let get_ptr = unsafe {
+            libc::dlsym(
+                libc::RTLD_DEFAULT,
+                b"AChoreographer_getInstance\0".as_ptr().cast(),
+            )
+        };
+        if get_ptr.is_null() {
+            return None;
+        }
+        // SAFETY: `AChoreographer_getInstance` has the standard NDK C ABI `() -> *mut AChoreographer`.
+        let get_instance =
+            unsafe { std::mem::transmute::<*mut c_void, ChoreographerGetInstanceFn>(get_ptr) };
+
+        // SAFETY: `dlsym` query for optional API 29+ 64-bit frame callback symbol.
+        let post_64_ptr = unsafe {
+            libc::dlsym(
+                libc::RTLD_DEFAULT,
+                b"AChoreographer_postFrameCallback64\0".as_ptr().cast(),
+            )
+        };
+        let post_64 = (!post_64_ptr.is_null()).then(|| {
+            // SAFETY: Matches the NDK `AChoreographer_postFrameCallback64` C signature.
+            unsafe {
+                std::mem::transmute::<*mut c_void, ChoreographerPostFrameCallback64Fn>(post_64_ptr)
+            }
+        });
+
+        // SAFETY: `dlsym` query for API 24+ frame callback symbol.
+        let post_32_ptr = unsafe {
+            libc::dlsym(
+                libc::RTLD_DEFAULT,
+                b"AChoreographer_postFrameCallback\0".as_ptr().cast(),
+            )
+        };
+        let post_32 = (!post_32_ptr.is_null()).then(|| {
+            // SAFETY: Matches the NDK `AChoreographer_postFrameCallback` C signature.
+            unsafe {
+                std::mem::transmute::<*mut c_void, ChoreographerPostFrameCallbackFn>(post_32_ptr)
+            }
+        });
+
+        if post_64.is_none() && post_32.is_none() {
+            return None;
+        }
+
+        Some(ChoreographerApi {
+            get_instance,
+            post_64,
+            post_32,
+        })
+    })
+    .as_ref()
+}
+
+fn deliver_vsync_tick(frame_time_nanos: i64) {
+    if let Some(platform) = PLATFORM.get()
+        && let Some(win) = platform.primary_window()
+    {
+        win.on_vsync(frame_time_nanos);
+    }
+    wake_main_thread();
+}
+
+unsafe extern "C" fn choreographer_vsync_cb64(frame_time_nanos: i64, _data: *mut c_void) {
+    deliver_vsync_tick(frame_time_nanos);
+}
+
+unsafe extern "C" fn choreographer_vsync_cb(frame_time_nanos: libc::c_long, _data: *mut c_void) {
+    #[allow(
+        clippy::useless_conversion,
+        reason = "c_long is i32 on 32-bit Android and i64 on 64-bit Android"
+    )]
+    deliver_vsync_tick(i64::from(frame_time_nanos));
+}
+
+fn resolve_thread_choreographer() -> Option<(*mut AChoreographer, &'static ChoreographerApi)> {
+    let api = load_choreographer_api()?;
+    // SAFETY: Called on the `run_event_loop` thread which has an initialized `ALooper`.
+    let instance = unsafe { (api.get_instance)() };
+    (!instance.is_null()).then_some((instance, api))
+}
+
+fn arm_choreographer_if_needed(
+    choreographer: Option<(*mut AChoreographer, &'static ChoreographerApi)>,
+    window: &crate::android::window::AndroidWindow,
+) -> bool {
+    let Some((instance, api)) = choreographer else {
+        return false;
+    };
+    if !window.vsync_pacer().arm_vsync() {
+        return true;
+    }
+    if let Some(post_64) = api.post_64 {
+        // SAFETY: `instance` is the thread-local `AChoreographer*` and `choreographer_vsync_cb64`
+        // uses only static atomics (`data` is null), so no dangling pointer can occur on teardown.
+        unsafe { post_64(instance, choreographer_vsync_cb64, std::ptr::null_mut()) };
+        true
+    } else if let Some(post_32) = api.post_32 {
+        // SAFETY: Same contract as `post_64` for the API 24-28 32-bit callback entry point.
+        unsafe { post_32(instance, choreographer_vsync_cb, std::ptr::null_mut()) };
+        true
+    } else {
+        window.vsync_pacer().reset_vsync();
+        false
+    }
+}
+
 // ── main event loop ───────────────────────────────────────────────────────────
 
 /// Nominal-thermal alias exercised by this module's unit tests; the
@@ -744,6 +883,7 @@ fn event_loop_poll_timeout(
     )
 }
 
+#[cfg(test)]
 fn event_loop_poll_timeout_thermal(
     needs_frame_pump: bool,
     thermal: crate::event_stages::ThermalLevel,
@@ -959,43 +1099,68 @@ fn maybe_run_init_callbacks(iteration: u64) {
     }
 }
 
-/// Render stage: pump one GPUI frame when a wake source fired.
+/// Render stage: pump one GPUI frame only when dirty and paced to VSync.
 ///
-/// The gate decision itself (`should_pump_frame`) is pure and unit-tested in
-/// `crate::event_stages`; this function only performs the effects. Note that
-/// `take_main_thread_wake` is consumed every iteration even when no frame is
-/// pumped, so a dispatched task is never lost.
+/// Main-thread tasks are flushed first so tasks that mutate UI state mark the
+/// window dirty (`schedule_frame`), while non-UI background wakes leave the
+/// window clean and skip rendering completely.
 fn pump_frame_if_needed(
     app: &AndroidApp,
+    choreographer: Option<(*mut AChoreographer, &'static ChoreographerApi)>,
     force_frame_after_poll: bool,
-    platform_event_woke_frame: bool,
-    needs_frame_pump: bool,
     app_is_active: bool,
 ) {
     let Some(platform) = PLATFORM.get() else {
         return;
     };
-    let main_wake = platform.take_main_thread_wake();
-    if !crate::event_stages::should_pump_frame(
-        INIT_WINDOW_DONE.load(Ordering::Relaxed),
+    if platform.take_main_thread_wake() {
+        platform.flush_main_thread_tasks();
+    }
+    let Some(win) = platform.primary_window() else {
+        return;
+    };
+    if force_frame_after_poll {
+        win.mark_dirty();
+    }
+    let init_done = INIT_WINDOW_DONE.load(Ordering::Relaxed);
+    let needs_render = win.needs_render();
+    if !init_done || !app_is_active || !needs_render {
+        return;
+    }
+
+    let choreographer_active = choreographer.is_some();
+    if !win
+        .vsync_pacer()
+        .ready_to_render(choreographer_active, win.thermal_level())
+    {
+        let _ = arm_choreographer_if_needed(choreographer, &win);
+        return;
+    }
+
+    if !crate::event_stages::should_pump_frame_gated(
+        init_done,
         app_is_active,
-        force_frame_after_poll,
-        platform_event_woke_frame,
-        main_wake,
-        needs_frame_pump,
+        needs_render,
+        win.vsync_pacer().is_vsync_ready(),
+        choreographer_active,
     ) {
         return;
     }
+
     platform.flush_main_thread_tasks();
-    if let Some(win) = platform.primary_window() {
-        win.request_frame();
-    }
+    win.request_frame();
 
     // Drain lifecycle events that arrived during rendering
     // (e.g. rotation triggers TerminateWindow while we were
     // in get_current_texture / present).
     drain_main_events(app);
     process_input_events(app);
+
+    // If the frame callback or newly drained input scheduled another frame
+    // (continuous animation or momentum fling), arm the next VSync immediately.
+    if win.needs_render() {
+        let _ = arm_choreographer_if_needed(choreographer, &win);
+    }
 }
 
 /// The event loop that processes `android-activity` events and drives
@@ -1038,6 +1203,7 @@ pub fn run_event_loop(app: &AndroidApp) {
     // the callback is still pending, invoke it *after* poll_events has
     // returned so focus/input events have already been drained.
     INIT_WINDOW_DONE.store(false, Ordering::Relaxed);
+    let choreographer = resolve_thread_choreographer();
     let mut iteration: u64 = 0;
     let mut last_heartbeat = std::time::Instant::now();
     let mut app_is_active = false;
@@ -1076,45 +1242,45 @@ pub fn run_event_loop(app: &AndroidApp) {
             break;
         }
 
-        let (poll_timeout, force_frame_after_poll, needs_frame_pump) = PLATFORM
+        let (poll_timeout, force_frame_after_poll) = PLATFORM
             .get()
             .map(|platform| {
-                let needs_frame_pump = app_is_active
-                    && platform
-                        .primary_window()
-                        .is_some_and(|window| window.needs_frame_pump());
-                (
-                    event_loop_poll_timeout_thermal(
-                        needs_frame_pump,
-                        platform
-                            .primary_window()
-                            .map_or(crate::event_stages::ThermalLevel::Nominal, |window| {
-                                window.thermal_level()
-                            }),
-                        platform.next_delayed_task_in(Instant::now()),
-                    ),
-                    !INIT_WINDOW_DONE.load(Ordering::Relaxed),
-                    needs_frame_pump,
-                )
+                let force_init = !INIT_WINDOW_DONE.load(Ordering::Relaxed);
+                let next_delayed = platform.next_delayed_task_in(Instant::now());
+                let timeout = if let Some(window) = platform.primary_window() {
+                    let needs_render = app_is_active && (force_init || window.needs_render());
+                    let choreographer_active = if needs_render {
+                        arm_choreographer_if_needed(choreographer, &window)
+                    } else {
+                        choreographer.is_some()
+                    };
+                    let pacer = window.vsync_pacer();
+                    crate::event_stages::frame_poll_timeout_vsync(
+                        needs_render,
+                        choreographer_active,
+                        pacer.is_vsync_armed(),
+                        pacer.is_vsync_ready(),
+                        pacer.effective_frame_interval(window.thermal_level()),
+                        next_delayed,
+                    )
+                } else {
+                    next_delayed
+                };
+                (timeout, force_init)
             })
-            .unwrap_or((None, false, false));
-        let mut platform_event_woke_frame = false;
+            .unwrap_or((None, false));
 
-        // ── Poll for events (non-blocking) ──
+        // ── Poll for events ──
         //
-        // Non-blocking poll: process any pending events then immediately
-        // continue to rendering. No sleep — the GPU present call
-        // (get_current_texture / Mailbox) provides natural frame pacing.
-        app.poll_events(poll_timeout, |event| {
-            platform_event_woke_frame |= !matches!(&event, PollEvent::Timeout);
-            match event {
-                PollEvent::Main(main_event) => {
-                    handle_main_event(app, main_event);
-                }
-                PollEvent::Wake => {}
-                PollEvent::Timeout => {}
-                _ => {}
+        // When idle, blocks on `ALooper` until an OS event, foreground wake, or
+        // delayed task fires. When dirty with `AChoreographer`, wakes on the
+        // hardware VSync callback rather than polling at a fixed 120 Hz timer.
+        app.poll_events(poll_timeout, |event| match event {
+            PollEvent::Main(main_event) => {
+                handle_main_event(app, main_event);
             }
+            PollEvent::Wake | PollEvent::Timeout => {}
+            _ => {}
         });
 
         // Some NativeActivity launches can enter `android_main` after the
@@ -1183,13 +1349,7 @@ pub fn run_event_loop(app: &AndroidApp) {
         maybe_run_init_callbacks(iteration);
 
         // ── Render ──
-        pump_frame_if_needed(
-            app,
-            force_frame_after_poll,
-            platform_event_woke_frame,
-            needs_frame_pump,
-            app_is_active,
-        );
+        pump_frame_if_needed(app, choreographer, force_frame_after_poll, app_is_active);
     }
 
     log::info!("run_event_loop: exiting main loop");
@@ -2067,12 +2227,29 @@ pub unsafe extern "C" fn Java_dev_gpui_mobile_GpuiActivity_nativeSetThermalStatu
     _class: *mut std::ffi::c_void,
     status: jni::sys::jint,
 ) {
-    if status < 0 {
+    let Ok(status) = u32::try_from(status) else {
         return;
+    };
+    if let Some(platform) = PLATFORM.get() {
+        platform.update_thermal_status_from_jni(status);
+        if let Some(window) = platform.primary_window() {
+            window.set_thermal_status(status);
+        }
     }
-    if let Some(platform) = PLATFORM.get()
-        && let Some(window) = platform.primary_window()
-    {
-        window.set_thermal_status(status as u32);
-    }
+}
+
+/// Optional Java `Choreographer.FrameCallback` bridge for hosts that forward
+/// hardware VSync timestamps from Java instead of using NDK `AChoreographer`.
+///
+/// # Safety
+///
+/// FFI entry point: takes only a plain 64-bit timestamp and updates atomic
+/// pacer state through the initialized platform handle.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn Java_dev_gpui_mobile_GpuiActivity_nativeOnVsync(
+    _env: *mut std::ffi::c_void,
+    _class: *mut std::ffi::c_void,
+    frame_time_nanos: jni::sys::jlong,
+) {
+    deliver_vsync_tick(frame_time_nanos);
 }

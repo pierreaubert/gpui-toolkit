@@ -12,6 +12,18 @@ mod python_ir_lifecycle_tests;
 #[path = "python_ir_perf_tests.rs"]
 mod python_ir_perf_tests;
 
+/// Allocation telemetry mode reported to Python `profiler.*` commands.
+///
+/// Only reports `"counting_allocator"` when the opt-in `alloc-profiling`
+/// feature activates `gpui-profiler/global-allocator`; otherwise reports
+/// `"zero"` so production builds do not pay global atomic overhead or
+/// misrepresent zero snapshots as measured zero allocations.
+const PROFILER_TELEMETRY_MODE: &str = if cfg!(feature = "alloc-profiling") {
+    "counting_allocator"
+} else {
+    "zero"
+};
+
 use self::python_table_rows::TableRows;
 use super::host_state::PresentationStore;
 use super::misc::apply_size;
@@ -18503,7 +18515,7 @@ impl PythonIrShowcase {
             "profiler.snapshot" => {
                 let sample = gpui_profiler::AllocSnapshot::now();
                 self.send_command_result(request_id, serde_json::json!({
-                    "ok": true, "mode": "counting_allocator", "bytes": sample.bytes, "count": sample.count,
+                    "ok": true, "mode": PROFILER_TELEMETRY_MODE, "bytes": sample.bytes, "count": sample.count,
                 }));
             }
             "profiler.subscribe" => {
@@ -18535,7 +18547,7 @@ impl PythonIrShowcase {
                             let message = HostMessage::ProfilerSample {
                                 subscription_id: stream_id.clone(), sequence,
                                 sample: serde_json::json!({
-                                    "mode": "counting_allocator", "bytes": snapshot.bytes, "count": snapshot.count,
+                                    "mode": PROFILER_TELEMETRY_MODE, "bytes": snapshot.bytes, "count": snapshot.count,
                                 }),
                             };
                             if sink.send(&message).is_err() { break; }
@@ -18543,7 +18555,7 @@ impl PythonIrShowcase {
                     });
                     Ok(serde_json::json!({
                         "ok": true, "subscription_id": subscription_id,
-                        "interval_ms": interval_ms, "mode": "counting_allocator",
+                        "interval_ms": interval_ms, "mode": PROFILER_TELEMETRY_MODE,
                     }))
                 })();
                 match result {
@@ -18880,14 +18892,21 @@ impl PythonIrShowcase {
     /// separate from the GPUI message-drain loop makes the ownership and
     /// last-valid-frame contract testable without starting a native window.
     fn apply_patch_message(&mut self, patch: Patch) {
-        let app_value = self
-            .app
-            .as_ref()
-            .map(|app| serde_json::to_value(app).unwrap_or(Value::Null));
         let mut next_state = self.session_state.clone();
         if let Err(error) = next_state.apply_patch_revision(&patch) {
-            self.record_patch_error(&patch, app_value.as_ref(), error.to_string());
-        } else if patch
+            let fallback_value = if self.app_value.is_none() {
+                self.app
+                    .as_ref()
+                    .map(|app| serde_json::to_value(app).unwrap_or(Value::Null))
+            } else {
+                None
+            };
+            let app_value_ref = self.app_value.as_ref().or(fallback_value.as_ref());
+            let app_value_owned = app_value_ref.cloned();
+            self.record_patch_error(&patch, app_value_owned.as_ref(), error.to_string());
+            return;
+        }
+        if patch
             .request_id
             .as_ref()
             .is_some_and(|request_id| self.superseded_requests.remove(request_id))
@@ -18895,86 +18914,103 @@ impl PythonIrShowcase {
             // Consume the revision without mutating the UI. The handler
             // completed after a newer event superseded it.
             self.session_state = next_state;
-        } else if let Some(mut next_app_value) = app_value {
-            if let Err(error) =
-                PythonAppIr::apply_patch_ops_to_value(&mut next_app_value, &patch.ops)
-            {
-                self.record_patch_error(&patch, Some(&next_app_value), error.to_string());
-            } else if let Err(error) = validate_mesh_plot_resources(
-                &next_app_value,
-                &self.mesh_frames,
-                patch.request_id.as_deref(),
-            ) {
-                // Resource-backed patches are committed only when every
-                // referenced generation is already retained; the previous
-                // valid frame remains visible while a sender recovers from a
-                // stale or evicted handle.
-                self.record_patch_error(&patch, Some(&next_app_value), error.to_string());
-            } else {
-                let mut next_resource_refs = HashMap::new();
-                if let Err(error) =
-                    collect_mesh_plot_resource_refs(&next_app_value, &mut next_resource_refs)
-                {
-                    self.record_patch_error(&patch, Some(&next_app_value), error);
-                } else if let Err(error) = self.sync_mesh_plot_resource_refs(next_resource_refs) {
-                    self.record_patch_error(&patch, Some(&next_app_value), error);
-                } else {
-                    let next_app = match PythonAppIr::from_patched_value(&next_app_value) {
-                        Ok(app) => app,
-                        Err(error) => {
-                            self.record_patch_error(
-                                &patch,
-                                Some(&next_app_value),
-                                error.to_string(),
-                            );
-                            return;
-                        }
-                    };
-                    let committed_app_value = serde_json::to_value(&next_app).ok();
-                    self.commit_app(next_app, committed_app_value);
-                    self.last_mesh_patch_id.clone_from(&patch.request_id);
-                    self.session_state = next_state;
-                    self.clear_patch_errors(&patch, Some(&next_app_value));
-                    for operation in &patch.ops {
-                        match operation {
-                            PatchOp::ClearMeshPlotSelection { plot_id, .. } => {
-                                let runtime_id =
-                                    mesh_plot_spec_id_for_node(&next_app_value, plot_id)
-                                        .unwrap_or_else(|| plot_id.clone());
-                                if let Some(state) = self.mesh_plot_states.get(&runtime_id) {
-                                    state.borrow_mut().clear_selection();
-                                }
-                            }
-                            PatchOp::ResetMeshPlotViewport { plot_id, .. } => {
-                                let runtime_id =
-                                    mesh_plot_spec_id_for_node(&next_app_value, plot_id)
-                                        .unwrap_or_else(|| plot_id.clone());
-                                if let Some(state) = self.mesh_plot_states.get(&runtime_id) {
-                                    state.borrow_mut().interaction.reset_zoom();
-                                }
-                            }
-                            #[cfg(feature = "gpu-3d")]
-                            PatchOp::ResetMeshPlotCamera { plot_id, .. } => {
-                                let runtime_id =
-                                    mesh_plot_spec_id_for_node(&next_app_value, plot_id)
-                                        .unwrap_or_else(|| plot_id.clone());
-                                if let Some(state) = self.mesh_plot_states.get(&runtime_id) {
-                                    state.borrow_mut().orbit_reset();
-                                }
-                            }
-                            _ => {}
-                        }
-                    }
-                    let mut live_mesh_ids = HashSet::new();
-                    mesh_plot_ids(&next_app_value, &mut live_mesh_ids);
-                    let mut live_chart_ids = HashSet::new();
-                    px_chart_ids(&next_app_value, &mut live_chart_ids);
-                    self.prune_mesh_plot_runtime_ids(&live_mesh_ids, &live_chart_ids);
-                    self.prune_scene2d_runtime_ids(&next_app_value);
-                }
-            }
+            return;
+        }
+        let mut next_app_value = if let Some(cached) = self.app_value.as_ref() {
+            cached.clone()
+        } else if let Some(app) = self.app.as_ref() {
+            serde_json::to_value(app).unwrap_or(Value::Null)
         } else {
             self.load_error = Some("patch before snapshot".into());
+            return;
+        };
+        if let Err(error) =
+            PythonAppIr::apply_patch_ops_to_value(&mut next_app_value, &patch.ops)
+        {
+            self.record_patch_error(&patch, Some(&next_app_value), error.to_string());
+        } else if let Err(error) = validate_mesh_plot_resources(
+            &next_app_value,
+            &self.mesh_frames,
+            patch.request_id.as_deref(),
+        ) {
+            // Resource-backed patches are committed only when every
+            // referenced generation is already retained; the previous
+            // valid frame remains visible while a sender recovers from a
+            // stale or evicted handle.
+            self.record_patch_error(&patch, Some(&next_app_value), error.to_string());
+        } else {
+            let mut next_resource_refs = HashMap::new();
+            if let Err(error) =
+                collect_mesh_plot_resource_refs(&next_app_value, &mut next_resource_refs)
+            {
+                self.record_patch_error(&patch, Some(&next_app_value), error);
+            } else if let Err(error) = self.sync_mesh_plot_resource_refs(next_resource_refs) {
+                self.record_patch_error(&patch, Some(&next_app_value), error);
+            } else {
+                let next_app = match PythonAppIr::from_patched_value(&next_app_value) {
+                    Ok(app) => app,
+                    Err(error) => {
+                        self.record_patch_error(
+                            &patch,
+                            Some(&next_app_value),
+                            error.to_string(),
+                        );
+                        return;
+                    }
+                };
+                self.last_mesh_patch_id.clone_from(&patch.request_id);
+                self.session_state = next_state;
+                self.clear_patch_errors(&patch, Some(&next_app_value));
+                for operation in &patch.ops {
+                    match operation {
+                        PatchOp::ClearMeshPlotSelection { plot_id, .. } => {
+                            let runtime_id =
+                                mesh_plot_spec_id_for_node(&next_app_value, plot_id)
+                                    .unwrap_or_else(|| plot_id.clone());
+                            if let Some(state) = self.mesh_plot_states.get(&runtime_id) {
+                                state.borrow_mut().clear_selection();
+                            }
+                        }
+                        PatchOp::ResetMeshPlotViewport { plot_id, .. } => {
+                            let runtime_id =
+                                mesh_plot_spec_id_for_node(&next_app_value, plot_id)
+                                    .unwrap_or_else(|| plot_id.clone());
+                            if let Some(state) = self.mesh_plot_states.get(&runtime_id) {
+                                state.borrow_mut().interaction.reset_zoom();
+                            }
+                        }
+                        #[cfg(feature = "gpu-3d")]
+                        PatchOp::ResetMeshPlotCamera { plot_id, .. } => {
+                            let runtime_id =
+                                mesh_plot_spec_id_for_node(&next_app_value, plot_id)
+                                    .unwrap_or_else(|| plot_id.clone());
+                            if let Some(state) = self.mesh_plot_states.get(&runtime_id) {
+                                state.borrow_mut().orbit_reset();
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                let mut live_mesh_ids = HashSet::new();
+                mesh_plot_ids(&next_app_value, &mut live_mesh_ids);
+                let mut live_chart_ids = HashSet::new();
+                px_chart_ids(&next_app_value, &mut live_chart_ids);
+                self.prune_mesh_plot_runtime_ids(&live_mesh_ids, &live_chart_ids);
+                self.prune_scene2d_runtime_ids(&next_app_value);
+                // Structural Insert/Replace ops may introduce nodes that omit
+                // serde-defaulted fields; normalize only in that case so later
+                // PatchOp::Set checks stay consistent, while hot property/scene
+                // patches move `next_app_value` directly without re-serializing.
+                let has_structural_insert = patch.ops.iter().any(|op| {
+                    matches!(op, PatchOp::Insert { .. } | PatchOp::Replace { .. })
+                });
+                let committed_app_value = if has_structural_insert {
+                    serde_json::to_value(&next_app).ok()
+                } else {
+                    Some(next_app_value)
+                };
+                self.commit_app(next_app, committed_app_value);
+            }
         }
     }
 
@@ -19393,15 +19429,7 @@ fn mesh_plot_operation_id(operation: &PatchOp) -> Option<&str> {
 fn scene2d_native_scene(
     scene: &gpui_python_runtime::scene2d::Scene2DScene,
 ) -> Result<gpui_ui_kit::Scene2DScene, String> {
-    if scene.version != SCENE2D_SCHEMA_VERSION {
-        return Err(format!(
-            "unsupported Scene2D schema version {}; expected {}",
-            scene.version, SCENE2D_SCHEMA_VERSION
-        ));
-    }
-    let wire = serde_json::to_value(scene).map_err(|error| error.to_string())?;
-    serde_json::from_value(wire)
-        .map_err(|error| format!("native Scene2D conversion failed: {error}"))
+    gpui_python_runtime::scene2d::scene2d_to_ui_kit(scene)
 }
 
 fn collect_scene2d_ids(value: &Value, ids: &mut HashSet<String>) {
@@ -19870,5 +19898,31 @@ mod bar_visible_range_tests {
     #[::core::prelude::v1::test]
     fn empty_categories_select_nothing() {
         assert_eq!(PythonIrShowcase::bar_visible_range(0.0, 1.0, 0), (0, 0));
+    }
+}
+
+#[cfg(test)]
+mod profiler_telemetry_mode_tests {
+    use super::PROFILER_TELEMETRY_MODE;
+
+    #[::core::prelude::v1::test]
+    fn telemetry_mode_matches_alloc_profiling_feature() {
+        #[cfg(feature = "alloc-profiling")]
+        {
+            assert_eq!(PROFILER_TELEMETRY_MODE, "counting_allocator");
+            let start = gpui_profiler::AllocSnapshot::now();
+            let buf = std::hint::black_box(vec![0_u8; 4096]);
+            let delta = gpui_profiler::AllocSnapshot::delta_since(start);
+            assert!(delta.count >= 1 && delta.bytes >= 4096);
+            std::hint::black_box(buf);
+        }
+        #[cfg(not(feature = "alloc-profiling"))]
+        {
+            assert_eq!(PROFILER_TELEMETRY_MODE, "zero");
+            assert_eq!(
+                gpui_profiler::AllocSnapshot::now(),
+                gpui_profiler::AllocSnapshot::default()
+            );
+        }
     }
 }

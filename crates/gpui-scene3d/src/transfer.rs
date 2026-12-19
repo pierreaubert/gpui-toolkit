@@ -136,18 +136,15 @@ impl PreparedTransfer<'_> {
         self.color_at(self.normalize(value))
     }
 
-    /// Maps an unclamped linear-domain coordinate to color.
-    ///
-    /// Zero and one denote the original domain endpoints. Clamping, logarithmic
-    /// mapping and color bands apply after scalar interpolation, not per vertex.
-    /// Nonfinite input maps to transparent color.
-    #[must_use]
-    pub fn map_linear_position(&self, position: f64) -> [f32; 4] {
+    /// Normalizes an unclamped linear-domain coordinate into `[0, 1]` (or NaN
+    /// for nonfinite input), applying domain clamping, logarithmic mapping, and
+    /// discrete color bands without touching color stops.
+    pub(crate) fn normalize_linear_position(&self, position: f64) -> f64 {
         if !position.is_finite() {
-            return [0.0; 4];
+            return f64::NAN;
         }
         let position = position.clamp(0.0, 1.0);
-        let t = match self.domain {
+        match self.domain {
             Domain::Constant => 0.0,
             Domain::Linear { .. } => {
                 if self.bands == 0 {
@@ -167,8 +164,24 @@ impl PreparedTransfer<'_> {
                 };
                 self.normalize(value)
             }
-        };
-        self.color_at(t)
+        }
+    }
+
+    /// Maps an unclamped linear-domain coordinate to color.
+    ///
+    /// Zero and one denote the original domain endpoints. Clamping, logarithmic
+    /// mapping and color bands apply after scalar interpolation, not per vertex.
+    /// Nonfinite input maps to transparent color.
+    #[must_use]
+    pub fn map_linear_position(&self, position: f64) -> [f32; 4] {
+        self.color_at(self.normalize_linear_position(position))
+    }
+
+    /// Precomputes a 256-entry RGBA float lookup table indexed by normalized
+    /// `t in [0, 1]` for O(1) software fragment shading without per-pixel stop
+    /// binary searches.
+    pub(crate) fn color_lut(&self) -> [[f32; 4]; 256] {
+        std::array::from_fn(|i| self.color_at(i as f64 / 255.0))
     }
 
     fn color_at(&self, t: f64) -> [f32; 4] {
@@ -396,6 +409,35 @@ impl TransferFunction {
     pub fn map(&self, value: f64) -> [f32; 4] {
         self.prepare()
             .map_or([0.0; 4], |prepared| prepared.map(value))
+    }
+
+    /// Writes the 256-entry RGBA lookup table directly into `out` without heap
+    /// allocation; invalid settings fill `out` with zeros.
+    #[cfg(feature = "gpu")]
+    pub(crate) fn write_lut_bytes(&self, out: &mut [u8; 256 * 4]) {
+        let Ok(prepared) = self.prepare() else {
+            out.fill(0);
+            return;
+        };
+        for (i, dst) in out.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            let t = i as f64 / 255.0;
+            let color = if self.log_scale {
+                let [lo, hi] = self.range;
+                let value = if lo.is_sign_negative() == hi.is_sign_negative() {
+                    lo + (hi - lo) * t
+                } else {
+                    lo * (1.0 - t) + hi * t
+                };
+                prepared.map(value)
+            } else {
+                // Reconstructing a physical value first quantizes narrow
+                // offset domains before their palette or alpha is sampled.
+                prepared.map_linear_position(t)
+            };
+            for (c, byte) in color.iter().zip(dst.iter_mut()) {
+                *byte = (c.clamp(0.0, 1.0) * 255.0) as u8;
+            }
+        }
     }
 
     /// 256-entry RGBA lookup table; invalid settings produce transparent entries.
