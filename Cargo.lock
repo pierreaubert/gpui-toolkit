@@ -2712,7 +2712,7 @@ dependencies = [
 
 [[package]]
 name = "gpui-d3rs"
-version = "0.12.0"
+version = "0.12.1"
 dependencies = [
  "approx",
  "bytemuck",
@@ -3094,7 +3094,7 @@ dependencies = [
 
 [[package]]
 name = "gpui-scene3d"
-version = "0.12.0"
+version = "0.12.1"
 dependencies = [
  "bytemuck",
  "criterion",

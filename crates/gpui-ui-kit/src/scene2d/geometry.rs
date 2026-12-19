@@ -113,6 +113,19 @@ impl Scene2DViewTransform {
     pub fn viewport_size(self) -> (f32, f32) {
         (self.viewport_width, self.viewport_height)
     }
+
+    pub(crate) fn hash_bits(self, hasher: &mut impl std::hash::Hasher) {
+        use std::hash::Hash;
+        self.view_box.x.to_bits().hash(hasher);
+        self.view_box.y.to_bits().hash(hasher);
+        self.view_box.width.to_bits().hash(hasher);
+        self.view_box.height.to_bits().hash(hasher);
+        self.viewport_width.to_bits().hash(hasher);
+        self.viewport_height.to_bits().hash(hasher);
+        self.scale.to_bits().hash(hasher);
+        self.offset_x.to_bits().hash(hasher);
+        self.offset_y.to_bits().hash(hasher);
+    }
 }
 
 /// Semantic result from hit-testing a scene point.

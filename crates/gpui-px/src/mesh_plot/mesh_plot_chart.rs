@@ -430,6 +430,10 @@ impl RenderOnce for MeshPlotElement {
                     // exact same geometry and plane.
                     plot.prepared_planar_frame = live.plot.prepared_planar_frame.clone();
                 }
+                if !geometry_changed && !field_changed {
+                    plot.cached_field_range
+                        .clone_from(&live.plot.cached_field_range);
+                }
                 #[cfg(all(feature = "gpu-2d", any(not(test), feature = "native-qa")))]
                 if !geometry_changed {
                     // Keep the platform custom draw registered across
@@ -443,6 +447,16 @@ impl RenderOnce for MeshPlotElement {
                         .clone_from(&live.plot.retained_vello_chart);
                     plot.retained_vello_content
                         .clone_from(&live.plot.retained_vello_content);
+                }
+                #[cfg(all(
+                    feature = "gpu-3d",
+                    feature = "gpu-metal",
+                    target_os = "macos",
+                    not(test)
+                ))]
+                if !geometry_changed {
+                    plot.retained_3d_metal_draw_owner
+                        .clone_from(&live.plot.retained_3d_metal_draw_owner);
                 }
                 if (geometry_changed || field_changed)
                     && let Some(state) = plot.state.as_ref()
@@ -549,12 +563,54 @@ pub struct MeshPlot {
     /// while clean, frames share the prepared buffers through `Arc` instead
     /// of re-projecting.
     prepared_planar_frame: PlanarFrameCache,
+    /// Identity-keyed cache for validated scalar field value ranges.
+    /// Retaining the underlying `Arc`s prevents pointer ABA collisions and
+    /// eliminates redundant per-frame `field.values` scans across validation,
+    /// accessibility metadata, and color-range resolution.
+    cached_field_range: Option<CachedFieldRange>,
     #[cfg(all(feature = "gpu-2d", any(not(test), feature = "native-qa")))]
     retained_2d_draw_owner: Option<Rc<Mesh2dDrawOwner>>,
+    #[cfg(all(
+        feature = "gpu-3d",
+        feature = "gpu-metal",
+        target_os = "macos",
+        not(test)
+    ))]
+    retained_3d_metal_draw_owner: Option<Rc<d3rs::mesh::gpu::MetalMeshRenderer>>,
     #[cfg(feature = "gpu-2d")]
     retained_vello_chart: Option<Rc<RefCell<d3rs::vello2d::RetainedVelloChart>>>,
     #[cfg(feature = "gpu-2d")]
     retained_vello_content: Option<VelloChartContentKey>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) enum CachedFieldRangeLookup {
+    Hit(Option<[f64; 2]>),
+    Miss,
+}
+
+#[derive(Clone)]
+struct CachedFieldRange {
+    values: Arc<[f64]>,
+    valid: Option<Arc<[bool]>>,
+    association: ScalarAssociation,
+    mesh_positions: Arc<[[f64; 3]]>,
+    mesh_triangles: Arc<[[u32; 3]]>,
+    finite_range: Option<[f64; 2]>,
+}
+
+impl CachedFieldRange {
+    fn matches(&self, field: &ScalarField, mesh: &TriangleMesh) -> bool {
+        Arc::ptr_eq(&self.values, &field.values)
+            && match (&self.valid, &field.valid) {
+                (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                (None, None) => true,
+                _ => false,
+            }
+            && self.association == field.association
+            && Arc::ptr_eq(&self.mesh_positions, &mesh.positions)
+            && Arc::ptr_eq(&self.mesh_triangles, &mesh.triangles)
+    }
 }
 
 #[derive(Clone)]
@@ -665,9 +721,10 @@ struct FrameContourSceneInput {
     equal_aspect: bool,
 }
 
-/// Series stage of `build_frame`: paint one contour Vello scene. This is the
-/// former retained-chart builder closure, lifted to a function so the series
-/// helpers stay under the stage line budget.
+/// Series stage of `build_frame`: paint one contour Vello scene. Triangles of
+/// the same color/band, isoline segments of the same level, and wireframe edges
+/// are each batched into a single `BezPath` to avoid per-primitive path
+/// allocations and Vello command overhead.
 #[cfg(feature = "gpu-2d")]
 fn paint_frame_contour_scene(
     width: f32,
@@ -685,34 +742,17 @@ fn paint_frame_contour_scene(
     let (visible_x_domain, visible_y_domain) = (input.visible_x_domain, input.visible_y_domain);
 
     let mut scene = d3rs::vello2d::ChartScene::new();
-    let draw_triangle =
-        |scene: &mut d3rs::vello2d::ChartScene, points: [[f32; 2]; 3], color: [f32; 4]| {
-            let mut path = BezPath::new();
-            path.push(PathEl::MoveTo(
-                (f64::from(points[0][0]), f64::from(points[0][1])).into(),
-            ));
-            path.push(PathEl::LineTo(
-                (f64::from(points[1][0]), f64::from(points[1][1])).into(),
-            ));
-            path.push(PathEl::LineTo(
-                (f64::from(points[2][0]), f64::from(points[2][1])).into(),
-            ));
-            path.push(PathEl::ClosePath);
-            scene.fill_path(path, Brush::Solid(Color::new(color)));
-        };
-    let draw_line = |scene: &mut d3rs::vello2d::ChartScene,
-                     start: [f32; 2],
-                     end: [f32; 2],
-                     width: f32,
-                     color: [f32; 4]| {
-        scene.stroke_polyline(
-            &[
-                (f64::from(start[0]), f64::from(start[1])),
-                (f64::from(end[0]), f64::from(end[1])),
-            ],
-            Stroke::new(f64::from(width)),
-            Brush::Solid(Color::new(color)),
-        );
+    let push_triangle = |path: &mut BezPath, points: [[f32; 2]; 3]| {
+        path.push(PathEl::MoveTo(
+            (f64::from(points[0][0]), f64::from(points[0][1])).into(),
+        ));
+        path.push(PathEl::LineTo(
+            (f64::from(points[1][0]), f64::from(points[1][1])).into(),
+        ));
+        path.push(PathEl::LineTo(
+            (f64::from(points[2][0]), f64::from(points[2][1])).into(),
+        ));
+        path.push(PathEl::ClosePath);
     };
     let projector = MeshProjector::new(
         &input.projected,
@@ -731,48 +771,86 @@ fn paint_frame_contour_scene(
     let default_color = [0.35, 0.39, 0.46, 1.0];
 
     if !matches!(mode, MeshRenderMode::Isolines { .. }) {
+        let mut run_color_bits: Option<[u32; 4]> = None;
+        let mut run_color = default_color;
+        let mut run_path = BezPath::new();
         for (cell_index, triangle) in input.mesh.triangles.iter().enumerate() {
             let Some(points) = triangle_points(&projector, &input.projected, *triangle) else {
                 continue;
             };
-            let Some(value) = triangle_value(field, *triangle, cell_index) else {
-                if field.is_some() {
-                    continue;
+            let color = match triangle_value(field, *triangle, cell_index) {
+                None if field.is_some() => continue,
+                None => default_color,
+                Some(_) if matches!(mode, MeshRenderMode::Mesh) => default_color,
+                Some(value) => value_to_color(value),
+            };
+            let color_bits = color.map(f32::to_bits);
+            if run_color_bits != Some(color_bits) {
+                if !run_path.is_empty() {
+                    scene.fill_path(
+                        std::mem::take(&mut run_path),
+                        Brush::Solid(Color::new(run_color)),
+                    );
                 }
-                draw_triangle(&mut scene, points, default_color);
-                continue;
-            };
-            let color = if matches!(mode, MeshRenderMode::Mesh) {
-                default_color
-            } else {
-                value_to_color(value)
-            };
-            draw_triangle(&mut scene, points, color);
+                run_color_bits = Some(color_bits);
+                run_color = color;
+            }
+            push_triangle(&mut run_path, points);
+        }
+        if !run_path.is_empty() {
+            scene.fill_path(run_path, Brush::Solid(Color::new(run_color)));
         }
     }
 
     for band in input.contour_bands.iter() {
         let value = band.lower.unwrap_or_else(|| range.map_or(0.0, |r| r[0]));
         let color = value_to_color(value);
+        let mut band_path = BezPath::new();
         for triangle in &band.triangles {
             let Some(points) = triangle_points_from_band(&projector, &band.positions, *triangle)
             else {
                 continue;
             };
-            draw_triangle(&mut scene, points, color);
+            push_triangle(&mut band_path, points);
+        }
+        if !band_path.is_empty() {
+            scene.fill_path(band_path, Brush::Solid(Color::new(color)));
         }
     }
 
+    let mut isoline_level_indices: HashMap<u64, usize> = HashMap::new();
+    let mut isoline_paths: Vec<BezPath> = Vec::new();
     for segment in input.isolines.iter() {
         let start = projector.point(segment.start);
         let end = projector.point(segment.end);
         if (start[0] - end[0]).abs() <= 1e-6 && (start[1] - end[1]).abs() <= 1e-6 {
             continue;
         }
-        draw_line(&mut scene, start, end, 1.25, [0.1, 0.1, 0.1, 0.9]);
+        let level_idx = *isoline_level_indices
+            .entry(segment.level.to_bits())
+            .or_insert_with(|| {
+                let idx = isoline_paths.len();
+                isoline_paths.push(BezPath::new());
+                idx
+            });
+        let path = &mut isoline_paths[level_idx];
+        path.push(PathEl::MoveTo(
+            (f64::from(start[0]), f64::from(start[1])).into(),
+        ));
+        path.push(PathEl::LineTo(
+            (f64::from(end[0]), f64::from(end[1])).into(),
+        ));
+    }
+    let isoline_stroke = Stroke::new(1.25);
+    let isoline_brush = Brush::Solid(Color::new([0.1, 0.1, 0.1, 0.9]));
+    for path in isoline_paths {
+        if !path.is_empty() {
+            scene.stroke_path(path, isoline_stroke.clone(), isoline_brush.clone());
+        }
     }
 
     if input.wireframe == Wireframe::Overlay || matches!(mode, MeshRenderMode::Mesh) {
+        let mut wireframe_path = BezPath::new();
         for edge in &input.topology.unique_edges {
             let Some(a) = input.projected.get(edge[0] as usize).copied() else {
                 continue;
@@ -782,7 +860,15 @@ fn paint_frame_contour_scene(
             };
             let a = projector.point(a);
             let b = projector.point(b);
-            draw_line(&mut scene, a, b, 1.0, [0.12, 0.14, 0.18, 0.9]);
+            wireframe_path.push(PathEl::MoveTo((f64::from(a[0]), f64::from(a[1])).into()));
+            wireframe_path.push(PathEl::LineTo((f64::from(b[0]), f64::from(b[1])).into()));
+        }
+        if !wireframe_path.is_empty() {
+            scene.stroke_path(
+                wireframe_path,
+                Stroke::new(1.0),
+                Brush::Solid(Color::new([0.12, 0.14, 0.18, 0.9])),
+            );
         }
     }
     scene
@@ -995,6 +1081,63 @@ impl MeshPlot {
         Ok(MeshPlotElement { plot: self })
     }
 
+    /// Return cached projected domains when `PlanarFrameCache` is clean and
+    /// matches the current mesh/plane, without mutating or re-projecting.
+    pub(super) fn cached_planar_domains(
+        &self,
+        horizontal: CoordinateAxis,
+        vertical: CoordinateAxis,
+    ) -> Option<([f64; 2], [f64; 2])> {
+        if !self.prepared_planar_frame.is_dirty()
+            && let Some(cached) = &self.prepared_planar_frame.cached
+            && Arc::ptr_eq(&cached.positions, &self.mesh.positions)
+            && Arc::ptr_eq(&cached.triangles, &self.mesh.triangles)
+            && cached.horizontal == horizontal
+            && cached.vertical == vertical
+        {
+            Some((cached.x_domain, cached.y_domain))
+        } else {
+            None
+        }
+    }
+
+    /// Return cached finite field range when `cached_field_range` matches the
+    /// current field and mesh allocations.
+    pub(super) fn cached_finite_field_range(&self) -> CachedFieldRangeLookup {
+        let Some(field) = self.field.as_ref() else {
+            return CachedFieldRangeLookup::Hit(None);
+        };
+        self.cached_field_range
+            .as_ref()
+            .filter(|cached| cached.matches(field, &self.mesh))
+            .map_or(CachedFieldRangeLookup::Miss, |cached| {
+                CachedFieldRangeLookup::Hit(cached.finite_range)
+            })
+    }
+
+    fn validate_field_and_cached_range(&mut self) -> Result<Option<[f64; 2]>, ChartError> {
+        let Some(field) = &self.field else {
+            self.cached_field_range = None;
+            return Ok(None);
+        };
+        if let Some(cached) = &self.cached_field_range
+            && cached.matches(field, &self.mesh)
+        {
+            return Ok(cached.finite_range);
+        }
+        field.validate(&self.mesh)?;
+        let finite_range = super::export::finite_field_range(field);
+        self.cached_field_range = Some(CachedFieldRange {
+            values: Arc::clone(&field.values),
+            valid: field.valid.as_ref().map(Arc::clone),
+            association: field.association,
+            mesh_positions: Arc::clone(&self.mesh.positions),
+            mesh_triangles: Arc::clone(&self.mesh.triangles),
+            finite_range,
+        });
+        Ok(finite_range)
+    }
+
     fn prepared_planar_frame(
         &mut self,
         horizontal: CoordinateAxis,
@@ -1114,26 +1257,34 @@ impl MeshPlot {
         )
     }
 
-    /// Prepare stage of `build_frame`: validate, project, lay out, and resolve
-    /// scales, interaction state, and style. Moved verbatim from the former
-    /// `build_frame` preamble so frame behavior is unchanged.
+    /// Prepare stage of `build_frame`: consult the planar frame cache and
+    /// cached field range first, validate, lay out, and resolve scales,
+    /// interaction state, and style without re-projecting vertices or
+    /// re-scanning field values on steady-state frames.
     fn prepare_frame(&mut self, first_frame: bool) -> Result<FramePrepare, ChartError> {
         let preparation_started = Instant::now();
-        self.validate_without_mesh()?;
-        let accessibility = self.accessibility_summary();
-        let design = self.design.clone().unwrap_or_else(default_design);
-        let (layout_width, layout_height) = resolved_chart_dimensions(self.chart_size);
-        crate::validate::validate_dimensions(layout_width, layout_height)?;
-
         let (horizontal, vertical) = view_axes(&self.view);
         let prepared = self.prepared_planar_frame(horizontal, vertical)?;
         let projected = Arc::clone(&prepared.projected);
         let mesh_x_domain = prepared.x_domain;
         let mesh_y_domain = prepared.y_domain;
+        let topology = Arc::clone(&prepared.topology);
+
+        let field_finite_range = self.validate_without_mesh_cached(Some(mesh_x_domain))?;
+        let design = self.design.clone().unwrap_or_else(default_design);
+        let (layout_width, layout_height) = resolved_chart_dimensions(self.chart_size);
+        crate::validate::validate_dimensions(layout_width, layout_height)?;
+        let accessibility = self.accessibility_summary_from_prepared(
+            horizontal,
+            vertical,
+            mesh_x_domain,
+            mesh_y_domain,
+            field_finite_range,
+        );
+
         let (configured_x_domain, configured_y_domain) = self.axes.configured_ranges();
         let x_domain = configured_x_domain.unwrap_or(mesh_x_domain);
         let y_domain = configured_y_domain.unwrap_or(mesh_y_domain);
-        let topology = Arc::clone(&prepared.topology);
 
         // Prepare stage: plot-area geometry (margins fold into the size).
         let frame_layout = frame_plot_layout(
@@ -1207,7 +1358,7 @@ impl MeshPlot {
         // Overlay stage: authoritative style (see `resolve_frame_style`).
         let (mode, wireframe, active_color_range) =
             self.resolve_frame_style(interaction_state.as_ref());
-        let value_range = resolve_value_range(self.field.as_ref(), active_color_range)?;
+        let value_range = resolve_value_range_from_finite(field_finite_range, active_color_range)?;
         let toolbar_mode_label = toolbar_mode_name(&mode);
         let (visible_x_domain, visible_y_domain) =
             interaction_state
@@ -2400,8 +2551,8 @@ impl MeshPlot {
     }
 
     /// Series stage of `build_frame`: custom-draw id for the retained 3D
-    /// scene (Metal on macOS, WGPU elsewhere). Moved verbatim from
-    /// `build_frame`.
+    /// scene (Metal on macOS, WGPU elsewhere). Uses dedicated 3D Metal draw
+    /// ownership so 2D and 3D custom-draw states never overwrite each other.
     #[cfg(all(feature = "gpu-3d", not(test)))]
     fn frame_3d_custom_id(
         &mut self,
@@ -2420,36 +2571,27 @@ impl MeshPlot {
             not(test)
         ))]
         let retained_3d_custom_id = {
-            if !matches!(
-                self.view,
-                MeshPlotView::Surface3d | MeshPlotView::AxisymmetricRevolve(_)
-            ) {
-                retained_3d_renderer.custom_id()
-            } else if let Some(camera) = retained_3d_camera {
+            if let Some(camera) = retained_3d_camera {
                 retained_3d_state.borrow_mut().view_transform =
                     camera.borrow().view_projection_matrix().to_cols_array_2d();
-                if matches!(self.renderer_backend, MeshPlotBackend::Wgpu) {
-                    retained_3d_renderer.custom_id()
-                } else if let Some(renderer) = self.retained_2d_draw_owner.as_ref() {
-                    renderer.custom_id()
-                } else {
-                    let renderer = d3rs::mesh::gpu::MetalMeshRenderer::new_3d_with_camera(
-                        retained_3d_state.clone(),
-                        camera.clone(),
-                    );
-                    let custom_id = renderer.custom_id();
-                    self.retained_2d_draw_owner = Some(Rc::new(Mesh2dDrawOwner::Metal(renderer)));
-                    custom_id
-                }
-            } else if matches!(self.renderer_backend, MeshPlotBackend::Wgpu) {
+            }
+            if matches!(self.renderer_backend, MeshPlotBackend::Wgpu) {
                 retained_3d_renderer.custom_id()
-            } else if let Some(renderer) = self.retained_2d_draw_owner.as_ref() {
+            } else if let Some(renderer) = self.retained_3d_metal_draw_owner.as_ref()
+                && Rc::ptr_eq(&renderer.state(), retained_3d_state)
+            {
                 renderer.custom_id()
             } else {
-                let renderer =
-                    d3rs::mesh::gpu::MetalMeshRenderer::new_3d(retained_3d_state.clone());
+                let renderer = if let Some(camera) = retained_3d_camera {
+                    d3rs::mesh::gpu::MetalMeshRenderer::new_3d_with_camera(
+                        retained_3d_state.clone(),
+                        camera.clone(),
+                    )
+                } else {
+                    d3rs::mesh::gpu::MetalMeshRenderer::new_3d(retained_3d_state.clone())
+                };
                 let custom_id = renderer.custom_id();
-                self.retained_2d_draw_owner = Some(Rc::new(Mesh2dDrawOwner::Metal(renderer)));
+                self.retained_3d_metal_draw_owner = Some(Rc::new(renderer));
                 custom_id
             }
         };
@@ -2860,8 +3002,12 @@ impl MeshPlot {
         toolbar_menu: Option<MeshPlotToolbarMenu>,
         toolbar_menu_focus_handle: &FocusHandle,
         focus_handle: &FocusHandle,
-        #[cfg(feature = "gpu-2d")] retained_state: &Rc<RefCell<d3rs::mesh::gpu::MeshSceneState>>,
-        #[cfg(feature = "gpu-3d")] retained_3d_state: &Rc<RefCell<d3rs::mesh::gpu::MeshSceneState>>,
+        #[cfg(feature = "gpu-2d")] retained_state: Option<
+            &Rc<RefCell<d3rs::mesh::gpu::MeshSceneState>>,
+        >,
+        #[cfg(feature = "gpu-3d")] retained_3d_state: Option<
+            &Rc<RefCell<d3rs::mesh::gpu::MeshSceneState>>,
+        >,
         #[cfg(feature = "gpu-3d")] retained_3d_camera: Option<&Rc<RefCell<d3rs::gpu3d::Camera3D>>>,
         mut body: Div,
     ) -> Div {
@@ -2875,9 +3021,9 @@ impl MeshPlot {
         #[cfg(feature = "gpu-2d")]
         let equal_aspect = prep.equal_aspect;
         #[cfg(feature = "gpu-2d")]
-        let retained_state = Rc::clone(retained_state);
+        let retained_state = retained_state.cloned();
         #[cfg(feature = "gpu-3d")]
-        let retained_3d_state = Rc::clone(retained_3d_state);
+        let retained_3d_state = retained_3d_state.cloned();
         #[cfg(feature = "gpu-3d")]
         let retained_3d_camera = retained_3d_camera.cloned();
         if self.show_toolbar {
@@ -2891,11 +3037,11 @@ impl MeshPlot {
                 MeshPlotView::Surface3d | MeshPlotView::AxisymmetricRevolve(_)
             );
             #[cfg(feature = "gpu-2d")]
-            let toolbar_2d_scene = retained_state.clone();
+            let toolbar_2d_scene = retained_state;
             #[cfg(feature = "gpu-3d")]
-            let toolbar_3d_scene = retained_3d_state.clone();
+            let toolbar_3d_scene = retained_3d_state;
             #[cfg(feature = "gpu-3d")]
-            let toolbar_3d_camera = retained_3d_camera.clone();
+            let toolbar_3d_camera = retained_3d_camera;
             #[cfg(feature = "gpu-3d")]
             let toolbar_3d_bounds = toolbar_state.as_ref().and_then(|state| {
                 let mut state = state.borrow_mut();
@@ -2993,37 +3139,35 @@ impl MeshPlot {
                                     if let Some(camera) = toolbar_3d_camera.as_ref() {
                                         *camera.borrow_mut() = state.camera.clone();
                                     }
-                                    toolbar_3d_scene.borrow_mut().view_transform =
-                                        state.camera.view_projection_matrix().to_cols_array_2d();
+                                    if let Some(scene) = toolbar_3d_scene.as_ref() {
+                                        scene.borrow_mut().view_transform =
+                                            state.camera.view_projection_matrix().to_cols_array_2d();
+                                    }
                                 }
                             } else {
                                 state.interaction.reset_zoom();
                                 #[cfg(feature = "gpu-2d")]
-                                update_scene_view_transform(
-                                    &toolbar_2d_scene,
-                                    &state,
-                                    plot_width,
-                                    plot_height,
-                                    equal_aspect,
-                                );
+                                if let Some(scene) = toolbar_2d_scene.as_ref() {
+                                    update_scene_view_transform(
+                                        scene,
+                                        &state,
+                                        plot_width,
+                                        plot_height,
+                                        equal_aspect,
+                                    );
+                                }
                             }
                         }
                         PlotToolbarAction::ToggleWireframe => {
                             state.toggle_wireframe();
                             #[cfg(feature = "gpu-2d")]
-                            // Braces required: `#[cfg] stmt;` on a non-block statement is
-                            // E0658, so the lint-suggested collapse does not compile.
-                            #[allow(
-                                clippy::unnecessary_operation,
-                                clippy::semicolon_if_nothing_returned
-                            )]
-                            {
-                                toolbar_2d_scene.borrow_mut().color.wireframe =
-                                    state.wireframe == Wireframe::Overlay
-                            };
+                            if let Some(scene) = toolbar_2d_scene.as_ref() {
+                                scene.borrow_mut().color.wireframe =
+                                    state.wireframe == Wireframe::Overlay;
+                            }
                             #[cfg(feature = "gpu-3d")]
-                            {
-                                toolbar_3d_scene.borrow_mut().color.wireframe =
+                            if let Some(scene) = toolbar_3d_scene.as_ref() {
+                                scene.borrow_mut().color.wireframe =
                                     state.wireframe == Wireframe::Overlay;
                             }
                         }
@@ -3037,19 +3181,13 @@ impl MeshPlot {
                             .flatten()
                             .unwrap_or([0.0, 1.0]);
                             #[cfg(feature = "gpu-2d")]
-                            // Braces required: `#[cfg] stmt;` on a non-block statement is
-                            // E0658, so the lint-suggested collapse does not compile.
-                            #[allow(
-                                clippy::unnecessary_operation,
-                                clippy::semicolon_if_nothing_returned
-                            )]
-                            {
-                                toolbar_2d_scene.borrow_mut().color.range =
-                                    [range[0] as f32, range[1] as f32]
-                            };
+                            if let Some(scene) = toolbar_2d_scene.as_ref() {
+                                scene.borrow_mut().color.range =
+                                    [range[0] as f32, range[1] as f32];
+                            }
                             #[cfg(feature = "gpu-3d")]
-                            {
-                                toolbar_3d_scene.borrow_mut().color.range =
+                            if let Some(scene) = toolbar_3d_scene.as_ref() {
+                                scene.borrow_mut().color.range =
                                     [range[0] as f32, range[1] as f32];
                             }
                         }
@@ -3080,32 +3218,39 @@ impl MeshPlot {
     }
 
     /// Series stage of `build_frame`: 2D series dispatch across 3D-scene,
-    /// GPU mesh, and contour fallback elements. Extracted from `build_frame`
-    /// so the orchestrator stays under the line budget.
+    /// GPU mesh, and contour fallback elements.
     #[cfg(feature = "gpu-2d")]
     #[allow(clippy::too_many_arguments)]
     fn build_2d_series_element(
         &mut self,
         prep: &FramePrepare,
-        retained_state: &Rc<RefCell<d3rs::mesh::gpu::MeshSceneState>>,
+        retained_state: Option<&Rc<RefCell<d3rs::mesh::gpu::MeshSceneState>>>,
         contours: ContourOverlays,
-        #[cfg(feature = "gpu-3d")] retained_3d_state: &Rc<RefCell<d3rs::mesh::gpu::MeshSceneState>>,
-        #[cfg(all(feature = "gpu-3d", not(test)))] retained_3d_custom_id: gpui::CustomDrawId,
+        #[cfg(feature = "gpu-3d")] retained_3d_state: Option<
+            &Rc<RefCell<d3rs::mesh::gpu::MeshSceneState>>,
+        >,
+        #[cfg(all(feature = "gpu-3d", not(test)))] retained_3d_custom_id: Option<
+            gpui::CustomDrawId,
+        >,
     ) -> AnyElement {
         if matches!(
             self.view,
             MeshPlotView::Surface3d | MeshPlotView::AxisymmetricRevolve(_)
         ) {
             #[cfg(feature = "gpu-3d")]
-            {
+            if let Some(retained_3d_state) = retained_3d_state {
                 let scene = d3rs::mesh::gpu::MeshSceneElement::new(retained_3d_state.clone());
                 #[cfg(not(test))]
-                let scene = if mesh_custom_draw_supported(std::env::consts::OS) {
-                    scene.with_custom_id(retained_3d_custom_id)
+                let scene = if let Some(custom_id) = retained_3d_custom_id
+                    && mesh_custom_draw_supported(std::env::consts::OS)
+                {
+                    scene.with_custom_id(custom_id)
                 } else {
                     scene
                 };
                 scene.into_any_element()
+            } else {
+                div().size_full().bg(rgb(0xf4f5f7)).into_any_element()
             }
             #[cfg(not(feature = "gpu-3d"))]
             {
@@ -3115,26 +3260,35 @@ impl MeshPlot {
             prep.mode,
             MeshRenderMode::Mesh | MeshRenderMode::ScalarFill { .. }
         ) {
-            self.series_mesh_element(retained_state)
+            if let Some(retained_state) = retained_state {
+                self.series_mesh_element(retained_state)
+            } else {
+                div().size_full().bg(rgb(0xf4f5f7)).into_any_element()
+            }
         } else {
             self.series_contour_element(prep, &contours)
         }
     }
 
-    /// Series stage of `build_frame`: non-2D fallback element. Extracted
-    /// from `build_frame` so the orchestrator stays under the line budget.
+    /// Series stage of `build_frame`: non-2D fallback element.
     #[cfg(not(feature = "gpu-2d"))]
     fn fallback_plot_element(
         &self,
-        #[cfg(feature = "gpu-3d")] retained_3d_state: &Rc<RefCell<d3rs::mesh::gpu::MeshSceneState>>,
-        #[cfg(all(feature = "gpu-3d", not(test)))] retained_3d_custom_id: gpui::CustomDrawId,
+        #[cfg(feature = "gpu-3d")] retained_3d_state: Option<
+            &Rc<RefCell<d3rs::mesh::gpu::MeshSceneState>>,
+        >,
+        #[cfg(all(feature = "gpu-3d", not(test)))] retained_3d_custom_id: Option<
+            gpui::CustomDrawId,
+        >,
     ) -> AnyElement {
         #[cfg(feature = "gpu-3d")]
-        if matches!(self.view, MeshPlotView::Surface3d) {
+        if let Some(retained_3d_state) = retained_3d_state {
             let scene = d3rs::mesh::gpu::MeshSceneElement::new(retained_3d_state.clone());
             #[cfg(not(test))]
-            let scene = if mesh_custom_draw_supported(std::env::consts::OS) {
-                scene.with_custom_id(retained_3d_custom_id)
+            let scene = if let Some(custom_id) = retained_3d_custom_id
+                && mesh_custom_draw_supported(std::env::consts::OS)
+            {
+                scene.with_custom_id(custom_id)
             } else {
                 scene
             };
@@ -3201,66 +3355,92 @@ impl MeshPlot {
     ) -> Result<AnyElement, ChartError> {
         let live = cx.entity().clone();
         let prep = self.prepare_frame(first_frame)?;
+        let is_3d_view = matches!(
+            self.view,
+            MeshPlotView::Surface3d | MeshPlotView::AxisymmetricRevolve(_)
+        );
 
         #[cfg(all(feature = "gpu-3d", not(test)))]
-        let revolve_preparing = self.prepare_frame_revolve(cx, &prep);
+        let revolve_preparing = if is_3d_view {
+            self.prepare_frame_revolve(cx, &prep)
+        } else {
+            false
+        };
 
         #[cfg(all(feature = "gpu-3d", test))]
         let revolve_preparing = false;
 
-        let (contour_bands, isolines) = self.prepare_frame_contours(cx, &prep)?;
+        #[cfg(feature = "gpu-2d")]
+        let (contour_bands, isolines) = if is_3d_view {
+            (Rc::new(Vec::new()), Rc::new(Vec::new()))
+        } else {
+            self.prepare_frame_contours(cx, &prep)?
+        };
+        #[cfg(not(feature = "gpu-2d"))]
+        if !is_3d_view {
+            let _ = self.prepare_frame_contours(cx, &prep)?;
+        }
 
         #[cfg(feature = "gpu-2d")]
-        let retained_state = self.prepare_frame_series_2d(&prep);
+        let retained_state = (!is_3d_view).then(|| self.prepare_frame_series_2d(&prep));
 
         #[cfg(feature = "gpu-3d")]
-        let retained_3d_interaction_state =
-            self.prepare_frame_3d_interaction(&prep, revolve_preparing)?;
+        let retained_3d_interaction_state = if is_3d_view {
+            self.prepare_frame_3d_interaction(&prep, revolve_preparing)?
+        } else {
+            None
+        };
 
         #[cfg(all(feature = "gpu-3d", not(test)))]
-        let retained_3d_owner = retained_3d_interaction_state
-            .clone()
-            .or_else(|| self.state.clone());
-
-        #[cfg(all(feature = "gpu-3d", not(test)))]
-        let (retained_3d_state, retained_3d_renderer, retained_3d_lod) =
-            if let Some(owner) = retained_3d_owner {
-                self.prepare_frame_retained_3d(&owner, &prep, revolve_preparing)?
+        let (retained_3d_state, retained_3d_lod, retained_3d_camera, retained_3d_custom_id) =
+            if is_3d_view {
+                let retained_3d_owner = retained_3d_interaction_state
+                    .clone()
+                    .or_else(|| self.state.clone());
+                let (state, renderer, lod) = if let Some(owner) = retained_3d_owner {
+                    self.prepare_frame_retained_3d(&owner, &prep, revolve_preparing)?
+                } else {
+                    self.build_fresh_3d_scene(&prep)?
+                };
+                let camera = Some(renderer.camera_handle());
+                let custom_id = self.frame_3d_custom_id(
+                    #[cfg(all(feature = "gpu-metal", target_os = "macos"))]
+                    &state,
+                    &renderer,
+                    #[cfg(all(feature = "gpu-metal", target_os = "macos"))]
+                    camera.as_ref(),
+                );
+                (Some(state), lod, camera, Some(custom_id))
             } else {
-                self.build_fresh_3d_scene(&prep)?
+                (None, None, None, None)
             };
 
         #[cfg(all(feature = "gpu-3d", test))]
-        let retained_3d_state = self.build_test_3d_state(&prep)?;
+        let retained_3d_state = if is_3d_view {
+            Some(self.build_test_3d_state(&prep)?)
+        } else {
+            None
+        };
 
         #[cfg(all(feature = "gpu-3d", test))]
         let retained_3d_lod: Option<Rc<RefCell<super::interaction::RetainedMeshLod>>> = None;
 
-        #[cfg(all(feature = "gpu-3d", not(test)))]
-        let retained_3d_camera = Some(retained_3d_renderer.camera_handle());
-
-        #[cfg(all(feature = "gpu-3d", not(test)))]
-        let retained_3d_custom_id = self.frame_3d_custom_id(
-            #[cfg(all(feature = "gpu-metal", target_os = "macos"))]
-            &retained_3d_state,
-            &retained_3d_renderer,
-            #[cfg(all(feature = "gpu-metal", target_os = "macos"))]
-            retained_3d_camera.as_ref(),
-        );
-
         #[cfg(all(feature = "gpu-3d", test))]
-        let retained_3d_camera = retained_3d_interaction_state
-            .as_ref()
-            .map(|state| Rc::new(RefCell::new(state.borrow().camera.clone())));
+        let retained_3d_camera = if is_3d_view {
+            retained_3d_interaction_state
+                .as_ref()
+                .map(|state| Rc::new(RefCell::new(state.borrow().camera.clone())))
+        } else {
+            None
+        };
 
-        #[cfg(feature = "gpu-2d")]
         #[cfg(feature = "gpu-2d")]
         let plot_element = self.build_2d_series_element(
             &prep,
-            &retained_state,
+            retained_state.as_ref(),
             (contour_bands, isolines),
             #[cfg(feature = "gpu-3d")]
-            &retained_3d_state,
+            retained_3d_state.as_ref(),
             #[cfg(all(feature = "gpu-3d", not(test)))]
             retained_3d_custom_id,
         );
@@ -3268,18 +3448,17 @@ impl MeshPlot {
         #[cfg(not(feature = "gpu-2d"))]
         let plot_element = self.fallback_plot_element(
             #[cfg(feature = "gpu-3d")]
-            &retained_3d_state,
+            retained_3d_state.as_ref(),
             #[cfg(all(feature = "gpu-3d", not(test)))]
             retained_3d_custom_id,
         );
 
         #[cfg(feature = "gpu-2d")]
-        #[cfg(feature = "gpu-2d")]
-        let plot_element =
-            self.wrap_frame_2d_interactions(&prep, plot_element, &retained_state, focus_handle)?;
-
-        #[cfg(not(feature = "gpu-2d"))]
-        let plot_element = plot_element;
+        let plot_element = if let Some(retained_state) = retained_state.as_ref() {
+            self.wrap_frame_2d_interactions(&prep, plot_element, retained_state, focus_handle)?
+        } else {
+            plot_element
+        };
 
         // Selection is a live visual state, not only an export annotation.
         // Keep this as a transparent retained 2D layer so it follows the
@@ -3288,26 +3467,34 @@ impl MeshPlot {
         // borrowed only while the draw callback runs; pointer handlers can
         // therefore update it and request a normal GPUI repaint.
         #[cfg(feature = "gpu-2d")]
-        let selection_overlay = self.frame_selection_overlay(&prep);
+        let selection_overlay = if is_3d_view {
+            None
+        } else {
+            self.frame_selection_overlay(&prep)
+        };
 
         #[cfg(not(feature = "gpu-2d"))]
         let selection_overlay: Option<AnyElement> = None;
 
         #[cfg(feature = "gpu-3d")]
-        let plot_element = self.build_3d_plot_element(
-            retained_3d_interaction_state.clone(),
-            retained_3d_camera.clone(),
-            &prep.mesh,
-            prep.field.as_ref(),
-            &retained_3d_state,
-            retained_3d_lod.as_ref(),
-            revolve_preparing,
-            prep.selection_callback.as_ref(),
-            focus_handle,
-            prep.plot_width,
-            prep.plot_height,
-            plot_element,
-        );
+        let plot_element = if let Some(retained_3d_state) = retained_3d_state.as_ref() {
+            self.build_3d_plot_element(
+                retained_3d_interaction_state.clone(),
+                retained_3d_camera.clone(),
+                &prep.mesh,
+                prep.field.as_ref(),
+                retained_3d_state,
+                retained_3d_lod.as_ref(),
+                revolve_preparing,
+                prep.selection_callback.as_ref(),
+                focus_handle,
+                prep.plot_width,
+                prep.plot_height,
+                plot_element,
+            )
+        } else {
+            plot_element
+        };
 
         // Hover text is deliberately presented inside the chart's clipped
         // plot area. The interaction handlers update `MeshPlotState` and
@@ -3325,9 +3512,9 @@ impl MeshPlot {
             toolbar_menu_focus_handle,
             focus_handle,
             #[cfg(feature = "gpu-2d")]
-            &retained_state,
+            retained_state.as_ref(),
             #[cfg(feature = "gpu-3d")]
-            &retained_3d_state,
+            retained_3d_state.as_ref(),
             #[cfg(feature = "gpu-3d")]
             retained_3d_camera.as_ref(),
             body,
@@ -3373,9 +3560,45 @@ impl MeshPlot {
     /// geometry. Geometry validation belongs to `prepared_planar_frame`,
     /// where it is cached with projection and topology work.
     fn validate_without_mesh(&self) -> Result<(), ChartError> {
-        if let Some(field) = &self.field {
-            field.validate(&self.mesh)?;
+        let finite_range = if let Some(field) = &self.field {
+            match self.cached_finite_field_range() {
+                CachedFieldRangeLookup::Hit(cached) => cached,
+                CachedFieldRangeLookup::Miss => {
+                    field.validate(&self.mesh)?;
+                    super::export::finite_field_range(field)
+                }
+            }
+        } else {
+            None
+        };
+        self.validate_non_field_rules(None)?;
+        if let Some([min, max]) = finite_range {
+            self.color_range.resolve(min, max)?;
         }
+        Ok(())
+    }
+
+    /// Cached variant of `validate_without_mesh` used by `prepare_frame`:
+    /// validates and caches the scalar field range once per `(field, mesh)`
+    /// identity, and reuses `prepared_x_domain` to avoid scanning vertices for
+    /// axisymmetric radius validation when the projected radial minimum is
+    /// already non-negative.
+    fn validate_without_mesh_cached(
+        &mut self,
+        prepared_x_domain: Option<[f64; 2]>,
+    ) -> Result<Option<[f64; 2]>, ChartError> {
+        let finite_range = self.validate_field_and_cached_range()?;
+        self.validate_non_field_rules(prepared_x_domain)?;
+        if let Some([min, max]) = finite_range {
+            self.color_range.resolve(min, max)?;
+        }
+        Ok(finite_range)
+    }
+
+    fn validate_non_field_rules(
+        &self,
+        prepared_x_domain: Option<[f64; 2]>,
+    ) -> Result<(), ChartError> {
         let needs_field = !matches!(self.mode, MeshRenderMode::Mesh);
         if needs_field && self.field.is_none() {
             return Err(ChartError::InvalidData {
@@ -3432,18 +3655,22 @@ impl MeshPlot {
             {
                 return Err(MeshValidationError::InvalidRevolveSpec.into());
             }
-            for (index, position) in self.mesh.positions.iter().enumerate() {
-                let radius = spec.radial.component(*position);
-                if radius < -1e-12 {
-                    return Err(MeshValidationError::InvalidRadius {
-                        index,
-                        value: radius,
+            if !prepared_x_domain.is_some_and(|[min_r, _]| min_r >= -1e-12) {
+                for (index, position) in self.mesh.positions.iter().enumerate() {
+                    let radius = spec.radial.component(*position);
+                    if radius < -1e-12 {
+                        return Err(MeshValidationError::InvalidRadius {
+                            index,
+                            value: radius,
+                        }
+                        .into());
                     }
-                    .into());
                 }
             }
         }
-        if let MeshPlotView::AxisymmetricSection { radial, .. } = self.view {
+        if let MeshPlotView::AxisymmetricSection { radial, .. } = self.view
+            && !prepared_x_domain.is_some_and(|[min_r, _]| min_r >= -1e-12)
+        {
             for (index, position) in self.mesh.positions.iter().enumerate() {
                 if radial.component(*position) < -1e-12 {
                     return Err(MeshValidationError::InvalidRadius {
@@ -3465,24 +3692,6 @@ impl MeshPlot {
                     field,
                     reason: "axis range must be finite and strictly increasing",
                 });
-            }
-        }
-        if let Some(field) = &self.field {
-            let mut min = f64::INFINITY;
-            let mut max = f64::NEG_INFINITY;
-            for (index, value) in field.values.iter().enumerate() {
-                if field
-                    .valid
-                    .as_ref()
-                    .is_some_and(|valid| valid.get(index) != Some(&true))
-                {
-                    continue;
-                }
-                min = min.min(*value);
-                max = max.max(*value);
-            }
-            if min.is_finite() && max.is_finite() {
-                self.color_range.resolve(min, max)?;
             }
         }
         Ok(())
@@ -3518,8 +3727,16 @@ pub fn mesh_plot(mesh: TriangleMesh) -> MeshPlot {
         hidden_toolbar_actions: Vec::new(),
         renderer_backend: MeshPlotBackend::default(),
         prepared_planar_frame: PlanarFrameCache::new(),
+        cached_field_range: None,
         #[cfg(all(feature = "gpu-2d", any(not(test), feature = "native-qa")))]
         retained_2d_draw_owner: None,
+        #[cfg(all(
+            feature = "gpu-3d",
+            feature = "gpu-metal",
+            target_os = "macos",
+            not(test)
+        ))]
+        retained_3d_metal_draw_owner: None,
         #[cfg(feature = "gpu-2d")]
         retained_vello_chart: None,
         #[cfg(feature = "gpu-2d")]
@@ -4221,32 +4438,22 @@ fn finite_domain(points: &[[f64; 2]], axis: usize) -> Option<[f64; 2]> {
     (min.is_finite() && max.is_finite()).then_some([min, max.max(min + f64::EPSILON)])
 }
 
+fn resolve_value_range_from_finite(
+    finite_range: Option<[f64; 2]>,
+    range: ColorRange,
+) -> Result<Option<[f64; 2]>, ChartError> {
+    match finite_range {
+        Some([min, max]) => range.resolve(min, max).map(Some),
+        None => Ok(None),
+    }
+}
+
 fn resolve_value_range(
     field: Option<&ScalarField>,
     range: ColorRange,
 ) -> Result<Option<[f64; 2]>, ChartError> {
-    let Some(field) = field else {
-        return Ok(None);
-    };
-    let mut min = f64::INFINITY;
-    let mut max = f64::NEG_INFINITY;
-    for (index, value) in field.values.iter().enumerate() {
-        if field
-            .valid
-            .as_ref()
-            .is_some_and(|valid| valid.get(index) != Some(&true))
-        {
-            continue;
-        }
-        if value.is_finite() {
-            min = min.min(*value);
-            max = max.max(*value);
-        }
-    }
-    if !min.is_finite() || !max.is_finite() {
-        return Ok(None);
-    }
-    range.resolve(min, max).map(Some)
+    let finite_range = field.and_then(super::export::finite_field_range);
+    resolve_value_range_from_finite(finite_range, range)
 }
 
 fn contour_geometry(
@@ -6094,5 +6301,294 @@ mod tests {
             .on_export(|_| {})
             .build();
         result.unwrap();
+    }
+
+    #[test]
+    fn prepare_frame_caches_planar_and_field_range_and_matches_accessibility() {
+        let mut plot = mesh_plot(square_mesh())
+            .field(vertex_field())
+            .mode(MeshRenderMode::ScalarFill {
+                interpolation: FieldInterpolation::Smooth,
+            })
+            .size(400.0, 300.0);
+
+        assert_eq!(
+            plot.cached_finite_field_range(),
+            CachedFieldRangeLookup::Miss
+        );
+        let first = plot.prepare_frame(true).unwrap();
+        let first_planar = plot
+            .prepared_planar_frame(CoordinateAxis::X, CoordinateAxis::Y)
+            .unwrap();
+        assert_eq!(
+            plot.cached_finite_field_range(),
+            CachedFieldRangeLookup::Hit(Some([0.0, 2.0]))
+        );
+        assert_eq!(first.value_range, Some([0.0, 2.0]));
+        assert_eq!(first.accessibility, plot.accessibility_summary());
+
+        let second = plot.prepare_frame(false).unwrap();
+        let second_planar = plot
+            .prepared_planar_frame(CoordinateAxis::X, CoordinateAxis::Y)
+            .unwrap();
+        assert!(Arc::ptr_eq(&first_planar, &second_planar));
+        assert_eq!(second.value_range, Some([0.0, 2.0]));
+        assert_eq!(second.accessibility, first.accessibility);
+
+        // Replacing the field with a fresh Arc allocation must invalidate the
+        // cached field range (ABA-safe) and compute the new range.
+        plot.field = Some(ScalarField {
+            values: Arc::from([10.0, 20.0, 30.0, 40.0]),
+            ..vertex_field()
+        });
+        assert_eq!(
+            plot.cached_finite_field_range(),
+            CachedFieldRangeLookup::Miss
+        );
+        let third = plot.prepare_frame(false).unwrap();
+        assert_eq!(
+            plot.cached_finite_field_range(),
+            CachedFieldRangeLookup::Hit(Some([10.0, 40.0]))
+        );
+        assert_eq!(third.value_range, Some([10.0, 40.0]));
+        assert_eq!(third.accessibility, plot.accessibility_summary());
+    }
+
+    #[test]
+    fn prepare_frame_still_reports_exact_negative_axisymmetric_radius_index() {
+        let bad_mesh = TriangleMesh {
+            id: "bad-axi".into(),
+            positions: Arc::from([
+                [0.0, 0.0, 0.0],
+                [1.0, 0.0, 0.0],
+                [-0.25, 1.0, 0.0],
+            ]),
+            triangles: Arc::from([[0, 1, 2]]),
+            vertex_ids: None,
+            cell_ids: None,
+        };
+        let mut plot = mesh_plot(bad_mesh).view(MeshPlotView::AxisymmetricSection {
+            radial: CoordinateAxis::X,
+            axial: CoordinateAxis::Y,
+        });
+        let err = plot
+            .prepare_frame(true)
+            .err()
+            .expect("negative radius must be rejected");
+        assert!(matches!(
+            err,
+            ChartError::MeshValidation(MeshValidationError::InvalidRadius { index: 2, .. })
+        ));
+    }
+
+    #[cfg(feature = "gpu-2d")]
+    #[test]
+    fn paint_frame_contour_scene_batches_bands_isolines_and_wireframe() {
+        // Build a 4x4 grid (25 vertices, 32 triangles, 56 unique edges)
+        let n = 4usize;
+        let mut positions = Vec::with_capacity((n + 1) * (n + 1));
+        let mut values = Vec::with_capacity((n + 1) * (n + 1));
+        for j in 0..=n {
+            for i in 0..=n {
+                let x = i as f64 / n as f64;
+                let y = j as f64 / n as f64;
+                positions.push([x, y, 0.0]);
+                values.push(x + y);
+            }
+        }
+        let mut triangles = Vec::with_capacity(n * n * 2);
+        let stride = (n + 1) as u32;
+        for j in 0..n as u32 {
+            for i in 0..n as u32 {
+                let v00 = j * stride + i;
+                let v10 = v00 + 1;
+                let v01 = (j + 1) * stride + i;
+                let v11 = v01 + 1;
+                triangles.push([v00, v10, v11]);
+                triangles.push([v00, v11, v01]);
+            }
+        }
+        let grid_mesh = TriangleMesh {
+            id: "grid-4x4".into(),
+            positions: positions.into(),
+            triangles: triangles.into(),
+            vertex_ids: None,
+            cell_ids: None,
+        };
+        let grid_field = ScalarField {
+            id: "ramp".into(),
+            label: "Ramp".into(),
+            unit: None,
+            values: values.into(),
+            association: ScalarAssociation::Vertex,
+            valid: None,
+        };
+        let projected: Arc<[[f64; 2]]> = grid_mesh
+            .positions
+            .iter()
+            .map(|p| [p[0], p[1]])
+            .collect::<Vec<_>>()
+            .into();
+        let topology = Arc::new(MeshTopology::build(&grid_mesh.triangles));
+        assert_eq!(grid_mesh.triangles.len(), 32);
+        assert!(topology.unique_edges.len() > 20);
+
+        // 1. Plain Mesh + Wireframe: 1 batched fill BezPath + 1 batched wireframe BezPath = 2 commands.
+        let mesh_input = FrameContourSceneInput {
+            mesh: grid_mesh.clone(),
+            field: None,
+            projected: Arc::clone(&projected),
+            topology: Arc::clone(&topology),
+            contour_bands: Rc::new(Vec::new()),
+            isolines: Rc::new(Vec::new()),
+            mode: MeshRenderMode::Mesh,
+            wireframe: Wireframe::Overlay,
+            color_scale: ColorScale::Viridis,
+            range: None,
+            visible_x_domain: [0.0, 1.0],
+            visible_y_domain: [0.0, 1.0],
+            equal_aspect: false,
+        };
+        let mesh_scene = paint_frame_contour_scene(400.0, 300.0, &mesh_input);
+        assert_eq!(
+            mesh_scene.len(),
+            2,
+            "uniform mesh fill + wireframe overlay must batch into exactly 2 Vello commands"
+        );
+
+        // 2. Isolines + Wireframe: <= L level stroke commands + 1 wireframe command.
+        let iso_mode = MeshRenderMode::Isolines {
+            levels: ContourLevels::Count(4),
+        };
+        let (bands, isolines) = contour_geometry(
+            &grid_mesh,
+            Some(&grid_field),
+            &topology,
+            CoordinateAxis::X,
+            CoordinateAxis::Y,
+            &iso_mode,
+            Some([0.0, 2.0]),
+        )
+        .unwrap();
+        assert!(
+            isolines.len() > 4,
+            "test fixture must have multiple segments per isoline level"
+        );
+        let iso_input = FrameContourSceneInput {
+            mesh: grid_mesh.clone(),
+            field: Some(grid_field.clone()),
+            projected: Arc::clone(&projected),
+            topology: Arc::clone(&topology),
+            contour_bands: Rc::new(bands),
+            isolines: Rc::new(isolines),
+            mode: iso_mode,
+            wireframe: Wireframe::Overlay,
+            color_scale: ColorScale::Viridis,
+            range: Some([0.0, 2.0]),
+            visible_x_domain: [0.0, 1.0],
+            visible_y_domain: [0.0, 1.0],
+            equal_aspect: false,
+        };
+        let iso_scene = paint_frame_contour_scene(400.0, 300.0, &iso_input);
+        assert!(
+            iso_scene.len() <= 5,
+            "4 isoline levels + 1 wireframe must batch into <= 5 commands, got {}",
+            iso_scene.len()
+        );
+
+        // 3. FilledContours: 1 batched fill BezPath per band rather than 1 per band triangle.
+        let fill_mode = MeshRenderMode::FilledContours {
+            levels: ContourLevels::Count(4),
+        };
+        let (fill_bands, fill_isolines) = contour_geometry(
+            &grid_mesh,
+            Some(&grid_field),
+            &topology,
+            CoordinateAxis::X,
+            CoordinateAxis::Y,
+            &fill_mode,
+            Some([0.0, 2.0]),
+        )
+        .unwrap();
+        let non_empty_bands = fill_bands
+            .iter()
+            .filter(|band| !band.triangles.is_empty())
+            .count();
+        let total_band_triangles: usize = fill_bands.iter().map(|band| band.triangles.len()).sum();
+        assert!(total_band_triangles > non_empty_bands * 2);
+        // Pass an empty base mesh triangles slice via `Isolines`-like skip? Instead
+        // measure commands on contour bands directly by rendering with `mode = Isolines`
+        // + populated `contour_bands`, which skips the base mesh loop and isolates band batching.
+        let band_only_input = FrameContourSceneInput {
+            mesh: grid_mesh,
+            field: Some(grid_field),
+            projected,
+            topology,
+            contour_bands: Rc::new(fill_bands),
+            isolines: Rc::new(fill_isolines),
+            mode: MeshRenderMode::Isolines {
+                levels: ContourLevels::Count(4),
+            },
+            wireframe: Wireframe::Hidden,
+            color_scale: ColorScale::Viridis,
+            range: Some([0.0, 2.0]),
+            visible_x_domain: [0.0, 1.0],
+            visible_y_domain: [0.0, 1.0],
+            equal_aspect: false,
+        };
+        let band_scene = paint_frame_contour_scene(400.0, 300.0, &band_only_input);
+        assert_eq!(
+            band_scene.len(),
+            non_empty_bands,
+            "each contour band must emit exactly one batched BezPath fill command"
+        );
+    }
+
+    #[cfg(feature = "gpu-3d")]
+    #[gpui::test]
+    async fn build_frame_branches_between_2d_and_3d_views(cx: &mut gpui::TestAppContext) {
+        struct HostView {
+            plot: MeshPlot,
+        }
+        impl Render for HostView {
+            fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+                self.plot.clone().build().unwrap()
+            }
+        }
+
+        // 2D Planar view must not trigger 3D camera fitting or retained 3D state.
+        let state_2d = Rc::new(RefCell::new(MeshPlotState::new(0.0, 1.0, 0.0, 1.0)));
+        let plot_2d = mesh_plot(square_mesh())
+            .field(vertex_field())
+            .view(MeshPlotView::Planar {
+                horizontal: CoordinateAxis::X,
+                vertical: CoordinateAxis::Y,
+            })
+            .mode(MeshRenderMode::ScalarFill {
+                interpolation: FieldInterpolation::Smooth,
+            })
+            .with_state(state_2d.clone())
+            .size(320.0, 240.0);
+        let _w2d = cx.add_window(|_window, _cx| HostView { plot: plot_2d });
+        assert!(
+            !state_2d.borrow().camera_fitted,
+            "2D planar build_frame must not run 3D camera/scene preparation"
+        );
+
+        // 3D Surface3d view must fit its 3D camera without building 2D scene state.
+        let state_3d = Rc::new(RefCell::new(MeshPlotState::new(0.0, 1.0, 0.0, 1.0)));
+        let plot_3d = mesh_plot(square_mesh())
+            .field(vertex_field())
+            .view(MeshPlotView::Surface3d)
+            .mode(MeshRenderMode::ScalarFill {
+                interpolation: FieldInterpolation::Smooth,
+            })
+            .with_state(state_3d.clone())
+            .size(320.0, 240.0);
+        let _w3d = cx.add_window(|_window, _cx| HostView { plot: plot_3d });
+        assert!(
+            state_3d.borrow().camera_fitted,
+            "3D Surface3d build_frame must initialize 3D camera state"
+        );
     }
 }

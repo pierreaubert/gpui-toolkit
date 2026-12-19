@@ -278,6 +278,12 @@ wasm-native-parity port="8081" *cases="":
 
 
 [group('wasm')]
+wasm-upload-dev:
+	#!/usr/bin/env bash
+	set -euo pipefail
+	rsync -arv --delete target/demo-site/ web01.local:/var/www/html/gpui-toolkit-dev/
+
+[group('wasm')]
 wasm-upload:
 	#!/usr/bin/env bash
 	set -euo pipefail

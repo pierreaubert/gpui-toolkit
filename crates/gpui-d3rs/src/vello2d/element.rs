@@ -1,6 +1,8 @@
 //! GPUI element that paints a [`ChartScene`] via vello (GPU) or `vello_cpu`.
 
 #[cfg(all(target_os = "macos", feature = "vello-metal"))]
+use crate::vello2d::metal_draw::MetalVelloDraw;
+#[cfg(all(target_os = "macos", feature = "vello-metal"))]
 use crate::vello2d::snapshot_scene_gpu_bgra;
 use crate::vello2d::wgpu_draw::{SharedScene, WgpuVelloDraw};
 use crate::vello2d::{ChartScene, CpuRasterizer};
@@ -80,13 +82,23 @@ enum BackendState {
         /// Set by the draw when GPU init fails; triggers the CPU fallback.
         failed: Rc<Cell<bool>>,
     },
-    /// macOS Metal: rasterize on the GPU ([`snapshot_scene_gpu`]) but deliver
-    /// through the sprite atlas like the CPU backend. (A previous revision
-    /// uploaded the raster straight into the drawable mid-frame; the bytes
-    /// never survived to presentation, leaving every vello chart empty on
-    /// Retina Macs, so the custom-draw blit path is retired.)
+    /// macOS Metal zero-copy custom draw: Vello rasterizes via headless wgpu
+    /// into a retained `MTLTexture` shared zero-copy with GPUI's Metal
+    /// renderer and alpha-composited inside a proper `MTLRenderCommandEncoder`
+    /// pass (`MTLLoadAction::Load`) using GPU-timeline `MTLSharedEvent` sync.
     #[cfg(all(target_os = "macos", feature = "vello-metal"))]
     Metal {
+        custom_id: CustomDrawId,
+        shared: Rc<RefCell<SharedScene>>,
+        /// Set by `MetalVelloDraw` when zero-copy Metal init or `registry_id`
+        /// matching fails; triggers fallback to [`Self::MetalSnapshot`] / CPU.
+        failed: Rc<Cell<bool>>,
+    },
+    /// Fallback for macOS Metal when zero-copy `MTLTexture` sharing is
+    /// unavailable: rasterize via pooled headless wgpu snapshot and deliver
+    /// through the sprite atlas.
+    #[cfg(all(target_os = "macos", feature = "vello-metal"))]
+    MetalSnapshot {
         /// Atlas entry painted last frame (GPU-rasterized); dropped via
         /// `Window::drop_image` before replacement, like the CPU backend.
         image: Option<Arc<RenderImage>>,
@@ -98,26 +110,23 @@ enum BackendState {
     Cpu(CpuState),
 }
 
-/// Registered GPU dispatch: custom-draw id, shared scene, failure flag.
-/// (WGPU only; the Metal backend composites through the sprite atlas and
-/// never registers a custom draw.)
+/// Registered GPU custom-draw dispatch: custom-draw id, shared scene, failure flag.
 type GpuDrawParts = (CustomDrawId, Rc<RefCell<SharedScene>>, Rc<Cell<bool>>);
 
 impl BackendState {
-    /// Custom-draw id for the WGPU dispatch, if resolved to one. The Metal
-    /// backend never registers a custom draw.
+    /// Custom-draw id for the WGPU or Metal zero-copy dispatch, if registered.
     fn gpu_custom_id(&self) -> Option<CustomDrawId> {
         match self {
             BackendState::Wgpu { custom_id, .. } => Some(*custom_id),
             #[cfg(all(target_os = "macos", feature = "vello-metal"))]
-            BackendState::Metal { .. } => None,
+            BackendState::Metal { custom_id, .. } => Some(*custom_id),
+            #[cfg(all(target_os = "macos", feature = "vello-metal"))]
+            BackendState::MetalSnapshot { .. } => None,
             BackendState::Cpu(_) => None,
         }
     }
 
-    /// Shared scene plus failure flag for the WGPU dispatch. The Metal
-    /// backend composites through the sprite atlas and never registers a
-    /// custom draw, so it reports no GPU parts.
+    /// Shared scene plus failure flag for the WGPU or Metal zero-copy dispatch.
     fn gpu_parts(&mut self) -> Option<GpuDrawParts> {
         match self {
             BackendState::Wgpu {
@@ -126,7 +135,13 @@ impl BackendState {
                 failed,
             } => Some((*custom_id, Rc::clone(shared), Rc::clone(failed))),
             #[cfg(all(target_os = "macos", feature = "vello-metal"))]
-            BackendState::Metal { .. } => None,
+            BackendState::Metal {
+                custom_id,
+                shared,
+                failed,
+            } => Some((*custom_id, Rc::clone(shared), Rc::clone(failed))),
+            #[cfg(all(target_os = "macos", feature = "vello-metal"))]
+            BackendState::MetalSnapshot { .. } => None,
             BackendState::Cpu(_) => None,
         }
     }
@@ -265,6 +280,7 @@ impl VelloScenePainter {
                     scene: ChartScene::new(),
                     revision: 0,
                     logical_size: (0.0, 0.0),
+                    clip_bounds: None,
                 }));
                 let failed = Rc::new(Cell::new(false));
                 let draw = WgpuVelloDraw::new(Rc::clone(&shared), Rc::clone(&failed));
@@ -283,10 +299,27 @@ impl VelloScenePainter {
                 }
             }
             #[cfg(all(target_os = "macos", feature = "vello-metal"))]
-            RasterBackend::Metal => BackendState::Metal {
-                image: None,
-                rendered: None,
-            },
+            RasterBackend::Metal => {
+                let shared = Rc::new(RefCell::new(SharedScene {
+                    scene: ChartScene::new(),
+                    revision: 0,
+                    logical_size: (0.0, 0.0),
+                    clip_bounds: None,
+                }));
+                let failed = Rc::new(Cell::new(false));
+                let draw = MetalVelloDraw::new(Rc::clone(&shared), Rc::clone(&failed));
+                let custom_id = gpui::register_custom_draw(draw.into_custom_draw());
+                #[cfg(test)]
+                #[allow(clippy::unnecessary_operation, clippy::semicolon_if_nothing_returned)]
+                {
+                    self.test_stats.custom_registrations += 1
+                };
+                BackendState::Metal {
+                    custom_id,
+                    shared,
+                    failed,
+                }
+            }
             RasterBackend::Cpu | RasterBackend::Auto => BackendState::Cpu(CpuState {
                 rasterizer: Box::new(CpuRasterizer::new(1, 1)),
                 image: None,
@@ -313,6 +346,16 @@ impl VelloScenePainter {
         if !failed {
             return;
         }
+        let was_metal = {
+            #[cfg(all(target_os = "macos", feature = "vello-metal"))]
+            {
+                matches!(self.state, Some(BackendState::Metal { .. }))
+            }
+            #[cfg(not(all(target_os = "macos", feature = "vello-metal")))]
+            {
+                false
+            }
+        };
         if let Some(state) = self.state.take()
             && let Some(custom_id) = state.gpu_custom_id()
         {
@@ -322,6 +365,18 @@ impl VelloScenePainter {
                 self.test_stats.custom_unregistrations += 1;
             }
         }
+        #[cfg(all(target_os = "macos", feature = "vello-metal"))]
+        if was_metal {
+            log::warn!(
+                "vello2d: zero-copy Metal vello init failed; falling back to pooled GPU snapshot"
+            );
+            self.state = Some(BackendState::MetalSnapshot {
+                image: None,
+                rendered: None,
+            });
+            return;
+        }
+        let _ = was_metal;
         log::warn!("vello2d: GPU vello init failed; falling back to CPU rasterizer");
         self.state = Some(BackendState::Cpu(CpuState {
             rasterizer: Box::new(CpuRasterizer::new(1, 1)),
@@ -357,20 +412,26 @@ impl VelloScenePainter {
         let height: f32 = bounds.size.height.into();
         let scale_factor = window.scale_factor().max(0.01);
         if width < 1.0 || height < 1.0 || scene.as_scene().is_empty() {
-            if let Some(BackendState::Cpu(state)) = self.state.as_mut() {
-                Self::clear_cpu_image(state, window);
+            match self.state.as_mut() {
+                Some(BackendState::Cpu(state)) => Self::clear_cpu_image(state, window),
+                #[cfg(all(target_os = "macos", feature = "vello-metal"))]
+                Some(BackendState::MetalSnapshot { image, rendered }) => {
+                    if let Some(old) = image.take() {
+                        let _ = window.drop_image(old);
+                    }
+                    *rendered = None;
+                }
+                _ => {}
             }
             return;
         }
 
         self.resolve();
         self.fall_back_to_cpu_if_failed();
-        // Metal composites its GPU raster through the sprite atlas (see
-        // `paint_metal_snapshot`); only the WGPU backend uses custom draws.
         #[cfg(all(target_os = "macos", feature = "vello-metal"))]
         {
             let mut fallback = false;
-            if let Some(BackendState::Metal { image, rendered }) = self.state.as_mut() {
+            if let Some(BackendState::MetalSnapshot { image, rendered }) = self.state.as_mut() {
                 fallback = !paint_metal_snapshot(image, rendered, scene.as_scene(), bounds, window);
             }
             if fallback {
@@ -393,6 +454,7 @@ impl VelloScenePainter {
                 shared.revision = revision;
             }
             shared.logical_size = (width, height);
+            shared.clip_bounds = Some(window.content_mask().bounds);
             window.paint_custom(custom_id, bounds);
             #[cfg(test)]
             {
@@ -457,18 +519,20 @@ impl VelloScenePainter {
 ///
 /// Keeping this decision pure makes the Auto fallback contract testable on
 /// every target, including feature-off and browser builds where a custom draw
-/// adapter may not be available at all. Metal (macOS headless-wgpu raster)
-/// wins over the zero-copy WGPU path where both could run because the Metal
-/// renderer never dispatches WGPU adapters. Delivery still goes through the
-/// sprite atlas like the CPU backend; only rasterization differs.
+/// adapter may not be available at all. When the WGPU renderer is active
+/// (`custom_draw_available == true`, including `gpui_wgpu` headless-qa on
+/// macOS), `Wgpu` is selected because `WgpuRenderer` dispatches
+/// `WgpuCustomDrawAdapter` (not `MetalCustomDrawAdapter`). On macOS with the
+/// Metal renderer (`custom_draw_available == false`), `Metal` registers the
+/// zero-copy `MetalVelloDraw` custom draw.
 fn resolve_backend(
     preference: RasterBackend,
     custom_draw_available: bool,
     metal_available: bool,
 ) -> RasterBackend {
     match preference {
-        RasterBackend::Auto if metal_available => RasterBackend::Metal,
         RasterBackend::Auto if custom_draw_available => RasterBackend::Wgpu,
+        RasterBackend::Auto if metal_available => RasterBackend::Metal,
         RasterBackend::Auto => RasterBackend::Cpu,
         RasterBackend::Metal if metal_available => RasterBackend::Metal,
         RasterBackend::Metal => RasterBackend::Cpu,
@@ -756,6 +820,8 @@ impl std::fmt::Debug for VelloChartElement {
                     Some(BackendState::Wgpu { .. }) => "Wgpu",
                     #[cfg(all(target_os = "macos", feature = "vello-metal"))]
                     Some(BackendState::Metal { .. }) => "Metal",
+                    #[cfg(all(target_os = "macos", feature = "vello-metal"))]
+                    Some(BackendState::MetalSnapshot { .. }) => "MetalSnapshot",
                     Some(BackendState::Cpu(_)) => "Cpu",
                 },
             );
@@ -845,6 +911,7 @@ impl VelloChartElement {
                     scene: self.scene.clone(),
                     revision: self.scene.revision(),
                     logical_size: self.scene_size.unwrap_or((0.0, 0.0)),
+                    clip_bounds: None,
                 }));
                 let failed = Rc::new(Cell::new(false));
                 let draw = WgpuVelloDraw::new(Rc::clone(&shared), Rc::clone(&failed));
@@ -856,10 +923,22 @@ impl VelloChartElement {
                 }
             }
             #[cfg(all(target_os = "macos", feature = "vello-metal"))]
-            RasterBackend::Metal => BackendState::Metal {
-                image: None,
-                rendered: None,
-            },
+            RasterBackend::Metal => {
+                let shared = Rc::new(RefCell::new(SharedScene {
+                    scene: self.scene.clone(),
+                    revision: self.scene.revision(),
+                    logical_size: self.scene_size.unwrap_or((0.0, 0.0)),
+                    clip_bounds: None,
+                }));
+                let failed = Rc::new(Cell::new(false));
+                let draw = MetalVelloDraw::new(Rc::clone(&shared), Rc::clone(&failed));
+                let custom_id = gpui::register_custom_draw(draw.into_custom_draw());
+                BackendState::Metal {
+                    custom_id,
+                    shared,
+                    failed,
+                }
+            }
             RasterBackend::Cpu | RasterBackend::Auto => BackendState::Cpu(CpuState {
                 rasterizer: Box::new(CpuRasterizer::new(1, 1)),
                 image: None,
@@ -878,7 +957,8 @@ impl VelloChartElement {
     }
 
     /// If the GPU draw reported an init failure, unregister it and switch to
-    /// the CPU rasterizer. Returns true when a fallback happened.
+    /// the fallback backend (`MetalSnapshot` for Metal, `Cpu` for Wgpu).
+    /// Returns true when a fallback happened.
     fn fall_back_to_cpu_if_failed(&mut self) -> bool {
         let failed = self
             .state
@@ -888,11 +968,33 @@ impl VelloChartElement {
         if !failed {
             return false;
         }
+        let was_metal = {
+            #[cfg(all(target_os = "macos", feature = "vello-metal"))]
+            {
+                matches!(self.state, Some(BackendState::Metal { .. }))
+            }
+            #[cfg(not(all(target_os = "macos", feature = "vello-metal")))]
+            {
+                false
+            }
+        };
         if let Some(state) = self.state.take()
             && let Some(custom_id) = state.gpu_custom_id()
         {
             gpui::unregister_custom_draw(custom_id);
         }
+        #[cfg(all(target_os = "macos", feature = "vello-metal"))]
+        if was_metal {
+            log::warn!(
+                "vello2d: zero-copy Metal vello init failed; falling back to pooled GPU snapshot"
+            );
+            self.state = Some(BackendState::MetalSnapshot {
+                image: None,
+                rendered: None,
+            });
+            return true;
+        }
+        let _ = was_metal;
         log::warn!("vello2d: GPU vello init failed; falling back to CPU rasterizer");
         self.state = Some(BackendState::Cpu(CpuState {
             rasterizer: Box::new(CpuRasterizer::new(1, 1)),
@@ -1033,8 +1135,18 @@ impl Element for VelloChartElement {
             let height: f32 = bounds.size.height.into();
             let scale_factor = window.scale_factor().max(0.01);
             if width < 1.0 || height < 1.0 {
-                if let Some(BackendState::Cpu(state)) = self.state.as_mut() {
-                    VelloScenePainter::clear_cpu_image(state, window);
+                match self.state.as_mut() {
+                    Some(BackendState::Cpu(state)) => {
+                        VelloScenePainter::clear_cpu_image(state, window);
+                    }
+                    #[cfg(all(target_os = "macos", feature = "vello-metal"))]
+                    Some(BackendState::MetalSnapshot { image, rendered }) => {
+                        if let Some(old) = image.take() {
+                            let _ = window.drop_image(old);
+                        }
+                        *rendered = None;
+                    }
+                    _ => {}
                 }
                 break 'paint;
             }
@@ -1049,20 +1161,28 @@ impl Element for VelloChartElement {
                 scene_rebuilt = true;
             }
             if self.scene.is_empty() {
-                if let Some(BackendState::Cpu(state)) = self.state.as_mut() {
-                    VelloScenePainter::clear_cpu_image(state, window);
+                match self.state.as_mut() {
+                    Some(BackendState::Cpu(state)) => {
+                        VelloScenePainter::clear_cpu_image(state, window);
+                    }
+                    #[cfg(all(target_os = "macos", feature = "vello-metal"))]
+                    Some(BackendState::MetalSnapshot { image, rendered }) => {
+                        if let Some(old) = image.take() {
+                            let _ = window.drop_image(old);
+                        }
+                        *rendered = None;
+                    }
+                    _ => {}
                 }
                 break 'paint;
             }
             self.resolve();
             self.fall_back_to_cpu_if_failed();
 
-            // Metal composites its GPU raster through the sprite atlas (see
-            // `paint_metal_snapshot`); only the WGPU backend uses custom draws.
             #[cfg(all(target_os = "macos", feature = "vello-metal"))]
             {
                 let mut fallback = false;
-                if let Some(BackendState::Metal { image, rendered }) = self.state.as_mut() {
+                if let Some(BackendState::MetalSnapshot { image, rendered }) = self.state.as_mut() {
                     fallback = !paint_metal_snapshot(image, rendered, &self.scene, bounds, window);
                 }
                 if fallback {
@@ -1078,7 +1198,8 @@ impl Element for VelloChartElement {
                 self.state.as_mut().and_then(BackendState::gpu_parts)
             {
                 // The scene is logical; the draw receives physical bounds.
-                // Keep the logical size alongside so it can derive the scale.
+                // Keep the logical size and content mask alongside so the draw
+                // can derive scale and clip cleanly inside scroll views.
                 {
                     let mut shared = shared.borrow_mut();
                     if scene_rebuilt || shared.revision != self.scene.revision() {
@@ -1086,6 +1207,7 @@ impl Element for VelloChartElement {
                         shared.revision = self.scene.revision();
                     }
                     shared.logical_size = (width, height);
+                    shared.clip_bounds = Some(window.content_mask().bounds);
                 };
                 window.paint_custom(custom_id, bounds);
             } else if let Some(BackendState::Cpu(state)) = self.state.as_mut() {
@@ -1214,6 +1336,47 @@ mod tests {
         element.resolve();
         assert!(!element.fall_back_to_cpu_if_failed());
         assert!(matches!(element.state, Some(BackendState::Metal { .. })));
+        let custom_id = element
+            .state
+            .as_ref()
+            .and_then(BackendState::gpu_custom_id)
+            .expect("Metal state must register a custom draw");
+        assert!(gpui::lookup_custom_draw(custom_id).is_some());
+    }
+
+    #[cfg(all(target_os = "macos", feature = "vello-metal"))]
+    #[test]
+    fn metal_init_failure_falls_back_to_snapshot_and_unregisters() {
+        let mut element = VelloChartElement::new(sample_scene()).backend(RasterBackend::Metal);
+        element.resolve();
+        let Some(BackendState::Metal {
+            custom_id, failed, ..
+        }) = &element.state
+        else {
+            panic!("explicit Metal backend must resolve to zero-copy Metal state");
+        };
+        let custom_id = *custom_id;
+        assert!(gpui::lookup_custom_draw(custom_id).is_some());
+        failed.set(true);
+        assert!(element.fall_back_to_cpu_if_failed());
+        assert!(gpui::lookup_custom_draw(custom_id).is_none());
+        assert!(matches!(
+            element.state,
+            Some(BackendState::MetalSnapshot { .. })
+        ));
+        assert!(!element.fall_back_to_cpu_if_failed());
+    }
+
+    #[cfg(all(target_os = "macos", feature = "vello-metal"))]
+    #[test]
+    fn painter_backend_switch_unregisters_metal_state() {
+        let mut painter = VelloScenePainter::new().backend(RasterBackend::Metal);
+        painter.resolve();
+        assert!(matches!(painter.state, Some(BackendState::Metal { .. })));
+        painter.set_backend(RasterBackend::Cpu);
+        assert!(painter.state.is_none());
+        assert_eq!(painter.test_stats().custom_registrations, 1);
+        assert_eq!(painter.test_stats().custom_unregistrations, 1);
     }
 
     #[test]
@@ -1276,12 +1439,14 @@ mod tests {
     }
 
     #[test]
-    fn auto_resolution_prefers_metal_over_wgpu() {
-        // Metal wins where both could run: the Metal renderer never
-        // dispatches WGPU adapters.
+    fn auto_resolution_prefers_wgpu_when_wgpu_renderer_active_and_metal_otherwise() {
+        // When `gpui_wgpu` is active (`custom_draw_available == true`), it only
+        // dispatches `WgpuCustomDrawAdapter`, so Auto must choose Wgpu. When
+        // `gpui_macos`'s Metal renderer is active (`custom_draw_available == false`),
+        // Auto selects zero-copy Metal custom draw.
         assert_eq!(
             resolve_backend(RasterBackend::Auto, true, true),
-            RasterBackend::Metal
+            RasterBackend::Wgpu
         );
         assert_eq!(
             resolve_backend(RasterBackend::Auto, false, true),

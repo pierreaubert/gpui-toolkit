@@ -463,7 +463,7 @@ fn draw_actor(
         )?;
     }
     // Line cells (streamlines, glyphs) draw as 1px projected segments.
-    if geometry.primitives.lines.len() != 0 || geometry.primitives.points.len() != 0 {
+    if !geometry.primitives.lines.is_empty() || !geometry.primitives.points.is_empty() {
         draw_primitives(
             actor,
             geometry,

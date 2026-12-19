@@ -5,13 +5,15 @@
 use super::input::{Scene2DInput, Scene2DInputRouter, Scene2DLifecycleReason, Scene2DPointerEvent};
 use super::types::{
     Scene2DNode, Scene2DNodeKind, Scene2DPathCommand, Scene2DScene, Scene2DStroke,
-    Scene2DTransform, Scene2DTransition, Scene2DValidationError,
+    Scene2DTransform, Scene2DTransition, Scene2DValidationError, SceneRect,
 };
 use crate::animation::{Easing, ease};
 use gpui::{App, FocusHandle, Path, Pixels, ShapedLine, Subscription, Window};
+use rustc_hash::FxHashMap;
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::Duration;
 use web_time::Instant;
 
@@ -29,12 +31,13 @@ pub struct Scene2DState {
 pub(crate) type Scene2DInputHandler = Rc<dyn Fn(Scene2DInput, &Window, &mut App) + 'static>;
 
 struct Scene2DStateInner {
-    scene: Scene2DScene,
+    scene: Arc<Scene2DScene>,
     animations: HashMap<String, NodeMotion>,
     removals: Vec<Scene2DRemoval>,
     completed_transitions: VecDeque<Scene2DInput>,
-    path_cache: HashMap<String, CacheEntry<Path<Pixels>>>,
-    text_cache: HashMap<String, CacheEntry<ShapedLine>>,
+    path_fill_cache: FxHashMap<String, CacheEntry<Path<Pixels>>>,
+    path_stroke_cache: FxHashMap<String, CacheEntry<Path<Pixels>>>,
+    text_cache: FxHashMap<String, CacheEntry<ShapedLine>>,
     input: Scene2DInputRouter,
     created_at: Instant,
     reduced_motion: bool,
@@ -83,12 +86,13 @@ impl Scene2DState {
         scene.validate()?;
         Ok(Self {
             inner: Rc::new(RefCell::new(Scene2DStateInner {
-                scene,
+                scene: Arc::new(scene),
                 animations: HashMap::new(),
                 removals: Vec::new(),
                 completed_transitions: VecDeque::new(),
-                path_cache: HashMap::new(),
-                text_cache: HashMap::new(),
+                path_fill_cache: FxHashMap::default(),
+                path_stroke_cache: FxHashMap::default(),
+                text_cache: FxHashMap::default(),
                 input: Scene2DInputRouter::new(),
                 created_at: Instant::now(),
                 reduced_motion: false,
@@ -128,7 +132,15 @@ impl Scene2DState {
 
     /// Returns the current target scene, including its validated revision.
     pub fn scene(&self) -> Scene2DScene {
-        self.inner.borrow().scene.clone()
+        (*self.inner.borrow().scene).clone()
+    }
+
+    pub(crate) fn scene_arc(&self) -> Arc<Scene2DScene> {
+        Arc::clone(&self.inner.borrow().scene)
+    }
+
+    pub(crate) fn view_box(&self) -> SceneRect {
+        self.inner.borrow().scene.view_box
     }
 
     /// Replaces the target scene and retargets only changed nodes.
@@ -257,7 +269,7 @@ impl Scene2DState {
                 });
             }
         }
-        inner.scene = scene;
+        inner.scene = Arc::new(scene);
         inner.animations = next_animations;
         inner.removals = next_removals;
         prune_scene_caches(&mut inner);
@@ -310,37 +322,37 @@ impl Scene2DState {
         // used to deep-clone the scene three times per paint even when idle
         // (snapshot clone, helper clone, per-node rebuild).
         if inner.animations.is_empty() && inner.removals.is_empty() {
-            return (inner.scene.clone(), false);
+            return ((*inner.scene).clone(), false);
         }
-        let now = effective_elapsed(&inner);
-        let target = inner.scene.clone();
-        let (mut scene, completed) = presented_scene(&target, &mut inner.animations, now);
-        for (id, completion_id) in completed {
-            queue_transition_complete(&mut inner, id, completion_id);
+        build_presented_scene_animating(&mut inner)
+    }
+
+    /// Returns a shared handle to the presented scene without deep-cloning when idle.
+    pub(crate) fn presented_scene_arc(&self) -> (Arc<Scene2DScene>, bool) {
+        let mut inner = self.inner.borrow_mut();
+        if inner.animations.is_empty() && inner.removals.is_empty() {
+            return (Arc::clone(&inner.scene), false);
         }
-        let mut active_removals = Vec::with_capacity(inner.removals.len());
-        for mut removal in std::mem::take(&mut inner.removals) {
-            apply_motion(&mut removal.node, &removal.motion, now);
-            if now.saturating_sub(removal.motion.started_at) < removal.motion.duration {
-                scene.nodes.push(removal.node.clone());
-                active_removals.push(removal);
-            } else if let Some(completion_id) = removal.motion.transition.completion_id.clone() {
-                queue_transition_complete(&mut inner, removal.node.id.clone(), completion_id);
-            }
-        }
-        inner.removals = active_removals;
-        let active = !inner.animations.is_empty() || !inner.removals.is_empty();
-        (scene, active && inner.suspended_at.is_none())
+        let (scene, active) = build_presented_scene_animating(&mut inner);
+        (Arc::new(scene), active)
     }
 
     /// Routes an external mouse or direct-contact event through this surface.
     pub fn route_pointer(&self, event: Scene2DPointerEvent) -> Vec<Scene2DInput> {
         let mut inner = self.inner.borrow_mut();
-        let mut scene = inner.scene.clone();
-        let now = effective_elapsed(&inner);
-        scene.nodes = presented_nodes(&scene, &inner.animations, now);
         let mut event = event;
         event.timestamp_ns = normalize_platform_timestamp(&mut inner, event.timestamp_ns);
+        if inner.animations.is_empty() {
+            let Scene2DStateInner { scene, input, .. } = &mut *inner;
+            return input.route_pointer(scene, event);
+        }
+        let now = effective_elapsed(&inner);
+        let mut scene = (*inner.scene).clone();
+        for node in &mut scene.nodes {
+            if let Some(motion) = inner.animations.get(&node.id) {
+                apply_motion(node, motion, now);
+            }
+        }
         inner.input.route_pointer(&scene, event)
     }
 
@@ -376,15 +388,17 @@ impl Scene2DState {
             .cancel_all(Scene2DLifecycleReason::Removed, timestamp_ns);
         inner.animations.clear();
         inner.removals.clear();
-        inner.scene.nodes.clear();
-        inner.scene.grid = None;
-        inner.scene.semantic = None;
-        inner.scene.background = None;
-        inner.scene.input.pointer = false;
-        inner.scene.input.continuous = false;
-        inner.scene.input.capture = false;
-        inner.scene.input.keyboard = false;
-        inner.path_cache.clear();
+        let scene = Arc::make_mut(&mut inner.scene);
+        scene.nodes.clear();
+        scene.grid = None;
+        scene.semantic = None;
+        scene.background = None;
+        scene.input.pointer = false;
+        scene.input.continuous = false;
+        scene.input.capture = false;
+        scene.input.keyboard = false;
+        inner.path_fill_cache.clear();
+        inner.path_stroke_cache.clear();
         inner.text_cache.clear();
         inner.completed_transitions.clear();
         drop(inner);
@@ -396,7 +410,20 @@ impl Scene2DState {
 
     /// Returns whether the current scene still has native animation work.
     pub fn is_animating(&self) -> bool {
-        self.presented_scene().1
+        let inner = self.inner.borrow();
+        if inner.suspended_at.is_some()
+            || (inner.animations.is_empty() && inner.removals.is_empty())
+        {
+            return false;
+        }
+        let now = effective_elapsed(&inner);
+        inner
+            .animations
+            .values()
+            .any(|motion| now.saturating_sub(motion.started_at) < motion.duration)
+            || inner.removals.iter().any(|removal| {
+                now.saturating_sub(removal.motion.started_at) < removal.motion.duration
+            })
     }
 
     /// Returns the monotonic nanosecond clock used for emitted input events.
@@ -417,25 +444,52 @@ impl Scene2DState {
     /// Returns the number of retained path and text shaping cache entries.
     pub fn cache_entry_counts(&self) -> (usize, usize) {
         let inner = self.inner.borrow();
-        (inner.path_cache.len(), inner.text_cache.len())
+        (
+            inner.path_fill_cache.len() + inner.path_stroke_cache.len(),
+            inner.text_cache.len(),
+        )
     }
 
     pub(crate) fn cached_path(
         &self,
-        cache_id: &str,
+        node_id: &str,
+        is_stroke: bool,
         key: u64,
         build: impl FnOnce() -> Option<Path<Pixels>>,
     ) -> Option<Path<Pixels>> {
-        if let Some(entry) = self.inner.borrow().path_cache.get(cache_id)
-            && entry.key == key
         {
-            return Some(entry.value.clone());
+            let inner = self.inner.borrow();
+            let cache = if is_stroke {
+                &inner.path_stroke_cache
+            } else {
+                &inner.path_fill_cache
+            };
+            if let Some(entry) = cache.get(node_id)
+                && entry.key == key
+            {
+                return Some(entry.value.clone());
+            }
         }
         let path = build()?;
         let mut inner = self.inner.borrow_mut();
-        trim_cache(&mut inner.path_cache);
-        inner.path_cache.insert(
-            cache_id.to_owned(),
+        let inner = &mut *inner;
+        if inner.path_fill_cache.len() + inner.path_stroke_cache.len() >= MAX_SCENE2D_CACHE_ENTRIES
+        {
+            let (primary, secondary) = if is_stroke {
+                (&mut inner.path_stroke_cache, &mut inner.path_fill_cache)
+            } else {
+                (&mut inner.path_fill_cache, &mut inner.path_stroke_cache)
+            };
+            let trimmed = trim_one_cache_entry(primary) || trim_one_cache_entry(secondary);
+            debug_assert!(trimmed);
+        }
+        let cache = if is_stroke {
+            &mut inner.path_stroke_cache
+        } else {
+            &mut inner.path_fill_cache
+        };
+        cache.insert(
+            node_id.to_owned(),
             CacheEntry {
                 key,
                 value: path.clone(),
@@ -472,6 +526,10 @@ impl Scene2DState {
     pub fn wants_pointer_capture(&self) -> bool {
         let inner = self.inner.borrow();
         inner.scene.input.pointer && inner.scene.input.capture
+    }
+
+    pub(crate) fn is_contact_captured(&self, contact_id: u64) -> bool {
+        self.inner.borrow().input.is_captured(contact_id)
     }
 
     pub(crate) fn set_focus_subscription(&self, subscription: Subscription) {
@@ -599,20 +657,48 @@ fn prune_scene_caches(inner: &mut Scene2DStateInner) {
     inner
         .text_cache
         .retain(|node_id, _| node_ids.contains(node_id.as_str()));
-    inner.path_cache.retain(|cache_id, _| {
-        cache_id
-            .split('\0')
-            .next()
-            .is_some_and(|node_id| node_ids.contains(node_id))
-    });
+    inner
+        .path_fill_cache
+        .retain(|node_id, _| node_ids.contains(node_id.as_str()));
+    inner
+        .path_stroke_cache
+        .retain(|node_id, _| node_ids.contains(node_id.as_str()));
 }
 
-fn trim_cache<T>(cache: &mut HashMap<String, CacheEntry<T>>) {
-    if cache.len() >= MAX_SCENE2D_CACHE_ENTRIES
-        && let Some(key) = cache.keys().next().cloned()
-    {
-        cache.remove(&key);
+fn trim_cache<T>(cache: &mut FxHashMap<String, CacheEntry<T>>) {
+    if cache.len() >= MAX_SCENE2D_CACHE_ENTRIES {
+        trim_one_cache_entry(cache);
     }
+}
+
+fn trim_one_cache_entry<T>(cache: &mut FxHashMap<String, CacheEntry<T>>) -> bool {
+    if let Some(key) = cache.keys().next().cloned() {
+        cache.remove(&key);
+        true
+    } else {
+        false
+    }
+}
+
+fn build_presented_scene_animating(inner: &mut Scene2DStateInner) -> (Scene2DScene, bool) {
+    let now = effective_elapsed(inner);
+    let (mut scene, completed) = presented_scene(&inner.scene, &mut inner.animations, now);
+    for (id, completion_id) in completed {
+        queue_transition_complete(inner, id, completion_id);
+    }
+    let mut active_removals = Vec::with_capacity(inner.removals.len());
+    for mut removal in std::mem::take(&mut inner.removals) {
+        apply_motion(&mut removal.node, &removal.motion, now);
+        if now.saturating_sub(removal.motion.started_at) < removal.motion.duration {
+            scene.nodes.push(removal.node.clone());
+            active_removals.push(removal);
+        } else if let Some(completion_id) = removal.motion.transition.completion_id.clone() {
+            queue_transition_complete(inner, removal.node.id.clone(), completion_id);
+        }
+    }
+    inner.removals = active_removals;
+    let active = !inner.animations.is_empty() || !inner.removals.is_empty();
+    (scene, active && inner.suspended_at.is_none())
 }
 
 fn presented_nodes(
@@ -640,24 +726,19 @@ fn presented_scene(
 ) -> (Scene2DScene, Vec<(String, String)>) {
     let mut scene = target.clone();
     let mut completed = Vec::new();
-    // Rebuild from the clone's own node vector: `scene` already holds one
-    // cloned copy of every node, so moving those through the map below
-    // avoids a second per-node clone of `target` (bugs-20251215.md U6).
-    scene.nodes = std::mem::take(&mut scene.nodes)
-        .into_iter()
-        .map(|mut node| {
-            if let Some(motion) = animations.get(&node.id).cloned() {
-                apply_motion(&mut node, &motion, now);
-                if now.saturating_sub(motion.started_at) >= motion.duration {
-                    animations.remove(&node.id);
-                    if let Some(completion_id) = motion.transition.completion_id {
-                        completed.push((node.id.clone(), completion_id));
-                    }
-                }
+    // Mutate the single cloned node vector in place so animated frames avoid
+    // cloning `target` twice or allocating a second `Vec<Scene2DNode>`.
+    for node in &mut scene.nodes {
+        if let Some(motion) = animations.get(&node.id) {
+            apply_motion(node, motion, now);
+            if now.saturating_sub(motion.started_at) >= motion.duration
+                && let Some(motion) = animations.remove(&node.id)
+                && let Some(completion_id) = motion.transition.completion_id
+            {
+                completed.push((node.id.clone(), completion_id));
             }
-            node
-        })
-        .collect();
+        }
+    }
     (scene, completed)
 }
 
@@ -1341,5 +1422,85 @@ mod tests {
         assert!(state.replace_scene(invalid).is_err());
         assert_eq!(state.scene().revision, 2);
         assert_eq!(state.scene().nodes[0].transform.translate_x, 1.0);
+    }
+
+    #[test]
+    fn idle_scene_arc_and_presented_scene_arc_share_allocation_and_expose_view_box() {
+        let state = Scene2DState::new(scene(1, 5.0, None)).unwrap();
+        assert_eq!(state.view_box(), SceneRect::new(0.0, 0.0, 100.0, 100.0));
+
+        let a = state.scene_arc();
+        let (b, animating) = state.presented_scene_arc();
+        assert!(!animating);
+        assert!(
+            Arc::ptr_eq(&a, &b),
+            "idle presented_scene_arc must share the stored Arc without deep-cloning"
+        );
+
+        let target = scene(
+            2,
+            25.0,
+            Some(Scene2DTransition {
+                duration_ms: 500,
+                easing: super::super::types::Scene2DEasing::Linear,
+                ..Default::default()
+            }),
+        );
+        state.replace_scene(target).unwrap();
+        let stored_target = state.scene_arc();
+        let (animated, active) = state.presented_scene_arc();
+        assert!(active);
+        assert!(!Arc::ptr_eq(&stored_target, &animated));
+        assert_eq!(stored_target.nodes[0].transform.translate_x, 25.0);
+        assert!(animated.nodes[0].transform.translate_x < 25.0);
+    }
+
+    #[test]
+    fn path_fill_and_stroke_caches_store_independently_without_key_alloc() {
+        let state = Scene2DState::new(scene(1, 0.0, None)).unwrap();
+        let mut fill_builds = 0usize;
+        let mut stroke_builds = 0usize;
+
+        let build_path = |counter: &mut usize| -> Option<Path<Pixels>> {
+            *counter += 1;
+            let mut pb = gpui::PathBuilder::fill();
+            pb.move_to(gpui::point(gpui::px(0.0), gpui::px(0.0)));
+            pb.line_to(gpui::point(gpui::px(10.0), gpui::px(0.0)));
+            pb.line_to(gpui::point(gpui::px(10.0), gpui::px(10.0)));
+            pb.close();
+            pb.build().ok()
+        };
+
+        assert!(
+            state
+                .cached_path("piece", false, 11, || build_path(&mut fill_builds))
+                .is_some()
+        );
+        assert!(
+            state
+                .cached_path("piece", true, 22, || build_path(&mut stroke_builds))
+                .is_some()
+        );
+        assert_eq!(state.cache_entry_counts(), (2, 0));
+
+        // Second lookup with same keys hits cache without invoking builders.
+        assert!(
+            state
+                .cached_path("piece", false, 11, || build_path(&mut fill_builds))
+                .is_some()
+        );
+        assert!(
+            state
+                .cached_path("piece", true, 22, || build_path(&mut stroke_builds))
+                .is_some()
+        );
+        assert_eq!(fill_builds, 1);
+        assert_eq!(stroke_builds, 1);
+
+        // Removing the node prunes both fill and stroke entries.
+        let mut empty = Scene2DScene::new(SceneRect::new(0.0, 0.0, 100.0, 100.0));
+        empty.revision = 2;
+        state.replace_scene(empty).unwrap();
+        assert_eq!(state.cache_entry_counts(), (0, 0));
     }
 }

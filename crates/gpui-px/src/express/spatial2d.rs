@@ -60,6 +60,7 @@ impl_express_builder_methods!(HexbinBuilder);
 impl_express_chart!(HexbinChart);
 
 /// Create a 2D hexagonal binning chart builder from `(x, y)` point arrays.
+#[track_caller]
 pub fn hexbin(x: &[f64], y: &[f64]) -> HexbinBuilder {
     HexbinBuilder {
         x: Arc::from(x),
@@ -345,6 +346,7 @@ impl_express_builder_methods!(DensityContourBuilder);
 impl_express_chart!(DensityContourChart);
 
 /// Create a 2D kernel-density contour chart builder from `(x, y)` coordinates.
+#[track_caller]
 pub fn density_contour(x: &[f64], y: &[f64]) -> DensityContourBuilder {
     DensityContourBuilder {
         x: Arc::from(x),
@@ -705,6 +707,7 @@ impl_express_builder_methods!(VoronoiBuilder);
 impl_express_chart!(VoronoiChart);
 
 /// Create a Voronoi tessellation chart builder from `(x, y)` seed points.
+#[track_caller]
 pub fn voronoi(x: &[f64], y: &[f64]) -> VoronoiBuilder {
     VoronoiBuilder {
         x: Arc::from(x),

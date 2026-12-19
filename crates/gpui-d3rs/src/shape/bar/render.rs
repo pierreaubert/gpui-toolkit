@@ -119,8 +119,48 @@ where
     .inset_0()
 }
 
+#[cfg(feature = "vello-gpui")]
+fn bar_scene_cache_key(
+    quads: &[BarQuad],
+    config: &BarConfig,
+    source_width: f32,
+    source_height: f32,
+) -> u64 {
+    let mut key = crate::vello2d::SceneCacheKey::new();
+    key.add(quads.len())
+        .add_f32(source_width)
+        .add_f32(source_height)
+        .add_f32(config.fill_color.r)
+        .add_f32(config.fill_color.g)
+        .add_f32(config.fill_color.b)
+        .add_f32(config.fill_color.a)
+        .add_f32(config.opacity)
+        .add_f32(config.border_radius)
+        .add_f32(config.stroke_width);
+    match config.stroke_color {
+        Some(stroke) => {
+            key.add(1_u8)
+                .add_f32(stroke.r)
+                .add_f32(stroke.g)
+                .add_f32(stroke.b)
+                .add_f32(stroke.a);
+        }
+        None => {
+            key.add(0_u8);
+        }
+    }
+    for quad in quads {
+        key.add_f32(quad.x)
+            .add_f32(quad.y)
+            .add_f32(quad.width)
+            .add_f32(quad.height);
+    }
+    key.finish()
+}
+
 /// Render bars through the Vello scene painter.
 #[cfg(feature = "vello-gpui")]
+#[track_caller]
 pub fn render_bars_vello<XS, YS>(
     x_scale: &XS,
     y_scale: &YS,
@@ -135,16 +175,19 @@ where
     YS: Scale<f64, f64> + 'static,
 {
     let quads = compute_bars(x_scale, y_scale, data, width, height, config);
+    let cache_key = bar_scene_cache_key(&quads, config, width, height);
     let config = config.clone();
     crate::vello2d::VelloChartElement::with_builder(move |actual_width, actual_height| {
         bar_scene_from_quads(&quads, &config, width, height, actual_width, actual_height)
     })
+    .cache_key(cache_key)
     .backend(backend)
     .absolute()
 }
 
 /// Dispatch bars through the renderer selected on [`BarConfig`].
 #[cfg(feature = "gpui")]
+#[track_caller]
 pub fn render_bars_selected<XS, YS>(
     x_scale: &XS,
     y_scale: &YS,
@@ -431,8 +474,48 @@ where
     .inset_0()
 }
 
+#[cfg(feature = "vello-gpui")]
+fn grouped_bar_scene_cache_key(
+    quads: &[GroupedBarQuad],
+    config: &GroupedBarConfig,
+    source_width: f32,
+    source_height: f32,
+) -> u64 {
+    let mut key = crate::vello2d::SceneCacheKey::new();
+    key.add(quads.len())
+        .add_f32(source_width)
+        .add_f32(source_height)
+        .add_f32(config.opacity)
+        .add_f32(config.border_radius)
+        .add_f32(config.stroke_width);
+    match config.stroke_color {
+        Some(stroke) => {
+            key.add(1_u8)
+                .add_f32(stroke.r)
+                .add_f32(stroke.g)
+                .add_f32(stroke.b)
+                .add_f32(stroke.a);
+        }
+        None => {
+            key.add(0_u8);
+        }
+    }
+    for quad in quads {
+        key.add_f32(quad.x)
+            .add_f32(quad.y)
+            .add_f32(quad.width)
+            .add_f32(quad.height)
+            .add_f32(quad.color.r)
+            .add_f32(quad.color.g)
+            .add_f32(quad.color.b)
+            .add_f32(quad.color.a);
+    }
+    key.finish()
+}
+
 /// Render grouped bars through the Vello scene painter.
 #[cfg(feature = "vello-gpui")]
+#[track_caller]
 pub fn render_grouped_bars_vello<YS>(
     y_scale: &YS,
     data: &[GroupedBarDatum],
@@ -446,16 +529,19 @@ where
     YS: Scale<f64, f64> + 'static,
 {
     let quads = compute_grouped_bars(y_scale, data, meta, width, height, config);
+    let cache_key = grouped_bar_scene_cache_key(&quads, config, width, height);
     let config = config.clone();
     crate::vello2d::VelloChartElement::with_builder(move |actual_width, actual_height| {
         grouped_scene_from_quads(&quads, &config, width, height, actual_width, actual_height)
     })
+    .cache_key(cache_key)
     .backend(backend)
     .absolute()
 }
 
 /// Dispatch grouped bars through the renderer selected on [`GroupedBarConfig`].
 #[cfg(feature = "gpui")]
+#[track_caller]
 pub fn render_grouped_bars_selected<YS>(
     y_scale: &YS,
     data: &[GroupedBarDatum],
@@ -707,6 +793,49 @@ fn add_rounded_rect_to_path(
     builder.line_to(point(px(x), px(y + r)));
     // Top-left corner
     builder.curve_to(point(px(x + r), px(y)), point(px(x), px(y)));
+}
+
+#[cfg(all(test, feature = "vello-gpui"))]
+mod cache_key_tests {
+    use super::{
+        BarConfig, BarDatum, GroupedBarConfig, GroupedBarDatum, bar_scene_cache_key, compute_bars,
+        compute_grouped_bars, grouped_bar_scene_cache_key,
+    };
+    use crate::color::D3Color;
+    use crate::scale::LinearScale;
+    use crate::shape::analyze_grouped_data;
+
+    #[test]
+    fn bar_and_grouped_bar_cache_keys_are_stable_and_content_sensitive() {
+        let x_scale = LinearScale::new().domain(0.0, 3.0).range(0.0, 300.0);
+        let y_scale = LinearScale::new().domain(0.0, 100.0).range(300.0, 0.0);
+        let data = vec![BarDatum::new("A", 50.0), BarDatum::new("B", 80.0)];
+        let config = BarConfig::new();
+        let quads = compute_bars(&x_scale, &y_scale, &data, 300.0, 300.0, &config);
+
+        let k1 = bar_scene_cache_key(&quads, &config, 300.0, 300.0);
+        let k2 = bar_scene_cache_key(&quads, &config, 300.0, 300.0);
+        assert_eq!(k1, k2);
+
+        let recolored = BarConfig::new().fill_color(D3Color::from_hex(0xff0000));
+        assert_ne!(k1, bar_scene_cache_key(&quads, &recolored, 300.0, 300.0));
+
+        let grouped = vec![
+            GroupedBarDatum::new("Q1", "A", 50.0),
+            GroupedBarDatum::new("Q1", "B", 80.0),
+        ];
+        let meta = analyze_grouped_data(&grouped);
+        let gconfig = GroupedBarConfig::new();
+        let gquads = compute_grouped_bars(&y_scale, &grouped, &meta, 300.0, 300.0, &gconfig);
+        let gk1 = grouped_bar_scene_cache_key(&gquads, &gconfig, 300.0, 300.0);
+        let gk2 = grouped_bar_scene_cache_key(&gquads, &gconfig, 300.0, 300.0);
+        assert_eq!(gk1, gk2);
+        let gconfig2 = GroupedBarConfig::new().opacity(0.4);
+        assert_ne!(
+            gk1,
+            grouped_bar_scene_cache_key(&gquads, &gconfig2, 300.0, 300.0)
+        );
+    }
 }
 
 /*

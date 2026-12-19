@@ -39,7 +39,6 @@ impl<K, V> FifoMap<K, V> {
         self.map.len()
     }
 
-    #[cfg(test)]
     pub(crate) fn clear(&mut self) {
         self.map.clear();
         self.order.clear();
@@ -47,6 +46,12 @@ impl<K, V> FifoMap<K, V> {
 }
 
 impl<K: Clone + Eq + Hash, V> FifoMap<K, V> {
+    pub(crate) fn clear_and_shrink(&mut self) {
+        self.map.clear();
+        self.map.shrink_to_fit();
+        self.order.clear();
+        self.order.shrink_to_fit();
+    }
     #[inline]
     pub(crate) fn get<Q>(&self, key: &Q) -> Option<&V>
     where
@@ -54,6 +59,23 @@ impl<K: Clone + Eq + Hash, V> FifoMap<K, V> {
         Q: Hash + Eq + ?Sized,
     {
         self.map.get(key)
+    }
+
+    #[inline]
+    pub(crate) fn get_mut<Q>(&mut self, key: &Q) -> Option<&mut V>
+    where
+        K: std::borrow::Borrow<Q>,
+        Q: Hash + Eq + ?Sized,
+    {
+        self.map.get_mut(key)
+    }
+
+    pub(crate) fn retain(&mut self, mut keep: impl FnMut(&K, &V) -> bool) {
+        let before = self.map.len();
+        self.map.retain(|k, v| keep(k, v));
+        if self.map.len() < before {
+            self.order.retain(|k| self.map.contains_key(k));
+        }
     }
 
     pub(crate) fn get_mut_or_insert_bounded(
@@ -117,8 +139,7 @@ impl CommandPaletteEntry {
     /// Build a palette entry from a documented keybinding.
     pub fn from_binding(binding: &DocumentedKeybinding) -> Self {
         let key: Rc<str> = binding.key.as_str().into();
-        let raw_key_spec: Option<Rc<str>> =
-            binding.raw_key_spec.as_deref().map(Rc::<str>::from);
+        let raw_key_spec: Option<Rc<str>> = binding.raw_key_spec.as_deref().map(Rc::<str>::from);
         let description: Rc<str> = binding.description.as_str().into();
 
         // Lowercase each field once and reuse the results for both the ranking
@@ -132,11 +153,9 @@ impl CommandPaletteEntry {
             .to_ascii_lowercase()
             .into();
         let category_lower: Rc<str> = binding.category.name().to_ascii_lowercase().into();
-        let context_lower: Rc<str> = binding
+        let context_lower = binding
             .normalized_context()
-            .unwrap_or_default()
-            .to_ascii_lowercase()
-            .into();
+            .map_or(Cow::Borrowed(""), normalized_ascii_lowercase);
 
         let mut search_index = String::with_capacity(
             key_lower.len()
@@ -157,7 +176,7 @@ impl CommandPaletteEntry {
         }
         push_lowered_text(&mut search_index, &description_lower);
         push_lowered_text(&mut search_index, &category_lower);
-        push_lowered_text(&mut search_index, &context_lower);
+        push_lowered_text(&mut search_index, context_lower.as_ref());
 
         Self {
             key,
@@ -195,77 +214,142 @@ pub struct KeybindingHint {
     pub has_children: bool,
 }
 
-/// Fast allocation-free pointer + 64-bit content hash key for a slice of
-/// documented bindings.
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-struct DocumentedBindingsKey {
-    data: usize,
-    len: usize,
-    content_hash: u64,
+const HASH_K: u64 = 0x517c_c1b7_2722_0a95;
+
+#[inline]
+fn hash_word(hash: u64, word: u64) -> u64 {
+    (hash.rotate_left(5) ^ word).wrapping_mul(HASH_K)
 }
 
 #[inline]
-fn fnv_mix(mut hash: u64, bytes: &[u8]) -> u64 {
-    for &b in bytes {
-        hash ^= u64::from(b);
-        hash = hash.wrapping_mul(0x0100_0000_01b3);
+fn hash_bytes_fast(mut hash: u64, bytes: &[u8]) -> u64 {
+    // Mix length first as a domain separator so adjacent strings cannot collide
+    // across boundary shifts (e.g., ("ab", "c") vs ("a", "bc")).
+    hash = hash_word(hash, u64::try_from(bytes.len()).unwrap_or(u64::MAX));
+    let (chunks, rem) = bytes.as_chunks::<8>();
+    for &chunk in chunks {
+        hash = hash_word(hash, u64::from_ne_bytes(chunk));
     }
-    hash ^= 0xff;
-    hash.wrapping_mul(0x0100_0000_01b3)
+    if !rem.is_empty() {
+        let mut tail = 0u64;
+        for (idx, &b) in rem.iter().enumerate() {
+            tail |= u64::from(b) << (idx * 8);
+        }
+        hash = hash_word(hash, tail);
+    }
+    hash
 }
 
-fn documented_bindings_key(bindings: &[DocumentedKeybinding]) -> DocumentedBindingsKey {
+#[inline]
+fn hash_category(hash: u64, category: &KeybindingCategory) -> u64 {
+    match category {
+        KeybindingCategory::Navigation => hash_word(hash, 1),
+        KeybindingCategory::Editing => hash_word(hash, 2),
+        KeybindingCategory::FileOps => hash_word(hash, 3),
+        KeybindingCategory::Formatting => hash_word(hash, 4),
+        KeybindingCategory::View => hash_word(hash, 5),
+        KeybindingCategory::Search => hash_word(hash, 6),
+        KeybindingCategory::Playback => hash_word(hash, 7),
+        KeybindingCategory::System => hash_word(hash, 8),
+        KeybindingCategory::Custom(name) => hash_bytes_fast(hash_word(hash, 9), name.as_bytes()),
+    }
+}
+
+fn documented_bindings_content_hash(bindings: &[DocumentedKeybinding]) -> u64 {
     let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+    hash = hash_word(hash, u64::try_from(bindings.len()).unwrap_or(u64::MAX));
     for b in bindings {
-        hash = fnv_mix(hash, b.key.as_bytes());
-        hash = fnv_mix(
+        hash = hash_bytes_fast(hash, b.key.as_bytes());
+        hash = hash_bytes_fast(
             hash,
             b.raw_key_spec.as_deref().unwrap_or_default().as_bytes(),
         );
-        hash = fnv_mix(hash, b.description.as_bytes());
-        hash = fnv_mix(hash, b.category.name().as_bytes());
-        hash = fnv_mix(hash, b.normalized_context().unwrap_or_default().as_bytes());
+        hash = hash_bytes_fast(hash, b.description.as_bytes());
+        hash = hash_category(hash, &b.category);
+        hash = hash_bytes_fast(hash, b.normalized_context().unwrap_or_default().as_bytes());
     }
-    DocumentedBindingsKey {
-        data: bindings.as_ptr() as usize,
-        len: bindings.len(),
-        content_hash: hash,
-    }
+    hash
 }
 
-fn palette_entries_key(entries: &[CommandPaletteEntry]) -> (usize, usize) {
-    (entries.as_ptr() as usize, entries.len())
+#[inline]
+fn slice_identity_key<T>(slice: &[T]) -> (usize, usize) {
+    (slice.as_ptr() as usize, slice.len())
 }
 
-type PaletteQueryCache = FifoMap<String, Rc<[CommandPaletteEntry]>>;
+const MAX_PALETTE_ENTRY_SETS: usize = 16;
+const MAX_QUERIES_PER_SET: usize = 64;
+const MAX_HINT_BINDING_SETS: usize = 32;
+const MAX_HINT_PREFIXES_PER_SET: usize = 64;
+const MAX_REGISTRY_CACHE_ENTRIES_PER_PRESET: usize = 64;
+const MAX_CACHED_QUERY_BYTES: usize = 256;
+
+type PaletteQueryCache = FifoMap<Rc<str>, Rc<[CommandPaletteEntry]>>;
 struct PaletteCacheEntry {
     // Retaining the source allocation makes the pointer identity key immune to
     // allocator address reuse while this cache entry exists.
-    _source: Rc<[CommandPaletteEntry]>,
+    source: Rc<[CommandPaletteEntry]>,
     queries: PaletteQueryCache,
 }
 type PaletteSearchCache = FifoMap<(usize, usize), PaletteCacheEntry>;
-type HintPrefixCache = FifoMap<String, Rc<[KeybindingHint]>>;
-type KeybindingHintsCache = FifoMap<DocumentedBindingsKey, HintPrefixCache>;
 
-const MAX_REGISTRY_CACHE_ENTRIES_PER_PRESET: usize = 64;
+type HintPrefixCache = FifoMap<Rc<str>, Rc<[KeybindingHint]>>;
 
-type RegistryQueryCache<T> = HashMap<KeymapPreset, FifoMap<String, Rc<[T]>>>;
+struct HintsSliceCacheEntry {
+    content_hash: u64,
+    prefixes: HintPrefixCache,
+}
+type KeybindingHintsCache = FifoMap<(usize, usize), HintsSliceCacheEntry>;
+
+struct HintsRcCacheEntry {
+    // Retaining the source allocation pins the immutable slice address so
+    // lookups avoid hashing any binding bytes.
+    source: Rc<[DocumentedKeybinding]>,
+    prefixes: HintPrefixCache,
+}
+type KeybindingHintsRcCache = FifoMap<(usize, usize), HintsRcCacheEntry>;
+
+struct HintsRevisionCacheEntry {
+    revision: u64,
+    prefixes: HintPrefixCache,
+}
+type KeybindingHintsRevisionCache = FifoMap<(usize, usize), HintsRevisionCacheEntry>;
+
+type RegistryQueryCache<T> = HashMap<KeymapPreset, FifoMap<Rc<str>, Rc<[T]>>>;
 
 fn insert_registry_cache<T>(
     cache: &RefCell<RegistryQueryCache<T>>,
     preset: KeymapPreset,
-    key: String,
+    key: &str,
     result: Rc<[T]>,
 ) {
+    if key.len() > MAX_CACHED_QUERY_BYTES {
+        return;
+    }
     let mut cache = cache.borrow_mut();
     let entries = cache.entry(preset).or_default();
-    entries.insert_bounded(key, result, MAX_REGISTRY_CACHE_ENTRIES_PER_PRESET);
+    entries.insert_bounded(
+        Rc::<str>::from(key),
+        result,
+        MAX_REGISTRY_CACHE_ENTRIES_PER_PRESET,
+    );
 }
 
 thread_local! {
     static SEARCH_CACHE: RefCell<PaletteSearchCache> = RefCell::new(FifoMap::new());
     static HINTS_CACHE: RefCell<KeybindingHintsCache> = RefCell::new(FifoMap::new());
+    static HINTS_RC_CACHE: RefCell<KeybindingHintsRcCache> = RefCell::new(FifoMap::new());
+    static HINTS_REV_CACHE: RefCell<KeybindingHintsRevisionCache> = RefCell::new(FifoMap::new());
+}
+
+/// Clear and shrink all thread-local discovery caches on the current thread.
+///
+/// Useful for reclaiming cached query/hint allocations under memory pressure
+/// or when closing long-lived windows.
+pub fn clear_discovery_caches() {
+    SEARCH_CACHE.with(|cache| cache.borrow_mut().clear_and_shrink());
+    HINTS_CACHE.with(|cache| cache.borrow_mut().clear_and_shrink());
+    HINTS_RC_CACHE.with(|cache| cache.borrow_mut().clear_and_shrink());
+    HINTS_REV_CACHE.with(|cache| cache.borrow_mut().clear_and_shrink());
 }
 
 fn normalized_ascii_lowercase(value: &str) -> Cow<'_, str> {
@@ -308,13 +392,25 @@ fn sorted_palette_matches(
     entries: &[CommandPaletteEntry],
     normalized: &str,
 ) -> Vec<CommandPaletteEntry> {
-    let mut matches: Vec<_> = entries
-        .iter()
-        .filter_map(|entry| {
-            score_entry(entry, normalized, normalized.split_whitespace())
-                .map(|score| (score, entry))
-        })
-        .collect();
+    let single_token = [normalized];
+    let owned_tokens: Vec<&str>;
+    let tokens: &[&str] = if normalized.contains(char::is_whitespace) {
+        owned_tokens = normalized.split_whitespace().collect();
+        &owned_tokens
+    } else {
+        &single_token
+    };
+    if tokens.is_empty() {
+        return entries.to_vec();
+    }
+
+    let mut scratch = SearchScratch::default();
+    let mut matches: Vec<(usize, &CommandPaletteEntry)> = Vec::new();
+    for entry in entries {
+        if let Some(score) = score_entry(entry, normalized, tokens, &mut scratch) {
+            matches.push((score, entry));
+        }
+    }
     matches.sort_by(|(score_a, a), (score_b, b)| {
         score_a
             .cmp(score_b)
@@ -340,9 +436,9 @@ fn build_command_palette_search(
 
 /// Cached version of [`search_command_palette`].
 ///
-/// Results are stored in a thread-local cache keyed by a hash of the entries and
-/// the normalized query, and returned as an [`Rc`] slice so callers can clone
-/// the handle cheaply.
+/// Results are stored in a thread-local cache keyed by the `Rc` slice identity
+/// and the normalized query, and returned as an [`Rc`] slice so callers can
+/// clone the handle cheaply.
 ///
 /// Empty queries return the input `entries` handle directly without cloning.
 pub fn search_command_palette_cached(
@@ -350,9 +446,7 @@ pub fn search_command_palette_cached(
     query: &str,
 ) -> Rc<[CommandPaletteEntry]> {
     let normalized = normalized_ascii_lowercase(query);
-    const MAX_PALETTE_ENTRY_SETS: usize = 16;
-    const MAX_QUERIES_PER_SET: usize = 64;
-    let entries_key = palette_entries_key(&entries);
+    let entries_key = slice_identity_key(&entries);
 
     SEARCH_CACHE.with(|cache| {
         if let Some(cached) = cache
@@ -369,29 +463,55 @@ pub fn search_command_palette_cached(
             sorted_palette_matches(&entries, normalized.as_ref()).into()
         };
 
-        let mut cache = cache.borrow_mut();
-        let entry = cache.get_mut_or_insert_bounded(entries_key, MAX_PALETTE_ENTRY_SETS, || {
-            PaletteCacheEntry {
-                _source: Rc::clone(&entries),
-                queries: FifoMap::new(),
+        if normalized.len() <= MAX_CACHED_QUERY_BYTES {
+            let mut cache = cache.borrow_mut();
+            if cache.get(&entries_key).is_none() {
+                // Reclaim entries whose external callers have all dropped their Rc.
+                cache.retain(|_, entry| Rc::strong_count(&entry.source) > 1);
             }
-        });
-        entry.queries.insert_bounded(
-            normalized.into_owned(),
-            Rc::clone(&result),
-            MAX_QUERIES_PER_SET,
-        );
+            let entry =
+                cache.get_mut_or_insert_bounded(entries_key, MAX_PALETTE_ENTRY_SETS, || {
+                    PaletteCacheEntry {
+                        source: Rc::clone(&entries),
+                        queries: FifoMap::new(),
+                    }
+                });
+            entry.queries.insert_bounded(
+                Rc::<str>::from(normalized.as_ref()),
+                Rc::clone(&result),
+                MAX_QUERIES_PER_SET,
+            );
+        }
         result
     })
+}
+
+#[inline]
+fn chord_part_has_modifier(part: &str) -> bool {
+    (part.len() > 1 && (part.contains('-') || part.contains('+'))) || part.starts_with('⌘')
+}
+
+#[inline]
+fn chord_part_needs_lowercase(part: &str) -> bool {
+    chord_part_has_modifier(part) && part.bytes().any(|b| b.is_ascii_uppercase())
+}
+
+/// Compare an unnormalized chord stroke against an already-normalized expected
+/// stroke without allocating.
+#[inline]
+fn chord_part_matches_normalized(actual: &str, expected_normalized: &str) -> bool {
+    if chord_part_has_modifier(actual) {
+        actual.eq_ignore_ascii_case(expected_normalized)
+    } else {
+        actual == expected_normalized
+    }
 }
 
 /// Normalize a single chord stroke: modified strokes (`"Ctrl+K"`, `"Ctrl-K"`)
 /// normalize case-insensitively to lowercase (`"ctrl+k"`, `"ctrl-k"`), while
 /// unmodified single-key strokes (`"G"` vs `"g"`) preserve exact key case.
 fn normalize_chord_part(part: &str) -> Cow<'_, str> {
-    let has_modifier = (part.len() > 1 && (part.contains('-') || part.contains('+')))
-        || part.starts_with("⌘");
-    if has_modifier && part.bytes().any(|b| b.is_ascii_uppercase()) {
+    if chord_part_needs_lowercase(part) {
         Cow::Owned(part.to_ascii_lowercase())
     } else {
         Cow::Borrowed(part)
@@ -405,10 +525,13 @@ fn normalize_chord_prefix(prefix: &str) -> Cow<'_, str> {
     if trimmed.is_empty() {
         return Cow::Borrowed("");
     }
-    let needs_owned = trimmed.split_whitespace().enumerate().any(|(idx, part)| {
-        let _ = idx;
-        matches!(normalize_chord_part(part), Cow::Owned(_))
-    }) || trimmed.as_bytes().windows(2).any(|w| w[0].is_ascii_whitespace() && w[1].is_ascii_whitespace());
+    let has_non_canonical_whitespace = trimmed
+        .bytes()
+        .any(|b| b.is_ascii_whitespace() && b != b' ')
+        || trimmed.as_bytes().windows(2).any(|w| w == b"  ")
+        || (!trimmed.is_ascii() && trimmed.chars().any(|c| c.is_whitespace() && c != ' '));
+    let needs_owned =
+        has_non_canonical_whitespace || trimmed.split_whitespace().any(chord_part_needs_lowercase);
     if !needs_owned {
         return Cow::Borrowed(trimmed);
     }
@@ -417,7 +540,13 @@ fn normalize_chord_prefix(prefix: &str) -> Cow<'_, str> {
         if i > 0 {
             out.push(' ');
         }
-        out.push_str(&normalize_chord_part(part));
+        if chord_part_needs_lowercase(part) {
+            for ch in part.chars() {
+                out.push(ch.to_ascii_lowercase());
+            }
+        } else {
+            out.push_str(part);
+        }
     }
     Cow::Owned(out)
 }
@@ -429,70 +558,267 @@ fn normalize_chord_prefix(prefix: &str) -> Cow<'_, str> {
 /// normalizing modifier case while preserving bare key case (`"G"` vs `"g"`).
 ///
 /// This is the convenience wrapper that returns a [`Vec`] for one-off queries;
-/// prefer `keybinding_hints_cached()` for repeated lookups (e.g. per-keystroke
-/// chord overlays) to reuse the same allocation across calls.
+/// prefer `keybinding_hints_cached()` (or [`keybinding_hints_cached_rc`] /
+/// [`KeybindingRegistry::keybinding_hints_cached`] for O(1) zero-hashing hits)
+/// for repeated lookups.
 pub fn keybinding_hints(bindings: &[DocumentedKeybinding], prefix: &str) -> Vec<KeybindingHint> {
     let prefix_normalized = normalize_chord_prefix(prefix);
     build_keybinding_hints(bindings, prefix_normalized.as_ref())
 }
 
-/// Cached version of [`keybinding_hints`].
+/// Cached version of [`keybinding_hints`] for immutable `Rc<[DocumentedKeybinding]>`
+/// slices.
 ///
-/// Results are stored in a thread-local cache keyed by a pointer + 64-bit
-/// content hash of the bindings and the normalized prefix, and returned as an
-/// [`Rc`] slice so callers can clone the handle cheaply.
-pub fn keybinding_hints_cached(
-    bindings: &[DocumentedKeybinding],
+/// Because retaining the `Rc` guarantees the slice cannot be mutated or
+/// deallocated while cached, lookups key strictly on `(ptr, len)` in O(1)
+/// without hashing any binding strings.
+pub fn keybinding_hints_cached_rc(
+    bindings: Rc<[DocumentedKeybinding]>,
     prefix: &str,
 ) -> Rc<[KeybindingHint]> {
-    const MAX_HINT_BINDING_SETS: usize = 32;
-    const MAX_HINT_PREFIXES_PER_SET: usize = 64;
     let prefix_normalized = normalize_chord_prefix(prefix);
-    let bindings_hash = documented_bindings_key(bindings);
+    let bindings_key = slice_identity_key(&bindings);
 
-    HINTS_CACHE.with(|cache| {
+    HINTS_RC_CACHE.with(|cache| {
         if let Some(cached) = cache
             .borrow()
-            .get(&bindings_hash)
-            .and_then(|prefixes| prefixes.get(prefix_normalized.as_ref()))
+            .get(&bindings_key)
+            .and_then(|entry| entry.prefixes.get(prefix_normalized.as_ref()))
+        {
+            return Rc::clone(cached);
+        }
+
+        let result: Rc<[KeybindingHint]> =
+            build_keybinding_hints(&bindings, prefix_normalized.as_ref()).into();
+        if prefix_normalized.len() <= MAX_CACHED_QUERY_BYTES {
+            let mut cache = cache.borrow_mut();
+            if cache.get(&bindings_key).is_none() {
+                cache.retain(|_, entry| Rc::strong_count(&entry.source) > 1);
+            }
+            let entry =
+                cache.get_mut_or_insert_bounded(bindings_key, MAX_HINT_BINDING_SETS, || {
+                    HintsRcCacheEntry {
+                        source: Rc::clone(&bindings),
+                        prefixes: FifoMap::new(),
+                    }
+                });
+            entry.prefixes.insert_bounded(
+                Rc::<str>::from(prefix_normalized.as_ref()),
+                Rc::clone(&result),
+                MAX_HINT_PREFIXES_PER_SET,
+            );
+        }
+        result
+    })
+}
+
+/// Cached version of [`keybinding_hints`] keyed by slice identity and an
+/// external monotonic `revision` (such as [`KeybindingRegistry::revision`]).
+///
+/// Steady-state lookups are O(1) with zero hashing of binding strings; callers
+/// must advance `revision` whenever the contents of `bindings` change.
+pub fn keybinding_hints_cached_with_revision(
+    bindings: &[DocumentedKeybinding],
+    revision: u64,
+    prefix: &str,
+) -> Rc<[KeybindingHint]> {
+    let prefix_normalized = normalize_chord_prefix(prefix);
+    let slice_key = slice_identity_key(bindings);
+
+    HINTS_REV_CACHE.with(|cache| {
+        if let Some(cached) = cache
+            .borrow()
+            .get(&slice_key)
+            .filter(|entry| entry.revision == revision)
+            .and_then(|entry| entry.prefixes.get(prefix_normalized.as_ref()))
         {
             return Rc::clone(cached);
         }
 
         let result: Rc<[KeybindingHint]> =
             build_keybinding_hints(bindings, prefix_normalized.as_ref()).into();
-        let mut cache = cache.borrow_mut();
-        let prefixes = cache.get_mut_or_insert_bounded(
-            bindings_hash,
-            MAX_HINT_BINDING_SETS,
-            FifoMap::new,
-        );
-        prefixes.insert_bounded(
-            prefix_normalized.into_owned(),
-            Rc::clone(&result),
-            MAX_HINT_PREFIXES_PER_SET,
-        );
+        if prefix_normalized.len() <= MAX_CACHED_QUERY_BYTES {
+            let mut cache = cache.borrow_mut();
+            let entry = cache.get_mut_or_insert_bounded(slice_key, MAX_HINT_BINDING_SETS, || {
+                HintsRevisionCacheEntry {
+                    revision,
+                    prefixes: FifoMap::new(),
+                }
+            });
+            if entry.revision != revision {
+                entry.revision = revision;
+                entry.prefixes.clear();
+            }
+            entry.prefixes.insert_bounded(
+                Rc::<str>::from(prefix_normalized.as_ref()),
+                Rc::clone(&result),
+                MAX_HINT_PREFIXES_PER_SET,
+            );
+        }
         result
     })
 }
 
+/// Cached version of [`keybinding_hints`].
+///
+/// When `bindings` is backed by a slice already retained in the `Rc` cache
+/// (populated via [`keybinding_hints_cached_rc`]), lookups hit in O(1) without
+/// hashing. Otherwise, results are keyed by slice identity and a word-at-a-time
+/// content hash so in-place mutations to a caller-owned slice are still
+/// detected safely. For hot paths that hold an [`Rc`] or revision counter,
+/// prefer [`keybinding_hints_cached_rc`], [`keybinding_hints_cached_with_revision`],
+/// or [`KeybindingRegistry::keybinding_hints_cached`].
+pub fn keybinding_hints_cached(
+    bindings: &[DocumentedKeybinding],
+    prefix: &str,
+) -> Rc<[KeybindingHint]> {
+    let prefix_normalized = normalize_chord_prefix(prefix);
+    let slice_key = slice_identity_key(bindings);
+
+    // O(1) zero-hashing fast path when the slice is pinned immutable in `HINTS_RC_CACHE`.
+    let rc_hit = HINTS_RC_CACHE.with(|cache| {
+        let found = {
+            let borrow = cache.borrow();
+            match borrow.get(&slice_key) {
+                Some(entry) => {
+                    if let Some(cached) = entry.prefixes.get(prefix_normalized.as_ref()) {
+                        return Some(Rc::clone(cached));
+                    }
+                    true
+                }
+                None => false,
+            }
+        };
+        if !found {
+            return None;
+        }
+        // The slice is pinned immutable, so we can compute and cache the
+        // new prefix without hashing any bindings.
+        let result: Rc<[KeybindingHint]> =
+            build_keybinding_hints(bindings, prefix_normalized.as_ref()).into();
+        if prefix_normalized.len() <= MAX_CACHED_QUERY_BYTES
+            && let Some(entry_mut) = cache.borrow_mut().get_mut(&slice_key)
+        {
+            entry_mut.prefixes.insert_bounded(
+                Rc::<str>::from(prefix_normalized.as_ref()),
+                Rc::clone(&result),
+                MAX_HINT_PREFIXES_PER_SET,
+            );
+        }
+        Some(result)
+    });
+    if let Some(result) = rc_hit {
+        return result;
+    }
+
+    let content_hash = documented_bindings_content_hash(bindings);
+
+    HINTS_CACHE.with(|cache| {
+        if let Some(cached) = cache
+            .borrow()
+            .get(&slice_key)
+            .filter(|entry| entry.content_hash == content_hash)
+            .and_then(|entry| entry.prefixes.get(prefix_normalized.as_ref()))
+        {
+            return Rc::clone(cached);
+        }
+
+        let result: Rc<[KeybindingHint]> =
+            build_keybinding_hints(bindings, prefix_normalized.as_ref()).into();
+        if prefix_normalized.len() <= MAX_CACHED_QUERY_BYTES {
+            let mut cache = cache.borrow_mut();
+            let entry = cache.get_mut_or_insert_bounded(slice_key, MAX_HINT_BINDING_SETS, || {
+                HintsSliceCacheEntry {
+                    content_hash,
+                    prefixes: FifoMap::new(),
+                }
+            });
+            if entry.content_hash != content_hash {
+                entry.content_hash = content_hash;
+                entry.prefixes.clear();
+            }
+            entry.prefixes.insert_bounded(
+                Rc::<str>::from(prefix_normalized.as_ref()),
+                Rc::clone(&result),
+                MAX_HINT_PREFIXES_PER_SET,
+            );
+        }
+        result
+    })
+}
+
+struct HintAccumulator<'a> {
+    raw_key_spec: &'a str,
+    terminal_binding: Option<&'a DocumentedKeybinding>,
+    first_binding: &'a DocumentedKeybinding,
+    has_children: bool,
+}
+
+impl<'a> HintAccumulator<'a> {
+    #[inline]
+    fn new(raw_key_spec: &'a str, binding: &'a DocumentedKeybinding, is_terminal: bool) -> Self {
+        Self {
+            raw_key_spec,
+            terminal_binding: is_terminal.then_some(binding),
+            first_binding: binding,
+            has_children: !is_terminal,
+        }
+    }
+
+    #[inline]
+    fn merge(&mut self, binding: &'a DocumentedKeybinding, is_terminal: bool) {
+        if is_terminal {
+            self.terminal_binding = Some(binding);
+        } else {
+            self.has_children = true;
+        }
+    }
+
+    fn into_hint(self) -> KeybindingHint {
+        let is_terminal = self.terminal_binding.is_some();
+        let meta_binding = self.terminal_binding.unwrap_or(self.first_binding);
+        KeybindingHint {
+            key: format_key_label(self.raw_key_spec).into_owned(),
+            raw_key_spec: self.raw_key_spec.to_string(),
+            description: is_terminal.then(|| meta_binding.description.clone()),
+            category: meta_binding.category.clone(),
+            is_terminal,
+            has_children: self.has_children,
+        }
+    }
+}
+
 /// Build hints using GPUI's binding precedence: when the same completed chord
 /// appears more than once, the later documented binding supplies its metadata.
-fn build_keybinding_hints(bindings: &[DocumentedKeybinding], prefix: &str) -> Vec<KeybindingHint> {
-    let mut hints: BTreeMap<String, KeybindingHint> = BTreeMap::new();
-    // Split the already-normalized prefix once instead of re-splitting per binding.
-    let expected_parts: Vec<&str> = prefix.split_whitespace().collect();
+fn build_keybinding_hints<'a>(
+    bindings: &'a [DocumentedKeybinding],
+    prefix: &'a str,
+) -> Vec<KeybindingHint> {
+    let mut hints: BTreeMap<Cow<'a, str>, HintAccumulator<'a>> = BTreeMap::new();
+    // Avoid allocating a Vec<&str> for empty or single-stroke prefixes.
+    let single_expected = [prefix];
+    let owned_expected: Vec<&str>;
+    let expected_parts: &[&str] = if prefix.is_empty() {
+        &[]
+    } else if !prefix.contains(char::is_whitespace) {
+        &single_expected
+    } else {
+        owned_expected = prefix.split_whitespace().collect();
+        &owned_expected
+    };
+
+    let mut stack_key_buf = [0u8; 64];
 
     for binding in bindings {
         let spec = binding.raw_key_spec.as_deref().unwrap_or(&binding.key);
         let mut parts = spec.split_whitespace();
         let mut prefix_matches = true;
-        for expected in &expected_parts {
+        for &expected in expected_parts {
             let Some(actual) = parts.next() else {
                 prefix_matches = false;
                 break;
             };
-            if normalize_chord_part(actual).as_ref() != *expected {
+            if !chord_part_matches_normalized(actual, expected) {
                 prefix_matches = false;
                 break;
             }
@@ -503,31 +829,59 @@ fn build_keybinding_hints(bindings: &[DocumentedKeybinding], prefix: &str) -> Ve
 
         let Some(next) = parts.next() else {
             if let Some(&last) = expected_parts.last() {
-                let entry = hints
-                    .entry(last.to_owned())
-                    .or_insert_with(|| hint_from_binding(last, binding, true, false));
-                entry.is_terminal = true;
-                entry.description = Some(binding.description.clone());
-                entry.category = binding.category.clone();
+                if let Some(acc) = hints.get_mut(last) {
+                    acc.merge(binding, true);
+                } else {
+                    hints.insert(
+                        Cow::Borrowed(last),
+                        HintAccumulator::new(last, binding, true),
+                    );
+                }
             }
             continue;
         };
-        let completes_command = parts.next().is_none();
-        let next_key = normalize_chord_part(next).into_owned();
-        let entry = hints
-            .entry(next_key)
-            .or_insert_with(|| hint_from_binding(next, binding, completes_command, false));
 
-        if completes_command {
-            entry.is_terminal = true;
-            entry.description = Some(binding.description.clone());
-            entry.category = binding.category.clone();
+        let completes_command = parts.next().is_none();
+        if chord_part_needs_lowercase(next) {
+            if next.len() <= stack_key_buf.len() {
+                let buf = &mut stack_key_buf[..next.len()];
+                buf.copy_from_slice(next.as_bytes());
+                buf.make_ascii_lowercase();
+                if let Ok(lowered) = std::str::from_utf8(buf) {
+                    if let Some(acc) = hints.get_mut(lowered) {
+                        acc.merge(binding, completes_command);
+                    } else {
+                        hints.insert(
+                            Cow::Owned(lowered.to_owned()),
+                            HintAccumulator::new(next, binding, completes_command),
+                        );
+                    }
+                    continue;
+                }
+            }
+            let next_key = normalize_chord_part(next);
+            if let Some(acc) = hints.get_mut(next_key.as_ref()) {
+                acc.merge(binding, completes_command);
+            } else {
+                hints.insert(
+                    next_key,
+                    HintAccumulator::new(next, binding, completes_command),
+                );
+            }
+        } else if let Some(acc) = hints.get_mut(next) {
+            acc.merge(binding, completes_command);
         } else {
-            entry.has_children = true;
+            hints.insert(
+                Cow::Borrowed(next),
+                HintAccumulator::new(next, binding, completes_command),
+            );
         }
     }
 
-    hints.into_values().collect()
+    hints
+        .into_values()
+        .map(HintAccumulator::into_hint)
+        .collect()
 }
 
 impl KeybindingRegistry {
@@ -560,6 +914,7 @@ impl KeybindingRegistry {
         preset: KeymapPreset,
         query: &str,
     ) -> Rc<[CommandPaletteEntry]> {
+        self.sync_provider_revision();
         let normalized = normalized_ascii_lowercase(query);
 
         if let Some(cached) = self
@@ -580,7 +935,7 @@ impl KeybindingRegistry {
         insert_registry_cache(
             &self.search_cache,
             preset,
-            normalized.into_owned(),
+            normalized.as_ref(),
             Rc::clone(&result),
         );
         result
@@ -602,6 +957,7 @@ impl KeybindingRegistry {
         preset: KeymapPreset,
         prefix: &str,
     ) -> Rc<[KeybindingHint]> {
+        self.sync_provider_revision();
         let prefix_normalized = normalize_chord_prefix(prefix);
 
         if let Some(cached) = self
@@ -619,26 +975,10 @@ impl KeybindingRegistry {
         insert_registry_cache(
             &self.hints_cache,
             preset,
-            prefix_normalized.into_owned(),
+            prefix_normalized.as_ref(),
             Rc::clone(&result),
         );
         result
-    }
-}
-
-fn hint_from_binding(
-    raw_key_spec: &str,
-    binding: &DocumentedKeybinding,
-    is_terminal: bool,
-    has_children: bool,
-) -> KeybindingHint {
-    KeybindingHint {
-        key: format_key_label(raw_key_spec).into_owned(),
-        raw_key_spec: raw_key_spec.to_string(),
-        description: is_terminal.then(|| binding.description.clone()),
-        category: binding.category.clone(),
-        is_terminal,
-        has_children,
     }
 }
 
@@ -669,81 +1009,227 @@ fn matches_word_boundary(haystack: &str, needle: &str) -> bool {
     false
 }
 
-/// Word-prefix / acronym subsequence match in `haystack`: every character in
-/// `needle` must either continue the prefix of the current word or start a
-/// subsequent word (e.g. `"ocp"` or `"opcp"` matches `"open command palette"`),
-/// avoiding false matches on random mid-word letters.
-fn word_subsequence_span(haystack: &str, needle: &str) -> Option<usize> {
-    let needle_chars: Vec<char> = needle.chars().collect();
-    if needle_chars.is_empty() {
-        return None;
-    }
-    let hay_chars: Vec<(usize, char)> = haystack.char_indices().collect();
-    let bytes = haystack.as_bytes();
-    let is_word_start = |pos_idx: usize| -> bool {
-        let byte_idx = hay_chars[pos_idx].0;
-        byte_idx == 0 || !bytes[byte_idx - 1].is_ascii_alphanumeric()
-    };
+const NO_MATCH: usize = usize::MAX;
 
-    fn match_from(
-        hay_chars: &[(usize, char)],
-        is_word_start: &dyn Fn(usize) -> bool,
-        needle: &[char],
-        hay_pos: usize,
-        needle_idx: usize,
-        prev_matched_pos: Option<usize>,
-    ) -> Option<usize> {
-        if needle_idx == needle.len() {
-            return prev_matched_pos.map(|p| hay_chars[p].0);
-        }
-        let target = needle[needle_idx];
-        for i in hay_pos..hay_chars.len() {
-            if hay_chars[i].1 != target {
-                continue;
-            }
-            let allowed = match prev_matched_pos {
-                None => is_word_start(i),
-                Some(prev) => i == prev + 1 || is_word_start(i),
-            };
-            if !allowed {
-                continue;
-            }
-            if let Some(end_byte) =
-                match_from(hay_chars, is_word_start, needle, i + 1, needle_idx + 1, Some(i))
-            {
-                return Some(end_byte);
-            }
-        }
-        None
-    }
-
-    for start in 0..hay_chars.len() {
-        if hay_chars[start].1 == needle_chars[0]
-            && is_word_start(start)
-            && let Some(end_byte) = match_from(
-                &hay_chars,
-                &is_word_start,
-                &needle_chars,
-                start + 1,
-                1,
-                Some(start),
-            )
-        {
-            return Some(end_byte.saturating_sub(hay_chars[start].0));
-        }
-    }
-    None
+/// Reusable scratch buffers shared across all candidate entries during a
+/// single palette search to eliminate per-entry `Vec` allocations.
+#[derive(Default)]
+struct SearchScratch {
+    prev_row: Vec<usize>,
+    curr_row: Vec<usize>,
+    hay_chars: Vec<(usize, char, bool)>,
+    needle_chars: Vec<char>,
 }
 
-fn score_entry<'a>(
+#[inline]
+fn is_word_start_byte(bytes: &[u8], byte_idx: usize) -> bool {
+    byte_idx == 0 || !bytes[byte_idx - 1].is_ascii_alphanumeric()
+}
+
+/// $O(Q \cdot T)$ optimal minimum-span word-prefix / acronym subsequence
+/// matcher for ASCII strings.
+///
+/// Every character in `needle_bytes` must either continue immediately after
+/// the previously matched character (`i == prev + 1`) or begin a subsequent
+/// word (`is_word_start_byte`). Tracks the maximum valid starting byte offset
+/// reaching each `(k, i)` state so the resulting span `end_byte - start_byte`
+/// is globally minimal.
+fn word_subsequence_span_ascii(
+    hay_bytes: &[u8],
+    needle_bytes: &[u8],
+    scratch: &mut SearchScratch,
+) -> Option<usize> {
+    let hay_len = hay_bytes.len();
+    let needle_len = needle_bytes.len();
+    if needle_len == 0 || needle_len > hay_len {
+        return None;
+    }
+
+    scratch.prev_row.resize(hay_len, NO_MATCH);
+    scratch.curr_row.resize(hay_len, NO_MATCH);
+
+    let first_target = needle_bytes[0];
+    let mut first_prev = NO_MATCH;
+    for (i, &b) in hay_bytes.iter().enumerate() {
+        if b == first_target && is_word_start_byte(hay_bytes, i) {
+            scratch.prev_row[i] = i;
+            if first_prev == NO_MATCH {
+                first_prev = i;
+            }
+        } else if first_prev != NO_MATCH {
+            scratch.prev_row[i] = NO_MATCH;
+        }
+    }
+    if first_prev == NO_MATCH {
+        return None;
+    }
+    if needle_len == 1 {
+        return Some(0);
+    }
+
+    for (k, &target) in needle_bytes.iter().enumerate().skip(1) {
+        if first_prev + (needle_len - k) >= hay_len {
+            return None;
+        }
+        let prev = &scratch.prev_row;
+        let curr = &mut scratch.curr_row;
+        let mut best_prefix = prev[first_prev];
+        let mut first_curr = NO_MATCH;
+
+        for i in (first_prev + 1)..hay_len {
+            let matched_start = if hay_bytes[i] == target {
+                if is_word_start_byte(hay_bytes, i) {
+                    best_prefix
+                } else {
+                    prev[i - 1]
+                }
+            } else {
+                NO_MATCH
+            };
+            curr[i] = matched_start;
+            if matched_start != NO_MATCH && first_curr == NO_MATCH {
+                first_curr = i;
+            }
+            let p = prev[i];
+            if p != NO_MATCH && p > best_prefix {
+                best_prefix = p;
+            }
+        }
+
+        if first_curr == NO_MATCH {
+            return None;
+        }
+        std::mem::swap(&mut scratch.prev_row, &mut scratch.curr_row);
+        first_prev = first_curr;
+    }
+
+    let mut min_span = usize::MAX;
+    for (i, &start) in scratch.prev_row.iter().enumerate().skip(first_prev) {
+        if start != NO_MATCH {
+            min_span = min_span.min(i.saturating_sub(start));
+        }
+    }
+    (min_span != usize::MAX).then_some(min_span)
+}
+
+fn populate_hay_chars(haystack: &str, out: &mut Vec<(usize, char, bool)>) {
+    out.clear();
+    let bytes = haystack.as_bytes();
+    out.extend(haystack.char_indices().map(|(byte_idx, ch)| {
+        let word_start = is_word_start_byte(bytes, byte_idx);
+        (byte_idx, ch, word_start)
+    }));
+}
+
+/// $O(Q \cdot T)$ optimal minimum-span word-prefix / acronym subsequence
+/// matcher for general UTF-8 strings (reusing `scratch.hay_chars` populated
+/// once per candidate entry).
+fn word_subsequence_span_unicode(needle: &str, scratch: &mut SearchScratch) -> Option<usize> {
+    scratch.needle_chars.clear();
+    scratch.needle_chars.extend(needle.chars());
+    let hay_len = scratch.hay_chars.len();
+    let needle_len = scratch.needle_chars.len();
+    if needle_len == 0 || needle_len > hay_len {
+        return None;
+    }
+
+    scratch.prev_row.resize(hay_len, NO_MATCH);
+    scratch.curr_row.resize(hay_len, NO_MATCH);
+
+    let first_target = scratch.needle_chars[0];
+    let mut first_prev = NO_MATCH;
+    for (i, &(byte_idx, ch, word_start)) in scratch.hay_chars.iter().enumerate() {
+        if ch == first_target && word_start {
+            scratch.prev_row[i] = byte_idx;
+            if first_prev == NO_MATCH {
+                first_prev = i;
+            }
+        } else if first_prev != NO_MATCH {
+            scratch.prev_row[i] = NO_MATCH;
+        }
+    }
+    if first_prev == NO_MATCH {
+        return None;
+    }
+    if needle_len == 1 {
+        return Some(0);
+    }
+
+    for k in 1..needle_len {
+        if first_prev + (needle_len - k) >= hay_len {
+            return None;
+        }
+        let target = scratch.needle_chars[k];
+        let hay_chars = &scratch.hay_chars;
+        let prev = &scratch.prev_row;
+        let curr = &mut scratch.curr_row;
+        let mut best_prefix = prev[first_prev];
+        let mut first_curr = NO_MATCH;
+
+        for i in (first_prev + 1)..hay_len {
+            let (_, ch, word_start) = hay_chars[i];
+            let matched_start = if ch == target {
+                if word_start { best_prefix } else { prev[i - 1] }
+            } else {
+                NO_MATCH
+            };
+            curr[i] = matched_start;
+            if matched_start != NO_MATCH && first_curr == NO_MATCH {
+                first_curr = i;
+            }
+            let p = prev[i];
+            if p != NO_MATCH && p > best_prefix {
+                best_prefix = p;
+            }
+        }
+
+        if first_curr == NO_MATCH {
+            return None;
+        }
+        std::mem::swap(&mut scratch.prev_row, &mut scratch.curr_row);
+        first_prev = first_curr;
+    }
+
+    let mut min_span = usize::MAX;
+    for (&(byte_idx, _, _), &start_byte) in scratch
+        .hay_chars
+        .iter()
+        .zip(scratch.prev_row.iter())
+        .skip(first_prev)
+    {
+        if start_byte != NO_MATCH {
+            min_span = min_span.min(byte_idx.saturating_sub(start_byte));
+        }
+    }
+    (min_span != usize::MAX).then_some(min_span)
+}
+
+#[cfg(test)]
+fn word_subsequence_span(haystack: &str, needle: &str) -> Option<usize> {
+    let mut scratch = SearchScratch::default();
+    if haystack.is_ascii() {
+        if !needle.is_ascii() {
+            return None;
+        }
+        word_subsequence_span_ascii(haystack.as_bytes(), needle.as_bytes(), &mut scratch)
+    } else {
+        populate_hay_chars(haystack, &mut scratch.hay_chars);
+        word_subsequence_span_unicode(needle, &mut scratch)
+    }
+}
+
+fn score_entry(
     entry: &CommandPaletteEntry,
     normalized: &str,
-    tokens: impl Iterator<Item = &'a str>,
+    tokens: &[&str],
+    scratch: &mut SearchScratch,
 ) -> Option<usize> {
-    let tokens: Vec<&'a str> = tokens.collect();
     let len_tiebreak = entry.description_lower.len().min(999);
 
-    if tokens.iter().all(|token| entry.search_index.contains(token)) {
+    if tokens
+        .iter()
+        .all(|token| entry.search_index.contains(token))
+    {
         let rank_tier = if entry.description_lower.starts_with(normalized) {
             0
         } else if entry.key_lower.starts_with(normalized) {
@@ -768,9 +1254,22 @@ fn score_entry<'a>(
 
     // Lowest tier (`rank_tier = 5`): word-prefix / acronym subsequence fuzzy match.
     let mut total_span = 0usize;
-    for &token in &tokens {
-        let span = word_subsequence_span(&entry.description_lower, token)?;
-        total_span = total_span.saturating_add(span);
+    let desc = entry.description_lower.as_ref();
+    if desc.is_ascii() {
+        let hay_bytes = desc.as_bytes();
+        for &token in tokens {
+            if !token.is_ascii() {
+                return None;
+            }
+            let span = word_subsequence_span_ascii(hay_bytes, token.as_bytes(), scratch)?;
+            total_span = total_span.saturating_add(span);
+        }
+    } else {
+        populate_hay_chars(desc, &mut scratch.hay_chars);
+        for &token in tokens {
+            let span = word_subsequence_span_unicode(token, scratch)?;
+            total_span = total_span.saturating_add(span);
+        }
     }
     Some(5 * 10_000 + total_span.min(1_999) + len_tiebreak)
 }
@@ -818,7 +1317,10 @@ mod tests {
 
         let by_description = search_command_palette(&entries, "palette");
         assert_eq!(by_description.len(), 1);
-        assert_eq!(by_description[0].description.as_ref(), "Open command palette");
+        assert_eq!(
+            by_description[0].description.as_ref(),
+            "Open command palette"
+        );
 
         let by_category = search_command_palette(&entries, "file save");
         assert_eq!(by_category.len(), 1);
@@ -1176,5 +1678,176 @@ mod tests {
             registry.hints_cache.borrow()[&KeymapPreset::Default].len(),
             MAX_REGISTRY_CACHE_ENTRIES_PER_PRESET
         );
+    }
+
+    #[test]
+    fn word_subsequence_span_semantics_and_optimal_minimum_span() {
+        assert_eq!(
+            word_subsequence_span("open command palette", "ocp"),
+            Some(13)
+        );
+        assert_eq!(
+            word_subsequence_span("open command palette", "opcp"),
+            Some(13)
+        );
+        assert_eq!(
+            word_subsequence_span("open command palette", "open"),
+            Some(3)
+        );
+        assert_eq!(word_subsequence_span("open command palette", "c"), Some(0));
+        assert_eq!(word_subsequence_span("open command palette", ""), None);
+        assert_eq!(word_subsequence_span("", "o"), None);
+
+        // Mid-word letters must not match.
+        assert_eq!(word_subsequence_span("open command palette", "om"), None);
+        assert_eq!(word_subsequence_span("open command palette", "npa"), None);
+
+        // Optimal DP picks the tighter span ("apple bar" = 6) over "alpha ... bar" (12).
+        assert_eq!(word_subsequence_span("alpha apple bar", "ab"), Some(6));
+
+        // Non-ASCII UTF-8 strings use the Unicode DP path and preserve byte spans.
+        let unicode_hay = "über öffnen café";
+        let expected_span = unicode_hay.find('c').unwrap();
+        assert_eq!(
+            word_subsequence_span(unicode_hay, "üöc"),
+            Some(expected_span)
+        );
+        assert_eq!(word_subsequence_span("ascii only", "ü"), None);
+    }
+
+    #[test]
+    fn word_subsequence_span_handles_adversarial_backtracking_in_polynomial_time() {
+        // 32 words starting with 'a' followed by 'b'; naive recursive
+        // backtracking explores C(32, 16) = 601,080,390 branches on a miss.
+        let haystack = format!("{}b", "a ".repeat(32));
+        let miss_needle = format!("{}c", "a".repeat(16));
+        let hit_needle = format!("{}b", "a".repeat(16));
+
+        assert_eq!(word_subsequence_span(&haystack, &miss_needle), None);
+        // Tightest match starts at the 17th 'a' (byte 32) and ends at 'b' (byte 64).
+        assert_eq!(word_subsequence_span(&haystack, &hit_needle), Some(32));
+
+        let bindings = vec![DocumentedKeybinding::new(
+            "Ctrl+A",
+            haystack,
+            KeybindingCategory::Editing,
+        )];
+        let entries = command_palette_entries(&bindings);
+        assert!(search_command_palette(&entries, &miss_needle).is_empty());
+        assert_eq!(search_command_palette(&entries, &hit_needle).len(), 1);
+    }
+
+    #[test]
+    fn keybinding_hints_cached_rc_and_slice_fast_path() {
+        clear_discovery_caches();
+        let rc_docs: Rc<[DocumentedKeybinding]> = docs().into();
+
+        let a = keybinding_hints_cached_rc(Rc::clone(&rc_docs), "ctrl-k");
+        let b = keybinding_hints_cached_rc(Rc::clone(&rc_docs), "ctrl-k");
+        assert!(Rc::ptr_eq(&a, &b));
+        assert_eq!(a.len(), 3);
+
+        // Passing the borrowed slice of a pinned Rc hits `HINTS_RC_CACHE` directly.
+        let via_slice = keybinding_hints_cached(&rc_docs, "ctrl-k");
+        assert!(Rc::ptr_eq(&a, &via_slice));
+        assert!(HINTS_CACHE.with(|cache| cache.borrow().is_empty()));
+
+        // A new prefix through `keybinding_hints_cached` also populates `HINTS_RC_CACHE`
+        // without falling back to content hashing.
+        let via_slice_new_prefix = keybinding_hints_cached(&rc_docs, "ctrl-k ctrl-s");
+        assert_eq!(via_slice_new_prefix.len(), 1);
+        assert!(HINTS_CACHE.with(|cache| cache.borrow().is_empty()));
+        let via_rc_same_prefix = keybinding_hints_cached_rc(Rc::clone(&rc_docs), "ctrl-k ctrl-s");
+        assert!(Rc::ptr_eq(&via_slice_new_prefix, &via_rc_same_prefix));
+    }
+
+    #[test]
+    fn keybinding_hints_cached_with_revision_rebuilds_only_on_revision_change() {
+        clear_discovery_caches();
+        let mut docs = docs();
+
+        let a = keybinding_hints_cached_with_revision(&docs, 1, "ctrl-k");
+        let b = keybinding_hints_cached_with_revision(&docs, 1, "ctrl-k");
+        assert!(Rc::ptr_eq(&a, &b));
+
+        docs[1]
+            .raw_key_spec
+            .as_mut()
+            .unwrap()
+            .replace_range(.., "ctrl-k ctrl-x");
+
+        // Advancing revision invalidates cached hints in O(1).
+        let c = keybinding_hints_cached_with_revision(&docs, 2, "ctrl-k");
+        assert!(!Rc::ptr_eq(&a, &c));
+        assert!(c.iter().any(|hint| hint.raw_key_spec == "ctrl-x"));
+    }
+
+    #[test]
+    fn clear_discovery_caches_oversized_queries_and_dead_rc_pruning() {
+        clear_discovery_caches();
+
+        // Populate a temporary Rc set and drop it; inserting a second set should
+        // prune the dead entry instead of retaining it in TLS.
+        {
+            let temp_entries: Rc<[CommandPaletteEntry]> = command_palette_entries(&docs()).into();
+            let _ = search_command_palette_cached(temp_entries, "palette");
+        }
+        let live_entries: Rc<[CommandPaletteEntry]> = command_palette_entries(&docs()).into();
+        let _ = search_command_palette_cached(Rc::clone(&live_entries), "palette");
+        assert_eq!(SEARCH_CACHE.with(|cache| cache.borrow().len()), 1);
+
+        // Oversized queries (> MAX_CACHED_QUERY_BYTES) still work without
+        // populating the TLS cache.
+        let huge_query = "x".repeat(MAX_CACHED_QUERY_BYTES + 32);
+        assert!(search_command_palette_cached(Rc::clone(&live_entries), &huge_query).is_empty());
+        assert_eq!(
+            SEARCH_CACHE.with(|cache| cache
+                .borrow()
+                .get(&slice_identity_key(&live_entries))
+                .unwrap()
+                .queries
+                .len()),
+            1
+        );
+
+        let docs_rc: Rc<[DocumentedKeybinding]> = docs().into();
+        let _ = keybinding_hints_cached_rc(Rc::clone(&docs_rc), "ctrl-k");
+        let _ = keybinding_hints_cached_with_revision(&docs_rc, 1, "ctrl-k");
+        clear_discovery_caches();
+
+        assert!(SEARCH_CACHE.with(|cache| cache.borrow().is_empty()));
+        assert!(HINTS_CACHE.with(|cache| cache.borrow().is_empty()));
+        assert!(HINTS_RC_CACHE.with(|cache| cache.borrow().is_empty()));
+        assert!(HINTS_REV_CACHE.with(|cache| cache.borrow().is_empty()));
+    }
+
+    #[test]
+    fn build_keybinding_hints_merges_terminal_and_non_terminal_chords_and_uppercase_keys() {
+        let bindings = vec![
+            DocumentedKeybinding::new("Ctrl+K Ctrl+X Ctrl+Y", "Deep", KeybindingCategory::Editing),
+            DocumentedKeybinding::new("Ctrl+K Ctrl+X", "Shallow", KeybindingCategory::System),
+            DocumentedKeybinding::new("Ctrl+K Ctrl+S", "Save first", KeybindingCategory::FileOps),
+            DocumentedKeybinding::new(
+                "Ctrl+K Ctrl+S Ctrl+A",
+                "Save as",
+                KeybindingCategory::FileOps,
+            ),
+        ];
+
+        let hints = keybinding_hints(&bindings, "Ctrl+K");
+        assert_eq!(hints.len(), 2);
+
+        // Sorted by normalized key: "ctrl+s" then "ctrl+x".
+        assert_eq!(hints[0].raw_key_spec, "Ctrl+S");
+        assert!(hints[0].is_terminal);
+        assert!(hints[0].has_children);
+        assert_eq!(hints[0].description.as_deref(), Some("Save first"));
+        assert_eq!(hints[0].category, KeybindingCategory::FileOps);
+
+        assert_eq!(hints[1].raw_key_spec, "Ctrl+X");
+        assert!(hints[1].is_terminal);
+        assert!(hints[1].has_children);
+        assert_eq!(hints[1].description.as_deref(), Some("Shallow"));
+        assert_eq!(hints[1].category, KeybindingCategory::System);
     }
 }

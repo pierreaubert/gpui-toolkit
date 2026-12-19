@@ -150,8 +150,9 @@ fn nav_item(title: &str, desc: &str, section: DemoSection, cx: &mut Context<Show
                     .child(format!("{title_str}:")),
             )
             .child(div().child(desc_str))
-            .on_click(cx.listener(move |this, _, _window, _cx| {
+            .on_click(cx.listener(move |this, _, _window, cx| {
                 this.current_section = section;
+                cx.notify();
             })),
     )
 }

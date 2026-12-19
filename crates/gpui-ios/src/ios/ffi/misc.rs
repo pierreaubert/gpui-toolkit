@@ -15,36 +15,49 @@ unsafe extern "C" {
 
 #[inline(never)]
 pub(crate) fn request_frame_for_window(window: &super::super::window::IosWindow) {
-    if crate::accessibility::take_accessibility_snapshot_dirty() {
-        crate::ios::ffi::gpui_ios_refresh_accessibility();
-    }
-    window.pump_momentum();
-    let text_dirty = crate::TEXT_INPUT_DIRTY.swap(false, Ordering::AcqRel);
-    let forced_frame = window.forced_frame_pending.replace(false);
-    let callback = window.request_frame_callback.borrow_mut().take();
-    if let Some(mut cb) = callback {
-        let result = panic::catch_unwind(AssertUnwindSafe(|| {
-            cb(RequestFrameOptions {
-                force_render: text_dirty || forced_frame,
-                ..Default::default()
-            });
-        }));
-        let mut slot = window.request_frame_callback.borrow_mut();
-        if slot.is_none() {
-            *slot = Some(cb);
+    objc::rc::autoreleasepool(|| {
+        if crate::accessibility::take_accessibility_snapshot_dirty() {
+            crate::ios::ffi::gpui_ios_refresh_accessibility();
         }
-        drop(slot);
-        if let Err(payload) = result {
-            panic::resume_unwind(payload);
+        window.pump_momentum();
+        if window.poll_foreign_surface_size() {
+            window.mark_dirty();
         }
-    } else {
-        if text_dirty {
-            crate::TEXT_INPUT_DIRTY.store(true, Ordering::Release);
+        let text_dirty = crate::TEXT_INPUT_DIRTY.swap(false, Ordering::AcqRel);
+        let forced_frame = window.forced_frame_pending.replace(false);
+        let needs_render = window.needs_render.replace(false);
+        // Idle `CADisplayLink` ticks return in O(1) without pumping GPUI or Metal.
+        if !text_dirty && !forced_frame && !needs_render {
+            return;
         }
-        if forced_frame {
-            window.forced_frame_pending.set(true);
+        let callback = window.request_frame_callback.borrow_mut().take();
+        if let Some(mut cb) = callback {
+            let result = panic::catch_unwind(AssertUnwindSafe(|| {
+                cb(RequestFrameOptions {
+                    force_render: text_dirty || forced_frame,
+                    ..Default::default()
+                });
+            }));
+            let mut slot = window.request_frame_callback.borrow_mut();
+            if slot.is_none() {
+                *slot = Some(cb);
+            }
+            drop(slot);
+            if let Err(payload) = result {
+                panic::resume_unwind(payload);
+            }
+        } else {
+            if text_dirty {
+                crate::TEXT_INPUT_DIRTY.store(true, Ordering::Release);
+            }
+            if forced_frame {
+                window.forced_frame_pending.set(true);
+            }
+            if needs_render {
+                window.needs_render.set(true);
+            }
         }
-    }
+    });
 }
 
 pub(super) fn begin_platform_metal_capture() -> bool {

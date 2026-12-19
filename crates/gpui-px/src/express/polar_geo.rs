@@ -55,6 +55,7 @@ impl_express_builder_methods!(PolarBuilder);
 impl_express_chart!(PolarChart);
 
 /// Create a Polar chart builder from `(angles_deg, radii)` slices (`0°` at 12 o'clock, clockwise).
+#[track_caller]
 pub fn polar(angles_deg: &[f64], radii: &[f64]) -> PolarBuilder {
     PolarBuilder {
         radar_axes: None,
@@ -75,6 +76,7 @@ pub fn polar(angles_deg: &[f64], radii: &[f64]) -> PolarBuilder {
 }
 
 /// Create a multi-axis Radar (spider) chart builder from named spoke axes and radial values.
+#[track_caller]
 pub fn radar<S: AsRef<str>>(axes: &[S], values: &[f64]) -> PolarBuilder {
     let names: Vec<String> = axes.iter().map(|a| a.as_ref().to_string()).collect();
     let n = names.len().max(1);
@@ -673,6 +675,7 @@ pub struct ChoroplethBuilder {
 impl_express_builder_methods!(ChoroplethBuilder);
 
 /// Create a Choropleth thematic map builder from [`GeoFeature`] regions and scalar values.
+#[track_caller]
 pub fn choropleth(features: &[GeoFeature], values: &[f64]) -> ChoroplethBuilder {
     ChoroplethBuilder {
         features: features.to_vec(),
@@ -884,6 +887,7 @@ pub struct ScatterGeoBuilder {
 impl_express_builder_methods!(ScatterGeoBuilder);
 
 /// Create a geographic scatter/bubble map builder from `(longitudes_deg, latitudes_deg)` arrays.
+#[track_caller]
 pub fn scatter_geo(lons: &[f64], lats: &[f64]) -> ScatterGeoBuilder {
     ScatterGeoBuilder {
         lons: Arc::from(lons),

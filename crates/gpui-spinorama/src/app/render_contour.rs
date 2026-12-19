@@ -52,6 +52,7 @@ impl SpinoramaApp {
             format!("SPL {} Contour (Full 360°)", self.contour_plane_label)
         };
         let spl_contour = self.render_contour_from_contour_data(
+            "spl-contour-heatmap",
             &spl_contour_title,
             spl_mode,
             colormap,
@@ -59,6 +60,7 @@ impl SpinoramaApp {
             &theme,
         );
         let directivity_contour = self.render_contour_from_directivity(
+            "directivity-contour-heatmap",
             "Directivity Contour (SPL Horizontal)",
             directivity_mode,
             colormap,

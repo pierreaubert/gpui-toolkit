@@ -24,6 +24,10 @@ class AppDelegate: UIResponder, UIApplicationDelegate {
         gpui_ios_request_current_frame()
     }
 
+    func setDisplayLinkPaused(_ paused: Bool) {
+        displayLink?.isPaused = paused
+    }
+
     // MARK: - Lifecycle forwarding
 
     func applicationWillEnterForeground(_ application: UIApplication) {
@@ -31,18 +35,23 @@ class AppDelegate: UIResponder, UIApplicationDelegate {
     }
 
     func applicationDidBecomeActive(_ application: UIApplication) {
+        setDisplayLinkPaused(false)
         gpui_ios_did_become_active(nil)
     }
 
     func applicationWillResignActive(_ application: UIApplication) {
+        setDisplayLinkPaused(true)
         gpui_ios_will_resign_active(nil)
     }
 
     func applicationDidEnterBackground(_ application: UIApplication) {
+        setDisplayLinkPaused(true)
         gpui_ios_did_enter_background(nil)
     }
 
     func applicationWillTerminate(_ application: UIApplication) {
+        displayLink?.invalidate()
+        displayLink = nil
         gpui_ios_will_terminate(nil)
     }
 }

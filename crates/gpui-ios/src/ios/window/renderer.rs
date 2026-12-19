@@ -44,7 +44,7 @@ impl IosWindow {
                 // again. Ask the display link for a forced render on its
                 // next tick or the skipped frame stays on screen
                 // indefinitely (stale/missing glyphs after a resize).
-                self.forced_frame_pending.set(true);
+                self.request_forced_frame();
                 return;
             }
         };

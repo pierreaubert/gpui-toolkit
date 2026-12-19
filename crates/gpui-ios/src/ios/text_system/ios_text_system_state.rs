@@ -74,8 +74,8 @@ pub(super) struct LayoutCache {
 impl LayoutCache {
     const GENERATION_CAPACITY: usize = 1_024;
 
-    pub(super) fn get(&self, key: &dyn AsLayoutCacheKeyRef) -> Option<&Arc<LineLayout>> {
-        self.current.get(key).or_else(|| self.previous.get(key))
+    pub(super) fn get_current(&self, key: &dyn AsLayoutCacheKeyRef) -> Option<&Arc<LineLayout>> {
+        self.current.get(key)
     }
 
     pub(super) fn get_and_promote(
@@ -488,7 +488,9 @@ impl IosTextSystemState {
         Ok(bitmap_size)
     }
 
-    pub(super) fn cached_layout_line(
+    /// Fast read-only lookup restricted to the current generation so hits in
+    /// `previous` fall through to `layout_line` and get promoted into `current`.
+    pub(super) fn cached_layout_line_current(
         &self,
         text: &str,
         font_size: Pixels,
@@ -500,7 +502,7 @@ impl IosTextSystemState {
             runs: font_runs,
         };
         self.layout_cache
-            .get(&key_ref as &dyn AsLayoutCacheKeyRef)
+            .get_current(&key_ref as &dyn AsLayoutCacheKeyRef)
             .cloned()
     }
 

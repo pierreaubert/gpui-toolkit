@@ -72,6 +72,10 @@ impl LayoutCache {
         self.current.get(key).or_else(|| self.previous.get(key))
     }
 
+    pub(super) fn get_current(&self, key: &dyn AsLayoutCacheKeyRef) -> Option<&Arc<LineLayout>> {
+        self.current.get(key)
+    }
+
     pub(super) fn get_and_promote(
         &mut self,
         key_ref: &dyn AsLayoutCacheKeyRef,
@@ -466,6 +470,7 @@ impl AuTextSystemState {
         Ok(bitmap_size)
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn cached_layout_line(
         &self,
         text: &str,
@@ -479,6 +484,24 @@ impl AuTextSystemState {
         };
         self.layout_cache
             .get(&key_ref as &dyn AsLayoutCacheKeyRef)
+            .cloned()
+    }
+
+    /// Fast read-only lookup restricted to the current generation so hits in
+    /// `previous` fall through to `layout_line` and get promoted into `current`.
+    pub(super) fn cached_layout_line_current(
+        &self,
+        text: &str,
+        font_size: Pixels,
+        font_runs: &[FontRun],
+    ) -> Option<Arc<LineLayout>> {
+        let key_ref = LayoutCacheKeyRef {
+            text,
+            font_size,
+            runs: font_runs,
+        };
+        self.layout_cache
+            .get_current(&key_ref as &dyn AsLayoutCacheKeyRef)
             .cloned()
     }
 

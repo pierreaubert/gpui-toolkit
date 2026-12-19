@@ -43,7 +43,7 @@ use gpui::{
     div,
 };
 use gpui_foreign_parent::{
-    EditorHandle, FrameThrottle, OwnedEditorRegistry, ResizeDebounce, TransitionCell, ffi_boundary,
+    EditorHandle, FrameDecision, FrameScheduler, OwnedEditorRegistry, TransitionCell, ffi_boundary,
     optional_c_string,
 };
 use gpui_windows::{
@@ -51,7 +51,7 @@ use gpui_windows::{
     stash_pending_foreign, take_opened_foreign,
 };
 
-use crate::policy::{CreationGuard, ForeignGeometry, validate_geometry};
+use crate::policy::{CreationGuard, ForeignGeometry, should_apply_resize, validate_geometry};
 
 static INIT_LOGGER: Once = Once::new();
 
@@ -139,8 +139,12 @@ fn resize_editor(editor: &WinEditor, width: i32, height: i32, scale: f32) -> boo
 
 struct WinEditor {
     foreign: Option<ForeignWindow>,
-    throttle: FrameThrottle,
-    debounce: ResizeDebounce<(i32, i32)>,
+    /// Common dirty + throttle + resize-debounce scheduler (contract §6):
+    /// clean host timer ticks return immediately without repainting.
+    scheduler: FrameScheduler<ForeignGeometry>,
+    /// Set by GPUI observers (root view mutations, appearance changes) when
+    /// guest state changes outside explicit host FFI calls.
+    guest_dirty: Rc<Cell<bool>>,
     /// Newest host geometry; tracks immediately while the surface
     /// reconfigure lags within the debounce window (contract §5).
     latest: Cell<ForeignGeometry>,
@@ -154,11 +158,11 @@ impl WinEditor {
         self.foreign.as_ref().expect("live editor callback")
     }
 
-    fn new(foreign: ForeignWindow, geometry: ForeignGeometry) -> Self {
+    fn new(foreign: ForeignWindow, geometry: ForeignGeometry, guest_dirty: Rc<Cell<bool>>) -> Self {
         Self {
             foreign: Some(foreign),
-            throttle: FrameThrottle::default(),
-            debounce: ResizeDebounce::default(),
+            scheduler: FrameScheduler::new(),
+            guest_dirty,
             latest: Cell::new(geometry),
             // A fresh child is neither active nor hovered, matching the
             // backend cells (`is_active` compares against the top-level
@@ -302,13 +306,29 @@ pub unsafe fn gpui_win_create_with<V: Render + 'static>(
 
         let window_opened = Rc::new(Cell::new(false));
         let window_opened_clone = Rc::clone(&window_opened);
+        let guest_dirty = Rc::new(Cell::new(true));
+        let guest_dirty_capture = Rc::clone(&guest_dirty);
         app.run(move |cx: &mut App| {
             match cx.open_window(
                 WindowOptions {
                     window_bounds: None,
                     ..Default::default()
                 },
-                build_root_view,
+                move |window, cx| {
+                    let root = build_root_view(window, cx);
+                    let dirty = Rc::clone(&guest_dirty_capture);
+                    cx.observe(&root, move |_, _| {
+                        dirty.set(true);
+                    })
+                    .detach();
+                    let dirty_appearance = Rc::clone(&guest_dirty_capture);
+                    window
+                        .observe_window_appearance(move |_, _| {
+                            dirty_appearance.set(true);
+                        })
+                        .detach();
+                    root
+                },
             ) {
                 Ok(_handle) => {
                     window_opened_clone.set(true);
@@ -331,7 +351,7 @@ pub unsafe fn gpui_win_create_with<V: Render + 'static>(
         };
 
         let state = WinState {
-            editor: WinEditor::new(foreign, geometry),
+            editor: WinEditor::new(foreign, geometry, guest_dirty),
             _label: label.to_owned(),
             _app_cell: app_cell,
         };
@@ -406,6 +426,9 @@ pub extern "C" fn gpui_win_destroy(context: *mut WinContext) {
 
 /// Request one frame of GPUI rendering.
 /// Call from a host timer/DWM tick on the UI thread (§10 pump).
+///
+/// Clean ticks return immediately without repainting so idle editors do not
+/// burn GPU/CPU on the host timer cadence.
 #[unsafe(no_mangle)]
 pub extern "C" fn gpui_win_request_frame(context: *mut WinContext) {
     ffi_boundary((), || {
@@ -417,11 +440,14 @@ pub extern "C" fn gpui_win_request_frame(context: *mut WinContext) {
             return;
         };
         with_editor(editor_id, |editor| {
+            if editor.guest_dirty.replace(false) {
+                editor.scheduler.invalidate();
+            }
             // Converge a debounced resize before drawing (§6).
-            editor.debounce.poll(|(width, height)| {
-                resize_editor(editor, width, height, editor.latest.get().scale)
+            editor.scheduler.poll_resize(|geometry| {
+                resize_editor(editor, geometry.width, geometry.height, geometry.scale)
             });
-            if !editor.throttle.should_forward() {
+            if editor.scheduler.next_frame() != FrameDecision::RenderNow {
                 return;
             }
             if !editor.foreign().request_frame() {
@@ -431,12 +457,34 @@ pub extern "C" fn gpui_win_request_frame(context: *mut WinContext) {
     });
 }
 
+/// Mark the editor dirty so the next host frame tick paints.
+///
+/// Hosts or animation drivers can call this on the UI thread when external
+/// state changes outside observed guest entities or resize/focus callbacks.
+#[unsafe(no_mangle)]
+pub extern "C" fn gpui_win_invalidate(context: *mut WinContext) {
+    ffi_boundary((), || {
+        if !is_ui_thread() {
+            return;
+        }
+
+        let Some(editor_id) = editor_id_of(context) else {
+            return;
+        };
+        with_editor(editor_id, |editor| {
+            editor.scheduler.invalidate();
+        });
+    });
+}
+
 /// Handle host resize: logical size plus backing scale.
 ///
 /// Bounds track the newest host size immediately; only the surface
 /// reconfigure (`SetWindowPos` → swapchain resize) is debounced (§5).
-/// A negative extent, non-finite input, or non-positive scale leaves the
-/// most recent valid geometry in effect.
+/// Identical `(width, height, scale)` notifications short-circuit without
+/// re-running resize callbacks or invalidation. A negative extent,
+/// non-finite input, or non-positive scale leaves the most recent valid
+/// geometry in effect.
 #[unsafe(no_mangle)]
 pub extern "C" fn gpui_win_resize(context: *mut WinContext, width: f32, height: f32, scale: f32) {
     ffi_boundary((), || {
@@ -452,12 +500,13 @@ pub extern "C" fn gpui_win_resize(context: *mut WinContext, width: f32, height: 
             return;
         };
         with_editor(editor_id, |editor| {
+            if !should_apply_resize(editor.latest.get(), geometry) {
+                return;
+            }
             editor.latest.set(geometry);
-            editor
-                .debounce
-                .submit((geometry.width, geometry.height), |(w, h)| {
-                    resize_editor(editor, w, h, geometry.scale)
-                });
+            editor.scheduler.resize(geometry, |geometry| {
+                resize_editor(editor, geometry.width, geometry.height, geometry.scale)
+            });
         });
     });
 }
@@ -478,6 +527,7 @@ pub extern "C" fn gpui_win_set_active(context: *mut WinContext, is_active: u8) {
         with_editor(editor_id, |editor| {
             if editor.active.get() != is_active {
                 editor.active.update(is_active);
+                editor.scheduler.invalidate();
                 editor.foreign().set_foreign_active(is_active);
             }
         });
@@ -500,6 +550,7 @@ pub extern "C" fn gpui_win_set_hovered(context: *mut WinContext, is_hovered: u8)
         with_editor(editor_id, |editor| {
             if editor.hovered.get() != is_hovered {
                 editor.hovered.update(is_hovered);
+                editor.scheduler.invalidate();
                 editor.foreign().set_foreign_hovered(is_hovered);
             }
         });
@@ -534,7 +585,7 @@ pub unsafe extern "C" fn gpui_win_frame_stats(
         let (dropped_frames, coalesced_frames) = with_editor(editor_id, |editor| {
             (
                 editor.dropped_frames.load(Ordering::Relaxed),
-                editor.throttle.coalesced(),
+                editor.scheduler.coalesced(),
             )
         })
         .unwrap_or((0, 0));

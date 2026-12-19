@@ -85,11 +85,39 @@ pub fn key_popup_allowed_here() -> bool {
     }
 }
 
+/// Comparable fingerprint of the `Surface3DConfig` inputs owned by
+/// `SpinoramaApp`, used to avoid calling `Surface3DElement::set_config`
+/// (which unconditionally clears the 3D geometry cache) on unchanged orbit frames.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Surface3DConfigKey {
+    pub(super) colormap: Colormap,
+    pub(super) wireframe: bool,
+    pub(super) background_rgb_bits: [u32; 3],
+    pub(super) opacity_bits: u32,
+    pub(super) isolines: bool,
+    pub(super) show_grid: bool,
+    pub(super) chart_only: bool,
+    pub(super) azimuth_bits: u32,
+    pub(super) elevation_bits: u32,
+    pub(super) spherical: bool,
+}
+
+fn build_speaker_options(speakers: &[String]) -> Arc<[SelectOption]> {
+    speakers
+        .iter()
+        .map(|speaker| {
+            let shared: SharedString = speaker.clone().into();
+            SelectOption::new(shared.clone(), shared)
+        })
+        .collect()
+}
+
 /// Main application state
 pub struct SpinoramaApp {
     pub runtime: Arc<Runtime>,
     // Speaker list
     pub speakers: Vec<String>,
+    pub(super) speaker_options_cache: Arc<[SelectOption]>,
     pub speakers_load_state: LoadState,
     // Version list for selected speaker
     pub versions: Vec<String>,
@@ -149,6 +177,8 @@ pub struct SpinoramaApp {
     pub(super) sphere_element: Option<d3rs::gpu3d::Surface3DElement>,
     pub(super) surface_data_revision: u64,
     pub(super) sphere_data_revision: Option<(u64, usize)>,
+    pub(super) surface_config_key: Option<Surface3DConfigKey>,
+    pub(super) sphere_config_key: Option<Surface3DConfigKey>,
     pub surface_wireframe: bool,
     pub surface_isolines: bool,
     pub surface_opacity: f32,
@@ -355,6 +385,7 @@ impl SpinoramaApp {
         self.generic_plot = None;
         self.data_load_state = LoadState::Idle;
         self.speakers.clear();
+        self.speaker_options_cache = Arc::from([]);
         self.versions.clear();
         self.selected_speaker = None;
         self.selected_version = None;
@@ -445,6 +476,7 @@ impl SpinoramaApp {
         Self {
             runtime,
             speakers: Vec::new(),
+            speaker_options_cache: Arc::from([]),
             speakers_load_state: LoadState::Idle,
             versions: Vec::new(),
             versions_load_state: LoadState::Idle,
@@ -495,6 +527,8 @@ impl SpinoramaApp {
             sphere_element: None,
             surface_data_revision: u64::MAX,
             sphere_data_revision: None,
+            surface_config_key: None,
+            sphere_config_key: None,
             surface_wireframe: false,
             surface_isolines: false,
             surface_opacity: 1.0,
@@ -569,6 +603,7 @@ impl SpinoramaApp {
                 Ok(speakers) => {
                     let _ = this.update(cx, |app, cx| {
                         app.speakers = speakers;
+                        app.speaker_options_cache = build_speaker_options(&app.speakers);
                         app.speakers_load_state = LoadState::Loaded;
                         // Auto-select first speaker and load its versions
                         if let Some(first_speaker) = app
@@ -876,30 +911,51 @@ impl SpinoramaApp {
         .detach();
     }
 
+    /// Returns the cached `SelectOption` list for `self.speakers`, rebuilding
+    /// only when the underlying speaker list has changed.
+    pub(super) fn speaker_options(&mut self) -> Arc<[SelectOption]> {
+        let up_to_date = self.speaker_options_cache.len() == self.speakers.len()
+            && self
+                .speaker_options_cache
+                .iter()
+                .zip(self.speakers.iter())
+                .all(|(opt, speaker)| opt.value.as_ref() == speaker.as_str());
+        if !up_to_date {
+            self.speaker_options_cache = build_speaker_options(&self.speakers);
+        }
+        Arc::clone(&self.speaker_options_cache)
+    }
+
     pub fn render_header(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
-        let speaker_options: Vec<SelectOption> = self
-            .speakers
-            .iter()
-            .map(|s| SelectOption::new(s.clone(), s.clone()))
-            .collect();
+        let speaker_dropdown_open = self.speaker_dropdown_open;
+        let version_dropdown_open = self.version_dropdown_open;
+        let section_dropdown_open = self.section_dropdown_open;
 
-        let version_options: Vec<SelectOption> = self
-            .versions
-            .iter()
-            .map(|v| SelectOption::new(v.clone(), v.clone()))
-            .collect();
+        // Only access/sync the ~1,200-entry cached speaker options when the
+        // dropdown is actually open so closed frames do zero speaker work.
+        let speaker_options = speaker_dropdown_open.then(|| self.speaker_options());
 
-        let section_options: Vec<SelectOption> = PlotSection::all()
-            .iter()
-            .map(|s| SelectOption::new(s.label(), s.label()))
-            .collect();
+        let version_options: Vec<SelectOption> = if version_dropdown_open {
+            self.versions
+                .iter()
+                .map(|v| SelectOption::new(v.clone(), v.clone()))
+                .collect()
+        } else {
+            Vec::new()
+        };
+
+        let section_options: Vec<SelectOption> = if section_dropdown_open {
+            PlotSection::all()
+                .iter()
+                .map(|s| SelectOption::new(s.label(), s.label()))
+                .collect()
+        } else {
+            Vec::new()
+        };
 
         let current_speaker = self.selected_speaker.clone();
         let current_version = self.selected_version.clone();
         let current_section = self.current_section.label();
-        let speaker_dropdown_open = self.speaker_dropdown_open;
-        let version_dropdown_open = self.version_dropdown_open;
-        let section_dropdown_open = self.section_dropdown_open;
         let is_loading_speakers = self.speakers_load_state == LoadState::Loading;
         let is_loading_versions = self.versions_load_state == LoadState::Loading;
         let is_loading_data = self.data_load_state == LoadState::Loading;
@@ -1083,7 +1139,7 @@ impl SpinoramaApp {
 
     pub(super) fn render_speaker_dropdown(
         &mut self,
-        options: Vec<SelectOption>,
+        options: Option<Arc<[SelectOption]>>,
         current: Option<String>,
         is_open: bool,
         cx: &mut Context<Self>,
@@ -1140,7 +1196,7 @@ impl SpinoramaApp {
                         });
                     }),
             )
-            .when(is_open, |el| {
+            .when_some(options.filter(|_| is_open), |el, options| {
                 el.child(
                     deferred(
                         div()
@@ -1158,9 +1214,9 @@ impl SpinoramaApp {
                             .rounded(px(ds.corners.md))
                             .shadow_lg()
                             .py(px(ds.spacing.control_padding_y * 0.5))
-                            .children(options.into_iter().enumerate().map(|(i, opt)| {
-                                let is_selected = current.as_ref() == Some(&opt.value.to_string());
-                                let value = opt.value.to_string();
+                            .children(options.iter().enumerate().map(|(i, opt)| {
+                                let is_selected = current.as_deref() == Some(opt.value.as_ref());
+                                let value = opt.value.clone();
                                 let entity = entity.clone();
 
                                 div()
@@ -1176,10 +1232,10 @@ impl SpinoramaApp {
                                         el.text_color(theme.text_secondary)
                                             .hover(|s| s.bg(theme.surface_hover))
                                     })
-                                    .child(opt.label)
+                                    .child(opt.label.clone())
                                     .on_mouse_down(MouseButton::Left, move |_, _window, cx| {
                                         entity.update(cx, |this, cx| {
-                                            this.selected_speaker = Some(value.clone());
+                                            this.selected_speaker = Some(value.to_string());
                                             this.speaker_dropdown_open = false;
                                             // Clear previous data when changing speaker
                                             this.cea2034_curves.clear();
@@ -3149,5 +3205,34 @@ mod key_popup_tests {
             .update(&mut cx, |app, _window, _cx| app.key_input.clone())
             .expect("read app");
         assert_eq!(key, "ab");
+    }
+
+    #[gpui::test]
+    async fn speaker_options_cache_reuses_arc_until_speakers_change(cx: &mut TestAppContext) {
+        let window = open_popup(cx);
+        let mut cx = VisualTestContext::from_window(window.into(), cx);
+        cx.run_until_parked();
+        window
+            .update(&mut cx, |app, _window, _cx| {
+                app.speakers = vec!["KEF R3".to_string(), "Genelec 8341A".to_string()];
+                let first = app.speaker_options();
+                let second = app.speaker_options();
+                assert!(
+                    std::sync::Arc::ptr_eq(&first, &second),
+                    "unchanged speakers list must reuse the cached Arc<[SelectOption]>"
+                );
+                assert_eq!(first.len(), 2);
+                assert_eq!(first[0].value.as_ref(), "KEF R3");
+
+                app.speakers.push("Revel F208".to_string());
+                let third = app.speaker_options();
+                assert!(
+                    !std::sync::Arc::ptr_eq(&first, &third),
+                    "mutated speakers list must refresh the cached options"
+                );
+                assert_eq!(third.len(), 3);
+                assert_eq!(third[2].label.as_ref(), "Revel F208");
+            })
+            .expect("check speaker options cache");
     }
 }

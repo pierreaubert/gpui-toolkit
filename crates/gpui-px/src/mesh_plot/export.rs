@@ -729,16 +729,60 @@ impl MeshPlot {
     /// Return structured accessibility metadata for this mesh plot.
     pub fn accessibility_summary(&self) -> ChartAccessibilitySummary {
         let (horizontal, vertical) = view_axes(&self.view);
-        let points: Vec<[f64; 2]> = self
-            .mesh
-            .positions
-            .iter()
-            .copied()
-            .map(|point| project_2d(horizontal, vertical, point))
-            .collect();
         let (configured_x_range, configured_y_range) = self.axes.configured_ranges();
-        let x_range = configured_x_range.or_else(|| finite_domain(&points, 0));
-        let y_range = configured_y_range.or_else(|| finite_domain(&points, 1));
+        let (mesh_x_range, mesh_y_range) = if configured_x_range.is_some()
+            && configured_y_range.is_some()
+        {
+            (None, None)
+        } else if let Some((x, y)) = self.cached_planar_domains(horizontal, vertical) {
+            (Some(x), Some(y))
+        } else {
+            projected_finite_domains(&self.mesh.positions, horizontal, vertical)
+        };
+        let value_range = match self.cached_finite_field_range() {
+            super::mesh_plot_chart::CachedFieldRangeLookup::Hit(cached) => cached,
+            super::mesh_plot_chart::CachedFieldRangeLookup::Miss => {
+                self.field.as_ref().and_then(finite_field_range)
+            }
+        };
+        self.build_accessibility_summary(
+            horizontal,
+            vertical,
+            configured_x_range.or(mesh_x_range),
+            configured_y_range.or(mesh_y_range),
+            value_range,
+        )
+    }
+
+    /// Build structured accessibility metadata from already-cached planar
+    /// domains and field range without re-projecting vertices or re-scanning
+    /// field values.
+    pub(super) fn accessibility_summary_from_prepared(
+        &self,
+        horizontal: CoordinateAxis,
+        vertical: CoordinateAxis,
+        mesh_x_domain: [f64; 2],
+        mesh_y_domain: [f64; 2],
+        value_range: Option<[f64; 2]>,
+    ) -> ChartAccessibilitySummary {
+        let (configured_x_range, configured_y_range) = self.axes.configured_ranges();
+        self.build_accessibility_summary(
+            horizontal,
+            vertical,
+            configured_x_range.or(Some(mesh_x_domain)),
+            configured_y_range.or(Some(mesh_y_domain)),
+            value_range,
+        )
+    }
+
+    fn build_accessibility_summary(
+        &self,
+        horizontal: CoordinateAxis,
+        vertical: CoordinateAxis,
+        x_range: Option<[f64; 2]>,
+        y_range: Option<[f64; 2]>,
+        value_range: Option<[f64; 2]>,
+    ) -> ChartAccessibilitySummary {
         let (x_range, y_range) = match (x_range, y_range) {
             (Some(x), Some(y)) => {
                 let (x, y) = live_viewport(self, x, y);
@@ -746,7 +790,8 @@ impl MeshPlot {
             }
             (x, y) => (x, y),
         };
-        let value_range = self.field.as_ref().and_then(finite_field_range);
+        let displayed_range = value_range
+            .and_then(|range| self.color_range.resolve(range[0], range[1]).ok());
         let title = self.title.clone();
         let name = title.as_deref().unwrap_or("Mesh plot");
         let field_text = self.field.as_ref().map_or_else(
@@ -798,13 +843,10 @@ impl MeshPlot {
             x_range.map_or(0.0, |range| range[1]),
             y_range.map_or(0.0, |range| range[0]),
             y_range.map_or(0.0, |range| range[1]),
-            self.field
-                .as_ref()
-                .and_then(|_| resolved_value_range(self).ok().flatten())
-                .map_or_else(
-                    || "unavailable".to_string(),
-                    |range| format!("{:.3} to {:.3}", range[0], range[1])
-                ),
+            displayed_range.map_or_else(
+                || "unavailable".to_string(),
+                |range| format!("{:.3} to {:.3}", range[0], range[1])
+            ),
             if self.wireframe == Wireframe::Overlay {
                 "enabled."
             } else {
@@ -900,16 +942,42 @@ fn validate_for_export(plot: &MeshPlot) -> Result<(), ChartError> {
     Ok(())
 }
 
-fn resolved_value_range(plot: &MeshPlot) -> Result<Option<[f64; 2]>, ChartError> {
-    plot.field
-        .as_ref()
-        .and_then(finite_field_range)
-        .map_or(Ok(None), |range| {
-            plot.color_range.resolve(range[0], range[1]).map(Some)
-        })
+fn projected_finite_domains(
+    positions: &[[f64; 3]],
+    horizontal: CoordinateAxis,
+    vertical: CoordinateAxis,
+) -> (Option<[f64; 2]>, Option<[f64; 2]>) {
+    let mut x_min = f64::INFINITY;
+    let mut x_max = f64::NEG_INFINITY;
+    let mut y_min = f64::INFINITY;
+    let mut y_max = f64::NEG_INFINITY;
+    for &point in positions {
+        let [px, py] = project_2d(horizontal, vertical, point);
+        x_min = x_min.min(px);
+        x_max = x_max.max(px);
+        y_min = y_min.min(py);
+        y_max = y_max.max(py);
+    }
+    let x_range = (x_min.is_finite() && x_max.is_finite())
+        .then_some([x_min, x_max.max(x_min + f64::EPSILON)]);
+    let y_range = (y_min.is_finite() && y_max.is_finite())
+        .then_some([y_min, y_max.max(y_min + f64::EPSILON)]);
+    (x_range, y_range)
 }
 
-fn finite_field_range(field: &ScalarField) -> Option<[f64; 2]> {
+fn resolved_value_range(plot: &MeshPlot) -> Result<Option<[f64; 2]>, ChartError> {
+    let finite_range = match plot.cached_finite_field_range() {
+        super::mesh_plot_chart::CachedFieldRangeLookup::Hit(cached) => cached,
+        super::mesh_plot_chart::CachedFieldRangeLookup::Miss => {
+            plot.field.as_ref().and_then(finite_field_range)
+        }
+    };
+    finite_range.map_or(Ok(None), |range| {
+        plot.color_range.resolve(range[0], range[1]).map(Some)
+    })
+}
+
+pub(super) fn finite_field_range(field: &ScalarField) -> Option<[f64; 2]> {
     let mut min = f64::INFINITY;
     let mut max = f64::NEG_INFINITY;
     let mut seen = false;

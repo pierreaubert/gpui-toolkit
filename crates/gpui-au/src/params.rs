@@ -165,13 +165,19 @@ impl AuParameter {
     /// Store a value, clamped to `[min, max]`. Non-finite inputs are ignored
     /// (the current value is kept). Returns the stored value.
     pub fn set(&self, value: f32) -> f32 {
+        self.set_with_changed(value).0
+    }
+
+    fn set_with_changed(&self, value: f32) -> (f32, bool) {
+        let prev = self.value_bits.load(Ordering::Relaxed);
         let stored = if value.is_finite() {
             value.clamp(self.min_value, self.max_value)
         } else {
-            self.get()
+            f32::from_bits(prev)
         };
-        self.value_bits.store(stored.to_bits(), Ordering::Relaxed);
-        stored
+        let next = stored.to_bits();
+        let prev = self.value_bits.swap(next, Ordering::Relaxed);
+        (stored, prev != next)
     }
 
     /// Current value scaled to `0..=1` across `[min, max]`.
@@ -288,6 +294,10 @@ pub struct AuParameterTree {
     observers: Mutex<Vec<(u64, AuParamObserver)>>,
     observer_count: AtomicUsize,
     next_observer: AtomicU64,
+    /// Monotonic counter bumped lock-free on parameter registration or value
+    /// change so the UI frame pump can detect real-time audio/automation
+    /// updates in O(1) without registering a locking observer.
+    change_generation: AtomicU64,
 }
 
 impl Drop for AuParameterTree {
@@ -328,6 +338,7 @@ impl AuParameterTree {
             observers: Mutex::new(Vec::new()),
             observer_count: AtomicUsize::new(0),
             next_observer: AtomicU64::new(1),
+            change_generation: AtomicU64::new(0),
         }
     }
 
@@ -382,7 +393,15 @@ impl AuParameterTree {
         writer.in_order.push(param);
         let prev_lookup = self.lookup.swap(next_lookup, Ordering::AcqRel);
         writer.retired.push(prev_lookup);
+        self.change_generation.fetch_add(1, Ordering::Release);
         Ok(())
+    }
+
+    /// Lock-free monotonic generation counter incremented whenever a parameter
+    /// is added or its value changes.
+    #[must_use]
+    pub fn change_generation(&self) -> u64 {
+        self.change_generation.load(Ordering::Acquire)
     }
 
     /// Number of registered parameters.
@@ -405,7 +424,10 @@ impl AuParameterTree {
             .current_lookup()
             .find(id)
             .ok_or(AuParamError::UnknownParameter(id))?;
-        let stored = param.set(value);
+        let (stored, changed) = param.set_with_changed(value);
+        if changed {
+            self.change_generation.fetch_add(1, Ordering::Release);
+        }
         if self.observer_count.load(Ordering::Acquire) > 0 {
             let callbacks: SmallVec<[AuParamObserver; 4]> = self
                 .observers

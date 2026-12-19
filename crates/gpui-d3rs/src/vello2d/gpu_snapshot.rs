@@ -10,7 +10,7 @@
 //! host renderer — including Metal, where the live custom-draw path never
 //! dispatches and a forced-GPU element would paint nothing.
 
-use crate::vello2d::{ChartScene, to_vello_scene};
+use crate::vello2d::{ChartScene, encode_into_vello_scene};
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
@@ -54,19 +54,20 @@ struct PooledTarget {
     texture: wgpu::Texture,
     view: wgpu::TextureView,
     staging: wgpu::Buffer,
-    scratch: Vec<u8>,
     padded_row_bytes: u32,
     byte_cost: usize,
 }
 
 /// Pooled headless GPU Vello rasterizer keyed by physical `(width, height)`.
 ///
-/// Reuses `(wgpu::Texture, wgpu::TextureView, wgpu::Buffer, Vec<u8>)` across
-/// uncached frames instead of creating and destroying GPU allocations per frame.
+/// Reuses `(wgpu::Texture, wgpu::TextureView, wgpu::Buffer)` and an internal
+/// `vello::Scene` across uncached frames instead of creating and destroying
+/// GPU allocations per frame.
 pub struct GpuSceneSnapshotter {
     device: wgpu::Device,
     queue: wgpu::Queue,
     renderer: Renderer,
+    vello_scene: vello::Scene,
     pool: HashMap<(u32, u32), PooledTarget>,
     pool_order: VecDeque<(u32, u32)>,
     pool_bytes: usize,
@@ -131,6 +132,7 @@ impl GpuSceneSnapshotter {
             device,
             queue,
             renderer,
+            vello_scene: vello::Scene::new(),
             pool: HashMap::new(),
             pool_order: VecDeque::new(),
             pool_bytes: 0,
@@ -154,7 +156,7 @@ impl GpuSceneSnapshotter {
         let staging_bytes = u64::from(padded_row_bytes)
             .checked_mul(u64::from(height))
             .ok_or_else(|| SnapshotError::Readback("staging size overflow".to_string()))?;
-        let scratch_len = (width as usize)
+        let texture_bytes = (width as usize)
             .checked_mul(height as usize)
             .and_then(|px| px.checked_mul(4))
             .ok_or_else(|| SnapshotError::Readback("output size overflow".to_string()))?;
@@ -179,14 +181,11 @@ impl GpuSceneSnapshotter {
             usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
             mapped_at_creation: false,
         });
-        let byte_cost = scratch_len
-            .saturating_mul(2)
-            .saturating_add(staging_bytes as usize);
+        let byte_cost = texture_bytes.saturating_add(staging_bytes as usize);
         Ok(PooledTarget {
             texture,
             view,
             staging,
-            scratch: vec![0u8; scratch_len],
             padded_row_bytes,
             byte_cost,
         })
@@ -227,12 +226,16 @@ impl GpuSceneSnapshotter {
     ) -> Result<(Vec<u8>, bool), SnapshotError> {
         let width = width.max(1);
         let height = height.max(1);
-        let vello_scene = to_vello_scene(scene, Affine::scale(f64::from(scale.max(0.01))));
+        encode_into_vello_scene(
+            scene,
+            Affine::scale(f64::from(scale.max(0.01))),
+            &mut self.vello_scene,
+        );
 
-        //Oversized single frame bypasses pool retention while still executing cleanly.
+        // Oversized single frame bypasses pool retention while still executing cleanly.
         let est_cost = (width as usize)
             .saturating_mul(height as usize)
-            .saturating_mul(12);
+            .saturating_mul(8);
         let mut transient_target = if est_cost > MAX_POOLED_BYTES {
             Some(Self::create_target(&self.device, width, height)?)
         } else {
@@ -244,6 +247,7 @@ impl GpuSceneSnapshotter {
             device,
             queue,
             renderer,
+            vello_scene,
             pool,
             ..
         } = self;
@@ -258,7 +262,7 @@ impl GpuSceneSnapshotter {
             .render_to_texture(
                 device,
                 queue,
-                &vello_scene,
+                vello_scene,
                 &target.view,
                 &RenderParams {
                     base_color: Color::TRANSPARENT,
@@ -311,9 +315,13 @@ impl GpuSceneSnapshotter {
 
         let row_bytes = width as usize * 4;
         let padded_row_bytes = target.padded_row_bytes as usize;
+        let out_len = row_bytes
+            .checked_mul(height as usize)
+            .ok_or_else(|| SnapshotError::Readback("output size overflow".to_string()))?;
+        let mut out = vec![0u8; out_len];
         let data = slice.get_mapped_range();
         let mut has_coverage = false;
-        for (y, dst_row) in target.scratch.chunks_exact_mut(row_bytes).enumerate() {
+        for (y, dst_row) in out.chunks_exact_mut(row_bytes).enumerate() {
             let start = y * padded_row_bytes;
             let src_row = &data[start..start + row_bytes];
             if swizzle_bgra {
@@ -328,7 +336,7 @@ impl GpuSceneSnapshotter {
         if swizzle_bgra && !has_coverage {
             return Ok((Vec::new(), false));
         }
-        Ok((target.scratch.clone(), has_coverage))
+        Ok((out, has_coverage))
     }
 
     /// Render `scene` on GPU and return premultiplied RGBA8 pixels.

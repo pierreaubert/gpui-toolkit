@@ -1,4 +1,4 @@
-use super::super::{SpinoramaApp, CONTOUR_SPL_RANGE};
+use super::super::{CONTOUR_SPL_RANGE, SpinoramaApp, Surface3DConfigKey};
 use crate::api::DirectivityData;
 use crate::types::Colormap;
 use d3rs::gpu3d::{
@@ -149,12 +149,9 @@ impl SpinoramaApp {
             );
         }
 
-        // Get frequency values from the first horizontal curve
-        let freq_values: Vec<f64> = directivity.horizontal[0]
-            .freq
-            .as_slice()
-            .unwrap_or(&[])
-            .to_vec();
+        // Borrow frequency values directly from the first horizontal curve
+        // without allocating a Vec<f64> on every orbit frame.
+        let freq_values: &[f64] = directivity.horizontal[0].freq.as_slice().unwrap_or(&[]);
         let freq_count = freq_values.len();
 
         if freq_count == 0 {
@@ -171,6 +168,8 @@ impl SpinoramaApp {
             self.sphere_freq_idx = freq_count.saturating_sub(1);
         }
         let current_freq = freq_values[self.sphere_freq_idx];
+        let freq_min = freq_values.first().copied().unwrap_or(20.0).max(1.0);
+        let freq_max = freq_values.last().copied().unwrap_or(20000.0);
 
         // Get angle ranges from data without intermediate Vec allocations
         let h_min = directivity
@@ -196,26 +195,48 @@ impl SpinoramaApp {
 
         let colormap = self.contour_colormap.surface_colormap();
 
-        let config = Surface3DConfig::new()
-            .colormap(colormap)
-            .wireframe(self.surface_wireframe)
-            .background_color(theme.surface.r, theme.surface.g, theme.surface.b)
-            .opacity(self.surface_opacity)
-            .isolines(self.surface_isolines)
-            .plot_type(SurfacePlotType::Spherical)
-            .camera_position(
-                5.0,
-                self.surface_rotation_azimuth,
-                self.surface_rotation_elevation,
-            );
+        let config_key = Surface3DConfigKey {
+            colormap: self.contour_colormap,
+            wireframe: self.surface_wireframe,
+            background_rgb_bits: [
+                theme.surface.r.to_bits(),
+                theme.surface.g.to_bits(),
+                theme.surface.b.to_bits(),
+            ],
+            opacity_bits: self.surface_opacity.to_bits(),
+            isolines: self.surface_isolines,
+            show_grid: false,
+            chart_only: false,
+            azimuth_bits: self.surface_rotation_azimuth.to_bits(),
+            elevation_bits: self.surface_rotation_elevation.to_bits(),
+            spherical: true,
+        };
+        let build_config = || {
+            Surface3DConfig::new()
+                .colormap(colormap)
+                .wireframe(self.surface_wireframe)
+                .background_color(theme.surface.r, theme.surface.g, theme.surface.b)
+                .opacity(self.surface_opacity)
+                .isolines(self.surface_isolines)
+                .plot_type(SurfacePlotType::Spherical)
+                .camera_position(
+                    5.0,
+                    self.surface_rotation_azimuth,
+                    self.surface_rotation_elevation,
+                )
+        };
 
         let revision = (self.contour_data_revision, self.sphere_freq_idx);
-        // Check revision BEFORE computing z_values: camera drags and style toggles
-        // skip the entire 73x37 grid evaluation and Surface3DData::from_grid build.
+        // Check revision and config_key BEFORE computing z_values or calling
+        // set_config: camera drags skip both the 73x37 grid rebuild and the
+        // geometry_cache invalidation inside Surface3DElement::set_config.
         let surface_element = if let Some(element) = self.sphere_element.as_mut()
             && self.sphere_data_revision == Some(revision)
         {
-            element.set_config(config);
+            if self.sphere_config_key != Some(config_key) {
+                element.set_config(build_config());
+                self.sphere_config_key = Some(config_key);
+            }
             element.clone()
         } else {
                 let h_steps = 73; // -180 to 180 in 5° steps
@@ -260,9 +281,12 @@ impl SpinoramaApp {
                     .with_z_range(CONTOUR_SPL_RANGE.0, CONTOUR_SPL_RANGE.1)
                     .with_z_ticks(vec![-30.0, -20.0, -10.0, 0.0, 3.0]);
 
+                let config = build_config();
                 let element = if let Some(element) = self.sphere_element.as_mut() {
                     element.set_data(surface_data);
-                    element.set_config(config);
+                    if self.sphere_config_key != Some(config_key) {
+                        element.set_config(config);
+                    }
                     element.clone()
                 } else {
                     let element = Surface3DElement::new(surface_data, config)
@@ -271,6 +295,7 @@ impl SpinoramaApp {
                     element
                 };
                 self.sphere_data_revision = Some(revision);
+                self.sphere_config_key = Some(config_key);
                 element
             };
 
@@ -370,14 +395,11 @@ impl SpinoramaApp {
 
         // Frequency slider - uses log scale to match audio perception
         // Slider value is log10(freq), mapped to nearest data index
-        let freq_min = freq_values.first().copied().unwrap_or(20.0).max(1.0);
-        let freq_max = freq_values.last().copied().unwrap_or(20000.0);
         let log_min = freq_min.log10() as f32;
         let log_max = freq_max.log10() as f32;
         let current_log_freq = current_freq.log10() as f32;
 
         let entity_freq = cx.entity().clone();
-        let freq_values_clone = freq_values.clone();
         let freq_slider = Slider::new("freq-slider")
             .value(current_log_freq)
             .min(log_min)
@@ -389,20 +411,28 @@ impl SpinoramaApp {
             .on_change(move |log_value, _window, cx| {
                 // Convert log value back to frequency
                 let target_freq = 10.0_f64.powf(f64::from(log_value));
-                // Find nearest index in freq_values
-                let nearest_idx = freq_values_clone
-                    .iter()
-                    .enumerate()
-                    .min_by(|(_, a), (_, b)| {
-                        let da = (*a - target_freq).abs();
-                        let db = (*b - target_freq).abs();
-                        da.partial_cmp(&db).unwrap_or(std::cmp::Ordering::Equal)
-                    })
-                    .map_or(0, |(i, _)| i);
-
                 entity_freq.update(cx, |this, cx| {
-                    this.sphere_freq_idx = nearest_idx;
-                    cx.notify();
+                    let nearest_idx = this
+                        .directivity_data
+                        .as_ref()
+                        .and_then(|d| d.horizontal.first())
+                        .and_then(|c| c.freq.as_slice())
+                        .and_then(|freqs| {
+                            freqs
+                                .iter()
+                                .enumerate()
+                                .min_by(|(_, a), (_, b)| {
+                                    let da = (*a - target_freq).abs();
+                                    let db = (*b - target_freq).abs();
+                                    da.partial_cmp(&db).unwrap_or(std::cmp::Ordering::Equal)
+                                })
+                                .map(|(i, _)| i)
+                        })
+                        .unwrap_or(0);
+                    if this.sphere_freq_idx != nearest_idx {
+                        this.sphere_freq_idx = nearest_idx;
+                        cx.notify();
+                    }
                 });
             });
 

@@ -99,6 +99,7 @@ impl_express_builder_methods!(SankeyBuilder);
 impl_express_chart!(SankeyChart);
 
 /// Create a Sankey diagram builder from node labels and `(source_idx, target_idx, value)` links.
+#[track_caller]
 pub fn sankey<S: AsRef<str>>(nodes: &[S], links: &[(usize, usize, f64)]) -> SankeyBuilder {
     SankeyBuilder {
         nodes: nodes.iter().map(|n| n.as_ref().to_string()).collect(),
@@ -390,6 +391,7 @@ impl_express_builder_methods!(ChordBuilder);
 impl_express_chart!(ChordChart);
 
 /// Create a circular Chord diagram builder from group labels and a square flow matrix.
+#[track_caller]
 pub fn chord<S: AsRef<str>>(labels: &[S], matrix: &[Vec<f64>]) -> ChordBuilder {
     ChordBuilder {
         labels: labels.iter().map(|s| s.as_ref().to_string()).collect(),
@@ -653,6 +655,7 @@ impl_express_builder_methods!(NetworkBuilder);
 impl_express_chart!(NetworkChart);
 
 /// Create a force-directed network graph builder from node labels and `(source, target)` edges.
+#[track_caller]
 pub fn network<S: AsRef<str>>(nodes: &[S], edges: &[(usize, usize)]) -> NetworkBuilder {
     NetworkBuilder {
         nodes: nodes.iter().map(|s| s.as_ref().to_string()).collect(),

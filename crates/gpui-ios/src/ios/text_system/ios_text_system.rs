@@ -144,7 +144,14 @@ impl PlatformTextSystem for IosTextSystem {
     }
 
     fn layout_line(&self, text: &str, font_size: Pixels, font_runs: &[FontRun]) -> Arc<LineLayout> {
-        if let Some(layout) = self.0.read().cached_layout_line(text, font_size, font_runs) {
+        // Read-lock fast path checks only the current generation so entries
+        // living in `previous` fall through to the write lock and get promoted
+        // back into `current` instead of being evicted on the next swap.
+        if let Some(layout) = self
+            .0
+            .read()
+            .cached_layout_line_current(text, font_size, font_runs)
+        {
             return layout;
         }
         self.0.write().layout_line(text, font_size, font_runs)

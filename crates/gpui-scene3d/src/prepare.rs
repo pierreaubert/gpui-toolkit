@@ -164,17 +164,18 @@ type PointChunkParts = (Vec<f32>, Vec<f32>, Vec<u32>, Option<gpui_mesh::Bounds>)
 fn point_chunk_parts(
     dataset: &gpui_mesh::DataSet,
     origin: [f64; 3],
-    chunk: &gpui_mesh::SurfaceChunk,
+    point_ids: &[u32],
+    mut indices: Vec<u32>,
     point_scalars: Option<&[f64]>,
     valid: Option<&[bool]>,
     transport: crate::scalar::ScalarTransport,
 ) -> Result<PointChunkParts, SceneError> {
-    let vertex_count = chunk.point_ids.len();
+    let vertex_count = point_ids.len();
     let mut positions = Vec::with_capacity(vertex_count * 3);
     let mut scalars = vec![0.0f32; vertex_count];
     let mut min = [f64::INFINITY; 3];
     let mut max = [f64::NEG_INFINITY; 3];
-    for (local, &point) in chunk.point_ids.iter().enumerate() {
+    for (local, &point) in point_ids.iter().enumerate() {
         let p = dataset.positions[point as usize];
         for axis in 0..3 {
             min[axis] = min[axis].min(p[axis]);
@@ -193,7 +194,6 @@ fn point_chunk_parts(
             };
         }
     }
-    let mut indices = chunk.indices.clone();
     // Reject triangles touching missing samples before either backend.
     // GPU correctness must not depend on NaN interpolation/fast-math rules.
     if scalars.iter().any(|value| !value.is_finite()) {
@@ -321,8 +321,7 @@ pub(crate) fn prepare_chunks_with_bounds_and_limits(
             max_triangles,
             limits,
             |chunk, owners| {
-                let point_ids: std::sync::Arc<[u32]> = chunk.point_ids.clone().into();
-                if let Some((gpu_chunk, split_orig)) = cell_chunk(
+                if let Some((gpu_chunk, point_ids, split_orig)) = cell_chunk(
                     dataset,
                     origin,
                     chunk,
@@ -336,7 +335,7 @@ pub(crate) fn prepare_chunks_with_bounds_and_limits(
                     seen.as_mut(),
                 )? {
                     out.push(gpu_chunk);
-                    out_point_ids.push(point_ids);
+                    out_point_ids.push(point_ids.into());
                     split_provenance.push(split_orig);
                 }
                 Ok::<(), SceneError>(())
@@ -368,8 +367,15 @@ pub(crate) fn prepare_chunks_with_bounds_and_limits(
         max_triangles,
         limits,
         |chunk, _owners| {
-            let (positions, scalars, indices, chunk_bounds) =
-                point_chunk_parts(dataset, origin, &chunk, point_scalars, valid, transport)?;
+            let (positions, scalars, indices, chunk_bounds) = point_chunk_parts(
+                dataset,
+                origin,
+                &chunk.point_ids,
+                chunk.indices,
+                point_scalars,
+                valid,
+                transport,
+            )?;
             global.accumulate(
                 &chunk.point_ids,
                 &positions,
@@ -506,6 +512,8 @@ struct CellScalars<'a> {
     transport: crate::scalar::ScalarTransport,
 }
 
+type CellChunkParts = (GpuChunk, Vec<u32>, Vec<u32>);
+
 fn cell_chunk(
     dataset: &gpui_mesh::DataSet,
     origin: [f64; 3],
@@ -514,7 +522,7 @@ fn cell_chunk(
     scalar_input: CellScalars<'_>,
     global: &mut GlobalNormals,
     seen_edges: Option<&mut std::collections::HashSet<u64>>,
-) -> Result<Option<(GpuChunk, Vec<u32>)>, SceneError> {
+) -> Result<Option<CellChunkParts>, SceneError> {
     let CellScalars {
         values,
         valid,
@@ -524,6 +532,7 @@ fn cell_chunk(
     if !owners.iter().any(|&cell| valid_cell(cell)) {
         return Ok(None);
     }
+    let orig_point_len = chunk.point_ids.len();
     let chunk_bounds = chunk_world_bounds(dataset, &chunk.point_ids);
     let mut scalars = vec![f32::NAN; chunk.point_ids.len()];
     for (tri, &cell) in chunk.indices.as_chunks::<3>().0.iter().zip(owners) {
@@ -595,7 +604,9 @@ fn cell_chunk(
     positions.shrink_to_fit();
     scalars.shrink_to_fit();
     let edges = if wireframe {
-        wireframe_edges(&chunk.indices, &chunk.point_ids, seen_edges)
+        let edges = wireframe_edges(&chunk.indices, &chunk.point_ids, seen_edges);
+        chunk.point_ids.truncate(orig_point_len);
+        edges
     } else {
         Vec::new()
     };
@@ -610,6 +621,7 @@ fn cell_chunk(
             indices: chunk.indices,
             edges,
         },
+        chunk.point_ids,
         split_orig,
     )))
 }

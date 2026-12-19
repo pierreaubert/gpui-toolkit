@@ -64,11 +64,10 @@ impl RegisteredSceneDraw {
             return Ok(input.gpu_supported);
         }
         let key = RenderKey::new(scene, camera, size)?;
-        let same_geometry = if let Some(input) = &state.input {
-            input.key.geometry_matches(scene)?
-        } else {
-            false
-        };
+        let same_geometry = state
+            .input
+            .as_ref()
+            .is_some_and(|input| input.key.same_geometry(&key));
         let topology_supported = if same_geometry {
             state
                 .input
@@ -274,8 +273,7 @@ impl ResourceFailure {
             device: ctx.device.clone(),
             format,
             camera_sensitive: false,
-            key: RenderKey::new(&input.scene, input.camera, input.size)
-                .expect("presentation input already validated"),
+            key: input.key.clone(),
         }
     }
 
@@ -1056,5 +1054,36 @@ mod tests {
             1,
             "static presentation revision reused"
         );
+    }
+
+    #[test]
+    fn camera_updates_never_scan_scalar_field_values() {
+        use gpui_mesh::{DataSet, Field};
+        let data = DataSet::structured_grid("camera-scalar", [8; 3], [-1.0; 3], [1.0; 3])
+            .unwrap()
+            .with_field(Field::scalar("p", vec![0.5; 512]));
+        let mut scene = Scene::new().with_actor(
+            crate::Actor::new(data).coloured_by("p", crate::TransferFunction::viridis([0.0, 1.0])),
+        );
+        let mut camera = Camera::fitted(scene.bounds().unwrap());
+        let draw = RegisteredSceneDraw::new();
+        crate::retained::reset_scalar_pattern_scans();
+        assert!(draw.update(&scene, camera, [96, 64]).unwrap());
+        for _ in 0..32 {
+            camera.orbit(0.02, 0.01);
+            assert!(draw.update(&scene, camera, [96, 64]).unwrap());
+        }
+        assert_eq!(
+            crate::retained::scalar_pattern_scans(),
+            0,
+            "camera moves must not scan actor scalar fields"
+        );
+        assert_eq!(draw.draw.state.borrow().compatibility_scans, 1);
+
+        // Mutating scalars still invalidates geometry identity and triggers rescan.
+        scene.actors[0].dataset.point_data[0] = Field::scalar("p", vec![0.75; 512]);
+        assert!(draw.update(&scene, camera, [96, 64]).unwrap());
+        assert_eq!(draw.draw.state.borrow().compatibility_scans, 2);
+        assert_eq!(crate::retained::scalar_pattern_scans(), 0);
     }
 }

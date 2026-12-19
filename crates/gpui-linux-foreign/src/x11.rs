@@ -210,13 +210,18 @@ pub fn linux_x11_request_frame(editor_id: u64) {
     });
 }
 
-/// Host-driven resize. Invalid geometry is ignored; bounds track the
+/// Host-driven resize. Invalid geometry is ignored, and unchanged
+/// `(width, height, scale)` notifications short-circuit without re-running
+/// surface reconfiguration or invalidation. Otherwise bounds track the
 /// newest host size immediately while the surface reconfigure is debounced.
 pub fn linux_x11_resize(editor_id: u64, width: u32, height: u32, scale: f32) {
     let Some(bounds) = ForeignBounds::new(width, height, scale) else {
         return;
     };
     with_editor(editor_id, ForeignBackend::X11, |editor| {
+        if !editor.bounds.get().differs_from(bounds) {
+            return;
+        }
         editor.bounds.set(bounds);
         editor
             .scheduler

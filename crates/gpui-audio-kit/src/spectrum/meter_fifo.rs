@@ -1,21 +1,21 @@
 //! Realtime-safe meter bridge between the audio thread and meter UI.
 //!
 //! The audio (DSP) thread must never allocate, block on the UI thread, or
-//! touch GPUI state. [`MeterFifo`] is a triple-buffered level/meter frame
-//! store: the producer publishes fixed-size `&[f32]` frames with a bounded
-//! copy, and the UI thread snapshots the latest published frame into a
-//! caller-owned buffer it reuses across frames.
+//! touch GPUI state. [`MeterFifo`] is a lock-free triple-buffered level/meter
+//! frame store: the producer publishes fixed-size `&[f32]` frames into atomic
+//! slots with a bounded copy, and the UI thread snapshots the latest published
+//! frame into a caller-owned buffer it reuses across frames.
 //!
 //! Triple buffering (instead of a mutex around one buffer) means the
 //! producer never waits on a UI-thread snapshot: it always owns a private
 //! slot to write into, and publishing is a single atomic index exchange.
-//! Per-slot locks are only ever taken on the thread-owned slot, so they are
-//! uncontended by construction (lock poisoning is still tolerated by
-//! recovering the inner buffer).
+//! Each sample slot uses `AtomicU32` with `Relaxed` element stores/loads
+//! synchronized by `AcqRel` slot-ownership transitions in [`FifoState`], so
+//! the realtime audio writer is 100% lock-free with zero `unsafe`.
 
 use std::sync::Arc;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering};
 
 const MAX_SLOTS: usize = 3;
 
@@ -60,20 +60,24 @@ impl FifoState {
     }
 
     /// Adopt the latest published slot as the private read slot when a new
-    /// frame arrived since the last snapshot. Returns the read slot index.
+    /// frame arrived since the last snapshot. Returns `(read_slot, fresh)`.
     fn acquire(&self) -> (usize, bool) {
-        let mut fresh = false;
-        let _ = self
+        match self
             .0
             .try_update(Ordering::AcqRel, Ordering::Acquire, |state| {
                 let (write, read, shared, dirty) = Self::unpack(state);
-                dirty.then(|| {
-                    fresh = true;
-                    Self::pack(write, shared, read, false)
-                })
-            });
-        let (_, read, _, _) = Self::unpack(self.0.load(Ordering::Acquire));
-        (read, fresh)
+                dirty.then(|| Self::pack(write, shared, read, false))
+            }) {
+            Ok(prev) => {
+                // `prev`'s `shared` slot just rotated into `read`.
+                let (_, _, prev_shared, _) = Self::unpack(prev);
+                (prev_shared, true)
+            }
+            Err(curr) => {
+                let (_, read, _, _) = Self::unpack(curr);
+                (read, false)
+            }
+        }
     }
 
     #[cfg(test)]
@@ -92,9 +96,16 @@ fn unpoisoned<'a, T>(
 }
 
 struct MeterFifoInner {
-    slots: [Mutex<Vec<f32>>; MAX_SLOTS],
+    slots: [Box<[AtomicU32]>; MAX_SLOTS],
     state: FifoState,
     channels: usize,
+    /// Monotonic generation incremented on the consumer side whenever
+    /// `acquire()` adopts a fresh frame. Never touched by `push_frame`.
+    read_gen: AtomicU64,
+    /// Consumer-side cached `Arc<[f32]>` paired with the `read_gen` it
+    /// represents so `snapshot_shared` reuses the last `Arc<[f32]>` without
+    /// allocating when no new frame has arrived. Never touched by `push_frame`.
+    cached_shared: Mutex<(u64, Arc<[f32]>)>,
 }
 
 /// Triple-buffered audio level frame store shared between the DSP thread
@@ -111,11 +122,19 @@ impl MeterFifo {
     /// Create a FIFO for `channels` meter channels. All slots are
     /// pre-sized so the audio thread never allocates after construction.
     pub fn new(channels: usize) -> Self {
+        let initial_shared: Arc<[f32]> = Arc::from(vec![0.0_f32; channels]);
         Self {
             inner: Arc::new(MeterFifoInner {
-                slots: std::array::from_fn(|_| Mutex::new(vec![0.0; channels])),
+                slots: std::array::from_fn(|_| {
+                    (0..channels)
+                        .map(|_| AtomicU32::new(0))
+                        .collect::<Vec<_>>()
+                        .into_boxed_slice()
+                }),
                 state: FifoState::new(),
                 channels,
+                read_gen: AtomicU64::new(0),
+                cached_shared: Mutex::new((0, initial_shared)),
             }),
         }
     }
@@ -128,28 +147,45 @@ impl MeterFifo {
     /// Publish one frame from the audio thread.
     ///
     /// Copies `min(frame.len(), channels)` samples into the private write
-    /// slot and publishes it. Never allocates and never blocks on the UI
-    /// thread: the slot lock is uncontended by construction. Trailing
-    /// channels beyond the frame are zeroed, so a short frame can never
-    /// publish stale trailing values from an earlier frame that used the
-    /// same slot (slots are reused round-robin).
+    /// slot and publishes it. Never allocates, never takes a lock, and never
+    /// blocks on the UI thread. Trailing channels beyond the frame are
+    /// zeroed, so a short frame can never publish stale trailing values from
+    /// an earlier frame that used the same slot (slots are reused
+    /// round-robin).
     pub fn push_frame(&self, frame: &[f32]) {
         let state = self.inner.state.0.load(Ordering::Acquire);
         let (write, _, _, _) = FifoState::unpack(state);
-        {
-            let mut slot = unpoisoned(self.inner.slots[write].lock());
-            for (dst, src) in slot.iter_mut().zip(frame.iter()) {
-                *dst = *src;
-            }
-            // Zero the tail the zip could not reach: the slot may still hold
-            // samples from an earlier frame, which would be published as
-            // fresh readings.
-            let tail = frame.len().min(self.inner.channels);
-            for dst in slot.iter_mut().skip(tail) {
-                *dst = 0.0;
-            }
+        let slot = &self.inner.slots[write];
+        for (dst, &src) in slot.iter().zip(frame.iter()) {
+            dst.store(src.to_bits(), Ordering::Relaxed);
+        }
+        // Zero the tail the zip could not reach: the slot may still hold
+        // samples from an earlier frame, which would be published as
+        // fresh readings.
+        let tail = frame.len().min(self.inner.channels);
+        for dst in slot.iter().skip(tail) {
+            dst.store(0, Ordering::Relaxed);
         }
         self.inner.state.publish();
+    }
+
+    fn copy_slot(&self, slot_index: usize, out: &mut [f32]) {
+        let slot = &self.inner.slots[slot_index];
+        for (dst, src) in out.iter_mut().zip(slot.iter()) {
+            *dst = f32::from_bits(src.load(Ordering::Relaxed));
+        }
+    }
+
+    fn snapshot_inner(&self, out: &mut Vec<f32>) -> (usize, bool) {
+        let (read, fresh) = self.inner.state.acquire();
+        if out.len() != self.inner.channels {
+            out.resize(self.inner.channels, 0.0);
+        }
+        if fresh {
+            self.copy_slot(read, out);
+            self.inner.read_gen.fetch_add(1, Ordering::Relaxed);
+        }
+        (read, fresh)
     }
 
     /// Copy the latest published frame into `out`, growing it only when its
@@ -159,26 +195,31 @@ impl MeterFifo {
     /// Returns `true` when a frame published since the previous snapshot was
     /// adopted; `false` means `out` still holds the previous contents.
     pub fn snapshot(&self, out: &mut Vec<f32>) -> bool {
-        let (read, fresh) = self.inner.state.acquire();
-        if out.len() != self.inner.channels {
-            out.resize(self.inner.channels, 0.0);
-        }
-        if fresh {
-            let slot = unpoisoned(self.inner.slots[read].lock());
-            out.copy_from_slice(&slot);
-        }
-        fresh
+        self.snapshot_inner(out).1
     }
 
-    /// Snapshot into `scratch` and wrap the result as a shared magnitude
-    /// buffer ready for [`super::SpectrumElement::new`].
+    /// Snapshot into `scratch` and return a shared magnitude buffer ready for
+    /// [`super::SpectrumElement::new`].
     ///
-    /// The `Arc` wrap allocates once per call; keep one `scratch` buffer in
-    /// view state and call this only when [`Self::snapshot`] reports a fresh
-    /// frame to avoid per-frame allocation.
+    /// When no new frame has been published since the previous snapshot, this
+    /// reuses the cached `Arc<[f32]>` without allocating. A fresh `Arc<[f32]>`
+    /// is only allocated when a new frame arrives.
     pub fn snapshot_shared(&self, scratch: &mut Vec<f32>) -> Arc<[f32]> {
-        self.snapshot(scratch);
-        Arc::from(scratch.as_slice())
+        let (read, fresh) = self.snapshot_inner(scratch);
+        let generation = self.inner.read_gen.load(Ordering::Relaxed);
+        let mut cached = unpoisoned(self.inner.cached_shared.lock());
+        if !fresh && cached.0 == generation {
+            return Arc::clone(&cached.1);
+        }
+        if !fresh {
+            // An earlier `snapshot()` call adopted a newer frame without
+            // updating `cached_shared`; mirror the current read slot into
+            // `scratch` so both `scratch` and the returned `Arc` stay current.
+            self.copy_slot(read, scratch);
+        }
+        let shared: Arc<[f32]> = Arc::from(scratch.as_slice());
+        *cached = (generation, Arc::clone(&shared));
+        shared
     }
 }
 
@@ -264,6 +305,45 @@ mod tests {
         let mut scratch = Vec::new();
         let shared = fifo.snapshot_shared(&mut scratch);
         assert_eq!(&*shared, &[-30.0_f32, -12.0, -6.0]);
+    }
+
+    #[test]
+    fn snapshot_shared_reuses_arc_when_no_new_frame_arrived() {
+        use std::sync::Arc;
+
+        let fifo = MeterFifo::new(3);
+        let mut scratch = Vec::new();
+
+        // Initial silence reuses the pre-allocated Arc across consecutive reads.
+        let s0 = fifo.snapshot_shared(&mut scratch);
+        let s1 = fifo.snapshot_shared(&mut scratch);
+        assert_eq!(&*s0, &[0.0_f32, 0.0, 0.0]);
+        assert!(Arc::ptr_eq(&s0, &s1));
+
+        // Fresh frame produces a new Arc, which is then reused until another frame arrives.
+        fifo.push_frame(&[-20.0, -10.0, -3.0]);
+        let s2 = fifo.snapshot_shared(&mut scratch);
+        let s3 = fifo.snapshot_shared(&mut scratch);
+        assert_eq!(&*s2, &[-20.0_f32, -10.0, -3.0]);
+        assert!(!Arc::ptr_eq(&s0, &s2));
+        assert!(Arc::ptr_eq(&s2, &s3));
+    }
+
+    #[test]
+    fn snapshot_shared_stays_in_sync_after_direct_snapshot_call() {
+        let fifo = MeterFifo::new(2);
+        let mut scratch = Vec::new();
+
+        // Direct `snapshot` consumes the dirty flag; a subsequent
+        // `snapshot_shared` must still observe the latest acquired frame.
+        fifo.push_frame(&[-15.0, -5.0]);
+        assert!(fifo.snapshot(&mut scratch));
+        assert_eq!(scratch, vec![-15.0, -5.0]);
+
+        let mut other_scratch = Vec::new();
+        let shared = fifo.snapshot_shared(&mut other_scratch);
+        assert_eq!(&*shared, &[-15.0_f32, -5.0]);
+        assert_eq!(other_scratch, vec![-15.0, -5.0]);
     }
 
     #[test]

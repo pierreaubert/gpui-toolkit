@@ -185,7 +185,7 @@ impl GameKind {
                 "Use the arrows to move, Up or X to rotate, Space to drop, and P to pause. Hold the surface controls to move or soft drop; two fingers work at once."
             }
             Self::Chess => {
-                "Select a piece, then a highlighted square. Full rules with a built-in AI. Arrows move the cursor, Enter selects, U undoes, F flips."
+                "Drag a piece to a highlighted square, or tap a piece then its destination. Full rules with a built-in AI. Arrows move the cursor, Enter selects, U undoes, F flips."
             }
             Self::Othello => {
                 "Place on a dotted square to outflank and flip rival discs. Black moves first. Arrows move the cursor, Enter places, U undoes, P passes."

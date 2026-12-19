@@ -21,6 +21,28 @@ MAX_MESH_FRAME_BYTES = 16 * 1024 * 1024
 MAX_MESH_RESOURCE_BYTES = 1 << 30
 MAX_MESH_CHUNKS = 4096
 
+FNV1A_64_OFFSET_BASIS = 0xCBF29CE484222325
+_FNV1A_64_PRIME = 0x100000001B3
+
+try:
+    from ._native import fnv1a_64 as _native_fnv1a_64  # type: ignore[attr-defined]
+except ImportError:
+    _native_fnv1a_64 = None
+
+
+def fnv1a_64(
+    data: bytes | bytearray | memoryview,
+    seed: int = FNV1A_64_OFFSET_BASIS,
+) -> int:
+    """Compute 64-bit FNV-1a checksum using the native extension when available."""
+    if _native_fnv1a_64 is not None:
+        raw = data if isinstance(data, bytes) else bytes(data)
+        return int(_native_fnv1a_64(raw, seed))
+    checksum = seed & 0xFFFFFFFFFFFFFFFF
+    for byte in data:
+        checksum = ((checksum ^ byte) * _FNV1A_64_PRIME) & 0xFFFFFFFFFFFFFFFF
+    return checksum
+
 
 class ResourceKind(str, Enum):
     ARRAY = "array"
@@ -104,10 +126,7 @@ class MeshFrame:
 
     @property
     def checksum(self) -> int:
-        checksum = 0xCBF29CE484222325
-        for byte in self.payload:
-            checksum = ((checksum ^ byte) * 0x100000001B3) & 0xFFFFFFFFFFFFFFFF
-        return checksum
+        return fnv1a_64(self.payload)
 
     def header(self) -> dict[str, object]:
         return {
@@ -289,14 +308,14 @@ class ResourceStore:
     ) -> Resource:
         return self.put_typed_array(id, values, shape=shape, dtype=dtype, kind=ResourceKind.MESH)
 
-    def iter_mesh_frames(
+    def _iter_validated_mesh_frames(
         self,
         resource: Resource,
         kind: str | MeshFrameKind,
         *,
         max_frame_bytes: int = MAX_MESH_FRAME_BYTES,
-    ) -> Iterator[tuple[dict[str, object], bytes]]:
-        """Yield deterministic, sequence-ordered wire chunks for a mesh resource."""
+    ) -> Iterator[MeshFrame]:
+        """Yield validated, sequence-ordered MeshFrame chunks for a mesh resource."""
         if resource.kind is not ResourceKind.MESH:
             raise ResourceError("mesh frames require a ResourceKind.MESH resource")
         if resource.byte_order.lower() not in {"little", "le"}:
@@ -324,7 +343,20 @@ class ResourceStore:
                 frame.validate()
             except ValueError as error:
                 raise ResourceError(str(error)) from error
-            yield frame.header(), chunk
+            yield frame
+
+    def iter_mesh_frames(
+        self,
+        resource: Resource,
+        kind: str | MeshFrameKind,
+        *,
+        max_frame_bytes: int = MAX_MESH_FRAME_BYTES,
+    ) -> Iterator[tuple[dict[str, object], bytes]]:
+        """Yield deterministic, sequence-ordered wire chunks for a mesh resource."""
+        for frame in self._iter_validated_mesh_frames(
+            resource, kind, max_frame_bytes=max_frame_bytes
+        ):
+            yield frame.header(), frame.payload
 
     def mesh_frames(
         self,
@@ -344,6 +376,13 @@ class ResourceStore:
         *,
         max_frame_bytes: int = MAX_MESH_FRAME_BYTES,
     ) -> None:
+        fast_sender = getattr(context, "_send_validated_mesh_frame", None)
+        if callable(fast_sender):
+            for frame in self._iter_validated_mesh_frames(
+                resource, kind, max_frame_bytes=max_frame_bytes
+            ):
+                fast_sender(frame)
+            return
         for header, payload in self.iter_mesh_frames(
             resource, kind, max_frame_bytes=max_frame_bytes
         ):

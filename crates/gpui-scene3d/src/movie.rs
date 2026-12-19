@@ -173,22 +173,23 @@ pub fn png_sequence(frames: &[TimedFrame]) -> Result<Vec<(String, Vec<u8>)>, Mov
 
 /// Muxes streaming frames to an H.264 MP4 written to `out`.
 ///
-/// Frames are encoded one at a time and fed to `ffmpeg` through a
-/// bounded queue ([`FEED_QUEUE_FRAMES`] encoded frames), while separate
-/// threads drain `ffmpeg` stdout into `out` and stderr into a capped
-/// buffer. Peak memory therefore stays frame-sized however long the
-/// movie is, and frames larger than an OS pipe buffer cannot deadlock
-/// against undrained output. Times are validated incrementally; on any
-/// failure the encoder is killed and `out` may hold a partial stream.
-/// Odd frame dimensions are padded to even sizes, as yuv420p requires.
+/// Raw RGBA frames are streamed directly to `ffmpeg` through a bounded
+/// queue ([`FEED_QUEUE_FRAMES`] frames) without a PNG round-trip, while
+/// separate threads drain `ffmpeg` stdout into `out` and stderr into a
+/// capped buffer. Peak memory therefore stays frame-sized however long
+/// the movie is, and frames larger than an OS pipe buffer cannot deadlock
+/// against undrained output. Times and frame dimensions are validated
+/// incrementally; on any failure the encoder is killed and `out` may hold
+/// a partial stream. Odd frame dimensions are padded to even sizes, as
+/// yuv420p requires.
 ///
 /// # Errors
 ///
 /// Returns an error for empty/non-increasing times, a non-positive or
-/// non-finite `fps`, a PNG failure, [`MovieError::Encoder`] when
-/// `ffmpeg` is missing or fails, or [`MovieError::Output`] when writing
-/// to `out` fails. Unavailable on wasm, where [`write_png_sequence`] is
-/// the export.
+/// non-finite `fps`, invalid or inconsistent frame dimensions/buffers,
+/// [`MovieError::Encoder`] when `ffmpeg` is missing or fails, or
+/// [`MovieError::Output`] when writing to `out` fails. Unavailable on
+/// wasm, where [`write_png_sequence`] is the export.
 #[cfg(all(feature = "mp4", not(target_family = "wasm")))]
 pub fn mux_mp4_to(
     frames: impl IntoIterator<Item = TimedFrame>,
@@ -196,6 +197,37 @@ pub fn mux_mp4_to(
     out: impl std::io::Write + Send,
 ) -> Result<(), MovieError> {
     mux_mp4_to_command("ffmpeg", frames, fps, out)
+}
+
+#[cfg(all(feature = "mp4", not(target_family = "wasm")))]
+fn ffmpeg_rawvideo_args(width: u32, height: u32, fps: f64) -> Vec<String> {
+    vec![
+        "-hide_banner".into(),
+        "-loglevel".into(),
+        "error".into(),
+        "-y".into(),
+        "-f".into(),
+        "rawvideo".into(),
+        "-pix_fmt".into(),
+        "rgba".into(),
+        "-s".into(),
+        format!("{width}x{height}"),
+        "-r".into(),
+        format!("{fps}"),
+        "-i".into(),
+        "pipe:0".into(),
+        "-vf".into(),
+        "pad=ceil(iw/2)*2:ceil(ih/2)*2".into(),
+        "-c:v".into(),
+        "libx264".into(),
+        "-pix_fmt".into(),
+        "yuv420p".into(),
+        "-movflags".into(),
+        "frag_keyframe+empty_moov".into(),
+        "-f".into(),
+        "mp4".into(),
+        "pipe:1".into(),
+    ]
 }
 
 /// [`mux_mp4_to`] with an explicit encoder program name.
@@ -213,30 +245,31 @@ fn mux_mp4_to_command(
     if !fps.is_finite() || fps <= 0.0 {
         return Err(MovieError::Encoder(format!("invalid frame rate {fps}")));
     }
+    let mut iter = frames.into_iter();
+    let Some((first_time, first_frame)) = iter.next() else {
+        return Err(MovieError::NonIncreasingTimes);
+    };
+    if !first_time.is_finite() {
+        return Err(MovieError::NonIncreasingTimes);
+    }
+    let (width, height) = (first_frame.width, first_frame.height);
+    if width == 0 || height == 0 {
+        return Err(MovieError::Encoder(format!(
+            "invalid frame size {width}x{height}"
+        )));
+    }
+    let expected_len = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|pixels| pixels.checked_mul(4))
+        .ok_or_else(|| MovieError::Encoder(format!("frame size overflow {width}x{height}")))?;
+    if first_frame.rgba.len() != expected_len {
+        return Err(MovieError::Encoder(format!(
+            "frame buffer length {} does not match {width}x{height} RGBA ({expected_len} bytes)",
+            first_frame.rgba.len()
+        )));
+    }
     let mut child = Command::new(program)
-        .args([
-            "-hide_banner",
-            "-loglevel",
-            "error",
-            "-y",
-            "-f",
-            "image2pipe",
-            "-framerate",
-            &format!("{fps}"),
-            "-i",
-            "pipe:0",
-            "-vf",
-            "pad=ceil(iw/2)*2:ceil(ih/2)*2",
-            "-c:v",
-            "libx264",
-            "-pix_fmt",
-            "yuv420p",
-            "-movflags",
-            "frag_keyframe+empty_moov",
-            "-f",
-            "mp4",
-            "pipe:1",
-        ])
+        .args(ffmpeg_rawvideo_args(width, height, fps))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -298,10 +331,10 @@ fn mux_mp4_to_command(
                 .map_err(|error| MovieError::Output(error.to_string()))?;
             Ok((total, prefix))
         });
-        // Feed stdin from the bounded queue.
+        // Feed raw RGBA frames to stdin from the bounded queue.
         let stdin_thread = scope.spawn(move || {
-            while let Ok(png) = feed_rx.recv() {
-                if stdin.write_all(&png).is_err() {
+            while let Ok(rgba) = feed_rx.recv() {
+                if stdin.write_all(&rgba).is_err() {
                     break;
                 }
             }
@@ -313,27 +346,33 @@ fn mux_mp4_to_command(
         let mut produced = 0usize;
         let mut previous: Option<f64> = None;
         let mut failure: Option<MovieError> = None;
-        for (time, frame) in frames {
+        for (time, frame) in std::iter::once((first_time, first_frame)).chain(iter) {
             if previous.is_some_and(|previous| time <= previous) || !time.is_finite() {
                 failure = Some(MovieError::NonIncreasingTimes);
                 break;
             }
-            previous = Some(time);
-            match frame.to_png().map_err(MovieError::Png) {
-                Ok(png) => {
-                    if feed_tx.send(png).is_err() {
-                        failure = Some(MovieError::Encoder(
-                            "ffmpeg stopped accepting frames".into(),
-                        ));
-                        break;
-                    }
-                    produced += 1;
-                }
-                Err(error) => {
-                    failure = Some(error);
-                    break;
-                }
+            if frame.width != width || frame.height != height {
+                failure = Some(MovieError::Encoder(format!(
+                    "inconsistent frame size {}x{} (expected {width}x{height})",
+                    frame.width, frame.height
+                )));
+                break;
             }
+            if frame.rgba.len() != expected_len {
+                failure = Some(MovieError::Encoder(format!(
+                    "frame buffer length {} does not match {width}x{height} RGBA ({expected_len} bytes)",
+                    frame.rgba.len()
+                )));
+                break;
+            }
+            previous = Some(time);
+            if feed_tx.send(frame.rgba).is_err() {
+                failure = Some(MovieError::Encoder(
+                    "ffmpeg stopped accepting frames".into(),
+                ));
+                break;
+            }
+            produced += 1;
         }
         if failure.is_none() && produced == 0 {
             failure = Some(MovieError::NonIncreasingTimes);
@@ -607,6 +646,90 @@ mod tests {
             }
             Err(error) if absence_tolerated(&error) => {}
             Err(other) => panic!("unexpected mux failure: {other}"),
+        }
+    }
+
+    #[cfg(all(feature = "mp4", not(target_family = "wasm")))]
+    #[test]
+    fn rawvideo_args_stream_rgba_without_image2pipe() {
+        let args = ffmpeg_rawvideo_args(320, 240, 24.0);
+        assert!(
+            !args.iter().any(|arg| arg == "image2pipe"),
+            "must not round-trip through PNG image2pipe"
+        );
+        let input_pos = args
+            .iter()
+            .position(|arg| arg == "-i")
+            .expect("missing -i flag");
+        let input_args = &args[..=input_pos + 1];
+        assert!(input_args.windows(2).any(|pair| pair == ["-f", "rawvideo"]));
+        assert!(
+            input_args
+                .windows(2)
+                .any(|pair| pair == ["-pix_fmt", "rgba"])
+        );
+        assert!(input_args.windows(2).any(|pair| pair == ["-s", "320x240"]));
+        assert!(input_args.windows(2).any(|pair| pair == ["-r", "24"]));
+        assert_eq!(&input_args[input_pos..=input_pos + 1], ["-i", "pipe:0"]);
+    }
+
+    #[cfg(all(feature = "mp4", not(target_family = "wasm")))]
+    #[test]
+    fn mux_mp4_validates_empty_zero_and_truncated_raw_frames() {
+        let mut out = Vec::new();
+        assert_eq!(
+            mux_mp4_to_command("gpui-ffmpeg-that-does-not-exist", [], 30.0, &mut out),
+            Err(MovieError::NonIncreasingTimes)
+        );
+        let zero_dim = Frame {
+            width: 0,
+            height: 16,
+            rgba: Vec::new(),
+        };
+        assert!(matches!(
+            mux_mp4_to_command(
+                "gpui-ffmpeg-that-does-not-exist",
+                [(0.0, zero_dim)],
+                30.0,
+                &mut out,
+            ),
+            Err(MovieError::Encoder(message)) if message.contains("invalid frame size")
+        ));
+        let truncated = Frame {
+            width: 16,
+            height: 16,
+            rgba: vec![0u8; 4],
+        };
+        assert!(matches!(
+            mux_mp4_to_command(
+                "gpui-ffmpeg-that-does-not-exist",
+                [(0.0, truncated)],
+                30.0,
+                &mut out,
+            ),
+            Err(MovieError::Encoder(message)) if message.contains("frame buffer length")
+        ));
+    }
+
+    #[cfg(all(feature = "mp4", not(target_family = "wasm")))]
+    #[test]
+    fn odd_dimension_rawvideo_pads_cleanly_when_ffmpeg_is_available() {
+        let odd_frame = |value: u8| Frame {
+            width: 15,
+            height: 17,
+            rgba: vec![value, value, value, 255]
+                .into_iter()
+                .cycle()
+                .take(15 * 17 * 4)
+                .collect(),
+        };
+        let frames = vec![(0.0, odd_frame(20)), (0.5, odd_frame(120))];
+        match mux_mp4(&frames) {
+            Ok(bytes) => {
+                assert_eq!(&bytes[4..8], b"ftyp", "missing MP4 signature");
+            }
+            Err(error) if absence_tolerated(&error) => {}
+            Err(other) => panic!("unexpected odd-dimension mux failure: {other}"),
         }
     }
 }

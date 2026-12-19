@@ -25,7 +25,7 @@ use std::{
     rc::Rc,
     sync::{
         Arc,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
 };
 
@@ -87,6 +87,11 @@ pub(crate) struct AuWindow {
     surface_debounce: ResizeDebounce<Size<DevicePixels>>,
     /// Host-pump frame-request throttle (contract §6).
     frame_throttle: FrameThrottle,
+    /// Dirty flag gating `request_frame()` so idle `CVDisplayLink` ticks
+    /// return immediately in O(1) instead of unconditionally pumping GPUI.
+    needs_render: AtomicBool,
+    /// Last `AuParameterTree::change_generation()` observed by a rendered frame.
+    last_param_generation: Cell<u64>,
     /// Frames dropped because the renderer was busy (`try_lock` failed).
     dropped_frames: AtomicUsize,
     /// Per-window bounded fallback atlas used before wgpu initialization or under contention.
@@ -162,6 +167,8 @@ impl AuWindow {
         // to the host quickly with only the placeholder layer in place.
         let (pixel_w, pixel_h) = drawable_pixels(width, height, scale);
 
+        let initial_param_generation = parameters.change_generation();
+
         Self {
             view: ns_view,
             bounds: Cell::new(Bounds {
@@ -190,6 +197,8 @@ impl AuWindow {
             })),
             surface_debounce: ResizeDebounce::default(),
             frame_throttle: FrameThrottle::default(),
+            needs_render: AtomicBool::new(true),
+            last_param_generation: Cell::new(initial_param_generation),
             dropped_frames: AtomicUsize::new(0),
             fallback_atlas: Arc::new(FallbackAtlas::new()),
             parameters,
@@ -200,6 +209,7 @@ impl AuWindow {
     /// no renderer. Drawing falls back to the per-window bounded CPU atlas stub
     /// and all surface work is skipped until a view arrives via `handle_resize`.
     pub(crate) fn without_view_with_parameters(parameters: Arc<AuParameterTree>) -> Self {
+        let initial_param_generation = parameters.change_generation();
         Self {
             view: std::ptr::null_mut(),
             bounds: Cell::new(Bounds {
@@ -225,10 +235,17 @@ impl AuWindow {
             pending_gpu_init: Mutex::new(None),
             surface_debounce: ResizeDebounce::default(),
             frame_throttle: FrameThrottle::default(),
+            needs_render: AtomicBool::new(true),
+            last_param_generation: Cell::new(initial_param_generation),
             dropped_frames: AtomicUsize::new(0),
             fallback_atlas: Arc::new(FallbackAtlas::new()),
             parameters,
         }
+    }
+
+    /// Mark the window dirty so the next `CVDisplayLink` tick renders a frame.
+    pub(crate) fn mark_dirty(&self) {
+        self.needs_render.store(true, Ordering::Release);
     }
 
     pub(crate) fn parameters_arc(&self) -> Arc<AuParameterTree> {
@@ -302,32 +319,67 @@ impl AuWindow {
     }
 
     /// Apply a debounced resize ahead of drawing, if one is pending and the
-    /// debounce window has elapsed.
-    fn apply_pending_surface_size(&self) {
-        self.surface_debounce
-            .poll(|size| self.try_reconfigure_surface(size));
+    /// debounce window has elapsed. Returns `true` when a surface resize was
+    /// applied.
+    fn apply_pending_surface_size(&self) -> bool {
+        let mut applied = false;
+        self.surface_debounce.poll(|size| {
+            applied = self.try_reconfigure_surface(size);
+            applied
+        });
+        applied
     }
 
     /// Request a frame render (called from Swift via FFI)
     pub fn request_frame(&self) {
+        // Converge a debounced surface resize once its window elapses; an
+        // applied surface reconfigure always requires a redraw.
+        if self.apply_pending_surface_size() {
+            self.mark_dirty();
+        }
+
+        let param_gen = self.parameters.change_generation();
+        let params_changed = param_gen != self.last_param_generation.get();
+        if !self.needs_render.load(Ordering::Acquire) && !params_changed {
+            return;
+        }
+
+        // Wait until GPUI has installed a frame callback before consuming
+        // dirty state or throttle budget.
+        if !self.request_frame_callback.is_set() {
+            return;
+        }
+
         // Coalesce CVDisplayLink overdrive: ticks arriving faster than the
         // throttle interval are counted and dropped instead of queueing
-        // redundant GPUI frame work.
+        // redundant GPUI frame work. Dirty stays armed for the next eligible tick.
         if !self.frame_throttle.should_forward() {
             return;
         }
+
+        // Clear dirty BEFORE invoking the callback so animations and GPUI
+        // `schedule_frame()` calls during the frame re-arm `needs_render` for
+        // the next display-link tick.
+        self.needs_render.store(false, Ordering::Release);
+        self.last_param_generation.set(param_gen);
         self.request_frame_callback
             .emit(RequestFrameOptions::default());
     }
 
     /// Update host focus state and notify GPUI only on a transition.
     pub fn update_active_status(&self, is_active: bool) {
-        self.active.update(is_active);
+        if self.active.get() != is_active {
+            self.mark_dirty();
+            self.active.update(is_active);
+        }
     }
 
     /// Update pointer-in-view state and notify GPUI only on a transition.
     pub fn update_hover_status(&self, is_hovered: bool) {
-        self.hovered.update(is_hovered);
+        if self.hovered.get() != is_hovered {
+            self.mark_dirty();
+            self.hovered.update(is_hovered);
+        }
     }
 
     /// Handle resize from the host (called from Swift via FFI)
@@ -375,6 +427,7 @@ impl AuWindow {
             });
         }
         self.reconfigure_surface(drawable);
+        self.mark_dirty();
 
         // Fire resize callback
         self.resize_callback.emit((new_size, scale));
@@ -382,6 +435,7 @@ impl AuWindow {
 
     /// Dispatch a mouse event (called from Swift via FFI)
     pub fn dispatch_input(&self, event: PlatformInput) {
+        self.mark_dirty();
         // Update tracked mouse position for MouseMove/Down/Up
         match &event {
             PlatformInput::MouseDown(e) => {
@@ -408,12 +462,14 @@ impl AuWindow {
     }
 
     pub fn insert_text(&self, text: &str) {
+        self.mark_dirty();
         if let Some(handler) = self.input_handler.borrow_mut().as_mut() {
             handler.replace_text_in_range(None, text);
         }
     }
 
     pub fn set_marked_text(&self, text: &str, selected_location: usize, selected_length: usize) {
+        self.mark_dirty();
         if let Some(handler) = self.input_handler.borrow_mut().as_mut() {
             let text_len = text.encode_utf16().count();
             let start = selected_location.min(text_len);
@@ -423,12 +479,14 @@ impl AuWindow {
     }
 
     pub fn unmark_text(&self) {
+        self.mark_dirty();
         if let Some(handler) = self.input_handler.borrow_mut().as_mut() {
             handler.unmark_text();
         }
     }
 
     pub fn delete_backward(&self) {
+        self.mark_dirty();
         if let Some(handler) = self.input_handler.borrow_mut().as_mut()
             && let Some(selection) = handler.selected_text_range(true)
         {
@@ -652,8 +710,13 @@ impl PlatformWindow for AuWindow {
         false
     }
 
+    fn schedule_frame(&self) {
+        self.mark_dirty();
+    }
+
     fn on_request_frame(&self, callback: Box<dyn FnMut(RequestFrameOptions)>) {
         self.request_frame_callback.set(callback);
+        self.mark_dirty();
     }
 
     fn on_input(&self, callback: Box<dyn FnMut(PlatformInput) -> DispatchEventResult>) {
@@ -706,10 +769,14 @@ impl PlatformWindow for AuWindow {
         let renderer = self.renderer.try_lock().and_then(|guard| guard.clone());
         let Some(renderer) = renderer else {
             self.dropped_frames.fetch_add(1, Ordering::Relaxed);
+            if !self.view.is_null() {
+                self.mark_dirty();
+            }
             return;
         };
         let Some(mut inner) = renderer.try_lock() else {
             self.dropped_frames.fetch_add(1, Ordering::Relaxed);
+            self.mark_dirty();
             return;
         };
         inner.draw(scene);
@@ -857,10 +924,85 @@ mod tests {
             .request_frame_callback
             .set(move |_| capture.set(capture.get() + 1));
         window.request_frame();
+        // Subsequent dirty ticks inside the minimum interval coalesce rather
+        // than forwarding redundant frames.
+        window.mark_dirty();
         window.request_frame();
         window.request_frame();
         assert_eq!(frames.get(), 1);
         assert_eq!(window.coalesced_frames(), 2);
+    }
+
+    #[test]
+    fn idle_display_link_ticks_skip_gpui_callback() {
+        let window = empty_window();
+        let frames = Rc::new(Cell::new(0usize));
+        let capture = Rc::clone(&frames);
+        window
+            .request_frame_callback
+            .set(move |_| capture.set(capture.get() + 1));
+
+        // Initial dirty frame renders once; subsequent idle ticks are no-ops
+        // and must not even count as coalesced overdrive.
+        window.request_frame();
+        assert_eq!(frames.get(), 1);
+        for _ in 0..10 {
+            window.request_frame();
+        }
+        assert_eq!(frames.get(), 1);
+        assert_eq!(window.coalesced_frames(), 0);
+    }
+
+    #[test]
+    fn schedule_frame_resize_input_and_params_rearm_dirty() {
+        let window = Rc::new(empty_window());
+        let frames = Rc::new(Cell::new(0usize));
+        let capture = Rc::clone(&frames);
+        let rearm_once = Rc::new(Cell::new(true));
+        let rearm_capture = Rc::clone(&rearm_once);
+        let window_for_cb = Rc::clone(&window);
+        window.on_request_frame(Box::new(move |_| {
+            capture.set(capture.get() + 1);
+            // Simulate an animation requesting one follow-up frame from inside
+            // the frame callback (after `needs_render` was cleared).
+            if rearm_capture.replace(false) {
+                PlatformWindow::schedule_frame(window_for_cb.as_ref());
+            }
+        }));
+
+        // Initial render clears dirty, then the callback re-arms dirty via
+        // `schedule_frame()` for one animation follow-up frame.
+        window.request_frame();
+        assert_eq!(frames.get(), 1);
+        assert!(window.needs_render.load(Ordering::Acquire));
+
+        // Follow-up frame renders once and returns to idle.
+        std::thread::sleep(gpui_foreign_parent::DEFAULT_FRAME_MIN_INTERVAL);
+        window.request_frame();
+        assert_eq!(frames.get(), 2);
+        assert!(!window.needs_render.load(Ordering::Acquire));
+
+        // Idle tick skips callback.
+        std::thread::sleep(gpui_foreign_parent::DEFAULT_FRAME_MIN_INTERVAL);
+        window.request_frame();
+        assert_eq!(frames.get(), 2);
+
+        // Resize re-arms dirty.
+        window.handle_resize(800.0, 600.0, 2.0);
+        assert!(window.needs_render.load(Ordering::Acquire));
+        std::thread::sleep(gpui_foreign_parent::DEFAULT_FRAME_MIN_INTERVAL);
+        window.request_frame();
+        assert_eq!(frames.get(), 3);
+
+        // Parameter change wakes next tick; writing the identical value stays idle.
+        assert!(window.set_parameter_value(0, 0.25));
+        std::thread::sleep(gpui_foreign_parent::DEFAULT_FRAME_MIN_INTERVAL);
+        window.request_frame();
+        assert_eq!(frames.get(), 4);
+        assert!(window.set_parameter_value(0, 0.25));
+        std::thread::sleep(gpui_foreign_parent::DEFAULT_FRAME_MIN_INTERVAL);
+        window.request_frame();
+        assert_eq!(frames.get(), 4);
     }
 
     #[test]

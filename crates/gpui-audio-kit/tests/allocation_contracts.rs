@@ -6,7 +6,7 @@
 
 use gpui_audio_kit::meter::format_meter_value;
 use gpui_audio_kit::scale::Scale;
-use gpui_audio_kit::spectrum::MeterData;
+use gpui_audio_kit::spectrum::{MeterData, MeterFifo};
 use gpui_audio_kit::{DragState, InteractionConfig, handle_drag};
 use gpui_profiler::{AllocProbe, AllocationBudget};
 use std::hint::black_box;
@@ -76,6 +76,40 @@ fn warmed_knob_drag_math_is_allocation_free() {
         .assert_contains(probe.sample("audio-knob-drag-1000x"));
 }
 
+fn meter_fifo_push_and_cached_snapshot_shared_are_allocation_free() {
+    if std::env::var_os("CARGO_LLVM_COV").is_some() {
+        return;
+    }
+    const BINS: usize = 512;
+    const ITERATIONS: usize = 1_000;
+
+    let fifo = MeterFifo::new(BINS);
+    let frame = vec![-24.0_f32; BINS];
+    let mut scratch = Vec::with_capacity(BINS);
+
+    // Warm one push + snapshot_shared cycle.
+    fifo.push_frame(black_box(&frame));
+    let first = black_box(fifo.snapshot_shared(&mut scratch));
+
+    // Steady-state snapshot_shared with no new frame reuses cached Arc<[f32]> with zero allocations.
+    let mut probe = AllocProbe::new();
+    probe.reset();
+    for _ in 0..ITERATIONS {
+        let next = black_box(fifo.snapshot_shared(&mut scratch));
+        assert!(std::sync::Arc::ptr_eq(&first, &next));
+    }
+    AllocationBudget::zero("meter-fifo-cached-snapshot-shared-1000x")
+        .assert_contains(probe.sample("meter-fifo-cached-snapshot-shared-1000x"));
+
+    // Realtime audio-thread push_frame is lock-free and allocation-free.
+    probe.reset();
+    for _ in 0..ITERATIONS {
+        fifo.push_frame(black_box(&frame));
+    }
+    AllocationBudget::zero("meter-fifo-push-frame-512-bins-1000x")
+        .assert_contains(probe.sample("meter-fifo-push-frame-512-bins-1000x"));
+}
+
 #[test]
 fn allocation_contracts_run_serially() {
     // Allocation counters are process-wide, so these measurements must not
@@ -85,4 +119,5 @@ fn allocation_contracts_run_serially() {
     cached_meter_formatting_is_allocation_free();
     warmed_spectrum_meter_updates_are_allocation_free();
     warmed_knob_drag_math_is_allocation_free();
+    meter_fifo_push_and_cached_snapshot_shared_are_allocation_free();
 }

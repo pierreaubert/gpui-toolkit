@@ -43,6 +43,12 @@ impl<T, C> SerializedProvider<T, C> {
         drop(old);
     }
 
+    /// True while a live provider is attached (including while it is actively
+    /// executing a serialized call).
+    pub(crate) fn has_provider(&self) -> bool {
+        !self.closed.get() && (self.running.get() || self.provider.borrow().is_some())
+    }
+
     pub(crate) fn close(&self) {
         self.closed.set(true);
         let old_provider = self.provider.take();
@@ -148,6 +154,37 @@ impl<T, C> Drop for DrainGuard<'_, T, C> {
             self.slot.close();
         }
         self.slot.running.set(false);
+    }
+}
+
+/// Tracks the last `(physical_width, physical_height, dpr_bits)` delivered by
+/// `ResizeObserver` so duplicate observer entries do not re-trigger resize
+/// work or schedule redundant `requestAnimationFrame` ticks.
+#[derive(Debug, Default)]
+pub(crate) struct ObservedCanvasSize {
+    last: Cell<Option<(u32, u32, u64)>>,
+}
+
+impl ObservedCanvasSize {
+    /// Record an observation. Returns `true` only when `(width, height, dpr)`
+    /// differs from the last observed entry.
+    pub(crate) fn record(&self, width: u32, height: u32, dpr: f64) -> bool {
+        let dpr_bits = if dpr == 0.0 {
+            0.0_f64.to_bits()
+        } else {
+            dpr.to_bits()
+        };
+        let next = (width, height, dpr_bits);
+        if self.last.get() == Some(next) {
+            return false;
+        }
+        self.last.set(Some(next));
+        true
+    }
+
+    /// Latest observed physical `(width, height)`, if any.
+    pub(crate) fn current_physical(&self) -> Option<(u32, u32)> {
+        self.last.get().map(|(width, height, _)| (width, height))
     }
 }
 
@@ -314,5 +351,39 @@ mod tests {
         }))));
         slot.replace(Provider(None));
         assert!(slot.closed.get());
+    }
+
+    #[test]
+    fn observed_canvas_size_deduplicates_width_height_and_dpr() {
+        let observed = ObservedCanvasSize::default();
+        assert_eq!(observed.current_physical(), None);
+        assert!(observed.record(800, 600, 2.0));
+        assert_eq!(observed.current_physical(), Some((800, 600)));
+        assert!(
+            !observed.record(800, 600, 2.0),
+            "identical (width, height, dpr) must be deduplicated"
+        );
+        assert!(observed.record(800, 600, 1.5), "dpr change must propagate");
+        assert!(!observed.record(800, 600, 1.5));
+        assert!(observed.record(1024, 600, 1.5), "width change must propagate");
+        assert!(observed.record(1024, 768, 1.5), "height change must propagate");
+        assert_eq!(observed.current_physical(), Some((1024, 768)));
+    }
+
+    #[test]
+    fn has_provider_tracks_headless_attach_reentrancy_and_close() {
+        let slot = SerializedProvider::<u32, u32>::new(None);
+        assert!(!slot.has_provider());
+        slot.replace(1);
+        assert!(slot.has_provider());
+        let seen_during_dispatch = Cell::new(false);
+        slot.dispatch(10, 0, |_, _| {
+            seen_during_dispatch.set(slot.has_provider());
+        })
+        .unwrap();
+        assert!(seen_during_dispatch.get());
+        assert!(slot.has_provider());
+        slot.close();
+        assert!(!slot.has_provider());
     }
 }

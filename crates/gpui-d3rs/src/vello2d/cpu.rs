@@ -8,9 +8,10 @@ use crate::vello2d::{ChartCmd, ChartScene};
 use vello_cpu::Glyph as CpuGlyph;
 use vello_cpu::peniko::Brush;
 use vello_cpu::peniko::kurbo::Affine;
-use vello_cpu::{Pixmap, RenderContext, Resources};
+use vello_cpu::{PixmapMut, RenderContext, Resources};
 
-/// Reusable `vello_cpu` rasterizer; recreates its context only on resize.
+/// Reusable `vello_cpu` rasterizer; recreates its context only on resize
+/// while preserving glyph resources across resizes.
 pub struct CpuRasterizer {
     ctx: RenderContext,
     resources: Resources,
@@ -26,22 +27,21 @@ impl CpuRasterizer {
         }
     }
 
-    /// Rasterize `scene` at `width`x`height` physical pixels; returns
-    /// premultiplied RGBA8 bytes (`width*4` row stride). Scene commands are
-    /// encoded in logical coordinates, so `scale` (physical per logical
-    /// pixel) must be applied or output renders at 1/scale size anchored
-    /// into the top-left of the image. An empty scene yields cleared output.
-    pub fn rasterize(
+    /// Rasterize `scene` directly into `out` (`width * height * 4` premultiplied
+    /// RGBA8 bytes), reusing `out`'s existing heap allocation whenever possible.
+    pub fn rasterize_into(
         &mut self,
         scene: &ChartScene,
         width: u16,
         height: u16,
         scale: f32,
-    ) -> Vec<u8> {
+        out: &mut Vec<u8>,
+    ) {
         if self.size == (width, height) {
             self.ctx.reset();
         } else {
-            *self = Self::new(width, height);
+            self.ctx = RenderContext::new(width, height);
+            self.size = (width, height);
         }
         // Map logical scene coordinates onto the physical pixmap. Set after
         // every reset/new: neither preserves a previous transform. Text runs
@@ -97,12 +97,29 @@ impl CpuRasterizer {
             }
         }
         self.ctx.flush();
-        let mut pixmap = Pixmap::new(width, height);
-        self.ctx.render(&mut pixmap, &mut self.resources);
-        // `Pixmap` stores premultiplied RGBA8 in a byte-backed buffer. Copy
-        // that buffer directly instead of allocating an iterator item for
-        // every pixel channel.
-        pixmap.data_as_u8_slice().to_vec()
+        let byte_len = usize::from(width) * usize::from(height) * 4;
+        out.clear();
+        out.resize(byte_len, 0);
+        if let Some(target) = PixmapMut::new(width, height, out.as_mut_slice()) {
+            self.ctx.render(target, &mut self.resources);
+        }
+    }
+
+    /// Rasterize `scene` at `width`x`height` physical pixels; returns
+    /// premultiplied RGBA8 bytes (`width*4` row stride). Scene commands are
+    /// encoded in logical coordinates, so `scale` (physical per logical
+    /// pixel) must be applied or output renders at 1/scale size anchored
+    /// into the top-left of the image. An empty scene yields cleared output.
+    pub fn rasterize(
+        &mut self,
+        scene: &ChartScene,
+        width: u16,
+        height: u16,
+        scale: f32,
+    ) -> Vec<u8> {
+        let mut out = Vec::with_capacity(usize::from(width) * usize::from(height) * 4);
+        self.rasterize_into(scene, width, height, scale, &mut out);
+        out
     }
 }
 
@@ -121,4 +138,33 @@ fn apply_paint(ctx: &mut RenderContext, brush: &Brush) {
 fn is_axis_aligned(transform: Affine) -> bool {
     let coeffs = transform.as_coeffs();
     coeffs[1] == 0.0 && coeffs[2] == 0.0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::CpuRasterizer;
+    use crate::vello2d::ChartScene;
+    use crate::vello2d::kurbo::Rect;
+    use crate::vello2d::peniko::{Brush, Color};
+
+    #[test]
+    fn rasterize_into_reuses_buffer_and_matches_rasterize() {
+        let mut scene = ChartScene::new();
+        scene.fill_rect(
+            Rect::new(2.0, 2.0, 10.0, 10.0),
+            Brush::Solid(Color::from_rgb8(200, 100, 50)),
+        );
+        let mut rasterizer = CpuRasterizer::new(16, 16);
+        let expected = rasterizer.rasterize(&scene, 16, 16, 1.0);
+        let mut reused = Vec::with_capacity(16 * 16 * 4);
+        let initial_ptr = reused.as_ptr();
+        rasterizer.rasterize_into(&scene, 16, 16, 1.0, &mut reused);
+        assert_eq!(reused, expected);
+        assert_eq!(reused.as_ptr(), initial_ptr);
+
+        // Second call with an empty scene clears the reused buffer cleanly.
+        rasterizer.rasterize_into(&ChartScene::new(), 16, 16, 1.0, &mut reused);
+        assert!(reused.iter().all(|&b| b == 0));
+        assert_eq!(reused.as_ptr(), initial_ptr);
+    }
 }

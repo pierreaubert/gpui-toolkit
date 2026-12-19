@@ -227,12 +227,15 @@ fn cached_chart_text_layout(
         ));
         let key = ChartTextKey::from_lookup(lookup);
         let charge = layout_charge(&key, &layout);
-        cache.insert(hash, key, Arc::clone(&layout), charge, layout_charge);
+        let _evicted = cache.insert(hash, key, Arc::clone(&layout), charge, layout_charge);
         layout
     })
 }
 
-fn cached_raster(text: &str, config: &GlyphTextConfig) -> CachedRaster {
+fn cached_raster_with_evicted(
+    text: &str,
+    config: &GlyphTextConfig,
+) -> (CachedRaster, Vec<Arc<RenderImage>>) {
     let lookup = GlyphRasterLookup::new(text, config);
     let hash = cache_hash(&lookup);
     GLYPH_RASTER_CACHE.with(|cache| {
@@ -244,7 +247,7 @@ fn cached_raster(text: &str, config: &GlyphTextConfig) -> CachedRaster {
             .map(|(_, raster)| raster.clone())
         {
             cache.hits = cache.hits.saturating_add(1);
-            return raster;
+            return (raster, Vec::new());
         }
         cache.misses = cache.misses.saturating_add(1);
 
@@ -265,9 +268,18 @@ fn cached_raster(text: &str, config: &GlyphTextConfig) -> CachedRaster {
         };
         let key = GlyphRasterKey::from_lookup(lookup);
         let charge = raster_charge(&key, &entry);
-        cache.insert(hash, key, entry.clone(), charge, raster_charge);
-        entry
+        let evicted = cache
+            .insert(hash, key, entry.clone(), charge, raster_charge)
+            .into_iter()
+            .map(|evicted_entry| evicted_entry.image)
+            .collect();
+        (entry, evicted)
     })
+}
+
+#[cfg(test)]
+fn cached_raster(text: &str, config: &GlyphTextConfig) -> CachedRaster {
+    cached_raster_with_evicted(text, config).0
 }
 
 pub fn paint_glyph_text_at(
@@ -280,7 +292,10 @@ pub fn paint_glyph_text_at(
     rotation: f32,
 ) {
     let config = GlyphTextConfig::rotated(font_size, color, rotation);
-    let raster = cached_raster(text, &config);
+    let (raster, evicted) = cached_raster_with_evicted(text, &config);
+    for image in evicted {
+        let _ = window.drop_image(image);
+    }
     let bounds = gpui::Bounds {
         origin: gpui::point(
             px(x + raster.paint_offset[0]),
@@ -311,6 +326,23 @@ mod tests {
 
         assert!(Arc::ptr_eq(&first.image, &second.image));
         GLYPH_RASTER_CACHE.with(|cache| assert_eq!(cache.borrow().len(), 1));
+    }
+
+    #[test]
+    fn evicting_glyph_rasters_returns_images_for_atlas_release() {
+        GLYPH_RASTER_CACHE.with(|cache| cache.borrow_mut().clear());
+        let config = GlyphTextConfig::default();
+        let mut evicted_count = 0usize;
+        for index in 0..=GLYPH_RASTER_CACHE_CAPACITY + 4 {
+            let label = format!("evict-glyph-{index}");
+            let (_, evicted) = cached_raster_with_evicted(&label, &config);
+            evicted_count += evicted.len();
+        }
+        assert!(
+            evicted_count > 0,
+            "exceeding glyph raster capacity must return evicted RenderImages for window.drop_image"
+        );
+        GLYPH_RASTER_CACHE.with(|cache| cache.borrow_mut().clear());
     }
 
     #[test]

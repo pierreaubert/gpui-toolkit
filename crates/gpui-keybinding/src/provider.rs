@@ -202,6 +202,16 @@ pub trait KeybindingProvider {
 
     /// Return documented keybindings for help/settings UI.
     fn documented_bindings(&self, preset: KeymapPreset) -> Vec<DocumentedKeybinding>;
+
+    /// Monotonic revision counter for providers whose bindings can change at runtime.
+    ///
+    /// Static providers can leave the default `0`. Dynamic providers (such as
+    /// user-editable override layers) can return an increasing value whenever
+    /// their bindings change so [`crate::KeybindingRegistry`] invalidates its
+    /// caches in O(1) without hashing binding strings.
+    fn revision(&self) -> u64 {
+        0
+    }
 }
 
 #[cfg(test)]

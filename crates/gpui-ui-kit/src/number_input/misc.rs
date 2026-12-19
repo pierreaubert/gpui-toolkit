@@ -5,7 +5,7 @@ use super::NUMBER_INPUT_FOCUS_SUBS;
 use super::NUMBER_INPUT_TEXT_ORIGINS;
 use gpui::{ElementId, Keystroke};
 
-const MAX_NUMBER_INPUT_STATES: usize = 500;
+pub(super) const MAX_NUMBER_INPUT_STATES: usize = 500;
 
 /// Returns true if any `NumberInput` is currently in editing mode.
 /// Useful for parent views that need to suppress keybindings during text entry.
@@ -32,14 +32,41 @@ fn remove_key_across_number_input_maps(id: &ElementId) {
     });
 }
 
-/// Evict oldest entries from `NumberInput` thread-local storage if over the limit,
-/// always evicting the same `ElementId` across all maps simultaneously.
-fn trim_number_input_storage() {
-    NUMBER_INPUT_ENTITIES.with(|entities| {
+fn any_number_input_map_over_limit() -> bool {
+    NUMBER_INPUT_EDIT_STATES.with(|s| s.borrow().len() > MAX_NUMBER_INPUT_STATES)
+        || NUMBER_INPUT_FOCUS_HANDLES.with(|h| h.borrow().len() > MAX_NUMBER_INPUT_STATES)
+        || NUMBER_INPUT_FOCUS_SUBS.with(|s| s.borrow().len() > MAX_NUMBER_INPUT_STATES)
+        || NUMBER_INPUT_TEXT_ORIGINS.with(|o| o.borrow().len() > MAX_NUMBER_INPUT_STATES)
+        || NUMBER_INPUT_ENTITIES.with(|e| e.borrow().len() > MAX_NUMBER_INPUT_STATES)
+}
+
+/// Evict stale entries from `NumberInput` thread-local storage if over the limit,
+/// always evicting the same `ElementId` across all maps simultaneously and
+/// never evicting `preserve`.
+fn trim_number_input_storage_preserving(preserve: Option<&ElementId>) {
+    if !any_number_input_map_over_limit() {
+        return;
+    }
+
+    let dead_keys: Vec<ElementId> = NUMBER_INPUT_ENTITIES.with(|entities| {
         entities
-            .borrow_mut()
-            .retain(|_, weak| weak.upgrade().is_some());
+            .borrow()
+            .iter()
+            .filter(|(id, weak)| preserve != Some(*id) && weak.upgrade().is_none())
+            .map(|(id, _)| id.clone())
+            .collect()
     });
+    for key in dead_keys {
+        let is_editing = NUMBER_INPUT_EDIT_STATES.with(|states| {
+            states
+                .borrow()
+                .get(&key)
+                .is_some_and(|state| state.borrow().editing)
+        });
+        if !is_editing {
+            remove_key_across_number_input_maps(&key);
+        }
+    }
 
     loop {
         let candidate = NUMBER_INPUT_EDIT_STATES
@@ -47,8 +74,8 @@ fn trim_number_input_storage() {
                 let s = states.borrow();
                 (s.len() > MAX_NUMBER_INPUT_STATES).then(|| {
                     s.iter()
-                        .find(|(_, v)| !v.borrow().editing)
-                        .or_else(|| s.iter().next())
+                        .find(|(k, v)| preserve != Some(*k) && !v.borrow().editing)
+                        .or_else(|| s.iter().find(|(k, _)| preserve != Some(*k)))
                         .map(|(k, _)| k.clone())
                 })
             })
@@ -56,25 +83,29 @@ fn trim_number_input_storage() {
             .or_else(|| {
                 NUMBER_INPUT_FOCUS_HANDLES.with(|handles| {
                     let h = handles.borrow();
-                    (h.len() > MAX_NUMBER_INPUT_STATES).then(|| h.keys().next().cloned())
+                    (h.len() > MAX_NUMBER_INPUT_STATES)
+                        .then(|| h.keys().find(|k| preserve != Some(*k)).cloned())
                 })?
             })
             .or_else(|| {
                 NUMBER_INPUT_FOCUS_SUBS.with(|subs| {
                     let s = subs.borrow();
-                    (s.len() > MAX_NUMBER_INPUT_STATES).then(|| s.keys().next().cloned())
+                    (s.len() > MAX_NUMBER_INPUT_STATES)
+                        .then(|| s.keys().find(|k| preserve != Some(*k)).cloned())
                 })?
             })
             .or_else(|| {
                 NUMBER_INPUT_TEXT_ORIGINS.with(|origins| {
                     let o = origins.borrow();
-                    (o.len() > MAX_NUMBER_INPUT_STATES).then(|| o.keys().next().cloned())
+                    (o.len() > MAX_NUMBER_INPUT_STATES)
+                        .then(|| o.keys().find(|k| preserve != Some(*k)).cloned())
                 })?
             })
             .or_else(|| {
                 NUMBER_INPUT_ENTITIES.with(|entities| {
                     let e = entities.borrow();
-                    (e.len() > MAX_NUMBER_INPUT_STATES).then(|| e.keys().next().cloned())
+                    (e.len() > MAX_NUMBER_INPUT_STATES)
+                        .then(|| e.keys().find(|k| preserve != Some(*k)).cloned())
                 })?
             });
 
@@ -83,6 +114,15 @@ fn trim_number_input_storage() {
             None => break,
         }
     }
+}
+
+fn trim_number_input_storage() {
+    trim_number_input_storage_preserving(None);
+}
+
+/// Bounded eviction triggered on insertion, preserving `preserve`.
+pub(super) fn trim_number_input_storage_if_needed(preserve: &ElementId) {
+    trim_number_input_storage_preserving(Some(preserve));
 }
 
 /// Clean up thread-local state for a `NumberInput` element.
@@ -190,5 +230,38 @@ mod tests {
         cleanup_number_input_state(&ElementId::Name(SharedString::from("unused")));
         let count = NUMBER_INPUT_EDIT_STATES.with(|s| s.borrow().len());
         assert!(count <= MAX_NUMBER_INPUT_STATES);
+    }
+
+    #[test]
+    fn bounded_eviction_preserves_current_id_over_1200_ephemeral_number_inputs() {
+        NUMBER_INPUT_FOCUS_HANDLES.with(|h| h.borrow_mut().clear());
+        NUMBER_INPUT_EDIT_STATES.with(|s| s.borrow_mut().clear());
+        NUMBER_INPUT_FOCUS_SUBS.with(|s| s.borrow_mut().clear());
+
+        let total = 1200;
+        let mut last_id = ElementId::Name(SharedString::from("num-ephemeral-0"));
+        for i in 0..total {
+            let id = ElementId::Name(SharedString::from(format!("num-ephemeral-{i}")));
+            NUMBER_INPUT_EDIT_STATES.with(|s| {
+                s.borrow_mut().insert(
+                    id.clone(),
+                    std::rc::Rc::new(std::cell::RefCell::new(NumberEditState::default())),
+                );
+            });
+            super::trim_number_input_storage_if_needed(&id);
+
+            assert!(
+                NUMBER_INPUT_EDIT_STATES.with(|s| s.borrow().contains_key(&id)),
+                "currently rendered id {id} must not be evicted"
+            );
+            assert!(
+                NUMBER_INPUT_EDIT_STATES.with(|s| s.borrow().len()) <= MAX_NUMBER_INPUT_STATES,
+                "NUMBER_INPUT_EDIT_STATES must remain bounded"
+            );
+            last_id = id;
+        }
+
+        assert!(NUMBER_INPUT_EDIT_STATES.with(|s| s.borrow().contains_key(&last_id)));
+        NUMBER_INPUT_EDIT_STATES.with(|s| s.borrow_mut().clear());
     }
 }

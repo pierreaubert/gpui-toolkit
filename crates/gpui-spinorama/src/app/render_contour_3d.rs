@@ -16,22 +16,36 @@ impl SpinoramaApp {
         let colormap = self.contour_colormap.surface_colormap();
 
         let bg = theme.surface;
-        let config = Surface3DConfig::new()
-            .colormap(colormap)
-            .wireframe(self.surface_wireframe)
-            .background_color(bg.r, bg.g, bg.b)
-            .opacity(self.surface_opacity)
-            .isolines(self.surface_isolines)
-            .show_grid(self.surface_show_grid)
-            .plot_type(SurfacePlotType::Cartesian)
-            .camera_position(
-                // Published pictures sit further back so the whole
-                // surface (incl. the low front edge) fits the frame
-                // instead of being truncated at the bottom.
-                if self.chart_only { 7.8 } else { 5.0 },
-                self.surface_rotation_azimuth,
-                self.surface_rotation_elevation,
-            );
+        let config_key = Surface3DConfigKey {
+            colormap: self.contour_colormap,
+            wireframe: self.surface_wireframe,
+            background_rgb_bits: [bg.r.to_bits(), bg.g.to_bits(), bg.b.to_bits()],
+            opacity_bits: self.surface_opacity.to_bits(),
+            isolines: self.surface_isolines,
+            show_grid: self.surface_show_grid,
+            chart_only: self.chart_only,
+            azimuth_bits: self.surface_rotation_azimuth.to_bits(),
+            elevation_bits: self.surface_rotation_elevation.to_bits(),
+            spherical: false,
+        };
+        let build_config = || {
+            Surface3DConfig::new()
+                .colormap(colormap)
+                .wireframe(self.surface_wireframe)
+                .background_color(bg.r, bg.g, bg.b)
+                .opacity(self.surface_opacity)
+                .isolines(self.surface_isolines)
+                .show_grid(self.surface_show_grid)
+                .plot_type(SurfacePlotType::Cartesian)
+                .camera_position(
+                    // Published pictures sit further back so the whole
+                    // surface (incl. the low front edge) fits the frame
+                    // instead of being truncated at the bottom.
+                    if self.chart_only { 7.8 } else { 5.0 },
+                    self.surface_rotation_azimuth,
+                    self.surface_rotation_elevation,
+                )
+        };
 
         // The camera lives in the shared state (config distance only
         // seeds new elements); published pictures pull it back so
@@ -42,12 +56,16 @@ impl SpinoramaApp {
             state.update_camera();
         }
 
-        // Gate Surface3DData::from_grid behind element/revision check so interactive
-        // camera orbits and style toggles do not rebuild the 3D surface grid every frame.
+        // Gate Surface3DData::from_grid and Surface3DElement::set_config behind
+        // revision + config-key checks so interactive camera orbits do not
+        // rebuild the 3D grid or clear the element's geometry_cache every frame.
         let surface_element = if let Some(element) = self.surface_element.as_mut()
             && self.surface_data_revision == self.contour_data_revision
         {
-            element.set_config(config);
+            if self.surface_config_key != Some(config_key) {
+                element.set_config(build_config());
+                self.surface_config_key = Some(config_key);
+            }
             element.clone()
         } else {
             let freq_values = contour_data.freq.clone();
@@ -88,9 +106,12 @@ impl SpinoramaApp {
                 .with_z_range(CONTOUR_SPL_RANGE.0, CONTOUR_SPL_RANGE.1)
                 .with_z_ticks(vec![-30.0, -20.0, -10.0, 0.0, 3.0]);
 
+            let config = build_config();
             let element = if let Some(element) = self.surface_element.as_mut() {
                 element.set_data(surface_data);
-                element.set_config(config);
+                if self.surface_config_key != Some(config_key) {
+                    element.set_config(config);
+                }
                 element.clone()
             } else {
                 let element = Surface3DElement::new(surface_data, config)
@@ -99,6 +120,7 @@ impl SpinoramaApp {
                 element
             };
             self.surface_data_revision = self.contour_data_revision;
+            self.surface_config_key = Some(config_key);
             element
         };
 

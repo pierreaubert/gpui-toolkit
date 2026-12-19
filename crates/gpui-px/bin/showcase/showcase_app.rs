@@ -240,8 +240,9 @@ impl ShowcaseApp {
                     .hover(move |s| s.bg(hover_bg))
                     .text_color(theme.text_primary)
                     .child(section.label())
-                    .on_click(cx.listener(move |this, _, _window, _cx| {
+                    .on_click(cx.listener(move |this, _, _window, cx| {
                         this.current_section = section;
+                        cx.notify();
                     }))
             }))
     }

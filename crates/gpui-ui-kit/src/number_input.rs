@@ -85,7 +85,7 @@ mod number_edit_state;
 mod number_input_size;
 mod types;
 
-use misc::keystroke_to_char;
+use misc::{keystroke_to_char, trim_number_input_storage_if_needed};
 pub use misc::{cleanup_number_input_state, is_number_input_editing};
 use number_edit_state::NumberEditState;
 pub use number_input_size::NumberInputSize;
@@ -1015,12 +1015,16 @@ impl IntoElement for NumberInputElement {
 impl RenderOnce for NumberInput {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let id = self.id.clone();
+        let mut inserted = false;
         let focus_handle = self.focus_handle.clone().unwrap_or_else(|| {
             NUMBER_INPUT_FOCUS_HANDLES.with(|handles| {
                 let mut handles = handles.borrow_mut();
                 handles
                     .entry(id.clone())
-                    .or_insert_with(|| cx.focus_handle())
+                    .or_insert_with(|| {
+                        inserted = true;
+                        cx.focus_handle()
+                    })
                     .clone()
             })
         });
@@ -1028,7 +1032,10 @@ impl RenderOnce for NumberInput {
             let mut states = states.borrow_mut();
             states
                 .entry(id.clone())
-                .or_insert_with(|| Rc::new(RefCell::new(NumberEditState::default())))
+                .or_insert_with(|| {
+                    inserted = true;
+                    Rc::new(RefCell::new(NumberEditState::default()))
+                })
                 .clone()
         });
 
@@ -1048,6 +1055,7 @@ impl RenderOnce for NumberInput {
                 label: None,
             });
             map.insert(id.clone(), entity.downgrade());
+            inserted = true;
             entity
         });
 
@@ -1073,8 +1081,13 @@ impl RenderOnce for NumberInput {
                     }
                 });
                 subs.insert(id.clone(), (window_id, sub));
+                inserted = true;
             }
         });
+
+        if inserted {
+            trim_number_input_storage_if_needed(&id);
+        }
 
         entity.update(cx, |model, _cx| {
             if model.props.label != self.label {

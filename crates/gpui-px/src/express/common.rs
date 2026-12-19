@@ -19,20 +19,14 @@ use gpui::prelude::*;
 use gpui::{ElementId, IntoElement, PathBuilder, Rgba, canvas, div, hsla, point, px};
 use gpui_design::DesignSystem;
 use std::fmt::Write;
+use std::panic::Location;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Default 10-color Plotly Express categorical palette.
 pub const EXPRESS_PALETTE: [u32; 10] = [
     0x1f77b4, 0xff7f0e, 0x2ca02c, 0xd62728, 0x9467bd, 0x8c564b, 0xe377c2, 0x7f7f7f, 0xbcbd22,
     0x17becf,
 ];
-
-static NEXT_EXPRESS_CHART_ID: AtomicU64 = AtomicU64::new(1);
-
-pub(crate) fn next_chart_instance_id() -> u64 {
-    NEXT_EXPRESS_CHART_ID.fetch_add(1, Ordering::Relaxed)
-}
 
 #[inline]
 pub(crate) fn palette_color(custom: Option<&[u32]>, index: usize) -> u32 {
@@ -153,7 +147,7 @@ pub trait ExpressChart: IntoElement + Clone {
 }
 
 /// Horizontal text alignment for scene text primitives.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum TextAnchor {
     Start,
     Middle,
@@ -241,7 +235,9 @@ pub(crate) enum DrawPrimitive {
 /// Shared builder configuration across all Express chart builders.
 #[derive(Clone)]
 pub(crate) struct ExpressStyle {
-    pub instance_id: u64,
+    pub id: Option<ElementId>,
+    #[cfg_attr(not(feature = "vello"), allow(dead_code))]
+    pub caller: &'static Location<'static>,
     pub title: Option<String>,
     pub x_label: Option<String>,
     pub y_label: Option<String>,
@@ -259,9 +255,11 @@ pub(crate) struct ExpressStyle {
 }
 
 impl Default for ExpressStyle {
+    #[track_caller]
     fn default() -> Self {
         Self {
-            instance_id: next_chart_instance_id(),
+            id: None,
+            caller: Location::caller(),
             title: None,
             x_label: None,
             y_label: None,
@@ -281,6 +279,7 @@ impl Default for ExpressStyle {
 }
 
 impl ExpressStyle {
+    #[track_caller]
     pub fn with_defaults(opacity: f32, show_legend: bool) -> Self {
         Self {
             opacity,
@@ -699,7 +698,199 @@ pub(crate) struct PreparedExpressChart {
     pub summary: ChartAccessibilitySummary,
 }
 
+#[cfg(feature = "vello")]
+fn hash_optional_fill(key: &mut d3rs::vello2d::SceneCacheKey, fill: Option<(u32, f32)>) {
+    match fill {
+        Some((color, alpha)) => {
+            key.add(1u8).add(color).add_f32(alpha);
+        }
+        None => {
+            key.add(0u8);
+        }
+    }
+}
+
+#[cfg(feature = "vello")]
+fn hash_optional_stroke(key: &mut d3rs::vello2d::SceneCacheKey, stroke: Option<(u32, f32, f32)>) {
+    match stroke {
+        Some((color, width, alpha)) => {
+            key.add(1u8).add(color).add_f32(width).add_f32(alpha);
+        }
+        None => {
+            key.add(0u8);
+        }
+    }
+}
+
+#[cfg(feature = "vello")]
+fn hash_draw_primitive(key: &mut d3rs::vello2d::SceneCacheKey, prim: &DrawPrimitive) {
+    match prim {
+        DrawPrimitive::Rect {
+            x,
+            y,
+            w,
+            h,
+            rx,
+            fill,
+            stroke,
+            ..
+        } => {
+            key.add(0u8)
+                .add_f64(*x)
+                .add_f64(*y)
+                .add_f64(*w)
+                .add_f64(*h)
+                .add_f64(*rx);
+            hash_optional_fill(key, *fill);
+            hash_optional_stroke(key, *stroke);
+        }
+        DrawPrimitive::Circle {
+            cx,
+            cy,
+            r,
+            fill,
+            stroke,
+            ..
+        } => {
+            key.add(1u8).add_f64(*cx).add_f64(*cy).add_f64(*r);
+            hash_optional_fill(key, *fill);
+            hash_optional_stroke(key, *stroke);
+        }
+        DrawPrimitive::Line {
+            x1,
+            y1,
+            x2,
+            y2,
+            stroke,
+            dash,
+        } => {
+            key.add(2u8)
+                .add_f64(*x1)
+                .add_f64(*y1)
+                .add_f64(*x2)
+                .add_f64(*y2);
+            hash_optional_stroke(key, Some(*stroke));
+            match dash {
+                Some([d0, d1]) => {
+                    key.add(1u8).add_f64(*d0).add_f64(*d1);
+                }
+                None => {
+                    key.add(0u8);
+                }
+            }
+        }
+        DrawPrimitive::Polyline {
+            points,
+            closed,
+            fill,
+            stroke,
+            ..
+        } => {
+            key.add(3u8).add(points.len()).add(*closed);
+            for &(px_x, px_y) in points {
+                key.add_f64(px_x).add_f64(px_y);
+            }
+            hash_optional_fill(key, *fill);
+            hash_optional_stroke(key, *stroke);
+        }
+        DrawPrimitive::PolygonRings {
+            rings,
+            even_odd,
+            fill,
+            stroke,
+            ..
+        } => {
+            key.add(4u8).add(rings.len()).add(*even_odd);
+            for ring in rings {
+                key.add(ring.len());
+                for &(px_x, px_y) in ring {
+                    key.add_f64(px_x).add_f64(px_y);
+                }
+            }
+            hash_optional_fill(key, *fill);
+            hash_optional_stroke(key, *stroke);
+        }
+        DrawPrimitive::SvgPath {
+            d,
+            subpaths,
+            fill,
+            stroke,
+            ..
+        } => {
+            key.add(5u8);
+            if d.is_empty() {
+                key.add(0u8).add(subpaths.len());
+                for (pts, closed) in subpaths {
+                    key.add(pts.len()).add(*closed);
+                    for &(px_x, px_y) in pts {
+                        key.add_f64(px_x).add_f64(px_y);
+                    }
+                }
+            } else {
+                key.add(1u8).add(d.as_str());
+            }
+            hash_optional_fill(key, *fill);
+            hash_optional_stroke(key, *stroke);
+        }
+        DrawPrimitive::Text {
+            x,
+            y,
+            text,
+            font_size,
+            color,
+            opacity,
+            anchor,
+        } => {
+            key.add(6u8)
+                .add_f64(*x)
+                .add_f64(*y)
+                .add(text.as_str())
+                .add_f32(*font_size)
+                .add(*color)
+                .add_f32(*opacity)
+                .add(*anchor);
+        }
+    }
+}
+
 impl PreparedExpressChart {
+    /// Content-derived Vello scene cache key hashing `(chart_class, plot_w, plot_h, prims)`.
+    #[cfg(feature = "vello")]
+    pub(crate) fn scene_cache_key(&self) -> u64 {
+        let mut cache_key = d3rs::vello2d::SceneCacheKey::new();
+        cache_key
+            .add(self.chart_class)
+            .add_f32(self.plot_width)
+            .add_f32(self.plot_height)
+            .add(self.primitives.len());
+        for prim in self.primitives.iter() {
+            hash_draw_primitive(&mut cache_key, prim);
+        }
+        cache_key.finish()
+    }
+
+    /// Stable GPUI element ID: explicit `.id(...)` if provided, otherwise
+    /// derived from call-site location, chart class, title, and scene content
+    /// so identical re-renders hit the cache while sibling charts do not collide.
+    #[cfg(feature = "vello")]
+    pub(crate) fn resolved_element_id(&self, scene_key: u64) -> ElementId {
+        if let Some(id) = &self.style.id {
+            return id.clone();
+        }
+        let mut id_hasher = d3rs::vello2d::SceneCacheKey::new();
+        id_hasher
+            .add(self.chart_class)
+            .add(self.style.caller.file())
+            .add(self.style.caller.line())
+            .add(self.style.caller.column())
+            .add(self.style.title.as_deref())
+            .add(scene_key);
+        ElementId::NamedInteger(
+            gpui::SharedString::new_static("gpui-px-express"),
+            id_hasher.finish(),
+        )
+    }
+
     pub fn into_gpui_element(self) -> gpui::Div {
         let design = self.style.design.clone().unwrap_or_else(default_design);
         let (layout_width, _) = resolved_chart_dimensions(self.style.chart_size);
@@ -734,16 +925,9 @@ impl PreparedExpressChart {
         let vector_layer: gpui::AnyElement = {
             #[cfg(feature = "vello")]
             if self.style.renderer_2d == Renderer2D::Vello {
-                let mut cache_key = d3rs::vello2d::SceneCacheKey::new();
-                cache_key
-                    .add(self.style.instance_id)
-                    .add_f32(plot_w)
-                    .add_f32(plot_h)
-                    .add(prims.len());
-                let key = cache_key.finish();
+                let key = self.scene_cache_key();
+                let elem_id = self.resolved_element_id(key);
                 let vello_prims = Arc::clone(&prims);
-                let elem_id =
-                    ElementId::Name(format!("gpui-px-express-{}", self.style.instance_id).into());
                 d3rs::vello2d::VelloChartElement::with_builder(move |width, height| {
                     build_vello_scene(&vello_prims, plot_w, plot_h, width, height)
                 })
@@ -1681,6 +1865,16 @@ fn build_vello_scene(
 macro_rules! impl_express_builder_methods {
     ($Builder:ident) => {
         impl $Builder {
+            /// Set an explicit GPUI element ID for retained Vello scene caching.
+            ///
+            /// When omitted, a stable ID is derived from the call site and chart
+            /// content so identical re-renders hit the cache while sibling charts
+            /// remain distinct.
+            pub fn id(mut self, id: impl Into<gpui::ElementId>) -> Self {
+                self.style.id = Some(id.into());
+                self
+            }
+
             /// Set the chart title displayed at the top of the chart.
             pub fn title(mut self, title: impl Into<String>) -> Self {
                 self.style.title = Some(title.into());
@@ -1810,6 +2004,14 @@ macro_rules! impl_express_chart {
             pub fn accessibility_summary(&self) -> crate::ChartAccessibilitySummary {
                 self.prepared.summary.clone()
             }
+
+            #[cfg(all(test, feature = "vello"))]
+            #[allow(dead_code)]
+            pub(crate) fn vello_cache_identity(&self) -> (u64, gpui::ElementId) {
+                let key = self.prepared.scene_cache_key();
+                let id = self.prepared.resolved_element_id(key);
+                (key, id)
+            }
         }
 
         impl $crate::express::common::ExpressChart for $Chart {
@@ -1850,3 +2052,91 @@ macro_rules! impl_express_chart {
 
 pub(crate) use impl_express_builder_methods;
 pub(crate) use impl_express_chart;
+
+#[cfg(all(test, feature = "vello"))]
+mod tests {
+    use super::*;
+    use crate::express::{HistogramChart, histogram};
+
+    fn build_histogram_from_single_callsite(values: &[f64]) -> HistogramChart {
+        histogram(values)
+            .size(320.0, 200.0)
+            .build()
+            .expect("valid histogram")
+    }
+
+    #[test]
+    fn express_vello_cache_key_and_element_id_are_stable_across_rerenders() {
+        let data = [1.0, 2.0, 2.5, 3.0, 4.0, 4.5, 5.0];
+        let (key1, id1) = build_histogram_from_single_callsite(&data).vello_cache_identity();
+        let (key2, id2) = build_histogram_from_single_callsite(&data).vello_cache_identity();
+
+        assert_eq!(
+            key1, key2,
+            "identical chart rebuilds must produce the exact same SceneCacheKey"
+        );
+        assert_eq!(
+            id1, id2,
+            "identical re-renders from the same call site must keep the same ElementId"
+        );
+    }
+
+    #[test]
+    fn express_vello_siblings_do_not_collide_across_data_or_callsites() {
+        let data_a = [1.0, 2.0, 3.0, 4.0];
+        let data_b = [10.0, 20.0, 30.0, 40.0];
+
+        // Same call site, different data (e.g., loop rendering)
+        let (key_a, id_a) = build_histogram_from_single_callsite(&data_a).vello_cache_identity();
+        let (key_b, id_b) = build_histogram_from_single_callsite(&data_b).vello_cache_identity();
+        assert_ne!(
+            key_a, key_b,
+            "different data must produce different SceneCacheKeys"
+        );
+        assert_ne!(
+            id_a, id_b,
+            "sibling charts with different data from the same call site must not collide"
+        );
+
+        // Two distinct call sites, identical data
+        let (site_key_1, site_id_1) = histogram(&data_a)
+            .size(320.0, 200.0)
+            .build()
+            .unwrap()
+            .vello_cache_identity();
+        let (site_key_2, site_id_2) = histogram(&data_a)
+            .size(320.0, 200.0)
+            .build()
+            .unwrap()
+            .vello_cache_identity();
+        assert_eq!(
+            site_key_1, site_key_2,
+            "identical chart content must hash to the same SceneCacheKey"
+        );
+        assert_ne!(
+            site_id_1, site_id_2,
+            "distinct call sites with identical data must derive distinct ElementIds"
+        );
+    }
+
+    #[test]
+    fn express_explicit_id_is_preserved_while_cache_key_tracks_content() {
+        let data_a = [1.0, 2.0, 3.0, 4.0];
+        let data_b = [5.0, 6.0, 7.0, 8.0];
+        let (key_a, id_a) = histogram(&data_a)
+            .id("my-live-histogram")
+            .size(320.0, 200.0)
+            .build()
+            .unwrap()
+            .vello_cache_identity();
+        let (key_b, id_b) = histogram(&data_b)
+            .id("my-live-histogram")
+            .size(320.0, 200.0)
+            .build()
+            .unwrap()
+            .vello_cache_identity();
+        assert_ne!(key_a, key_b);
+        assert_eq!(id_a, ElementId::Name("my-live-histogram".into()));
+        assert_eq!(id_b, ElementId::Name("my-live-histogram".into()));
+    }
+}

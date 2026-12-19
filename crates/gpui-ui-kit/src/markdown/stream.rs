@@ -1,11 +1,26 @@
 //! Incremental $O(\text{tail})$ Markdown streaming accumulator and GFM task-list source mutator.
 
 use super::parser::{
-    IncrementalParseState, MarkdownDocument, MdBlock, TocEntry, append_block_plain_text,
-    hash_markdown_source, parse_slice_with_state,
+    IncrementalParseState, IncrementalSourceHasher, MarkdownDocument, MdBlock, TocEntry,
+    append_block_plain_text, parse_slice_with_state, parse_slice_with_state_and_base_slugs,
 };
+use std::collections::HashMap;
 use std::ops::Range;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
+
+#[derive(Debug, Clone)]
+struct ReusableDoc {
+    materialized_blocks: usize,
+    materialized_toc: usize,
+    materialized_plain_bytes: usize,
+    doc: MarkdownDocument,
+}
+
+#[derive(Debug, Default)]
+struct ReusableSnapshotState {
+    last_snapshot_sealed: (usize, usize, usize),
+    doc: Option<ReusableDoc>,
+}
 
 /// Incremental streaming Markdown buffer for LLM/chat token streams.
 ///
@@ -13,9 +28,10 @@ use std::sync::{Arc, OnceLock};
 /// started outside open code/math/details fences, so each new token chunk only re-parses
 /// the active mutable tail in $O(\text{tail})$ time while producing a final
 /// [`MarkdownDocument`] identical to [`MarkdownDocument::parse`].
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct MarkdownStreamBuffer {
     source: String,
+    source_hasher: IncrementalSourceHasher,
     sealed_byte_len: usize,
     sealed_blocks: Vec<MdBlock>,
     sealed_source_ranges: Vec<Range<usize>>,
@@ -25,6 +41,34 @@ pub struct MarkdownStreamBuffer {
     sealed_state: IncrementalParseState,
     has_global_refs: bool,
     cached_doc: OnceLock<Arc<MarkdownDocument>>,
+    reusable_state: Mutex<ReusableSnapshotState>,
+}
+
+impl Clone for MarkdownStreamBuffer {
+    fn clone(&self) -> Self {
+        let last_snapshot_sealed = self
+            .reusable_state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .last_snapshot_sealed;
+        Self {
+            source: self.source.clone(),
+            source_hasher: self.source_hasher.clone(),
+            sealed_byte_len: self.sealed_byte_len,
+            sealed_blocks: self.sealed_blocks.clone(),
+            sealed_source_ranges: self.sealed_source_ranges.clone(),
+            sealed_toc: self.sealed_toc.clone(),
+            sealed_plain_text: self.sealed_plain_text.clone(),
+            sealed_plain_ranges: self.sealed_plain_ranges.clone(),
+            sealed_state: self.sealed_state.clone(),
+            has_global_refs: self.has_global_refs,
+            cached_doc: self.cached_doc.clone(),
+            reusable_state: Mutex::new(ReusableSnapshotState {
+                last_snapshot_sealed,
+                doc: None,
+            }),
+        }
+    }
 }
 
 impl Default for MarkdownStreamBuffer {
@@ -38,6 +82,7 @@ impl MarkdownStreamBuffer {
     pub fn new() -> Self {
         Self {
             source: String::new(),
+            source_hasher: IncrementalSourceHasher::new(),
             sealed_byte_len: 0,
             sealed_blocks: Vec::new(),
             sealed_source_ranges: Vec::new(),
@@ -47,6 +92,7 @@ impl MarkdownStreamBuffer {
             sealed_state: IncrementalParseState::default(),
             has_global_refs: false,
             cached_doc: OnceLock::new(),
+            reusable_state: Mutex::new(ReusableSnapshotState::default()),
         }
     }
 
@@ -63,6 +109,29 @@ impl MarkdownStreamBuffer {
         if chunk.is_empty() {
             return;
         }
+        // Reclaim the previous snapshot's owned `MarkdownDocument` when no
+        // external caller holds an `Arc` clone, so the next `document()` call
+        // updates only the newly sealed delta + active tail in place instead of
+        // deep-cloning all sealed blocks and `plain_text` on every chunk.
+        if let Some(prev_arc) = self.cached_doc.take() {
+            let state = self
+                .reusable_state
+                .get_mut()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if !self.has_global_refs
+                && let Ok(prev_doc) = Arc::try_unwrap(prev_arc)
+            {
+                let (materialized_blocks, materialized_toc, materialized_plain_bytes) =
+                    state.last_snapshot_sealed;
+                state.doc = Some(ReusableDoc {
+                    materialized_blocks,
+                    materialized_toc,
+                    materialized_plain_bytes,
+                    doc: prev_doc,
+                });
+            }
+        }
+
         let mut check_from = self.source.len().saturating_sub(8);
         // The window start may land inside a multi-byte character (routine for
         // CJK/emoji token streams); snap back to a char boundary. Snapping
@@ -72,10 +141,14 @@ impl MarkdownStreamBuffer {
             check_from -= 1;
         }
         self.source.push_str(chunk);
-        self.cached_doc = OnceLock::new();
+        self.source_hasher.update(chunk.as_bytes());
 
         if !self.has_global_refs && contains_ref_or_footnote_def(&self.source[check_from..]) {
             self.has_global_refs = true;
+            self.reusable_state
+                .get_mut()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .doc = None;
         }
 
         if !self.has_global_refs && chunk.contains('\n') {
@@ -86,6 +159,7 @@ impl MarkdownStreamBuffer {
     /// Reset the buffer to an empty state.
     pub fn clear(&mut self) {
         self.source.clear();
+        self.source_hasher = IncrementalSourceHasher::new();
         self.sealed_byte_len = 0;
         self.sealed_blocks.clear();
         self.sealed_source_ranges.clear();
@@ -94,7 +168,11 @@ impl MarkdownStreamBuffer {
         self.sealed_plain_ranges.clear();
         self.sealed_state = IncrementalParseState::default();
         self.has_global_refs = false;
-        self.cached_doc = OnceLock::new();
+        let _ = self.cached_doc.take();
+        *self
+            .reusable_state
+            .get_mut()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = ReusableSnapshotState::default();
     }
 
     /// Full accumulated Markdown source string.
@@ -127,8 +205,19 @@ impl MarkdownStreamBuffer {
             return;
         }
 
-        let mut probe_state = self.sealed_state.clone();
-        let parsed = parse_slice_with_state(tail, &mut probe_state, true);
+        let mut probe_state = IncrementalParseState {
+            slug_counts: HashMap::new(),
+            task_counter: self.sealed_state.task_counter,
+            block_index_offset: self.sealed_state.block_index_offset,
+            source_byte_offset: self.sealed_state.source_byte_offset,
+            footnote_numbers: HashMap::new(),
+        };
+        let parsed = parse_slice_with_state_and_base_slugs(
+            tail,
+            &mut probe_state,
+            Some(&self.sealed_state.slug_counts),
+            true,
+        );
         if parsed.had_unclosed_details || parsed.blocks.len() < 3 {
             return;
         }
@@ -171,10 +260,11 @@ impl MarkdownStreamBuffer {
     }
 
     fn build_snapshot(&self) -> MarkdownDocument {
+        let source_hash = self.source_hasher.finish();
         if self.has_global_refs {
             let preview = auto_close_unclosed_math(&self.source);
             let mut doc = MarkdownDocument::parse(preview.as_ref());
-            doc.source_hash = hash_markdown_source(&self.source);
+            doc.source_hash = source_hash;
             doc.source_len = self.source.len();
             return doc;
         }
@@ -182,31 +272,124 @@ impl MarkdownStreamBuffer {
         let tail = &self.source[self.sealed_byte_len..];
         let tail_preview = auto_close_unclosed_math(tail);
 
-        let mut tail_state = self.sealed_state.clone();
-        let tail_parsed = parse_slice_with_state(tail_preview.as_ref(), &mut tail_state, true);
+        let mut tail_state = IncrementalParseState {
+            slug_counts: HashMap::new(),
+            task_counter: self.sealed_state.task_counter,
+            block_index_offset: self.sealed_state.block_index_offset,
+            source_byte_offset: self.sealed_state.source_byte_offset,
+            footnote_numbers: HashMap::new(),
+        };
+        let tail_parsed = parse_slice_with_state_and_base_slugs(
+            tail_preview.as_ref(),
+            &mut tail_state,
+            Some(&self.sealed_state.slug_counts),
+            true,
+        );
 
-        let mut blocks = Vec::with_capacity(self.sealed_blocks.len() + tail_parsed.blocks.len());
+        let sealed_blocks_len = self.sealed_blocks.len();
+        let sealed_toc_len = self.sealed_toc.len();
+        let sealed_plain_len = self.sealed_plain_text.len();
+
+        let reused = {
+            let mut state = self
+                .reusable_state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            state.last_snapshot_sealed = (sealed_blocks_len, sealed_toc_len, sealed_plain_len);
+            state.doc.take()
+        };
+
+        let max_len = self.source.len();
+
+        if let Some(reused) = reused
+            && reused.materialized_blocks <= sealed_blocks_len
+            && reused.materialized_toc <= sealed_toc_len
+            && reused.materialized_plain_bytes <= sealed_plain_len
+            && reused.doc.blocks.len() >= reused.materialized_blocks
+            && reused.doc.block_source_ranges.len() >= reused.materialized_blocks
+            && reused.doc.toc.len() >= reused.materialized_toc
+            && reused.doc.plain_text.len() >= reused.materialized_plain_bytes
+            && reused.doc.block_plain_ranges.len() >= reused.materialized_blocks
+        {
+            let mut doc = reused.doc;
+            doc.blocks.truncate(reused.materialized_blocks);
+            doc.block_source_ranges.truncate(reused.materialized_blocks);
+            doc.toc.truncate(reused.materialized_toc);
+            doc.plain_text.truncate(reused.materialized_plain_bytes);
+            doc.block_plain_ranges.truncate(reused.materialized_blocks);
+
+            if reused.materialized_blocks < sealed_blocks_len {
+                doc.blocks.extend(
+                    self.sealed_blocks[reused.materialized_blocks..]
+                        .iter()
+                        .cloned(),
+                );
+                doc.block_source_ranges.extend(
+                    self.sealed_source_ranges[reused.materialized_blocks..]
+                        .iter()
+                        .cloned(),
+                );
+                doc.block_plain_ranges.extend(
+                    self.sealed_plain_ranges[reused.materialized_blocks..]
+                        .iter()
+                        .cloned(),
+                );
+            }
+            if reused.materialized_toc < sealed_toc_len {
+                doc.toc
+                    .extend(self.sealed_toc[reused.materialized_toc..].iter().cloned());
+            }
+            if reused.materialized_plain_bytes < sealed_plain_len {
+                doc.plain_text
+                    .push_str(&self.sealed_plain_text[reused.materialized_plain_bytes..]);
+            }
+
+            doc.blocks.extend(tail_parsed.blocks);
+            for r in tail_parsed.block_source_ranges {
+                doc.block_source_ranges
+                    .push(r.start.min(max_len)..r.end.min(max_len));
+            }
+            doc.toc.extend(tail_parsed.toc);
+            doc.footnotes = tail_parsed.footnotes;
+
+            for block in &doc.blocks[sealed_blocks_len..] {
+                if !doc.plain_text.is_empty() && !doc.plain_text.ends_with("\n\n") {
+                    doc.plain_text.push_str("\n\n");
+                }
+                let start = doc.plain_text.len();
+                append_block_plain_text(block, &mut doc.plain_text);
+                let end = doc.plain_text.len();
+                doc.block_plain_ranges.push(start..end);
+            }
+
+            doc.source_hash = source_hash;
+            doc.source_len = self.source.len();
+            return doc;
+        }
+
+        let mut blocks = Vec::with_capacity(sealed_blocks_len + tail_parsed.blocks.len());
         blocks.extend(self.sealed_blocks.iter().cloned());
         blocks.extend(tail_parsed.blocks);
 
-        let mut block_source_ranges =
-            Vec::with_capacity(self.sealed_source_ranges.len() + tail_parsed.block_source_ranges.len());
+        let mut block_source_ranges = Vec::with_capacity(
+            self.sealed_source_ranges.len() + tail_parsed.block_source_ranges.len(),
+        );
         block_source_ranges.extend(self.sealed_source_ranges.iter().cloned());
-        let max_len = self.source.len();
         for r in tail_parsed.block_source_ranges {
             block_source_ranges.push(r.start.min(max_len)..r.end.min(max_len));
         }
 
-        let mut toc = Vec::with_capacity(self.sealed_toc.len() + tail_parsed.toc.len());
+        let mut toc = Vec::with_capacity(sealed_toc_len + tail_parsed.toc.len());
         toc.extend(self.sealed_toc.iter().cloned());
         toc.extend(tail_parsed.toc);
 
         let mut plain_text = self.sealed_plain_text.clone();
-        let mut block_plain_ranges =
-            Vec::with_capacity(self.sealed_plain_ranges.len() + (blocks.len() - self.sealed_blocks.len()));
+        let mut block_plain_ranges = Vec::with_capacity(
+            self.sealed_plain_ranges.len() + (blocks.len() - sealed_blocks_len),
+        );
         block_plain_ranges.extend(self.sealed_plain_ranges.iter().cloned());
 
-        for block in &blocks[self.sealed_blocks.len()..] {
+        for block in &blocks[sealed_blocks_len..] {
             if !plain_text.is_empty() && !plain_text.ends_with("\n\n") {
                 plain_text.push_str("\n\n");
             }
@@ -223,7 +406,7 @@ impl MarkdownStreamBuffer {
             plain_text,
             block_plain_ranges,
             block_source_ranges,
-            source_hash: hash_markdown_source(&self.source),
+            source_hash,
             source_len: self.source.len(),
         }
     }

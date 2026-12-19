@@ -2,6 +2,222 @@ use d3rs::render2d::{Renderer2D, VelloBackend};
 use gpui::prelude::*;
 use gpui::*;
 
+#[cfg(feature = "vello")]
+mod vello_cache {
+    use super::KnobArcElement;
+    use d3rs::vello2d::ChartScene;
+    use d3rs::vello2d::kurbo::{BezPath, PathEl};
+    use d3rs::vello2d::peniko::{Brush, Color, Gradient};
+    use gpui::Rgba;
+    use std::cell::RefCell;
+    use std::collections::HashMap;
+    use std::sync::Arc;
+
+    pub(super) const KNOB_ARC_SCENE_CACHE_CAPACITY: usize = 128;
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+    pub(super) struct KnobArcSceneCacheKey {
+        center_x_q: i32,
+        center_y_q: i32,
+        knob_size_q: i32,
+        normalized_q: i32,
+        arc_color: [u32; 4],
+        arc_width_q: i32,
+        track_arc_width_q: i32,
+        arc_glow_q: i32,
+        arc_start_bits: u32,
+        arc_end_bits: u32,
+        arc_segments: u32,
+    }
+
+    fn quantize_f32(value: f32, scale: f32) -> i32 {
+        if value.is_nan() {
+            return i32::MIN;
+        }
+        if value.is_infinite() {
+            return if value.is_sign_positive() {
+                i32::MAX
+            } else {
+                i32::MIN + 1
+            };
+        }
+        (value * scale).round() as i32
+    }
+
+    fn canonical_f32_bits(value: f32) -> u32 {
+        if value.is_nan() {
+            f32::NAN.to_bits()
+        } else if value == 0.0 {
+            0.0_f32.to_bits()
+        } else {
+            value.to_bits()
+        }
+    }
+
+    fn rgba_bits(color: Rgba) -> [u32; 4] {
+        [
+            canonical_f32_bits(color.r),
+            canonical_f32_bits(color.g),
+            canonical_f32_bits(color.b),
+            canonical_f32_bits(color.a),
+        ]
+    }
+
+    impl KnobArcSceneCacheKey {
+        pub(super) fn from_element(element: &KnobArcElement) -> Self {
+            let center_x = element.knob_offset_x + element.knob_size / 2.0;
+            let center_y = element.knob_offset_y + element.knob_size / 2.0;
+            Self {
+                center_x_q: quantize_f32(center_x, 16.0),
+                center_y_q: quantize_f32(center_y, 16.0),
+                knob_size_q: quantize_f32(element.knob_size, 16.0),
+                normalized_q: quantize_f32(element.normalized, 2048.0),
+                arc_color: rgba_bits(element.arc_color),
+                arc_width_q: quantize_f32(element.arc_width, 16.0),
+                track_arc_width_q: quantize_f32(element.track_arc_width, 16.0),
+                arc_glow_q: quantize_f32(element.arc_glow, 256.0),
+                arc_start_bits: canonical_f32_bits(element.arc_start_rad),
+                arc_end_bits: canonical_f32_bits(element.arc_end_rad),
+                arc_segments: element.arc_segments,
+            }
+        }
+    }
+
+    thread_local! {
+        pub(super) static KNOB_ARC_SCENE_CACHE: RefCell<HashMap<KnobArcSceneCacheKey, Arc<ChartScene>>> =
+            RefCell::new(HashMap::new());
+    }
+
+    pub(super) fn cached_knob_arc_scene(element: &KnobArcElement) -> Arc<ChartScene> {
+        let key = KnobArcSceneCacheKey::from_element(element);
+        KNOB_ARC_SCENE_CACHE.with(|cache| {
+            if let Some(scene) = cache.borrow().get(&key) {
+                return Arc::clone(scene);
+            }
+            let scene = Arc::new(build_knob_arc_scene(element));
+            let mut cache = cache.borrow_mut();
+            if cache.len() >= KNOB_ARC_SCENE_CACHE_CAPACITY
+                && let Some(evicted_key) = cache.keys().next().copied()
+            {
+                cache.remove(&evicted_key);
+            }
+            cache.insert(key, Arc::clone(&scene));
+            scene
+        })
+    }
+
+    fn build_knob_arc_scene(element: &KnobArcElement) -> ChartScene {
+        let center_x = element.knob_offset_x + element.knob_size / 2.0;
+        let center_y = element.knob_offset_y + element.knob_size / 2.0;
+        let start_rad = element.arc_start_rad;
+        let end_rad = element.arc_end_rad;
+        let value_rad = start_rad + (end_rad - start_rad) * element.normalized;
+        let segments = element.arc_segments;
+        let total_span = end_rad - start_rad;
+
+        let mut scene = ChartScene::new();
+        let mut sector = |from: f32, to: f32, outer: f32, inner: f32, brush: Brush| {
+            let span = to - from;
+            if span <= 0.01 || outer <= inner {
+                return;
+            }
+            let count = ((segments as f32 * span.abs() / total_span.abs().max(0.0001))
+                .ceil()
+                .max(4.0)) as usize;
+            let mut path = BezPath::from_vec(Vec::with_capacity(count * 2 + 3));
+            for i in 0..=count {
+                let t = i as f32 / count as f32;
+                let angle = from + span * t;
+                let point = (
+                    center_x + outer * angle.cos(),
+                    center_y + outer * angle.sin(),
+                );
+                path.push(if i == 0 {
+                    PathEl::MoveTo(point.into())
+                } else {
+                    PathEl::LineTo(point.into())
+                });
+            }
+            for i in (0..=count).rev() {
+                let t = i as f32 / count as f32;
+                let angle = from + span * t;
+                path.push(PathEl::LineTo(
+                    (
+                        center_x + inner * angle.cos(),
+                        center_y + inner * angle.sin(),
+                    )
+                        .into(),
+                ));
+            }
+            path.push(PathEl::ClosePath);
+            scene.fill_path(path, brush);
+        };
+        if element.arc_glow > 0.0 && element.normalized > 0.005 {
+            let base = element.arc_glow.clamp(0.0, 1.0) * 0.45 * element.arc_color.a;
+            let outer = element.knob_size / 2.0 + 1.0;
+            let halo_outer = outer + 4.5;
+            let halo_inner = (outer - element.arc_width - 4.5).max(element.knob_size / 2.0);
+            let stop = |radius: f32, alpha: f32| {
+                (
+                    (radius / halo_outer).clamp(0.0, 1.0),
+                    Color::new([
+                        element.arc_color.r,
+                        element.arc_color.g,
+                        element.arc_color.b,
+                        alpha,
+                    ]),
+                )
+            };
+            // One radial gradient has the same soft falloff as the old
+            // three nested sectors, while issuing one fill command.
+            sector(
+                start_rad,
+                value_rad,
+                halo_outer,
+                halo_inner,
+                Brush::Gradient(
+                    Gradient::new_radial((f64::from(center_x), f64::from(center_y)), halo_outer)
+                        .with_stops([
+                            stop(halo_inner, 0.0),
+                            stop(outer, base * 0.55),
+                            stop(halo_outer, 0.0),
+                        ]),
+                ),
+            );
+        }
+        let outer = element.knob_size / 2.0 + 1.0;
+        if element.normalized > 0.005 {
+            sector(
+                start_rad,
+                value_rad,
+                outer,
+                outer - element.arc_width,
+                Brush::Solid(Color::new([
+                    element.arc_color.r,
+                    element.arc_color.g,
+                    element.arc_color.b,
+                    element.arc_color.a,
+                ])),
+            );
+        }
+        if element.track_arc_width > 0.0 {
+            sector(
+                value_rad,
+                end_rad,
+                outer,
+                outer - element.track_arc_width,
+                Brush::Solid(Color::new([
+                    element.arc_color.r,
+                    element.arc_color.g,
+                    element.arc_color.b,
+                    element.arc_color.a * 0.12,
+                ])),
+            );
+        }
+        scene
+    }
+}
+
 /// Custom element that paints an arc indicating the current knob value.
 ///
 /// The arc sweeps from the start angle (7:30 position) clockwise to the
@@ -107,6 +323,15 @@ impl Element for KnobArcElement {
         #[cfg(not(feature = "vello"))]
         let _ = id;
 
+        #[cfg(feature = "vello")]
+        if self.renderer_2d == Renderer2D::Vello {
+            let scene = vello_cache::cached_knob_arc_scene(self);
+            self.painter.set_backend(self.vello_backend);
+            self.painter
+                .paint_retained(id, scene.as_ref(), bounds, window);
+            return;
+        }
+
         let origin_x = bounds.origin.x;
         let origin_y = bounds.origin.y;
 
@@ -118,112 +343,6 @@ impl Element for KnobArcElement {
         let value_rad = start_rad + (end_rad - start_rad) * self.normalized;
         let segments = self.arc_segments;
         let total_span = end_rad - start_rad;
-
-        #[cfg(feature = "vello")]
-        if self.renderer_2d == Renderer2D::Vello {
-            use d3rs::vello2d::kurbo::{BezPath, PathEl};
-            use d3rs::vello2d::peniko::{Brush, Color, Gradient};
-            let mut scene = d3rs::vello2d::ChartScene::new();
-            let mut sector = |from: f32, to: f32, outer: f32, inner: f32, brush: Brush| {
-                let span = to - from;
-                if span <= 0.01 || outer <= inner {
-                    return;
-                }
-                let count = ((segments as f32 * span.abs() / total_span.abs().max(0.0001))
-                    .ceil()
-                    .max(4.0)) as usize;
-                let mut path = BezPath::new();
-                for i in 0..=count {
-                    let t = i as f32 / count as f32;
-                    let angle = from + span * t;
-                    let point = (
-                        center_x + outer * angle.cos(),
-                        center_y + outer * angle.sin(),
-                    );
-                    path.push(if i == 0 {
-                        PathEl::MoveTo(point.into())
-                    } else {
-                        PathEl::LineTo(point.into())
-                    });
-                }
-                for i in (0..=count).rev() {
-                    let t = i as f32 / count as f32;
-                    let angle = from + span * t;
-                    path.push(PathEl::LineTo(
-                        (
-                            center_x + inner * angle.cos(),
-                            center_y + inner * angle.sin(),
-                        )
-                            .into(),
-                    ));
-                }
-                path.push(PathEl::ClosePath);
-                scene.fill_path(path, brush);
-            };
-            if self.arc_glow > 0.0 && self.normalized > 0.005 {
-                let base = self.arc_glow.clamp(0.0, 1.0) * 0.45 * self.arc_color.a;
-                let outer = self.knob_size / 2.0 + 1.0;
-                let halo_outer = outer + 4.5;
-                let halo_inner = (outer - self.arc_width - 4.5).max(self.knob_size / 2.0);
-                let stop = |radius: f32, alpha: f32| {
-                    (
-                        (radius / halo_outer).clamp(0.0, 1.0),
-                        Color::new([self.arc_color.r, self.arc_color.g, self.arc_color.b, alpha]),
-                    )
-                };
-                // One radial gradient has the same soft falloff as the old
-                // three nested sectors, while issuing one fill command.
-                sector(
-                    start_rad,
-                    value_rad,
-                    halo_outer,
-                    halo_inner,
-                    Brush::Gradient(
-                        Gradient::new_radial(
-                            (f64::from(center_x), f64::from(center_y)),
-                            halo_outer,
-                        )
-                        .with_stops([
-                            stop(halo_inner, 0.0),
-                            stop(outer, base * 0.55),
-                            stop(halo_outer, 0.0),
-                        ]),
-                    ),
-                );
-            }
-            let outer = self.knob_size / 2.0 + 1.0;
-            if self.normalized > 0.005 {
-                sector(
-                    start_rad,
-                    value_rad,
-                    outer,
-                    outer - self.arc_width,
-                    Brush::Solid(Color::new([
-                        self.arc_color.r,
-                        self.arc_color.g,
-                        self.arc_color.b,
-                        self.arc_color.a,
-                    ])),
-                );
-            }
-            if self.track_arc_width > 0.0 {
-                sector(
-                    value_rad,
-                    end_rad,
-                    outer,
-                    outer - self.track_arc_width,
-                    Brush::Solid(Color::new([
-                        self.arc_color.r,
-                        self.arc_color.g,
-                        self.arc_color.b,
-                        self.arc_color.a * 0.12,
-                    ])),
-                );
-            }
-            self.painter.set_backend(self.vello_backend);
-            self.painter.paint_retained(id, &scene, bounds, window);
-            return;
-        }
 
         // Helper that builds a filled annular sector path between two angles.
         let build_sector = |from_rad: f32,
@@ -306,5 +425,62 @@ impl Element for KnobArcElement {
                 window.paint_path(path, track_color);
             }
         }
+    }
+}
+
+#[cfg(all(test, feature = "vello"))]
+mod tests {
+    use super::KnobArcElement;
+    use super::vello_cache::{
+        KNOB_ARC_SCENE_CACHE, KNOB_ARC_SCENE_CACHE_CAPACITY, cached_knob_arc_scene,
+    };
+    use d3rs::render2d::{Renderer2D, VelloBackend};
+    use gpui::{ElementId, rgba};
+    use std::sync::Arc;
+
+    fn sample_arc(normalized: f32) -> KnobArcElement {
+        KnobArcElement {
+            id: ElementId::from("test-knob-arc"),
+            container_width: 80.0,
+            container_height: 80.0,
+            knob_offset_x: 10.0,
+            knob_offset_y: 10.0,
+            knob_size: 60.0,
+            normalized,
+            arc_color: rgba(0x38bdf8ff),
+            arc_width: 3.0,
+            track_arc_width: 2.0,
+            arc_glow: 0.4,
+            arc_start_rad: 135.0_f32.to_radians(),
+            arc_end_rad: 405.0_f32.to_radians(),
+            arc_segments: 48,
+            renderer_2d: Renderer2D::Vello,
+            vello_backend: VelloBackend::default(),
+            painter: d3rs::vello2d::VelloScenePainter::new(),
+        }
+    }
+
+    #[test]
+    fn static_knob_arc_reuses_cached_scene_and_revision() {
+        let a = cached_knob_arc_scene(&sample_arc(0.5));
+        let b = cached_knob_arc_scene(&sample_arc(0.5));
+        assert!(Arc::ptr_eq(&a, &b));
+        assert_eq!(a.revision(), b.revision());
+        assert!(!a.is_empty());
+
+        let c = cached_knob_arc_scene(&sample_arc(0.75));
+        assert!(!Arc::ptr_eq(&a, &c));
+        assert_ne!(a.revision(), c.revision());
+    }
+
+    #[test]
+    fn knob_arc_scene_cache_is_bounded() {
+        for step in 0..=(KNOB_ARC_SCENE_CACHE_CAPACITY + 8) {
+            let normalized = step as f32 / (KNOB_ARC_SCENE_CACHE_CAPACITY as f32 + 16.0);
+            let _ = cached_knob_arc_scene(&sample_arc(normalized));
+        }
+        KNOB_ARC_SCENE_CACHE.with(|cache| {
+            assert!(cache.borrow().len() <= KNOB_ARC_SCENE_CACHE_CAPACITY);
+        });
     }
 }

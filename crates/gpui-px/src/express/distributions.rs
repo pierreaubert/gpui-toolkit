@@ -101,6 +101,7 @@ impl_express_builder_methods!(HistogramBuilder);
 impl_express_chart!(HistogramChart);
 
 /// Create a histogram chart builder from a slice of continuous values.
+#[track_caller]
 pub fn histogram(values: &[f64]) -> HistogramBuilder {
     HistogramBuilder {
         primary: HistSeries {
@@ -564,6 +565,7 @@ impl_express_builder_methods!(ViolinBuilder);
 impl_express_chart!(ViolinChart);
 
 /// Create a violin plot builder from category names and sample groups.
+#[track_caller]
 pub fn violin<S: AsRef<str>>(categories: &[S], groups: &[Vec<f64>]) -> ViolinBuilder {
     ViolinBuilder {
         categories: categories.iter().map(|s| s.as_ref().to_string()).collect(),
@@ -923,6 +925,7 @@ impl_express_builder_methods!(RidgelineBuilder);
 impl_express_chart!(RidgelineChart);
 
 /// Create a ridgeline (joyplot) chart builder from row labels and sample series.
+#[track_caller]
 pub fn ridgeline<S: AsRef<str>>(labels: &[S], series: &[Vec<f64>]) -> RidgelineBuilder {
     RidgelineBuilder {
         labels: labels.iter().map(|s| s.as_ref().to_string()).collect(),

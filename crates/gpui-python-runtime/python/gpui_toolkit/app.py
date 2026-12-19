@@ -28,7 +28,13 @@ from .events import Event, Scene2DEvent, Scene2DTick, specialize as specialize_e
 from .effects import EffectResult
 from .commands import CommandResult
 from .miniapp import MiniAppConfig
-from .resources import MAX_MESH_FRAME_BYTES, MAX_MESH_RESOURCE_BYTES, MeshFrame
+from .resources import (
+    FNV1A_64_OFFSET_BASIS,
+    MAX_MESH_FRAME_BYTES,
+    MAX_MESH_RESOURCE_BYTES,
+    MeshFrame,
+    fnv1a_64,
+)
 from .scene2d import Scene2D, Scene2DPatch, replace_op
 
 
@@ -720,15 +726,9 @@ class SessionContext:
             stream.write(b"\n")
             stream.flush()
 
-    def mesh_frame(self, header: Mapping[str, Any], payload: bytes) -> None:
-        """Write one bounded JSON-header/raw-payload mesh frame to the host."""
-        try:
-            frame = MeshFrame.decode(header, bytes(payload))
-        except (KeyError, TypeError, ValueError) as error:
-            raise ValueError(f"invalid mesh frame: {error}") from error
+    def _write_validated_mesh_frame(self, frame: MeshFrame, message: Mapping[str, Any]) -> None:
         if len(frame.payload) > MAX_MESH_FRAME_BYTES or len(frame.payload) > MAX_MESH_RESOURCE_BYTES:
             raise ValueError("mesh resource frame exceeds the configured size limit")
-        message = {**dict(header), "type": "mesh_frame", "byte_length": len(frame.payload)}
         encoded = self._encode_message(message).encode("utf-8")
         with self._lock:
             key = (frame.resource_id, frame.generation, frame.sequence)
@@ -748,11 +748,25 @@ class SessionContext:
                 raise RuntimeError("binary mesh frames require a binary stdout stream")
             stream.write(encoded)
             stream.write(b"\n")
-            stream.write(payload)
+            stream.write(frame.payload)
             stream.write(b"\n")
             stream.flush()
             self._outstanding_mesh_frames[key] = len(frame.payload)
             self._outstanding_resource_bytes = projected
+
+    def _send_validated_mesh_frame(self, frame: MeshFrame) -> None:
+        """Fast path for ResourceStore.send_mesh_frames: skips redundant decode and re-hashing."""
+        self._write_validated_mesh_frame(frame, frame.header())
+
+    def mesh_frame(self, header: Mapping[str, Any], payload: bytes) -> None:
+        """Write one bounded JSON-header/raw-payload mesh frame to the host."""
+        raw_payload = payload if isinstance(payload, bytes) else bytes(payload)
+        try:
+            frame = MeshFrame.decode(header, raw_payload)
+        except (KeyError, TypeError, ValueError) as error:
+            raise ValueError(f"invalid mesh frame: {error}") from error
+        message = {**dict(header), "type": "mesh_frame", "byte_length": len(frame.payload)}
+        self._write_validated_mesh_frame(frame, message)
 
     def dataset_frame(
         self,
@@ -769,9 +783,7 @@ class SessionContext:
             raise ValueError("invalid dataset frame metadata")
         if len(payload) > 16 * 1024 * 1024:
             raise ValueError("dataset frame exceeds 16 MiB")
-        checksum = 0xCBF29CE484222325
-        for byte in payload:
-            checksum = ((checksum ^ byte) * 0x100000001B3) & 0xFFFFFFFFFFFFFFFF
+        checksum = fnv1a_64(payload)
         message = {
             "type": "dataset_frame", "resource_id": resource_id, "generation": generation,
             "sequence": sequence, "chunk_count": chunk_count,
@@ -816,14 +828,14 @@ class SessionContext:
             raise RuntimeError("resource_mmap_frames was not negotiated")
         if not resource_id or generation <= 0 or not schema_fingerprint:
             raise ValueError("invalid mapped dataset frame metadata")
-        chunks = tuple(memoryview(payload).cast("B") for payload in payloads)
-        byte_length = sum(len(payload) for payload in chunks)
+        raw_payloads = tuple(payloads)
+        chunks = tuple(memoryview(payload).cast("B") for payload in raw_payloads)
+        byte_length = sum(len(chunk) for chunk in chunks)
         if byte_length <= 0 or byte_length > 1 << 30:
             raise ValueError("mapped dataset resource must contain between 1 byte and 1 GiB")
-        checksum = 0xCBF29CE484222325
-        for payload in chunks:
-            for byte in payload:
-                checksum = ((checksum ^ byte) * 0x100000001B3) & 0xFFFFFFFFFFFFFFFF
+        checksum = FNV1A_64_OFFSET_BASIS
+        for payload, chunk in zip(raw_payloads, chunks):
+            checksum = fnv1a_64(payload if isinstance(payload, bytes) else chunk, checksum)
         key = (resource_id, generation, 0)
         filename = f"resource-{secrets.token_hex(24)}.bin"
         path = self._resource_directory / filename
@@ -851,23 +863,30 @@ class SessionContext:
                     "resource frame would exceed max_outstanding_resource_bytes: "
                     f"{projected} > {self._max_outstanding_resource_bytes}"
                 )
-            descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-            try:
-                with os.fdopen(descriptor, "wb") as stream:
-                    for payload in chunks:
-                        stream.write(payload)
-                    stream.flush()
-                    os.fsync(stream.fileno())
-                self._write_locked(message)
-            except BaseException:
-                try:
-                    path.unlink(missing_ok=True)
-                except OSError:
-                    pass
-                raise
             self._outstanding_resource_frames[key] = byte_length
-            self._outstanding_resource_paths[key] = path
             self._outstanding_resource_bytes = projected
+        try:
+            # Write the ephemeral IPC file outside self._lock and without
+            # fsync: the host mmaps it from the same kernel page cache.
+            descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(descriptor, "wb") as stream:
+                for chunk in chunks:
+                    stream.write(chunk)
+                stream.flush()
+            with self._lock:
+                self._write_locked(message)
+                self._outstanding_resource_paths[key] = path
+        except BaseException:
+            try:
+                path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            with self._lock:
+                removed = self._outstanding_resource_frames.pop(key, None)
+                if removed is not None:
+                    self._outstanding_resource_bytes -= removed
+                self._outstanding_resource_paths.pop(key, None)
+            raise
 
     def drop_resource(self, resource_id: str, generation: int) -> None:
         self.send({"type": "drop_resource", "resource_id": resource_id, "generation": generation})

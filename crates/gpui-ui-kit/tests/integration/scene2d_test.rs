@@ -5,7 +5,7 @@
 use gpui::{
     Context, InteractiveElement, IntoElement, KeyBinding, KeyUpEvent, Keystroke, ParentElement,
     PointerDevice, PointerEvent, PointerPhase, Render, StatefulInteractiveElement, Styled,
-    TestAppContext, Window, div, px,
+    TestAppContext, TouchEvent, TouchId, TouchPhase, Window, div, px,
 };
 use gpui_ui_kit::scene2d::{
     GameSurface, Scene2DBrush, Scene2DColor, Scene2DInput, Scene2DKeyPhase, Scene2DNode,
@@ -305,5 +305,108 @@ async fn focused_keys_survive_scene_updates_and_tab_moves_to_the_next_control(
     assert!(
         shortcut_count.get() > 0,
         "Command+A should reach app-level handlers"
+    );
+}
+
+#[gpui::test]
+async fn touch_events_claim_drag_inside_captured_scene_and_ignore_letterbox(
+    cx: &mut TestAppContext,
+) {
+    let events = Rc::new(RefCell::new(Vec::new()));
+    let events_for_view = events.clone();
+    let (_view, cx) = cx.add_window_view(|_window, cx| {
+        let mut scene = drawing_scene();
+        scene.input.pointer = true;
+        scene.input.continuous = true;
+        scene.input.capture = true;
+        Scene2DInputTestView {
+            state: Scene2DState::new(scene).unwrap(),
+            events: events_for_view,
+            shortcut_count: Rc::new(std::cell::Cell::new(0)),
+            tab_action_count: Rc::new(std::cell::Cell::new(0)),
+            neighbor_focus: cx.focus_handle().tab_stop(true),
+        }
+    });
+    cx.run_until_parked();
+
+    let (start_pos, end_pos, letterbox_pos) = cx.update(|window, _| {
+        let bounds = window.bounds();
+        let center_x = bounds.origin.x + bounds.size.width / 2.0;
+        (
+            gpui::point(center_x - px(40.0), bounds.origin.y + px(120.0)),
+            gpui::point(center_x + px(40.0), bounds.origin.y + px(200.0)),
+            gpui::point(bounds.origin.x + px(2.0), bounds.origin.y + px(160.0)),
+        )
+    });
+
+    // Touch drag starting in letterbox must not claim the surface.
+    cx.simulate_event(TouchEvent {
+        id: TouchId(1),
+        phase: TouchPhase::Started,
+        position: letterbox_pos,
+        predicted_position: None,
+        force: None,
+    });
+    cx.simulate_event(TouchEvent {
+        id: TouchId(1),
+        phase: TouchPhase::Moved,
+        position: end_pos,
+        predicted_position: None,
+        force: None,
+    });
+    cx.simulate_event(TouchEvent {
+        id: TouchId(1),
+        phase: TouchPhase::Ended,
+        position: end_pos,
+        predicted_position: None,
+        force: None,
+    });
+    assert!(
+        events.borrow().is_empty(),
+        "letterbox touch must not be claimed by GameSurface"
+    );
+
+    // Touch drag starting inside the fitted scene must deliver Down -> Move -> Up.
+    cx.simulate_event(TouchEvent {
+        id: TouchId(2),
+        phase: TouchPhase::Started,
+        position: start_pos,
+        predicted_position: None,
+        force: None,
+    });
+    cx.simulate_event(TouchEvent {
+        id: TouchId(2),
+        phase: TouchPhase::Moved,
+        position: end_pos,
+        predicted_position: None,
+        force: None,
+    });
+    cx.simulate_event(TouchEvent {
+        id: TouchId(2),
+        phase: TouchPhase::Ended,
+        position: end_pos,
+        predicted_position: None,
+        force: None,
+    });
+
+    let phases: Vec<_> = events
+        .borrow()
+        .iter()
+        .filter_map(|event| match event {
+            Scene2DInput::Pointer {
+                phase,
+                device: gpui_ui_kit::scene2d::Scene2DPointerDevice::Touch,
+                ..
+            } => Some(*phase),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        phases,
+        vec![
+            gpui_ui_kit::scene2d::Scene2DPointerPhase::Down,
+            gpui_ui_kit::scene2d::Scene2DPointerPhase::Move,
+            gpui_ui_kit::scene2d::Scene2DPointerPhase::Up,
+        ]
     );
 }

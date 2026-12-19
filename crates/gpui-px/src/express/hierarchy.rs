@@ -342,6 +342,7 @@ impl_express_builder_methods!(SunburstBuilder);
 impl_express_chart!(SunburstChart);
 
 /// Create a radial Sunburst chart builder from a [`HierarchyInputNode`] root.
+#[track_caller]
 pub fn sunburst(root: &HierarchyInputNode) -> SunburstBuilder {
     SunburstBuilder {
         root: root.clone(),
@@ -580,6 +581,7 @@ impl_express_builder_methods!(IcicleBuilder);
 impl_express_chart!(IcicleChart);
 
 /// Create a rectangular Icicle partition chart builder from a [`HierarchyInputNode`] root.
+#[track_caller]
 pub fn icicle(root: &HierarchyInputNode) -> IcicleBuilder {
     IcicleBuilder {
         root: root.clone(),
@@ -789,6 +791,7 @@ impl_express_builder_methods!(PackBuilder);
 impl_express_chart!(PackChart);
 
 /// Create a nested Circle Packing chart builder from a [`HierarchyInputNode`] root.
+#[track_caller]
 pub fn pack(root: &HierarchyInputNode) -> PackBuilder {
     PackBuilder {
         root: root.clone(),
@@ -989,6 +992,7 @@ impl_express_builder_methods!(TreeBuilder);
 impl_express_chart!(TreeChart);
 
 /// Create a Tidy Tree diagram builder (`d3.tree()`) from a [`HierarchyInputNode`] root.
+#[track_caller]
 pub fn tree(root: &HierarchyInputNode) -> TreeBuilder {
     TreeBuilder {
         root: root.clone(),
@@ -1002,6 +1006,7 @@ pub fn tree(root: &HierarchyInputNode) -> TreeBuilder {
 }
 
 /// Create a Cluster Dendrogram builder (`d3.cluster()`, aligning all leaves at equal depth).
+#[track_caller]
 pub fn dendrogram(root: &HierarchyInputNode) -> TreeBuilder {
     let mut b = tree(root);
     b.cluster = true;

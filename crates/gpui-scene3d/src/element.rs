@@ -12,6 +12,7 @@ use gpui::{
 };
 use image::{Frame, RgbaImage};
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::panic;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -46,6 +47,67 @@ struct ElementState {
     image: Option<(RenderKey, Arc<RenderImage>)>,
     #[cfg(feature = "gpui-gpu")]
     gpu: Option<crate::gpu_element::RegisteredSceneDraw>,
+}
+
+/// Per-window slot table retaining software fallback images for unkeyed
+/// [`SceneElement`]s across draw epochs so previous-frame textures are evicted
+/// via `Window::drop_image` instead of leaking into GPUI's GPU sprite atlas.
+#[derive(Default)]
+struct UnkeyedWindowState {
+    initialized: bool,
+    epoch: u64,
+    used_in_epoch: usize,
+    slots: Vec<ElementState>,
+}
+
+impl UnkeyedWindowState {
+    fn begin_slot(&mut self, epoch: u64) -> (usize, Vec<Arc<RenderImage>>) {
+        let mut evicted = Vec::new();
+        if self.initialized && self.epoch != epoch {
+            for mut stale in self.slots.drain(self.used_in_epoch..) {
+                if let Some((_, image)) = stale.image.take() {
+                    evicted.push(image);
+                }
+            }
+            self.epoch = epoch;
+            self.used_in_epoch = 0;
+        } else if !self.initialized {
+            self.initialized = true;
+            self.epoch = epoch;
+            self.used_in_epoch = 0;
+        }
+        let slot = self.used_in_epoch;
+        self.used_in_epoch += 1;
+        if slot == self.slots.len() {
+            self.slots.push(ElementState::default());
+        }
+        (slot, evicted)
+    }
+
+    fn take_slot(&mut self, slot: usize) -> ElementState {
+        std::mem::take(&mut self.slots[slot])
+    }
+
+    fn restore_slot(&mut self, slot: usize, state: ElementState) {
+        self.slots[slot] = state;
+    }
+
+    fn drain_unused(&mut self, epoch: u64) -> Vec<Arc<RenderImage>> {
+        let mut evicted = Vec::new();
+        if self.initialized && self.epoch != epoch {
+            for mut stale in self.slots.drain(self.used_in_epoch..) {
+                if let Some((_, image)) = stale.image.take() {
+                    evicted.push(image);
+                }
+            }
+        }
+        evicted
+    }
+}
+
+thread_local! {
+    static UNKEYED_WINDOWS: RefCell<HashMap<gpui::WindowId, UnkeyedWindowState>> =
+        RefCell::new(HashMap::new());
 }
 
 enum PaintSource {
@@ -184,9 +246,9 @@ impl SceneElement {
             f32::from(bounds.size.height),
             window.scale_factor(),
         ) else {
-            if let Some((_, old_image)) = state.image.take() {
+            state.clear_image(&mut |old_image| {
                 let _ = window.drop_image(old_image);
-            }
+            });
             return;
         };
         let camera = *self.camera.borrow();
@@ -207,6 +269,29 @@ impl SceneElement {
             Ok(PaintSource::Custom(id)) => window.paint_custom(id, bounds),
             Err(_) => {}
         }
+    }
+
+    fn paint_unkeyed(&self, bounds: Bounds<Pixels>, window: &mut Window) {
+        let window_id = window.window_handle().window_id();
+        let epoch = window.draw_epoch();
+        let (slot, mut state, evicted) = UNKEYED_WINDOWS.with(|windows| {
+            let mut windows = windows.borrow_mut();
+            let entry = windows.entry(window_id).or_default();
+            let (slot, evicted) = entry.begin_slot(epoch);
+            let state = entry.take_slot(slot);
+            (slot, state, evicted)
+        });
+        for old_image in evicted {
+            let _ = window.drop_image(old_image);
+        }
+        self.paint_retained(&mut state, bounds, window, false);
+        UNKEYED_WINDOWS.with(|windows| {
+            if let Some(entry) = windows.borrow_mut().get_mut(&window_id)
+                && slot < entry.slots.len()
+            {
+                entry.restore_slot(slot, state);
+            }
+        });
     }
 
     /// Orbits the shared camera and marks it changed for the next paint.
@@ -285,13 +370,24 @@ impl Element for SceneElement {
         _: &mut App,
     ) {
         if let Some(id) = id {
+            let window_id = window.window_handle().window_id();
+            let epoch = window.draw_epoch();
+            let stale = UNKEYED_WINDOWS.with(|windows| {
+                windows
+                    .borrow_mut()
+                    .get_mut(&window_id)
+                    .map_or_else(Vec::new, |entry| entry.drain_unused(epoch))
+            });
+            for old_image in stale {
+                let _ = window.drop_image(old_image);
+            }
             window.with_element_state(id, |state: Option<ElementState>, window| {
                 let mut state = state.unwrap_or_default();
                 self.paint_retained(&mut state, bounds, window, true);
                 ((), state)
             });
         } else {
-            self.paint_retained(&mut ElementState::default(), bounds, window, false);
+            self.paint_unkeyed(bounds, window);
         }
     }
 }
@@ -516,5 +612,74 @@ mod tests {
         ));
         assert!(state.image.is_none());
         assert_eq!(scene.preparation_stats().geometry_builds, 0);
+    }
+
+    #[test]
+    fn unkeyed_slots_retain_and_evict_previous_frames_without_leaking() {
+        let scene = Scene::new().with_actor(Actor::new(
+            DataSet::structured_grid("unkeyed", [2; 3], [0.0; 3], [1.0; 3]).unwrap(),
+        ));
+        let mut camera = Camera::fitted(scene.bounds().unwrap());
+        let mut table = UnkeyedWindowState::default();
+        let mut evicted: Vec<Arc<RenderImage>> = Vec::new();
+
+        // Epoch 0: two unkeyed scenes painted in the same frame stay alive together.
+        let (slot0, drained) = table.begin_slot(0);
+        assert!(drained.is_empty());
+        let mut s0 = table.take_slot(slot0);
+        let PaintSource::Image(img0_a) = s0
+            .prepare_with_evict(&scene, camera, [24, 24], false, |old| evicted.push(old))
+            .unwrap()
+        else {
+            panic!("expected software image");
+        };
+        table.restore_slot(slot0, s0);
+
+        let (slot1, drained) = table.begin_slot(0);
+        assert_eq!(slot1, 1);
+        assert!(drained.is_empty());
+        let mut s1 = table.take_slot(slot1);
+        let PaintSource::Image(img1_a) = s1
+            .prepare_with_evict(&scene, camera, [24, 24], false, |old| evicted.push(old))
+            .unwrap()
+        else {
+            panic!("expected software image");
+        };
+        table.restore_slot(slot1, s1);
+        assert!(evicted.is_empty());
+
+        // Epoch 1: static cache hit on slot 0, and only 1 unkeyed scene rendered.
+        let (slot0, drained) = table.begin_slot(1);
+        assert_eq!(slot0, 0);
+        assert!(drained.is_empty());
+        let mut s0 = table.take_slot(slot0);
+        let PaintSource::Image(img0_hit) = s0
+            .prepare_with_evict(&scene, camera, [24, 24], false, |old| evicted.push(old))
+            .unwrap()
+        else {
+            panic!("expected software image");
+        };
+        assert!(Arc::ptr_eq(&img0_a, &img0_hit));
+        assert!(evicted.is_empty());
+        table.restore_slot(slot0, s0);
+
+        // Epoch 2: unused slot 1 from epoch 0 is drained and evicted; orbiting camera
+        // on slot 0 evicts img0_a before caching img0_b.
+        let (slot0, drained) = table.begin_slot(2);
+        assert_eq!(slot0, 0);
+        assert_eq!(drained.len(), 1);
+        assert!(Arc::ptr_eq(&drained[0], &img1_a));
+        let mut s0 = table.take_slot(slot0);
+        camera.orbit(0.25, 0.05);
+        let PaintSource::Image(img0_b) = s0
+            .prepare_with_evict(&scene, camera, [24, 24], false, |old| evicted.push(old))
+            .unwrap()
+        else {
+            panic!("expected software image");
+        };
+        assert!(!Arc::ptr_eq(&img0_a, &img0_b));
+        assert_eq!(evicted.len(), 1);
+        assert!(Arc::ptr_eq(&evicted[0], &img0_a));
+        table.restore_slot(slot0, s0);
     }
 }

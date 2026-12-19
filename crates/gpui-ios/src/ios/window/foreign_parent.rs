@@ -220,6 +220,8 @@ impl IosWindow {
                 let _: () = msg_send![recognizer, setDelaysTouchesBegan: NO];
                 let _: () = msg_send![recognizer, setDelaysTouchesEnded: NO];
                 let _: () = msg_send![view, addGestureRecognizer: recognizer];
+                // `addGestureRecognizer:` retains the recognizer; balance `alloc`.
+                let _: () = msg_send![recognizer, release];
             }
 
             let _: () = msg_send![parent, addSubview: view];
@@ -254,6 +256,7 @@ impl IosWindow {
                 input_handler: RefCell::new(None),
                 request_frame_callback: RefCell::new(None),
                 forced_frame_pending: Cell::new(false),
+                needs_render: Cell::new(true),
                 frame_requests_disabled: Cell::new(false),
                 input_callback: RefCell::new(None),
                 input_dispatching: Cell::new(false),
@@ -317,6 +320,12 @@ impl IosWindow {
 
     /// Request a frame from the host display link (foreign path).
     pub(crate) fn request_frame_foreign(&self) {
+        if self.poll_foreign_surface_size() {
+            self.mark_dirty();
+        }
+        if !self.has_pending_frame_work() {
+            return;
+        }
         if !self.foreign.should_forward_frame() {
             return;
         }
@@ -324,18 +333,22 @@ impl IosWindow {
     }
 
     /// Apply a debounced foreign resize ahead of drawing, if one is due.
-    /// No-op on the app path (which never stashes a pending size).
-    pub(super) fn poll_foreign_surface_size(&self) {
+    /// Returns `true` when a surface resize was applied. No-op on the app path
+    /// (which never stashes a pending size).
+    pub(crate) fn poll_foreign_surface_size(&self) -> bool {
+        let mut applied = false;
         self.foreign.poll_surface_size(|size| {
             if let Some(mut renderer) = self.renderer.try_lock()
                 && let Some(renderer) = renderer.as_mut()
             {
                 renderer.update_drawable_size(size);
+                applied = true;
                 true
             } else {
                 false
             }
         });
+        applied
     }
 
     /// Host-driven resize (foreign path).
@@ -349,6 +362,7 @@ impl IosWindow {
             size: new_size,
         });
         self.scale_factor.set(scale);
+        self.mark_dirty();
         crate::accessibility::update_accesskit_scale_factor(scale);
 
         // SAFETY: `view` is the live Metal subview created by the foreign
@@ -395,6 +409,9 @@ impl IosWindow {
     /// Host-driven focus report (foreign path), transition-only.
     pub(crate) fn set_active_foreign(&self, is_active: bool) {
         let was_active = self.foreign.is_active();
+        if was_active != is_active {
+            self.mark_dirty();
+        }
         self.foreign.update_active(is_active);
         if is_active && !was_active {
             self.focus_hardware_keyboard_view();
@@ -403,6 +420,9 @@ impl IosWindow {
 
     /// Host-driven hover report (foreign path), transition-only.
     pub(crate) fn set_hovered_foreign(&self, is_hovered: bool) {
+        if self.foreign.is_hovered() != is_hovered {
+            self.mark_dirty();
+        }
         self.foreign.update_hovered(is_hovered);
     }
 

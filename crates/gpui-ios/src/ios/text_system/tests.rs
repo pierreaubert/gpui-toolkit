@@ -161,3 +161,52 @@ fn rasterize_glyph_repeated_output_is_stable() {
         "second rasterization should preserve the bitmap length"
     );
 }
+
+#[test]
+fn layout_line_promotes_previous_generation_entries() {
+    use crate::ios::text_system::IosTextSystem;
+    use gpui::{Font, FontFeatures, FontStyle, FontWeight, PlatformTextSystem};
+
+    let system = IosTextSystem::new();
+    let font = Font {
+        family: ".AppleSystemUIFont".to_string().into(),
+        features: FontFeatures::default(),
+        fallbacks: None,
+        weight: FontWeight::NORMAL,
+        style: FontStyle::Normal,
+    };
+    let font_id = system.font_id(&font).expect("system font available");
+
+    let hot_text = "hot string across generations";
+    let hot_runs = [FontRun {
+        font_id,
+        len: hot_text.len(),
+    }];
+    let initial = system.layout_line(hot_text, px(14.0), &hot_runs);
+
+    for i in 0..1_024 {
+        let text = format!("gen0 filler {i}");
+        let runs = [FontRun {
+            font_id,
+            len: text.len(),
+        }];
+        let _ = system.layout_line(&text, px(14.0), &runs);
+    }
+
+    // Must hit `previous` and promote back into `current` without re-shaping.
+    let promoted = system.layout_line(hot_text, px(14.0), &hot_runs);
+    assert!(Arc::ptr_eq(&initial, &promoted));
+
+    // Fill another generation; promoted entry must survive the second swap.
+    for i in 0..1_024 {
+        let text = format!("gen1 filler {i}");
+        let runs = [FontRun {
+            font_id,
+            len: text.len(),
+        }];
+        let _ = system.layout_line(&text, px(14.0), &runs);
+    }
+
+    let after_second_swap = system.layout_line(hot_text, px(14.0), &hot_runs);
+    assert!(Arc::ptr_eq(&initial, &after_second_swap));
+}

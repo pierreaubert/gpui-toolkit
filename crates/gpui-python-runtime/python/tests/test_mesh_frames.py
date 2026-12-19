@@ -250,6 +250,48 @@ class MeshFrameTransportTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             SessionContext().mesh_frame({}, b"x" * (MAX_MESH_FRAME_BYTES + 1))
 
+    def test_send_mesh_frames_skips_redundant_decode_and_rehash(self):
+        from unittest.mock import patch
+        from gpui_toolkit.resources import fnv1a_64
+
+        store = ResourceStore(256)
+        resource = store.put_mesh_array(
+            "positions",
+            [[1.0, 2.0], [3.0, 4.0]],
+            shape=(2, 2),
+            dtype=MeshDtype.F32LE,
+        )
+        stream = io.TextIOWrapper(io.BytesIO(), encoding="utf-8")
+        context = SessionContext(output=stream)
+        with patch.object(
+            MeshFrame, "decode", side_effect=AssertionError("send_mesh_frames must not re-decode")
+        ):
+            store.send_mesh_frames(context, resource, MeshFrameKind.GEOMETRY, max_frame_bytes=8)
+
+        raw = stream.buffer.getvalue()
+        chunks = []
+        cursor = 0
+        for _ in range(2):
+            nl = raw.index(b"\n", cursor)
+            header = json.loads(raw[cursor:nl].decode("utf-8"))
+            start = nl + 1
+            end = start + header["byte_length"]
+            payload = raw[start:end]
+            self.assertEqual(raw[end : end + 1], b"\n")
+            self.assertEqual(header["checksum"], fnv1a_64(payload))
+            chunks.append(payload)
+            cursor = end + 1
+        self.assertEqual(b"".join(chunks), store.read(resource))
+
+    def test_fnv1a_64_streams_across_chunks(self):
+        from gpui_toolkit.resources import fnv1a_64
+
+        data = b"spinorama-mesh-and-dataset-payload-0123456789"
+        full = fnv1a_64(data)
+        part1 = fnv1a_64(data[:17])
+        streamed = fnv1a_64(data[17:], part1)
+        self.assertEqual(full, streamed)
+
 
 if __name__ == "__main__":
     unittest.main()

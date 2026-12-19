@@ -647,11 +647,11 @@ impl IosWindow {
             drop(scroller);
 
             self.dispatch_input(moved);
-            self.request_forced_frame();
             if let Some(ended) = ended {
                 self.dispatch_input(ended);
-                self.request_forced_frame();
             }
+            // Coalesce onto the single VSync render in `request_frame_for_window`.
+            self.request_forced_frame();
         } else if scroller.is_finished() {
             // Fling truly finished — emit one final Ended event so GPUI knows
             // the scroll gesture is complete.  We only do this when

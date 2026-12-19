@@ -297,6 +297,7 @@ impl_express_builder_methods!(Plot3DBuilder);
 impl_express_chart!(Plot3DChart);
 
 /// Create a 3D polyline chart builder from `(x, y, z)` coordinate slices.
+#[track_caller]
 pub fn line3d(x: &[f64], y: &[f64], z: &[f64]) -> Plot3DBuilder {
     Plot3DBuilder {
         is_line: true,
@@ -324,6 +325,7 @@ pub fn line3d(x: &[f64], y: &[f64], z: &[f64]) -> Plot3DBuilder {
 }
 
 /// Create a 3D scatter chart builder from `(x, y, z)` coordinate slices.
+#[track_caller]
 pub fn scatter3d(x: &[f64], y: &[f64], z: &[f64]) -> Plot3DBuilder {
     let mut b = line3d(x, y, z);
     b.is_line = false;
@@ -807,6 +809,7 @@ impl_express_builder_methods!(IsometricSurfaceBuilder);
 impl_express_chart!(IsometricSurfaceChart);
 
 /// Create a CPU/Wasm-safe 3D surface chart builder from a row-major `width × height` `z` grid.
+#[track_caller]
 pub fn surface_isometric(z: &[f64], width: usize, height: usize) -> IsometricSurfaceBuilder {
     IsometricSurfaceBuilder {
         z: Arc::from(z),
@@ -1556,6 +1559,10 @@ impl gpui::RenderOnce for FacetGrid {
             let mut row_el = div().flex().flex_row().items_center().gap(px(self.gap));
             for c in 0..self.cols {
                 let mut cell_box = div()
+                    .id(gpui::ElementId::NamedInteger(
+                        gpui::SharedString::new_static("gpui-px-facet-cell"),
+                        (r * self.cols + c) as u64,
+                    ))
                     .w(px(cell_w))
                     .h(px(cell_h))
                     .relative()

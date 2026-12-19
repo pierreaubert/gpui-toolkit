@@ -3,12 +3,10 @@
 use crate::vello2d::{ChartCmd, ChartScene};
 use vello::kurbo::Affine;
 
-/// Build a fresh `vello::Scene` from the IR, with `transform` applied to
-/// every draw call (used to map logical scene coordinates onto physical
-/// pixels). Rebuilt per frame in `draw_wgpu`; encoding is cheap relative to
-/// rasterization.
-pub fn to_vello_scene(scene: &ChartScene, transform: Affine) -> vello::Scene {
-    let mut out = vello::Scene::new();
+/// Encode `scene` into an existing `vello::Scene`, resetting it first so its
+/// internal path/draw allocations are reused across frames.
+pub fn encode_into_vello_scene(scene: &ChartScene, transform: Affine, out: &mut vello::Scene) {
+    out.reset();
     for cmd in scene.commands() {
         match cmd {
             ChartCmd::Fill { path, fill, brush } => {
@@ -37,6 +35,14 @@ pub fn to_vello_scene(scene: &ChartScene, transform: Affine) -> vello::Scene {
             }
         }
     }
+}
+
+/// Build a fresh `vello::Scene` from the IR, with `transform` applied to
+/// every draw call (used to map logical scene coordinates onto physical
+/// pixels). Prefer [`encode_into_vello_scene`] in hot paths to reuse buffers.
+pub fn to_vello_scene(scene: &ChartScene, transform: Affine) -> vello::Scene {
+    let mut out = vello::Scene::new();
+    encode_into_vello_scene(scene, transform, &mut out);
     out
 }
 

@@ -2,6 +2,7 @@ impl SpinoramaApp {
     /// Render contour plot from SPL Horizontal Contour data (new format with full -180 to +180 range)
     fn render_contour_from_contour_data(
         &self,
+        heatmap_id: &'static str,
         title: &str,
         render_mode: ContourRenderMode,
         colormap: Colormap,
@@ -55,8 +56,8 @@ impl SpinoramaApp {
         let is_surface = render_mode == ContourRenderMode::Surface;
         let is_heatmap = render_mode == ContourRenderMode::Heatmap;
         let desired_heatmap_dims = is_heatmap.then(|| {
-            let nx = ((self.content_width / 2.0) as usize).clamp(freq_count, 900);
-            let ny = ((self.content_height / 2.0) as usize).clamp(angle_count, 450);
+            let nx = quantize_heatmap_dim(self.content_width, freq_count, 900);
+            let ny = quantize_heatmap_dim(self.content_height, angle_count, 450);
             (nx, ny)
         });
         let cache_hit = self.contour_geometry_cache.borrow().as_ref().is_some_and(|cache| {
@@ -257,11 +258,21 @@ impl SpinoramaApp {
                                         })
                                         // Render heatmap (for Heatmap mode) - zero-copy Arc<HeatmapData>
                                         .when_some(heatmap_data, |el, data| {
+                                            let cache_key = arc_heatmap_cache_key(
+                                                self.contour_data_revision,
+                                                &data,
+                                                colormap,
+                                                &freq_scale,
+                                                &angle_scale,
+                                                &contour_config,
+                                            );
                                             el.child(render_arc_heatmap(
                                                 data,
                                                 &freq_scale,
                                                 &angle_scale,
                                                 &contour_config,
+                                                heatmap_id,
+                                                cache_key,
                                             ))
                                         })
                                         // Grid over the filled field, aligned
@@ -367,6 +378,79 @@ impl SpinoramaApp {
     }
 }
 
+/// Coarse step size (in resampled heatmap cells, i.e. 128 logical px of
+/// viewport extent) so dragging a window resize does not thrash 405k-cell
+/// bilinear resampling on every pixel.
+const HEATMAP_DIM_STEP: usize = 64;
+
+fn quantize_heatmap_dim(available: f32, min_dim: usize, max_dim: usize) -> usize {
+    let upper = max_dim.max(min_dim);
+    if !available.is_finite() || available <= 0.0 {
+        return min_dim;
+    }
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "available is finite and positive"
+    )]
+    let raw = (available / 2.0) as usize;
+    let quantized = raw
+        .div_ceil(HEATMAP_DIM_STEP)
+        .saturating_mul(HEATMAP_DIM_STEP);
+    quantized.clamp(min_dim, upper)
+}
+
+/// Revision-based O(1) cache key for [`render_arc_heatmap`].
+///
+/// Keyed by data revision, grid dimensions, colormap, scale domains/ranges,
+/// and contour value/opacity settings so unchanged frames reuse the retained
+/// Vello scene instead of rebuilding up to 405k cells every paint.
+fn arc_heatmap_cache_key<XS, YS>(
+    data_revision: u64,
+    data: &HeatmapData,
+    colormap: Colormap,
+    x_scale: &XS,
+    y_scale: &YS,
+    config: &ContourConfig,
+) -> u64
+where
+    XS: d3rs::scale::Scale<f64, f64> + 'static,
+    YS: d3rs::scale::Scale<f64, f64> + 'static,
+{
+    let (xd0, xd1) = x_scale.domain();
+    let (xr0, xr1) = x_scale.range();
+    let (yd0, yd1) = y_scale.domain();
+    let (yr0, yr1) = y_scale.range();
+    let mut key = d3rs::vello2d::SceneCacheKey::new();
+    key.add(data_revision)
+        .add(data.width)
+        .add(data.height)
+        .add(std::mem::discriminant(&colormap))
+        .add(std::any::TypeId::of::<XS>())
+        .add(std::any::TypeId::of::<YS>())
+        .add_f64(xd0)
+        .add_f64(xd1)
+        .add_f64(xr0)
+        .add_f64(xr1)
+        .add_f64(yd0)
+        .add_f64(yd1)
+        .add_f64(yr0)
+        .add_f64(yr1)
+        .add_f32(config.stroke_width)
+        .add(config.fill)
+        .add_f32(config.fill_opacity)
+        .add_f32(config.stroke_opacity);
+    match config.value_range {
+        Some((min, max)) => {
+            key.add(1_u8).add_f64(min).add_f64(max);
+        }
+        None => {
+            key.add(0_u8);
+        }
+    }
+    key.finish()
+}
+
 /// Renders an `Arc<HeatmapData>` without deep-cloning its multi-megabyte grid
 /// on the default Vello path.
 fn render_arc_heatmap<XS, YS>(
@@ -374,6 +458,8 @@ fn render_arc_heatmap<XS, YS>(
     x_scale: &XS,
     y_scale: &YS,
     config: &ContourConfig,
+    id: impl Into<ElementId>,
+    cache_key: u64,
 ) -> AnyElement
 where
     XS: d3rs::scale::Scale<f64, f64> + Clone + 'static,
@@ -387,6 +473,8 @@ where
         return d3rs::vello2d::VelloChartElement::with_builder(move |width, height| {
             d3rs::shape::heatmap_chart_scene(&data, &x_scale, &y_scale, &cfg, width, height)
         })
+        .id(id)
+        .cache_key(cache_key)
         .backend(backend)
         .absolute()
         .into_any_element();
@@ -476,7 +564,58 @@ fn contour_angle_axis_config(label_sz: f32, title_sz: f32, ticks: Vec<f64>) -> A
 
 #[cfg(test)]
 mod contour_axis_alignment_tests {
-    use super::contour_angle_axis_config;
+    use super::{
+        Colormap, ContourConfig, HeatmapData, LinearScale, arc_heatmap_cache_key,
+        contour_angle_axis_config, quantize_heatmap_dim,
+    };
+
+    #[test]
+    fn heatmap_dims_quantize_to_coarse_buckets() {
+        // Small pixel drags inside one 128px viewport bucket keep identical grid dims.
+        let a = quantize_heatmap_dim(900.0, 200, 900);
+        let b = quantize_heatmap_dim(960.0, 200, 900);
+        let c = quantize_heatmap_dim(1024.0, 200, 900);
+        assert_eq!(a, 512);
+        assert_eq!(a, b);
+        assert_eq!(b, c);
+        // Crossing into the next bucket advances by HEATMAP_DIM_STEP (64).
+        assert_eq!(quantize_heatmap_dim(1026.0, 200, 900), 576);
+        // Clamps to [min_dim, max_dim].
+        assert_eq!(quantize_heatmap_dim(100.0, 200, 900), 200);
+        assert_eq!(quantize_heatmap_dim(2400.0, 200, 900), 900);
+        assert_eq!(quantize_heatmap_dim(0.0, 200, 900), 200);
+    }
+
+    #[test]
+    fn arc_heatmap_cache_key_changes_with_revision_dims_colormap_and_bounds() {
+        let data_a = HeatmapData::new(vec![0.0, 1.0], vec![0.0, 1.0], vec![0.0; 4]);
+        let data_b = HeatmapData::new(vec![0.0, 0.5, 1.0], vec![0.0, 1.0], vec![0.0; 6]);
+        let xs = LinearScale::new().domain(0.0, 1.0).range(0.0, 400.0);
+        let ys = LinearScale::new().domain(-180.0, 180.0).range(0.0, 200.0);
+        let ys_shifted = LinearScale::new().domain(-90.0, 90.0).range(0.0, 200.0);
+        let cfg = ContourConfig::new().value_range(-30.0, 3.0);
+
+        let k0 = arc_heatmap_cache_key(1, &data_a, Colormap::Spinorama, &xs, &ys, &cfg);
+        let k_same = arc_heatmap_cache_key(1, &data_a, Colormap::Spinorama, &xs, &ys, &cfg);
+        assert_eq!(k0, k_same);
+
+        assert_ne!(
+            k0,
+            arc_heatmap_cache_key(2, &data_a, Colormap::Spinorama, &xs, &ys, &cfg)
+        );
+        assert_ne!(
+            k0,
+            arc_heatmap_cache_key(1, &data_b, Colormap::Spinorama, &xs, &ys, &cfg)
+        );
+        assert_ne!(
+            k0,
+            arc_heatmap_cache_key(1, &data_a, Colormap::Viridis, &xs, &ys, &cfg)
+        );
+        assert_ne!(
+            k0,
+            arc_heatmap_cache_key(1, &data_a, Colormap::Spinorama, &xs, &ys_shifted, &cfg)
+        );
+    }
 
     #[test]
     fn angle_axis_width_is_the_config_total_size() {

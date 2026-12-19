@@ -18,15 +18,18 @@ use crate::accessibility::{
     AccessibilityExt, AccessibilityNode, AriaProps, AriaRole, AriaState, apply_native_accessibility,
 };
 use gpui::{
-    App, Bounds, BoxShadow, ContentMask, Corners, ElementId, InteractiveElement, IntoElement,
-    KeyDownEvent, KeyUpEvent, MouseButton, MouseMoveEvent, MouseUpEvent, ParentElement,
-    PathBuilder, PathStyle, Pixels, Point, PointerDevice, PointerEvent, RenderOnce, Rgba,
-    SharedString, StatefulInteractiveElement, StrokeOptions, Styled, TextAlign, Window, canvas,
-    div, fill, linear_color_stop, linear_gradient, point, px, quad, size,
+    App, Bounds, BoxShadow, ContentMask, Corners, DispatchPhase, ElementId, Hitbox, HitboxBehavior,
+    InteractiveElement, IntoElement, KeyDownEvent, KeyUpEvent, MouseButton, MouseMoveEvent,
+    MouseUpEvent, ParentElement, PathBuilder, PathStyle, Pixels, Point, PointerDevice,
+    PointerEvent, RenderOnce, Rgba, SharedString, StatefulInteractiveElement, StrokeOptions,
+    Styled, TextAlign, TouchDragEvent, TouchPhase, Window, canvas, div, fill, linear_color_stop,
+    linear_gradient, point, px, quad, size,
 };
+use rustc_hash::FxHasher;
 use std::cell::RefCell;
-use std::hash::{DefaultHasher, Hash, Hasher};
+use std::hash::{Hash, Hasher};
 use std::rc::Rc;
+use std::sync::Arc;
 
 /// A retained native drawing surface with focused keyboard and pointer input.
 #[derive(gpui::IntoElement)]
@@ -100,38 +103,64 @@ impl GameSurface {
 impl RenderOnce for GameSurface {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let state = self.state.clone();
-        // Capture the scene once per render (bugs-20251215.md U6): the
-        // keyboard closures below share this Rc instead of deep-cloning
-        // the whole scene per render pass.
-        let scene = Rc::new(state.scene());
+        // Capture a shared handle once per render (bugs-20251215.md U6): the
+        // keyboard and accessibility closures below share this Arc in O(1)
+        // instead of deep-cloning the whole scene per render pass.
+        let scene = state.scene_arc();
         let focus_handle = state.focus_handle(cx);
         state.set_input_handler(self.on_input.clone());
         let layout = Rc::new(RefCell::new(None::<Scene2DLayout>));
         let layout_prepaint = layout.clone();
+        let layout_paint = layout.clone();
         let prepaint_state = state.clone();
         let paint_state = state.clone();
+        let paint_input = self.on_input.clone();
+        let paint_focus = focus_handle.clone();
         let canvas = canvas(
             move |bounds, window, _cx| {
-                let scene = prepaint_state.scene();
                 let transform = Scene2DViewTransform::contain(
-                    scene.view_box,
+                    prepaint_state.view_box(),
                     bounds.size.width.into(),
                     bounds.size.height.into(),
                 );
+                let hitbox = prepaint_state
+                    .wants_pointer_capture()
+                    .then(|| window.insert_hitbox(bounds, HitboxBehavior::Normal));
                 if let Some(transform) = transform {
                     *layout_prepaint.borrow_mut() =
                         Some((bounds, transform, window.scale_factor()));
-                    Some(transform)
+                    (Some(transform), hitbox)
                 } else {
                     *layout_prepaint.borrow_mut() = None;
-                    None
+                    (None, hitbox)
                 }
             },
-            move |bounds, transform, window, cx| {
+            move |bounds, (transform, hitbox), window, cx| {
+                if let Some(hitbox) = hitbox {
+                    let touch_state = paint_state.clone();
+                    let touch_layout = layout_paint.clone();
+                    let touch_input = paint_input.clone();
+                    let touch_focus = paint_focus.clone();
+                    window.on_mouse_event(move |event: &TouchDragEvent, phase, window, cx| {
+                        if phase != DispatchPhase::Bubble {
+                            return;
+                        }
+                        dispatch_touch_drag(
+                            &touch_state,
+                            &touch_layout,
+                            touch_input.as_ref(),
+                            &touch_focus,
+                            &hitbox,
+                            event,
+                            window,
+                            cx,
+                        );
+                    });
+                }
                 let Some(transform) = transform else {
                     return;
                 };
-                let (scene, animating) = paint_state.presented_scene();
+                let (scene, animating) = paint_state.presented_scene_arc();
                 let transition_handler = paint_state
                     .weak_input_handler()
                     .upgrade()
@@ -193,7 +222,7 @@ impl RenderOnce for GameSurface {
             );
         }
         if has_semantic_children {
-            let semantic_scene = scene.clone();
+            let semantic_scene = Arc::clone(&scene);
             let semantic_layout = layout.clone();
             let semantic_state = state.clone();
             let has_input_callback = self.on_input.is_some();
@@ -300,7 +329,7 @@ impl RenderOnce for GameSurface {
             root = root.on_mouse_down(MouseButton::Left, move |event, window, cx| {
                 if let Some(position) = logical_position(&down_layout, event.position) {
                     down_focus.focus(window, cx);
-                    let (scene, _) = down_state.presented_scene();
+                    let (scene, _) = down_state.presented_scene_arc();
                     let routed = down_state.route_pointer_for_scene(
                         &scene,
                         Scene2DPointerEvent {
@@ -325,7 +354,7 @@ impl RenderOnce for GameSurface {
             let move_input = self.on_input.clone();
             root = root.on_mouse_move(move |event: &MouseMoveEvent, window, cx| {
                 if let Some(position) = logical_position(&move_layout, event.position) {
-                    let (scene, _) = move_state.presented_scene();
+                    let (scene, _) = move_state.presented_scene_arc();
                     let routed = move_state.route_pointer_for_scene(
                         &scene,
                         Scene2DPointerEvent {
@@ -374,7 +403,7 @@ impl RenderOnce for GameSurface {
         if scene.input.keyboard {
             let key_down_state = state.clone();
             let key_down_input = self.on_input.clone();
-            let key_down_scene = Rc::clone(&scene);
+            let key_down_scene = Arc::clone(&scene);
             let key_down_focus = focus_handle.clone();
             root = root.on_key_down(move |event: &KeyDownEvent, window, cx| {
                 if !key_down_focus.is_focused(window) {
@@ -398,7 +427,7 @@ impl RenderOnce for GameSurface {
 
             let key_up_state = state.clone();
             let key_up_input = self.on_input.clone();
-            let key_up_scene = Rc::clone(&scene);
+            let key_up_scene = Arc::clone(&scene);
             let key_up_focus = focus_handle.clone();
             root = root.on_key_up(move |event: &KeyUpEvent, window, cx| {
                 if !key_up_focus.is_focused(window) {
@@ -426,6 +455,81 @@ impl RenderOnce for GameSurface {
 
 type Scene2DLayout = (Bounds<Pixels>, Scene2DViewTransform, f32);
 
+/// Reserved contact ID for touches routed via GPUI's `TouchDragEvent`
+/// (platforms such as `gpui_web` that deliver `PlatformInput::Touch` instead
+/// of direct `PlatformInput::Pointer` events).
+const TOUCH_DRAG_CONTACT_ID: u64 = u64::MAX;
+
+#[allow(clippy::too_many_arguments)]
+fn dispatch_touch_drag(
+    state: &Scene2DState,
+    layout: &Rc<RefCell<Option<Scene2DLayout>>>,
+    callback: Option<&Rc<dyn Fn(Scene2DInput, &Window, &mut App) + 'static>>,
+    focus_handle: &gpui::FocusHandle,
+    hitbox: &Hitbox,
+    event: &TouchDragEvent,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let pointer_phase = match event.phase {
+        TouchPhase::Started => {
+            if !hitbox.is_hovered(window) || !state.wants_pointer_capture() {
+                return;
+            }
+            Scene2DPointerPhase::Down
+        }
+        TouchPhase::Moved => {
+            if !state.is_contact_captured(TOUCH_DRAG_CONTACT_ID) {
+                return;
+            }
+            Scene2DPointerPhase::Move
+        }
+        TouchPhase::Ended => {
+            if !state.is_contact_captured(TOUCH_DRAG_CONTACT_ID) {
+                return;
+            }
+            Scene2DPointerPhase::Up
+        }
+        TouchPhase::Cancelled => {
+            if !state.is_contact_captured(TOUCH_DRAG_CONTACT_ID) {
+                return;
+            }
+            Scene2DPointerPhase::Cancel
+        }
+    };
+    let Some(position) = direct_logical_position(layout, event.position, pointer_phase) else {
+        return;
+    };
+    if pointer_phase == Scene2DPointerPhase::Down {
+        // Claim this touch from GPUI's touch gesture recognizer so dragging
+        // inside a captured surface interacts with the scene instead of
+        // scrolling the enclosing page.
+        window.prevent_default();
+        focus_handle.focus(window, cx);
+    }
+    let (scene, _) = state.presented_scene_arc();
+    let buttons = match pointer_phase {
+        Scene2DPointerPhase::Down | Scene2DPointerPhase::Move => vec![Scene2DButton::Left],
+        Scene2DPointerPhase::Up | Scene2DPointerPhase::Cancel => Vec::new(),
+    };
+    let routed = state.route_pointer_for_scene(
+        &scene,
+        Scene2DPointerEvent {
+            phase: pointer_phase,
+            device: Scene2DPointerDevice::Touch,
+            contact_id: TOUCH_DRAG_CONTACT_ID,
+            timestamp_ns: state.timestamp_ns(),
+            position,
+            buttons,
+            modifiers: Vec::new(),
+        },
+    );
+    if pointer_phase == Scene2DPointerPhase::Down || !routed.is_empty() {
+        cx.stop_propagation();
+    }
+    dispatch_all(callback, routed, window, cx);
+}
+
 fn dispatch_mouse_up(
     state: &Scene2DState,
     layout: &Rc<RefCell<Option<Scene2DLayout>>>,
@@ -437,7 +541,7 @@ fn dispatch_mouse_up(
     let Some(position) = logical_position(layout, event.position) else {
         return;
     };
-    let (scene, _) = state.presented_scene();
+    let (scene, _) = state.presented_scene_arc();
     let routed = state.route_pointer_for_scene(
         &scene,
         Scene2DPointerEvent {
@@ -478,7 +582,7 @@ fn dispatch_direct_pointer(
     if phase == Scene2DPointerPhase::Down {
         focus_handle.focus(window, cx);
     }
-    let (scene, _) = state.presented_scene();
+    let (scene, _) = state.presented_scene_arc();
     let routed = state.route_pointer_for_scene(
         &scene,
         Scene2DPointerEvent {
@@ -1098,7 +1202,7 @@ fn paint_leaf_node(
             fill,
             stroke,
         } => paint_path(
-            node, commands, *fill, *stroke, transform, bounds, window, cx, state,
+            node, commands, *fill, *stroke, transform, bounds, window, state,
         ),
         Scene2DNodeKind::Text {
             origin,
@@ -1439,6 +1543,7 @@ fn paint_line(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn paint_path(
     node: &Scene2DNode,
     commands: &[super::types::Scene2DPathCommand],
@@ -1447,25 +1552,19 @@ fn paint_path(
     transform: Scene2DViewTransform,
     bounds: Bounds<Pixels>,
     window: &mut Window,
-    cx: &mut App,
     state: &Scene2DState,
 ) {
-    let theme_key = format!("{:?}", cx.theme());
-    let cache_key = hash_debug(&format!(
-        "{:?}",
-        (
-            commands,
-            &node.kind,
-            node.transform,
-            bounds,
-            transform,
-            window.scale_factor(),
-            theme_key
-        )
-    ));
+    let cache_key = hash_path_geometry(
+        commands,
+        node.transform,
+        bounds,
+        transform,
+        window.scale_factor(),
+    );
     if let Some(fill_brush) = fill_brush
         && let Some(path) = state.cached_path(
-            &format!("{}\0fill", node.id),
+            node.id.as_str(),
+            false,
             cache_key ^ 0x9e37_79b9_7f4a_7c15,
             || build_scene_path(commands, node.transform, transform, bounds, None),
         )
@@ -1474,14 +1573,90 @@ fn paint_path(
     }
     if let Some(stroke) = stroke {
         let width = stroke_width(node, stroke, transform);
-        if let Some(path) = state.cached_path(
-            &format!("{}\0stroke", node.id),
-            hash_debug(&(cache_key, width.to_bits())),
-            || build_scene_path(commands, node.transform, transform, bounds, Some(width)),
-        ) {
+        let mut stroke_hasher = FxHasher::default();
+        cache_key.hash(&mut stroke_hasher);
+        width.to_bits().hash(&mut stroke_hasher);
+        let stroke_key = stroke_hasher.finish();
+        if let Some(path) = state.cached_path(node.id.as_str(), true, stroke_key, || {
+            build_scene_path(commands, node.transform, transform, bounds, Some(width))
+        }) {
             window.paint_path(path, rgba_color(stroke.color, node.opacity));
         }
     }
+}
+
+fn hash_path_geometry(
+    commands: &[super::types::Scene2DPathCommand],
+    node_transform: Scene2DTransform,
+    bounds: Bounds<Pixels>,
+    fit: Scene2DViewTransform,
+    scale_factor: f32,
+) -> u64 {
+    use super::types::Scene2DPathCommand as Command;
+    let mut hasher = FxHasher::default();
+    commands.len().hash(&mut hasher);
+    for command in commands {
+        match *command {
+            Command::MoveTo { point } => {
+                0u8.hash(&mut hasher);
+                point.x.to_bits().hash(&mut hasher);
+                point.y.to_bits().hash(&mut hasher);
+            }
+            Command::LineTo { point } => {
+                1u8.hash(&mut hasher);
+                point.x.to_bits().hash(&mut hasher);
+                point.y.to_bits().hash(&mut hasher);
+            }
+            Command::QuadraticTo { control, point } => {
+                2u8.hash(&mut hasher);
+                control.x.to_bits().hash(&mut hasher);
+                control.y.to_bits().hash(&mut hasher);
+                point.x.to_bits().hash(&mut hasher);
+                point.y.to_bits().hash(&mut hasher);
+            }
+            Command::CubicTo {
+                control_a,
+                control_b,
+                point,
+            } => {
+                3u8.hash(&mut hasher);
+                control_a.x.to_bits().hash(&mut hasher);
+                control_a.y.to_bits().hash(&mut hasher);
+                control_b.x.to_bits().hash(&mut hasher);
+                control_b.y.to_bits().hash(&mut hasher);
+                point.x.to_bits().hash(&mut hasher);
+                point.y.to_bits().hash(&mut hasher);
+            }
+            Command::Close => {
+                4u8.hash(&mut hasher);
+            }
+        }
+    }
+    hash_scene_transform(node_transform, &mut hasher);
+    hash_bounds_bits(bounds, &mut hasher);
+    fit.hash_bits(&mut hasher);
+    scale_factor.to_bits().hash(&mut hasher);
+    hasher.finish()
+}
+
+fn hash_scene_transform(transform: Scene2DTransform, hasher: &mut impl Hasher) {
+    transform.translate_x.to_bits().hash(hasher);
+    transform.translate_y.to_bits().hash(hasher);
+    transform.scale_x.to_bits().hash(hasher);
+    transform.scale_y.to_bits().hash(hasher);
+    transform.shear_x.to_bits().hash(hasher);
+    transform.rotation_degrees.to_bits().hash(hasher);
+}
+
+fn hash_bounds_bits(bounds: Bounds<Pixels>, hasher: &mut impl Hasher) {
+    let origin_x: f32 = bounds.origin.x.into();
+    let origin_y: f32 = bounds.origin.y.into();
+    let width: f32 = bounds.size.width.into();
+    let height: f32 = bounds.size.height.into();
+    origin_x.to_bits().hash(hasher);
+    origin_y.to_bits().hash(hasher);
+    width.to_bits().hash(hasher);
+    height.to_bits().hash(hasher);
 }
 
 fn build_scene_path(
@@ -1550,13 +1725,8 @@ fn paint_text(
     }
     let mut style = window.text_style();
     let theme = cx.theme();
-    if let Some(family) = text.family {
-        style.font_family = family.into();
-    } else {
-        style.font_family = theme.font_family.clone();
-    }
-    style.color = rgba_color(text.color, node.opacity).into();
-    let run = style.to_run(text.content.len());
+    let resolved_family = text.family.unwrap_or(theme.font_family.as_ref());
+    let resolved_color = rgba_color(text.color, node.opacity);
     let text_size = px(text.size * transform.scale() * transform_scale(node.transform));
     let align_width = node.hit_bounds.map(|hit_bounds| {
         px(hit_bounds.width * transform.scale() * transform_scale(node.transform))
@@ -1566,29 +1736,29 @@ fn paint_text(
         let width: f32 = width.into();
         width.to_bits()
     });
-    let style_key = format!(
-        "{:?}",
-        (
-            (
-                node.id.as_str(),
-                text.content,
-                style.font_family,
-                style.font_features,
-                style.font_fallbacks,
-                style.font_weight,
-                style.font_style,
-            ),
-            (
-                style.color,
-                text_size_value.to_bits(),
-                align_width_value,
-                bounds.size,
-                window.scale_factor(),
-                theme,
-            )
-        )
-    );
-    let line = state.cached_text_line(node.id.as_str(), hash_debug(&style_key), || {
+    let mut hasher = FxHasher::default();
+    text.content.hash(&mut hasher);
+    resolved_family.hash(&mut hasher);
+    style.font_features.hash(&mut hasher);
+    style.font_fallbacks.hash(&mut hasher);
+    style.font_weight.0.to_bits().hash(&mut hasher);
+    style.font_style.hash(&mut hasher);
+    resolved_color.r.to_bits().hash(&mut hasher);
+    resolved_color.g.to_bits().hash(&mut hasher);
+    resolved_color.b.to_bits().hash(&mut hasher);
+    resolved_color.a.to_bits().hash(&mut hasher);
+    text_size_value.to_bits().hash(&mut hasher);
+    align_width_value.hash(&mut hasher);
+    window.scale_factor().to_bits().hash(&mut hasher);
+    let cache_key = hasher.finish();
+    let line = state.cached_text_line(node.id.as_str(), cache_key, || {
+        style.font_family = if let Some(family) = text.family {
+            family.into()
+        } else {
+            theme.font_family.clone()
+        };
+        style.color = resolved_color.into();
+        let run = style.to_run(text.content.len());
         window
             .text_system()
             .shape_line(text.content.into(), text_size, &[run], None)
@@ -1770,12 +1940,6 @@ fn rgba_color(color: Scene2DColor, opacity: f32) -> Rgba {
     }
 }
 
-fn hash_debug(value: &impl Hash) -> u64 {
-    let mut hasher = DefaultHasher::new();
-    value.hash(&mut hasher);
-    hasher.finish()
-}
-
 fn background_for(brush: Scene2DBrush, opacity: f32) -> gpui::Background {
     match brush {
         Scene2DBrush::Solid { color } => rgba_color(color, opacity).into(),
@@ -1867,5 +2031,57 @@ mod tests {
         assert_eq!(native.y0, 57.5);
         assert_eq!(native.x1, 55.0);
         assert_eq!(native.y1, 87.5);
+    }
+
+    #[test]
+    fn hash_path_geometry_tracks_commands_transforms_bounds_and_scale() {
+        use super::super::types::Scene2DPathCommand as Command;
+
+        let commands = vec![
+            Command::MoveTo {
+                point: ScenePoint::new(0.0, 0.0),
+            },
+            Command::LineTo {
+                point: ScenePoint::new(10.0, 5.0),
+            },
+            Command::QuadraticTo {
+                control: ScenePoint::new(15.0, 10.0),
+                point: ScenePoint::new(20.0, 0.0),
+            },
+            Command::CubicTo {
+                control_a: ScenePoint::new(22.0, 2.0),
+                control_b: ScenePoint::new(24.0, 4.0),
+                point: ScenePoint::new(25.0, 6.0),
+            },
+            Command::Close,
+        ];
+        let bounds = Bounds::new(point(px(0.0), px(0.0)), size(px(100.0), px(100.0)));
+        let fit =
+            Scene2DViewTransform::contain(SceneRect::new(0.0, 0.0, 100.0, 100.0), 100.0, 100.0)
+                .unwrap();
+        let xform = Scene2DTransform::identity();
+
+        let base = hash_path_geometry(&commands, xform, bounds, fit, 2.0);
+        assert_eq!(base, hash_path_geometry(&commands, xform, bounds, fit, 2.0));
+
+        let mut moved_commands = commands.clone();
+        moved_commands[1] = Command::LineTo {
+            point: ScenePoint::new(11.0, 5.0),
+        };
+        assert_ne!(
+            base,
+            hash_path_geometry(&moved_commands, xform, bounds, fit, 2.0)
+        );
+        assert_ne!(
+            base,
+            hash_path_geometry(
+                &commands,
+                Scene2DTransform::translation(1.0, 0.0),
+                bounds,
+                fit,
+                2.0
+            )
+        );
+        assert_ne!(base, hash_path_geometry(&commands, xform, bounds, fit, 1.0));
     }
 }

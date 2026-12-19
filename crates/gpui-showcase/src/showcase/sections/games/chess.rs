@@ -1602,11 +1602,23 @@ impl ChessMode {
     }
 }
 
-/// Native chess board: selection, AI replies, and retained scene painting.
+/// Active piece drag driven by mouse or touch pointer input.
+#[derive(Clone, Copy, Debug)]
+struct ChessDrag {
+    contact_id: u64,
+    from: (usize, usize),
+    start_position: ScenePoint,
+    position: ScenePoint,
+    moved: bool,
+    was_already_selected: bool,
+}
+
+/// Native chess board: selection, drag-and-drop, AI replies, and retained scene painting.
 #[derive(Clone, Debug)]
 pub(super) struct ChessGame {
     game: ChessMatch,
     selected: Option<(usize, usize)>,
+    drag: Option<ChessDrag>,
     cursor: (usize, usize),
     flipped: bool,
     pub(super) mode: ChessMode,
@@ -1623,6 +1635,7 @@ impl Default for ChessGame {
         Self {
             game: ChessMatch::new(),
             selected: None,
+            drag: None,
             cursor: (6, 4),
             flipped: false,
             mode: ChessMode::default(),
@@ -1730,6 +1743,7 @@ impl ChessGame {
         self.last_move = Some((chess_move.from, chess_move.to));
         self.hint_move = None;
         self.selected = None;
+        self.drag = None;
         if self.game.is_game_over() {
             self.notice = format!("Played {san}. {}", self.game_over_text());
             return true;
@@ -1816,6 +1830,7 @@ impl ChessGame {
         }
         undone.reverse();
         self.selected = None;
+        self.drag = None;
         self.hint_move = None;
         self.last_move = self
             .game
@@ -1834,6 +1849,7 @@ impl ChessGame {
     pub(super) fn flip(&mut self) -> bool {
         self.flipped = !self.flipped;
         self.selected = None;
+        self.drag = None;
         "Board flipped.".clone_into(&mut self.notice);
         true
     }
@@ -1871,6 +1887,7 @@ impl ChessGame {
         self.last_move = Some((suggestion.from, suggestion.to));
         self.hint_move = None;
         self.selected = None;
+        self.drag = None;
         if self.game.is_game_over() {
             self.notice = format!("AI played {san}. {}", self.game_over_text());
         } else {
@@ -1886,6 +1903,7 @@ impl ChessGame {
         };
         self.mode = mode;
         self.selected = None;
+        self.drag = None;
         self.hint_move = None;
         if mode == ChessMode::VsAi
             && !self.game.is_game_over()
@@ -1948,14 +1966,141 @@ impl ChessGame {
         true
     }
 
+    /// Starts selecting or dragging a piece when pressing down on a movable piece.
+    fn pointer_down(
+        &mut self,
+        contact_id: u64,
+        position: ScenePoint,
+        cell: Option<(usize, usize)>,
+    ) -> bool {
+        let Some((row, col)) = cell else {
+            return false;
+        };
+        if row >= 8 || col >= 8 {
+            return false;
+        }
+        self.cursor = (row, col);
+        if self.game.is_game_over()
+            || (self.mode == ChessMode::VsAi && self.game.position.side != Color::White)
+        {
+            self.drag = None;
+            return false;
+        }
+        let square = self.display_to_square(row, col);
+        let piece = self.game.position.board[square];
+        if piece.is_some_and(|piece| piece.color == self.game.position.side) {
+            let was_already_selected = self.selected == Some((row, col));
+            let targets = self.game.moves_from(square).len();
+            self.selected = Some((row, col));
+            self.drag = Some(ChessDrag {
+                contact_id,
+                from: (row, col),
+                start_position: position,
+                position,
+                moved: false,
+                was_already_selected,
+            });
+            self.notice = format!(
+                "Selected {} — {targets} legal move(s). Drag or tap a highlighted square.",
+                square_name(square)
+            );
+            return true;
+        }
+        self.drag = None;
+        false
+    }
+
+    /// Updates a live piece drag; idle hover moves are ignored.
+    fn pointer_move(&mut self, contact_id: u64, position: ScenePoint) -> bool {
+        let Some(drag) = &mut self.drag else {
+            return false;
+        };
+        if drag.contact_id != contact_id {
+            return false;
+        }
+        drag.position = position;
+        if !drag.moved {
+            let dx = position.x - drag.start_position.x;
+            let dy = position.y - drag.start_position.y;
+            if dx * dx + dy * dy >= 16.0 {
+                drag.moved = true;
+            }
+        }
+        drag.moved
+    }
+
+    /// Completes a drag-and-drop move or a click/tap selection or move.
+    fn pointer_up(&mut self, contact_id: u64, cell: Option<(usize, usize)>) -> bool {
+        if self.drag.is_some_and(|drag| drag.contact_id == contact_id) {
+            let Some(drag) = self.drag.take() else {
+                return false;
+            };
+            let Some((row, col)) = cell else {
+                return drag.moved;
+            };
+            if (row, col) == drag.from {
+                if drag.moved {
+                    return true;
+                }
+                if drag.was_already_selected {
+                    self.selected = None;
+                    "Selection cleared.".clone_into(&mut self.notice);
+                    return true;
+                }
+                return false;
+            }
+            self.selected = Some(drag.from);
+            self.click(row, col);
+            return true;
+        }
+        let Some((row, col)) = cell else {
+            return false;
+        };
+        self.click(row, col)
+    }
+
     /// Routes pointer, key, and activation input from the surface.
     pub(super) fn handle(&mut self, event: Scene2DInput) -> bool {
+        use gpui_ui_kit::scene2d::Scene2DPointerPhase;
         match event {
             Scene2DInput::Pointer {
-                phase: gpui_ui_kit::scene2d::Scene2DPointerPhase::Up,
-                cell: Some(cell),
+                phase: Scene2DPointerPhase::Down,
+                contact_id,
+                position,
+                cell,
                 ..
-            } => self.click(cell.row as usize, cell.column as usize),
+            } => self.pointer_down(
+                contact_id,
+                position,
+                cell.map(|cell| (cell.row as usize, cell.column as usize)),
+            ),
+            Scene2DInput::Pointer {
+                phase: Scene2DPointerPhase::Move,
+                contact_id,
+                position,
+                ..
+            } => self.pointer_move(contact_id, position),
+            Scene2DInput::Pointer {
+                phase: Scene2DPointerPhase::Up,
+                contact_id,
+                cell,
+                ..
+            } => self.pointer_up(
+                contact_id,
+                cell.map(|cell| (cell.row as usize, cell.column as usize)),
+            ),
+            Scene2DInput::Pointer {
+                phase: Scene2DPointerPhase::Cancel,
+                contact_id,
+                ..
+            } => {
+                if self.drag.is_some_and(|drag| drag.contact_id == contact_id) {
+                    self.drag = None;
+                    true
+                } else {
+                    false
+                }
+            }
             Scene2DInput::Key {
                 phase: Scene2DKeyPhase::Down,
                 key,
@@ -1982,7 +2127,7 @@ impl ChessGame {
             Scene2DInput::Activate {
                 cell: Some(cell), ..
             } => self.click(cell.row as usize, cell.column as usize),
-            Scene2DInput::Lifecycle { .. } => false,
+            Scene2DInput::Lifecycle { .. } => self.drag.take().is_some(),
             _ => false,
         }
     }
@@ -2085,6 +2230,13 @@ impl ChessGame {
         } else {
             None
         };
+        let active_drag = self.drag.filter(|drag| drag.moved);
+        let drag_hover_square = active_drag.and_then(|drag| {
+            scene
+                .hit_test(drag.position)
+                .cell
+                .map(|hit| self.display_to_square(hit.row as usize, hit.column as usize))
+        });
         for row in 0..8 {
             for col in 0..8 {
                 self.paint_cell(
@@ -2098,13 +2250,54 @@ impl ChessGame {
                     &targets,
                     &last_squares,
                     check_square,
+                    active_drag.map(|drag| drag.from),
+                    drag_hover_square,
                 );
+            }
+        }
+        if let Some(drag) = active_drag {
+            let from_square = self.display_to_square(drag.from.0, drag.from.1);
+            if let Some(piece) = self.game.position.board[from_square] {
+                let cx = drag.position.x.clamp(0.0, width);
+                let cy = drag.position.y.clamp(0.0, width);
+                let disc_fill = if piece.color == Color::White {
+                    BLACK_PIECE
+                } else {
+                    WHITE_PIECE
+                };
+                scene.nodes.push(circle_node(
+                    "chess-drag-disc",
+                    None,
+                    ScenePoint::new(cx, cy),
+                    cell * 0.5 - 2.0,
+                    Some(brush(disc_fill)),
+                    Some(stroke(2.4, GOLD)),
+                    None,
+                ));
+                let mut glyph = text_node(
+                    "chess-drag-piece",
+                    None,
+                    ScenePoint::new(cx, cy - 30.0 * 0.625),
+                    piece.kind.glyph(piece.color),
+                    30.0,
+                    if piece.color == Color::White {
+                        WHITE_PIECE
+                    } else {
+                        BLACK_PIECE
+                    },
+                    Scene2DTextAlign::Center,
+                    None,
+                );
+                if let gpui_ui_kit::scene2d::Scene2DNodeKind::Text { font, .. } = &mut glyph.kind {
+                    *font = Some("DejaVu Sans".into());
+                }
+                scene.nodes.push(glyph);
             }
         }
         scene.revision = revision;
         scene.input = Scene2DInputConfig {
             pointer: true,
-            continuous: false,
+            continuous: true,
             capture: true,
             keyboard: true,
         };
@@ -2125,6 +2318,8 @@ impl ChessGame {
         targets: &HashMap<usize, ChessMove>,
         last_squares: &[usize],
         check_square: Option<usize>,
+        dragging_from: Option<(usize, usize)>,
+        drag_hover_square: Option<usize>,
     ) {
         let square = self.display_to_square(row, col);
         let light = (file_of(square) + rank_of(square)) % 2 == 1;
@@ -2141,10 +2336,13 @@ impl ChessGame {
             },
         );
         let selected = Some(square) == selected_square;
+        let is_drag_target = Some(square) == drag_hover_square && targets.contains_key(&square);
         let x = pad + col as f32 * (cell + gap);
         let y = pad + row as f32 * (cell + gap);
         let rect = SceneRect::new(x, y, cell, cell);
-        let (edge_color, edge_width) = if selected {
+        let (edge_color, edge_width) = if is_drag_target {
+            (MINT, 3.0)
+        } else if selected {
             (GOLD, 3.0)
         } else if (row, col) == self.cursor {
             (PAPER, 2.0)
@@ -2223,13 +2421,18 @@ impl ChessGame {
             }
         }
         if let Some(piece) = piece {
+            let piece_opacity = if dragging_from == Some((row, col)) {
+                0.28
+            } else {
+                1.0
+            };
             // Backing discs keep both armies readable on either square shade.
             let (disc_fill, disc_edge) = if piece.color == Color::White {
                 (BLACK_PIECE, PAPER)
             } else {
                 (WHITE_PIECE, GRID_LINE)
             };
-            scene.nodes.push(circle_node(
+            let mut disc = circle_node(
                 &format!("chess-disc-{row}-{col}"),
                 None,
                 ScenePoint::new(x + cell * 0.5, y + cell * 0.5),
@@ -2237,7 +2440,9 @@ impl ChessGame {
                 Some(brush(disc_fill)),
                 Some(stroke(1.4, disc_edge)),
                 None,
-            ));
+            );
+            disc.opacity = piece_opacity;
+            scene.nodes.push(disc);
             let mut glyph = text_node(
                 &format!("chess-piece-{row}-{col}"),
                 None,
@@ -2257,6 +2462,7 @@ impl ChessGame {
             if let gpui_ui_kit::scene2d::Scene2DNodeKind::Text { font, .. } = &mut glyph.kind {
                 *font = Some("DejaVu Sans".into());
             }
+            glyph.opacity = piece_opacity;
             glyph.transition = Some(transition(120));
             scene.nodes.push(glyph);
         }
@@ -2548,5 +2754,103 @@ mod tests {
                 origin.y
             );
         }
+    }
+
+    #[test]
+    fn drag_and_drop_plays_move_and_renders_floating_piece() {
+        use gpui_ui_kit::scene2d::{Scene2DGridCell, Scene2DPointerDevice, Scene2DPointerPhase};
+
+        let pointer = |phase: Scene2DPointerPhase,
+                       contact_id: u64,
+                       position: ScenePoint,
+                       cell: Option<(u32, u32)>| Scene2DInput::Pointer {
+            phase,
+            device: Scene2DPointerDevice::Touch,
+            contact_id,
+            timestamp_ns: 0,
+            position,
+            buttons: Vec::new(),
+            modifiers: Vec::new(),
+            hit_id: None,
+            cell: cell.map(|(row, column)| Scene2DGridCell {
+                row,
+                column,
+                index: row * 8 + column,
+                id: format!("r{row}c{column}"),
+            }),
+        };
+
+        let mut game = ChessGame::default();
+        assert!(game.select_mode("two"));
+
+        // Press down on e2 (row 6, col 4), drag to e4 (row 4, col 4), and release.
+        let start = ScenePoint::new(242.0, 342.0);
+        let mid = ScenePoint::new(242.0, 290.0);
+        let end = ScenePoint::new(242.0, 242.0);
+        assert!(game.handle(pointer(Scene2DPointerPhase::Down, 7, start, Some((6, 4)))));
+        assert_eq!(game.selected, Some((6, 4)));
+        assert!(game.handle(pointer(Scene2DPointerPhase::Move, 7, mid, Some((5, 4)))));
+        let dragging_scene = game.scene(2);
+        Scene2DState::new(dragging_scene.clone()).expect("dragging chess scene is valid");
+        assert!(
+            dragging_scene
+                .nodes
+                .iter()
+                .any(|node| node.id == "chess-drag-piece"),
+            "dragging scene should paint the lifted piece"
+        );
+        assert!(game.handle(pointer(Scene2DPointerPhase::Up, 7, end, Some((4, 4)))));
+        assert_eq!(game.game.history.len(), 1);
+        assert_eq!(
+            game.game.history.last().map(|(_, san)| san.as_str()),
+            Some("e4")
+        );
+        assert!(game.drag.is_none());
+        assert!(game.selected.is_none());
+    }
+
+    #[test]
+    fn tap_select_tap_move_and_toggle_deselect_work_with_down_up_pairs() {
+        use gpui_ui_kit::scene2d::{Scene2DGridCell, Scene2DPointerDevice, Scene2DPointerPhase};
+
+        let pointer = |phase: Scene2DPointerPhase, cell: (u32, u32)| Scene2DInput::Pointer {
+            phase,
+            device: Scene2DPointerDevice::Mouse,
+            contact_id: 0,
+            timestamp_ns: 0,
+            position: ScenePoint::new(242.0, 342.0),
+            buttons: Vec::new(),
+            modifiers: Vec::new(),
+            hit_id: None,
+            cell: Some(Scene2DGridCell {
+                row: cell.0,
+                column: cell.1,
+                index: cell.0 * 8 + cell.1,
+                id: format!("r{}c{}", cell.0, cell.1),
+            }),
+        };
+
+        let mut game = ChessGame::default();
+        assert!(game.select_mode("two"));
+
+        // First tap on e2 selects it and keeps it selected on Up.
+        assert!(game.handle(pointer(Scene2DPointerPhase::Down, (6, 4))));
+        assert!(!game.handle(pointer(Scene2DPointerPhase::Up, (6, 4))));
+        assert_eq!(game.selected, Some((6, 4)));
+
+        // Tapping e2 a second time toggles selection off.
+        assert!(game.handle(pointer(Scene2DPointerPhase::Down, (6, 4))));
+        assert!(game.handle(pointer(Scene2DPointerPhase::Up, (6, 4))));
+        assert_eq!(game.selected, None);
+
+        // Tap e2 then tap e4 plays 1. e4.
+        assert!(game.handle(pointer(Scene2DPointerPhase::Down, (6, 4))));
+        game.handle(pointer(Scene2DPointerPhase::Up, (6, 4)));
+        assert!(!game.handle(pointer(Scene2DPointerPhase::Down, (4, 4))));
+        assert!(game.handle(pointer(Scene2DPointerPhase::Up, (4, 4))));
+        assert_eq!(
+            game.game.history.last().map(|(_, san)| san.as_str()),
+            Some("e4")
+        );
     }
 }

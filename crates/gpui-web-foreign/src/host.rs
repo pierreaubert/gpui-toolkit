@@ -34,7 +34,7 @@ use gpui_foreign_parent::{
     EditorHandle, FrameDecision, FrameScheduler, OwnedEditorRegistry, TransitionCell,
 };
 
-use crate::dispatch::SerializedProvider;
+use crate::dispatch::{ObservedCanvasSize, SerializedProvider};
 use wasm_bindgen::JsCast;
 use wasm_bindgen::closure::Closure;
 use wasm_bindgen::prelude::*;
@@ -89,6 +89,7 @@ struct WebForeignEditor {
     listeners: RefCell<Vec<ListenerEntry>>,
     resize_observer: RefCell<Option<web_sys::ResizeObserver>>,
     resize_closure: RefCell<Option<ResizeCallback>>,
+    last_observed_size: ObservedCanvasSize,
     raf_closure: RefCell<Option<Closure<dyn Fn()>>>,
     raf_id: Cell<Option<i32>>,
 }
@@ -229,12 +230,27 @@ pub fn create_editor_with_renderer(
 }
 
 /// Attach (or replace) the renderer provider of a live editor.
+///
+/// Replays the latest observed canvas size (if `ResizeObserver` already fired
+/// while headless) and schedules one frame so the new provider paints cleanly.
 pub fn set_renderer(editor_id: u32, renderer: impl ForeignRenderer + 'static) {
+    let mut should_schedule = false;
     with_editor(editor_id, |editor| {
         editor
             .renderer
             .replace(Box::new(renderer) as Box<dyn ForeignRenderer>);
+        if let Some(size) = editor.last_observed_size.current_physical() {
+            editor
+                .scheduler
+                .resize(size, |size| editor.with_renderer(RendererCall::Resize(size)));
+        } else {
+            editor.scheduler.invalidate();
+        }
+        should_schedule = editor.renderer.has_provider();
     });
+    if should_schedule {
+        schedule_frame(editor_id);
+    }
 }
 
 fn create_editor_inner(
@@ -311,6 +327,7 @@ fn create_editor_inner(
         listeners: RefCell::new(Vec::new()),
         resize_observer: RefCell::new(None),
         resize_closure: RefCell::new(None),
+        last_observed_size: ObservedCanvasSize::default(),
         raf_closure: RefCell::new(None),
         raf_id: Cell::new(None),
     };
@@ -748,12 +765,25 @@ fn install_resize_observer(
     let window = window.clone();
     let closure = Closure::<dyn Fn(js_sys::Array, web_sys::ResizeObserver)>::new(
         move |entries: js_sys::Array, _observer: web_sys::ResizeObserver| {
+            let dpr = window.device_pixel_ratio();
             entries.for_each(&mut |entry, _, _| {
                 let Ok(entry) = entry.dyn_into::<web_sys::ResizeObserverEntry>() else {
                     return;
                 };
-                if let Some(size) = physical_size_from_entry(&entry, window.device_pixel_ratio()) {
+                if let Some(size) = physical_size_from_entry(&entry, dpr) {
                     with_editor(editor_id, |editor| {
+                        // Deduplicate against the last observed `(width, height, dpr)`
+                        // so repeated observer deliveries do not churn resizes or rAF.
+                        if !editor.last_observed_size.record(size.0, size.1, dpr) {
+                            return;
+                        }
+                        // While headless (no renderer attached), retain only
+                        // `last_observed_size` for `set_renderer` replay instead of
+                        // stashing an unflushable resize in `scheduler` that would
+                        // keep `is_dirty()` true and spin rAF at 60-120 Hz forever.
+                        if !editor.renderer.has_provider() {
+                            return;
+                        }
                         editor
                             .scheduler
                             .resize(size, |size| forward_resize(editor_id, size));
@@ -785,12 +815,15 @@ fn schedule_frame(editor_id: u32) {
         if editor.raf_closure.borrow().is_none() {
             let closure = Closure::<dyn Fn()>::new(move || {
                 tick_frame(editor_id);
-                // Stop the rAF loop while clean: the next invalidation
-                // (input, resize, composition) restarts it. Browsers
-                // otherwise wake this editor 60-120x/s forever.
-                let dirty =
-                    with_editor(editor_id, |editor| editor.scheduler.is_dirty()).unwrap_or(false);
-                if dirty {
+                // Stop the rAF loop while clean or headless: the next
+                // invalidation (input, real resize, composition, or attaching
+                // a renderer) restarts it. Browsers otherwise wake this editor
+                // 60-120x/s forever.
+                let should_continue = with_editor(editor_id, |editor| {
+                    editor.renderer.has_provider() && editor.scheduler.is_dirty()
+                })
+                .unwrap_or(false);
+                if should_continue {
                     schedule_frame(editor_id);
                 }
             });

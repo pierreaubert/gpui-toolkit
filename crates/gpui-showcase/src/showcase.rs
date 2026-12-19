@@ -241,6 +241,9 @@ pub use showcase_section::ShowcaseSection;
 pub use types::User;
 
 pub struct Showcase {
+    // Button showcase click feedback (shown after first click so initial screenshots stay unchanged)
+    pub last_button_clicked: Option<(SharedString, usize)>,
+    pub button_selected_demo: bool,
     // Toggle states
     pub toggle_on: bool,
     pub toggle_lg: bool,
@@ -393,6 +396,8 @@ impl Showcase {
             .expect("the built-in Scene2D showcase is valid");
 
         Self {
+            last_button_clicked: None,
+            button_selected_demo: true,
             toggle_on: true,
             toggle_lg: false,
             checkbox_checked: true,
@@ -1002,9 +1007,9 @@ impl Render for ShowcaseSidebar {
                             .hover(move |style| style.bg(surface_hover_color));
                     }
 
-                    // Tap (click) selects; a drag that releases over another item
-                    // fires no click, so touch-drag scrolling coexists with
-                    // selection. See the touch-to-wheel shim in index.html.
+                    // Tap (click) selects; a drag resolves as a touch pan in
+                    // GPUI's gesture recognizer so touch scrolling coexists
+                    // with section selection.
                     nav_items = nav_items.child(item.child(section.label()).on_click(
                         move |_event, window, cx| {
                             if let Some(parent) = parent.upgrade() {

@@ -53,6 +53,8 @@ struct MetalUniform2d {
     style: [f32; 4],
 }
 
+const _: () = assert!(std::mem::size_of::<MetalUniform2d>() <= 4096);
+
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct MetalUniform {
@@ -64,6 +66,14 @@ struct MetalUniform {
     isoline: [f32; 4],
     isoline_color: [f32; 4],
 }
+
+const _: () = assert!(std::mem::size_of::<MetalUniform>() <= 4096);
+const _: () = assert!(std::mem::size_of::<[MetalVertex; 6]>() <= 4096);
+
+/// Number of rotating shared scalar-value buffers kept for 3D meshes so
+/// dynamic field updates never overwrite a buffer being read by an in-flight
+/// Metal frame (macOS `CAMetalLayer` queues up to 3 drawables).
+const FIELD_RING_SLOTS: usize = 3;
 
 fn metal_uniform(state: &MeshSceneState, is_3d: bool, camera: Option<&Camera3D>) -> MetalUniform {
     let origin = state
@@ -255,14 +265,14 @@ struct MetalResources {
     geometry_rev: GeometryRevision,
     field_rev: FieldRevision,
     vertices: metal::Buffer,
-    /// 3D scalar values are separate from positions/normals. The 2D shader
-    /// retains its historical interleaved value ABI and leaves this unset.
-    values: Option<metal::Buffer>,
+    /// Triple-buffered 3D scalar values ring so dynamic field updates never
+    /// race with in-flight GPU frames. The 2D shader retains its historical
+    /// interleaved value ABI and leaves this unset.
+    values: Option<[metal::Buffer; FIELD_RING_SLOTS]>,
+    values_slot: usize,
     lines: metal::Buffer,
-    uniform: metal::Buffer,
     pipeline: RenderPipelineState,
     line_pipeline: RenderPipelineState,
-    triad: Option<metal::Buffer>,
     triad_pipeline: Option<RenderPipelineState>,
     depth: Texture,
     depth_state: DepthStencilState,
@@ -273,6 +283,7 @@ struct MetalResources {
     triad_count: usize,
     target_width: u64,
     target_height: u64,
+    target_format: MTLPixelFormat,
     is_3d: bool,
     geometry_bytes: u64,
     field_capacity_bytes: u64,
@@ -285,9 +296,7 @@ impl MetalResources {
         texture: &TextureRef,
         revision: GeometryRevision,
         upload: &MeshUpload,
-        state: &MeshSceneState,
         is_3d: bool,
-        camera: Option<&Camera3D>,
     ) -> Option<Self> {
         let normals = vertex_normals(upload);
         let mut vertices = Vec::with_capacity(upload.indices.len());
@@ -301,7 +310,7 @@ impl MetalResources {
                         .copied()
                         .unwrap_or([0.0, 0.0, 1.0]),
                     // 2D keeps using this interleaved value. The 3D shader
-                    // reads its value from the dedicated buffer below.
+                    // reads its value from the dedicated triple-buffered ring below.
                     if is_3d {
                         0.0
                     } else {
@@ -335,33 +344,22 @@ impl MetalResources {
             options,
         );
         let field_values = is_3d.then(|| metal_field_values(upload));
-        let value_buffer = field_values.as_ref().map(|values| {
-            device.new_buffer_with_data(
-                values.as_ptr().cast::<c_void>(),
-                (values.len() * std::mem::size_of::<f32>()).max(4) as u64,
-                options,
-            )
+        let value_buffers = field_values.as_ref().map(|values| {
+            let byte_len = (values.len() * std::mem::size_of::<f32>()).max(4) as u64;
+            let slot0 = if values.is_empty() {
+                device.new_buffer(byte_len, options)
+            } else {
+                device.new_buffer_with_data(values.as_ptr().cast::<c_void>(), byte_len, options)
+            };
+            let slot1 = device.new_buffer(byte_len, options);
+            let slot2 = device.new_buffer(byte_len, options);
+            [slot0, slot1, slot2]
         });
         let line_buffer = device.new_buffer_with_data(
             lines.as_ptr().cast::<c_void>(),
             (lines.len() * std::mem::size_of::<MetalVertex>()) as u64,
             options,
         );
-        let uniform_buffer = if is_3d {
-            let uniform = metal_uniform(state, true, camera);
-            device.new_buffer_with_data(
-                (&raw const uniform).cast(),
-                std::mem::size_of::<MetalUniform>() as u64,
-                options,
-            )
-        } else {
-            let uniform = metal_uniform_2d(state);
-            device.new_buffer_with_data(
-                (&raw const uniform).cast(),
-                std::mem::size_of::<MetalUniform2d>() as u64,
-                options,
-            )
-        };
         let library = device
             .new_library_with_source(
                 if is_3d { MESH_3D_MSL } else { MESH_MSL },
@@ -384,6 +382,7 @@ impl MetalResources {
                 None,
             )
             .ok()?;
+        let target_format = texture.pixel_format();
         let make_pipeline =
             |label: &str, vertex: &metal::FunctionRef, fragment: &metal::FunctionRef| {
                 let descriptor = metal::RenderPipelineDescriptor::new();
@@ -393,28 +392,16 @@ impl MetalResources {
                 descriptor
                     .color_attachments()
                     .object_at(0)?
-                    .set_pixel_format(texture.pixel_format());
+                    .set_pixel_format(target_format);
                 descriptor.set_depth_attachment_pixel_format(MTLPixelFormat::Depth32Float);
                 device.new_render_pipeline_state(&descriptor).ok()
             };
-        let depth_descriptor = TextureDescriptor::new();
-        depth_descriptor.set_pixel_format(MTLPixelFormat::Depth32Float);
-        depth_descriptor.set_width(texture.width().max(1));
-        depth_descriptor.set_height(texture.height().max(1));
-        depth_descriptor.set_storage_mode(MTLStorageMode::Private);
-        depth_descriptor.set_usage(MTLTextureUsage::RenderTarget);
-        let depth = device.new_texture(&depth_descriptor);
+        let depth = Self::create_depth_texture(device, texture.width(), texture.height());
         let depth_state_descriptor = DepthStencilDescriptor::new();
         depth_state_descriptor.set_depth_compare_function(MTLCompareFunction::LessEqual);
         depth_state_descriptor.set_depth_write_enabled(true);
         let depth_state = device.new_depth_stencil_state(&depth_state_descriptor);
-        let (triad, triad_pipeline, triad_depth_state, triad_count) = if is_3d {
-            let triad_vertices = metal_triad_vertices(None);
-            let triad = device.new_buffer_with_data(
-                triad_vertices.as_ptr().cast::<c_void>(),
-                (triad_vertices.len() * std::mem::size_of::<MetalVertex>()) as u64,
-                options,
-            );
+        let (triad_pipeline, triad_depth_state, triad_count) = if is_3d {
             let triad_vertex = library.get_function("vs_triad", None).ok()?;
             let triad_fragment = library.get_function("fs_triad", None).ok()?;
             let triad_pipeline = make_pipeline(
@@ -426,29 +413,19 @@ impl MetalResources {
             descriptor.set_depth_compare_function(MTLCompareFunction::Always);
             descriptor.set_depth_write_enabled(false);
             (
-                Some(triad),
                 Some(triad_pipeline),
                 Some(device.new_depth_stencil_state(&descriptor)),
-                triad_vertices.len(),
+                6,
             )
         } else {
-            (None, None, None, 0)
+            (None, None, 0)
         };
         let vertex_bytes = (vertices.len() * std::mem::size_of::<MetalVertex>()) as u64;
         let line_bytes = (lines.len() * std::mem::size_of::<MetalVertex>()) as u64;
-        let uniform_bytes = if is_3d {
-            std::mem::size_of::<MetalUniform>() as u64
-        } else {
-            std::mem::size_of::<MetalUniform2d>() as u64
-        };
-        let triad_bytes = if is_3d {
-            (triad_count * std::mem::size_of::<MetalVertex>()) as u64
-        } else {
-            0
-        };
-        let value_bytes = field_values.as_ref().map_or(0, |values| {
+        let value_slot_bytes = field_values.as_ref().map_or(0, |values| {
             (values.len() * std::mem::size_of::<f32>()).max(4) as u64
         });
+        let value_ring_bytes = value_slot_bytes.saturating_mul(FIELD_RING_SLOTS as u64);
         let depth_bytes = texture
             .width()
             .saturating_mul(texture.height())
@@ -457,16 +434,15 @@ impl MetalResources {
             geometry_rev: revision,
             field_rev: FieldRevision::default(),
             vertices: vertex_buffer,
-            values: value_buffer,
+            values: value_buffers,
+            values_slot: 0,
             lines: line_buffer,
-            uniform: uniform_buffer,
             pipeline: make_pipeline("mesh_metal_fill", vertex.as_ref(), fragment.as_ref())?,
             line_pipeline: make_pipeline(
                 "mesh_metal_lines",
                 vertex.as_ref(),
                 line_fragment.as_ref(),
             )?,
-            triad,
             triad_pipeline,
             depth,
             depth_state,
@@ -477,34 +453,62 @@ impl MetalResources {
             triad_count,
             target_width: texture.width(),
             target_height: texture.height(),
+            target_format,
             is_3d,
             geometry_bytes: vertex_bytes.saturating_add(line_bytes),
             field_capacity_bytes: if is_3d {
-                value_bytes
+                value_ring_bytes
             } else {
                 (vertices.len() * std::mem::size_of::<f32>()) as u64
             },
             resident_bytes: vertex_bytes
                 .saturating_add(line_bytes)
-                .saturating_add(value_bytes)
-                .saturating_add(uniform_bytes)
-                .saturating_add(triad_bytes)
+                .saturating_add(value_ring_bytes)
                 .saturating_add(depth_bytes),
         })
     }
 
+    fn create_depth_texture(device: &DeviceRef, width: u64, height: u64) -> Texture {
+        let depth_descriptor = TextureDescriptor::new();
+        depth_descriptor.set_pixel_format(MTLPixelFormat::Depth32Float);
+        depth_descriptor.set_width(width.max(1));
+        depth_descriptor.set_height(height.max(1));
+        depth_descriptor.set_storage_mode(MTLStorageMode::Private);
+        depth_descriptor.set_usage(MTLTextureUsage::RenderTarget);
+        device.new_texture(&depth_descriptor)
+    }
+
+    /// Recreate only the `Depth32Float` attachment when drawable dimensions
+    /// change, avoiding MSL shader recompilation and geometry buffer re-uploads.
+    fn resize_depth(&mut self, device: &DeviceRef, width: u64, height: u64) {
+        let old_depth_bytes = self
+            .target_width
+            .saturating_mul(self.target_height)
+            .saturating_mul(4);
+        let new_depth_bytes = width.saturating_mul(height).saturating_mul(4);
+        self.depth = Self::create_depth_texture(device, width, height);
+        self.target_width = width;
+        self.target_height = height;
+        self.resident_bytes = self
+            .resident_bytes
+            .saturating_sub(old_depth_bytes)
+            .saturating_add(new_depth_bytes);
+    }
+
     fn update_values(&mut self, upload: &MeshUpload) -> u64 {
         if self.is_3d {
-            let Some(values_buffer) = self.values.as_ref() else {
+            let Some(values_ring) = self.values.as_ref() else {
                 return 0;
             };
             let values = metal_field_values(upload);
             if values.len() > self.value_count {
                 return 0;
             }
-            // SAFETY: the shared scalar buffer is allocated for at least
-            // `value_count` f32 values, and the copied slice is bounded by
-            // that capacity.
+            let next_slot = (self.values_slot + 1) % FIELD_RING_SLOTS;
+            let values_buffer = &values_ring[next_slot];
+            // SAFETY: every slot in the triple-buffered shared scalar ring is
+            // allocated for at least `value_count` f32 values, and `values` is
+            // checked against `self.value_count` above.
             unsafe {
                 ptr::copy_nonoverlapping(
                     values.as_ptr().cast::<u8>(),
@@ -512,6 +516,7 @@ impl MetalResources {
                     std::mem::size_of_val(values.as_slice()),
                 );
             };
+            self.values_slot = next_slot;
             return std::mem::size_of_val(values.as_slice()) as u64;
         }
 
@@ -551,46 +556,6 @@ impl MetalResources {
             }
         }
         (offset * std::mem::size_of::<f32>()) as u64
-    }
-
-    fn update_uniform(&mut self, state: &MeshSceneState, camera: Option<&Camera3D>) {
-        let uniform = metal_uniform(state, self.is_3d, camera);
-        // SAFETY: `uniform` is a fully initialized POD value, the destination
-        // is the shared uniform buffer allocated for this renderer, and the
-        // copy length is exactly the `MetalUniform` layout size.
-        unsafe {
-            if self.is_3d {
-                ptr::copy_nonoverlapping(
-                    (&raw const uniform).cast(),
-                    self.uniform.contents().cast::<u8>(),
-                    std::mem::size_of::<MetalUniform>(),
-                );
-            } else {
-                let uniform = metal_uniform_2d(state);
-                ptr::copy_nonoverlapping(
-                    (&raw const uniform).cast(),
-                    self.uniform.contents().cast::<u8>(),
-                    std::mem::size_of::<MetalUniform2d>(),
-                );
-            }
-        }
-    }
-
-    fn update_triad(&mut self, camera: Option<&Camera3D>) {
-        let Some(triad) = &self.triad else {
-            return;
-        };
-        let vertices = metal_triad_vertices(camera);
-        // SAFETY: the shared buffer was allocated exactly for six
-        // `MetalVertex` entries and is updated with an identically sized POD
-        // array on the render thread.
-        unsafe {
-            ptr::copy_nonoverlapping(
-                vertices.as_ptr().cast::<u8>(),
-                triad.contents().cast::<u8>(),
-                std::mem::size_of_val(&vertices),
-            );
-        }
     }
 }
 
@@ -633,8 +598,7 @@ impl MetalCustomDraw for MetalMeshDraw {
         let mut geometry_upload_time = None;
         if resources.as_ref().is_none_or(|resources| {
             resources.geometry_rev != state.geometry_rev
-                || resources.target_width != drawable_texture.width()
-                || resources.target_height != drawable_texture.height()
+                || resources.target_format != drawable_texture.pixel_format()
         }) {
             let geometry_started = Instant::now();
             *resources = MetalResources::new(
@@ -642,12 +606,15 @@ impl MetalCustomDraw for MetalMeshDraw {
                 drawable_texture,
                 state.geometry_rev,
                 upload,
-                &state,
                 self.is_3d,
-                camera.as_ref(),
             );
             geometry_upload_time = Some(geometry_started.elapsed());
             created_geometry_resource = true;
+        } else if let Some(resources) = resources.as_mut()
+            && (resources.target_width != drawable_texture.width()
+                || resources.target_height != drawable_texture.height())
+        {
+            resources.resize_depth(device, drawable_texture.width(), drawable_texture.height());
         }
         let Some(resources) = resources.as_mut() else {
             return;
@@ -679,8 +646,6 @@ impl MetalCustomDraw for MetalMeshDraw {
             state.set_gpu_driver_memory(driver_allocated_bytes);
         };
         let state = self.state.borrow();
-        resources.update_uniform(&state, camera.as_ref());
-        resources.update_triad(camera.as_ref());
         let descriptor = metal::RenderPassDescriptor::new();
         let Some(attachment) = descriptor.color_attachments().object_at(0) else {
             // A malformed descriptor must not take down the render thread.
@@ -735,14 +700,26 @@ impl MetalCustomDraw for MetalMeshDraw {
         encoder.set_depth_stencil_state(&resources.depth_state);
         encoder.set_render_pipeline_state(&resources.pipeline);
         encoder.set_vertex_buffer(0, Some(&resources.vertices), 0);
-        encoder.set_vertex_buffer(1, Some(&resources.uniform), 0);
+        // Pass small uniforms (<4 KiB) inline via command-buffer bytes so
+        // per-frame uniform updates never race with in-flight GPU frames.
         if self.is_3d {
-            encoder.set_vertex_buffer(2, resources.values.as_deref(), 0);
+            let uniform = metal_uniform(&state, true, camera.as_ref());
+            let uniform_len = std::mem::size_of::<MetalUniform>() as u64;
+            let uniform_ptr = (&raw const uniform).cast::<c_void>();
+            encoder.set_vertex_bytes(1, uniform_len, uniform_ptr);
+            encoder.set_fragment_bytes(0, uniform_len, uniform_ptr);
+            let active_values = resources
+                .values
+                .as_ref()
+                .map(|ring| ring[resources.values_slot].as_ref());
+            encoder.set_vertex_buffer(2, active_values, 0);
+        } else {
+            let uniform = metal_uniform_2d(&state);
+            let uniform_len = std::mem::size_of::<MetalUniform2d>() as u64;
+            let uniform_ptr = (&raw const uniform).cast::<c_void>();
+            encoder.set_vertex_bytes(1, uniform_len, uniform_ptr);
+            encoder.set_fragment_bytes(1, uniform_len, uniform_ptr);
         }
-        // Vertex and fragment stages have independent bindings. The old 2D
-        // path used the same buffer layout; bind it explicitly so 3D scalar
-        // coloring/lighting never reads an unbound fragment uniform.
-        encoder.set_fragment_buffer(u64::from(!self.is_3d), Some(&resources.uniform), 0);
         if resources.vertex_count != 0 {
             encoder.draw_primitives(MTLPrimitiveType::Triangle, 0, resources.vertex_count as u64);
         }
@@ -751,15 +728,19 @@ impl MetalCustomDraw for MetalMeshDraw {
             encoder.set_vertex_buffer(0, Some(&resources.lines), 0);
             encoder.draw_primitives(MTLPrimitiveType::Line, 0, resources.line_count as u64);
         }
-        if let (Some(pipeline), Some(triad), Some(depth_state)) = (
+        if let (Some(pipeline), Some(depth_state)) = (
             resources.triad_pipeline.as_ref(),
-            resources.triad.as_ref(),
             resources.triad_depth_state.as_ref(),
         ) && resources.triad_count != 0
         {
+            let triad_vertices = metal_triad_vertices(camera.as_ref());
             encoder.set_depth_stencil_state(depth_state);
             encoder.set_render_pipeline_state(pipeline);
-            encoder.set_vertex_buffer(0, Some(triad), 0);
+            encoder.set_vertex_bytes(
+                0,
+                std::mem::size_of_val(&triad_vertices) as u64,
+                triad_vertices.as_ptr().cast::<c_void>(),
+            );
             encoder.draw_primitives(MTLPrimitiveType::Line, 0, resources.triad_count as u64);
         }
         encoder.end_encoding();

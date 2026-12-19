@@ -46,19 +46,25 @@ fn keyboard_height_from_notification(notification: *mut Object) -> Option<f32> {
         return None;
     }
 
-    unsafe {
-        let user_info: *mut Object = msg_send![notification, userInfo];
-        if user_info.is_null() {
-            return None;
+    objc::rc::autoreleasepool(|| {
+        // SAFETY: `notification` is null-checked above and delivered by
+        // `NSNotificationCenter` for the duration of the observer block; all
+        // intermediate ObjC objects are null-checked and autoreleased inside
+        // this pool.
+        unsafe {
+            let user_info: *mut Object = msg_send![notification, userInfo];
+            if user_info.is_null() {
+                return None;
+            }
+            let frame_key = super::super::ns_string_from_str("UIKeyboardFrameEndUserInfoKey");
+            let frame_value: *mut Object = msg_send![user_info, objectForKey: frame_key];
+            if frame_value.is_null() {
+                return None;
+            }
+            let frame: core_graphics::geometry::CGRect = msg_send![frame_value, CGRectValue];
+            Some(frame.size.height as f32)
         }
-        let frame_key = super::super::ns_string_from_str("UIKeyboardFrameEndUserInfoKey");
-        let frame_value: *mut Object = msg_send![user_info, objectForKey: frame_key];
-        if frame_value.is_null() {
-            return None;
-        }
-        let frame: core_graphics::geometry::CGRect = msg_send![frame_value, CGRectValue];
-        Some(frame.size.height as f32)
-    }
+    })
 }
 
 pub(crate) type RequestFrameCallback = RefCell<Option<Box<dyn FnMut(RequestFrameOptions)>>>;
@@ -97,6 +103,9 @@ pub(crate) struct IosWindow {
     pub(in super::super) request_frame_callback: RequestFrameCallback,
     /// Coalesces touch/scroll forced renders until the next display-link tick.
     pub(in super::super) forced_frame_pending: Cell<bool>,
+    /// Dirty flag gating `CADisplayLink` ticks so idle windows skip GPUI/Metal
+    /// work in O(1) instead of repainting at 60–120 Hz.
+    pub(in super::super) needs_render: Cell<bool>,
     /// Set when this window's frame callback panicked: further display-link
     /// frame requests for *this* window are ignored instead of re-panicking
     /// every tick. Per-window, so one panicking editor cannot brick
@@ -220,22 +229,37 @@ impl Drop for IosWindow {
         // Metal view — with the text-input view inside it — to the host's
         // hierarchy. Take it back out and balance the alloc retains, or
         // every editor close/reopen leaks a stale visible subview.
+        // App-owned windows also balance the four `+1` `alloc`s from
+        // `IosWindow::new` so teardown or failed init never leaks UIKit views.
         if self.window.is_null() {
+            // SAFETY: `self.view` and `self.text_input_view` are this window's
+            // retained views on the main thread; `removeFromSuperview` is a
+            // no-op without a superview, and each `release` balances its
+            // `alloc` in `new_in_parent_view`.
             unsafe {
                 if !self.view.is_null() {
-                    // SAFETY: `self.view` is this window's retained Metal
-                    // view on the main thread; `removeFromSuperview` is a
-                    // no-op without a superview, and the `release` balances
-                    // the `alloc` in `new_in_parent_view`.
                     let _: () = msg_send![self.view, removeFromSuperview];
                     let _: () = msg_send![self.view, release];
                 }
                 if !self.text_input_view.is_null() {
-                    // SAFETY: balances the `alloc` in
-                    // `new_in_parent_view`; the Metal view's subview
-                    // retain keeps it alive until the view deallocates.
                     let _: () = msg_send![self.text_input_view, release];
                 }
+            }
+        } else {
+            // SAFETY: balances the four `+1` `alloc` retains in `IosWindow::new`
+            // on the main thread (UIKit parent/controller references keep child
+            // views alive until the window itself deallocates).
+            unsafe {
+                if !self.text_input_view.is_null() {
+                    let _: () = msg_send![self.text_input_view, release];
+                }
+                if !self.view.is_null() {
+                    let _: () = msg_send![self.view, release];
+                }
+                if !self.view_controller.is_null() {
+                    let _: () = msg_send![self.view_controller, release];
+                }
+                let _: () = msg_send![self.window, release];
             }
         }
     }
@@ -327,6 +351,8 @@ impl IosWindow {
                 let _: () = msg_send![recognizer, setDelaysTouchesBegan: NO];
                 let _: () = msg_send![recognizer, setDelaysTouchesEnded: NO];
                 let _: () = msg_send![view, addGestureRecognizer: recognizer];
+                // `addGestureRecognizer:` retains the recognizer; balance `alloc`.
+                let _: () = msg_send![recognizer, release];
                 input_diag_log(|| "installed indirect scroll pan recognizer".to_owned());
             }
 
@@ -401,6 +427,7 @@ impl IosWindow {
                 input_handler: RefCell::new(None),
                 request_frame_callback: RefCell::new(None),
                 forced_frame_pending: Cell::new(false),
+                needs_render: Cell::new(true),
                 frame_requests_disabled: Cell::new(false),
                 input_callback: RefCell::new(None),
                 input_dispatching: Cell::new(false),
@@ -501,87 +528,94 @@ impl IosWindow {
             return;
         }
 
-        unsafe {
-            let notification_center: *mut Object =
-                msg_send![class!(NSNotificationCenter), defaultCenter];
+        objc::rc::autoreleasepool(|| {
+            // SAFETY: `NSNotificationCenter` and `NSString` messages run on the
+            // main thread; each returned observer token is retained while stored
+            // in `self.keyboard_observers` and balanced with `release` in
+            // `unregister_keyboard_observers`.
+            unsafe {
+                let notification_center: *mut Object =
+                    msg_send![class!(NSNotificationCenter), defaultCenter];
 
-            let show_name = super::super::ns_string_from_str("UIKeyboardWillShowNotification");
-            let hide_name = super::super::ns_string_from_str("UIKeyboardWillHideNotification");
-            let frame_name =
-                super::super::ns_string_from_str("UIKeyboardWillChangeFrameNotification");
-            let input_mode_name = super::super::ns_string_from_str(
-                "UITextInputCurrentInputModeDidChangeNotification",
-            );
+                let show_name = super::super::ns_string_from_str("UIKeyboardWillShowNotification");
+                let hide_name = super::super::ns_string_from_str("UIKeyboardWillHideNotification");
+                let frame_name =
+                    super::super::ns_string_from_str("UIKeyboardWillChangeFrameNotification");
+                let input_mode_name = super::super::ns_string_from_str(
+                    "UITextInputCurrentInputModeDidChangeNotification",
+                );
 
-            // Block that fires when the keyboard appears. It extracts the
-            // end-frame height and stores it in the global atomic.
-            // The closure takes `*mut c_void` because block2 only encodes
-            // C-ABI types; we cast back to `*mut Object` inside.
-            let show_block = block2::RcBlock::new(move |notification: *mut c_void| {
-                if let Some(height) = keyboard_height_from_notification(notification as *mut Object)
-                {
-                    log::info!("GPUI iOS: Keyboard will show, height={}", height);
-                    crate::set_keyboard_height(height);
+                // Block that fires when the keyboard appears. It extracts the
+                // end-frame height and stores it in the global atomic.
+                // The closure takes `*mut c_void` because block2 only encodes
+                // C-ABI types; we cast back to `*mut Object` inside.
+                let show_block = block2::RcBlock::new(move |notification: *mut c_void| {
+                    if let Some(height) =
+                        keyboard_height_from_notification(notification as *mut Object)
+                    {
+                        log::info!("GPUI iOS: Keyboard will show, height={}", height);
+                        crate::set_keyboard_height(height);
+                    }
+                });
+
+                let hide_block = block2::RcBlock::new(move |_notification: *mut c_void| {
+                    log::info!("GPUI iOS: Keyboard will hide");
+                    crate::set_keyboard_height(0.0);
+                });
+
+                let frame_block = block2::RcBlock::new(move |notification: *mut c_void| {
+                    if let Some(height) =
+                        keyboard_height_from_notification(notification as *mut Object)
+                    {
+                        log::info!("GPUI iOS: Keyboard frame changed, height={}", height);
+                        crate::set_keyboard_height(height);
+                    }
+                });
+
+                let input_mode_block = block2::RcBlock::new(move |_notification: *mut c_void| {
+                    log::info!("GPUI iOS: Keyboard input mode changed");
+                    crate::dispatch_keyboard_layout_change();
+                });
+
+                let show_observer: *mut Object = msg_send![notification_center,
+                    addObserverForName: show_name
+                    object: std::ptr::null::<Object>()
+                    queue: std::ptr::null::<Object>()
+                    usingBlock: &*show_block
+                ];
+                let hide_observer: *mut Object = msg_send![notification_center,
+                    addObserverForName: hide_name
+                    object: std::ptr::null::<Object>()
+                    queue: std::ptr::null::<Object>()
+                    usingBlock: &*hide_block
+                ];
+                let frame_observer: *mut Object = msg_send![notification_center,
+                    addObserverForName: frame_name
+                    object: std::ptr::null::<Object>()
+                    queue: std::ptr::null::<Object>()
+                    usingBlock: &*frame_block
+                ];
+                let input_mode_observer: *mut Object = msg_send![notification_center,
+                    addObserverForName: input_mode_name
+                    object: std::ptr::null::<Object>()
+                    queue: std::ptr::null::<Object>()
+                    usingBlock: &*input_mode_block
+                ];
+
+                let mut observers = self.keyboard_observers.borrow_mut();
+                for observer in [
+                    show_observer,
+                    hide_observer,
+                    frame_observer,
+                    input_mode_observer,
+                ] {
+                    if !observer.is_null() {
+                        let _: *mut Object = msg_send![observer, retain];
+                        observers.push(observer);
+                    }
                 }
-            });
-
-            let hide_block = block2::RcBlock::new(move |_notification: *mut c_void| {
-                log::info!("GPUI iOS: Keyboard will hide");
-                crate::set_keyboard_height(0.0);
-            });
-
-            let frame_block = block2::RcBlock::new(move |notification: *mut c_void| {
-                if let Some(height) = keyboard_height_from_notification(notification as *mut Object)
-                {
-                    log::info!("GPUI iOS: Keyboard frame changed, height={}", height);
-                    crate::set_keyboard_height(height);
-                }
-            });
-
-            let input_mode_block = block2::RcBlock::new(move |_notification: *mut c_void| {
-                log::info!("GPUI iOS: Keyboard input mode changed");
-                crate::dispatch_keyboard_layout_change();
-            });
-
-            let show_observer: *mut Object = msg_send![notification_center,
-                addObserverForName: show_name
-                object: std::ptr::null::<Object>()
-                queue: std::ptr::null::<Object>()
-                usingBlock: &*show_block
-            ];
-            let hide_observer: *mut Object = msg_send![notification_center,
-                addObserverForName: hide_name
-                object: std::ptr::null::<Object>()
-                queue: std::ptr::null::<Object>()
-                usingBlock: &*hide_block
-            ];
-            let frame_observer: *mut Object = msg_send![notification_center,
-                addObserverForName: frame_name
-                object: std::ptr::null::<Object>()
-                queue: std::ptr::null::<Object>()
-                usingBlock: &*frame_block
-            ];
-            let input_mode_observer: *mut Object = msg_send![notification_center,
-                addObserverForName: input_mode_name
-                object: std::ptr::null::<Object>()
-                queue: std::ptr::null::<Object>()
-                usingBlock: &*input_mode_block
-            ];
-
-            let mut observers = self.keyboard_observers.borrow_mut();
-            if !show_observer.is_null() {
-                observers.push(show_observer);
             }
-            if !hide_observer.is_null() {
-                observers.push(hide_observer);
-            }
-            if !frame_observer.is_null() {
-                observers.push(frame_observer);
-            }
-            if !input_mode_observer.is_null() {
-                observers.push(input_mode_observer);
-            }
-        }
+        });
     }
 
     pub(super) fn unregister_keyboard_observers(&self) {
@@ -590,18 +624,40 @@ impl IosWindow {
             return;
         }
 
-        unsafe {
-            let notification_center: *mut Object =
-                msg_send![class!(NSNotificationCenter), defaultCenter];
-            for observer in observers.drain(..) {
-                if !observer.is_null() {
-                    let _: () = msg_send![notification_center, removeObserver: observer];
+        objc::rc::autoreleasepool(|| {
+            // SAFETY: each stored observer was non-null and retained in
+            // `register_keyboard_observers`; unregistering and releasing balances
+            // that retain.
+            unsafe {
+                let notification_center: *mut Object =
+                    msg_send![class!(NSNotificationCenter), defaultCenter];
+                for observer in observers.drain(..) {
+                    if !observer.is_null() {
+                        let _: () = msg_send![notification_center, removeObserver: observer];
+                        let _: () = msg_send![observer, release];
+                    }
                 }
             }
-        }
+        });
+    }
+
+    /// Mark this window dirty so the next `CADisplayLink` tick invokes GPUI.
+    pub(crate) fn mark_dirty(&self) {
+        self.needs_render.set(true);
+    }
+
+    /// True when the next display-link tick has pending frame, input, momentum,
+    /// or accessibility work.
+    pub(crate) fn has_pending_frame_work(&self) -> bool {
+        self.needs_render.get()
+            || self.forced_frame_pending.get()
+            || self.momentum_scroller.borrow().is_active()
+            || crate::TEXT_INPUT_DIRTY.load(std::sync::atomic::Ordering::Acquire)
+            || crate::accessibility::is_accessibility_snapshot_dirty()
     }
 
     pub(super) fn dispatch_input(&self, input: PlatformInput) -> DispatchEventResult {
+        self.mark_dirty();
         if self.input_dispatching.replace(true) {
             self.pending_input_events.borrow_mut().push_back(input);
             return DispatchEventResult::default();
@@ -627,22 +683,13 @@ impl IosWindow {
         first_result.unwrap_or_default()
     }
 
+    /// Coalesce a forced render request onto the next `CADisplayLink` VSync
+    /// tick instead of synchronously drawing off-VSync (which also triggered a
+    /// duplicate render on the subsequent display-link callback during touch
+    /// and momentum scrolling).
     pub(super) fn request_forced_frame(&self) {
-        if self.forced_frame_pending.replace(true) {
-            return;
-        }
-        let mut callback = self.request_frame_callback.borrow_mut().take();
-        if let Some(callback) = callback.as_mut() {
-            callback(RequestFrameOptions {
-                force_render: true,
-                ..Default::default()
-            });
-        } else {
-            self.forced_frame_pending.set(false);
-        }
-        if callback.is_some() && self.request_frame_callback.borrow().is_none() {
-            *self.request_frame_callback.borrow_mut() = callback;
-        }
+        self.forced_frame_pending.set(true);
+        self.needs_render.set(true);
     }
 
     /// Query the safe area insets from the UIView.
@@ -680,6 +727,7 @@ impl IosWindow {
             crate::instrumentation::IosSignpostCategory::PlatformView,
             "attach_gpui_host_view",
         );
+        self.mark_dirty();
         self.handle_layout_change();
         self.focus_hardware_keyboard_view();
     }
@@ -818,6 +866,7 @@ impl IosWindow {
             // Try the input handler (for GPUI's built-in text fields)
             if !dispatched && let Some(handler) = self.input_handler.borrow_mut().as_mut() {
                 handler.replace_text_in_range(None, &text_str);
+                self.mark_dirty();
                 return;
             }
 
@@ -864,6 +913,7 @@ impl IosWindow {
                 selected_length,
             );
             handler.replace_and_mark_text_in_range(None, &text, Some(selection));
+            self.mark_dirty();
         }
     }
 
@@ -871,6 +921,7 @@ impl IosWindow {
     pub fn handle_unmark_text(&self) {
         if let Some(handler) = self.input_handler.borrow_mut().as_mut() {
             handler.unmark_text();
+            self.mark_dirty();
         }
     }
 
@@ -979,15 +1030,19 @@ impl IosWindow {
         if scene.is_null() || self.window.is_null() {
             return;
         }
+        // SAFETY: `scene` and `self.window` are null-checked above and
+        // live UIKit objects on the main thread.
         unsafe {
             let _: () = msg_send![self.window, setWindowScene: scene as *mut Object];
         }
+        self.mark_dirty();
     }
 
     /// This is called by the FFI layer when the app transitions between
     /// foreground and background states.
     pub fn notify_active_status_change(&self, is_active: bool) {
         log::info!("GPUI iOS: Window active status changed to: {}", is_active);
+        self.mark_dirty();
 
         if let Some(callback) = self.active_status_callback.borrow_mut().as_mut() {
             callback(is_active);
@@ -1003,69 +1058,78 @@ impl IosWindow {
     /// Queries the current UIView bounds, updates the stored bounds/scale,
     /// reconfigures the Metal layer + wgpu surface, and fires the resize callback.
     pub fn handle_layout_change(&self) {
-        let Some(metrics) = self.scene_metrics() else {
-            return;
-        };
+        objc::rc::autoreleasepool(|| {
+            let Some(metrics) = self.scene_metrics() else {
+                return;
+            };
 
-        let new_w = metrics.width;
-        let new_h = metrics.height;
-        let new_scale = metrics.scale_factor;
+            let new_w = metrics.width;
+            let new_h = metrics.height;
+            let new_scale = metrics.scale_factor;
 
-        let old_bounds = self.bounds.get();
-        let old_scale = self.scale_factor.get();
+            let old_bounds = self.bounds.get();
+            let old_scale = self.scale_factor.get();
 
-        let new_size = size(px(new_w), px(new_h));
+            let new_size = size(px(new_w), px(new_h));
 
-        // Only process if something actually changed.
-        if old_bounds.size == new_size && (old_scale - new_scale).abs() < 0.01 {
-            return;
-        }
-
-        log::info!(
-            "GPUI iOS: Layout changed — {:?} @{:.1}x → {:?} @{:.1}x ({:?})",
-            old_bounds.size,
-            old_scale,
-            new_size,
-            new_scale,
-            metrics.layout_mode(),
-        );
-
-        // Update stored bounds (in logical pixels, matching GPUI convention).
-        let new_bounds = Bounds {
-            origin: Default::default(),
-            size: new_size,
-        };
-        self.bounds.set(new_bounds);
-        self.scale_factor.set(new_scale);
-        crate::accessibility::update_accesskit_scale_factor(new_scale);
-
-        unsafe {
-            // Update the Metal layer's contentsScale so the drawable has the correct pixel dimensions.
-            let layer: *mut Object = msg_send![self.view, layer];
-            let scale = new_scale as core_graphics::base::CGFloat;
-            let _: () = msg_send![layer, setContentsScale: scale];
-        }
-
-        // Update the wgpu renderer's surface configuration.
-        let pixel_w = (new_w * new_scale).round().max(1.0) as i32;
-        let pixel_h = (new_h * new_scale).round().max(1.0) as i32;
-        {
-            let mut guard = self.renderer.lock();
-            if let Some(renderer) = guard.as_mut() {
-                renderer.update_drawable_size(size(DevicePixels(pixel_w), DevicePixels(pixel_h)));
+            // Only process if something actually changed.
+            if old_bounds.size == new_size && (old_scale - new_scale).abs() < 0.01 {
+                return;
             }
-        }
 
-        // Fire the resize callback so GPUI re-layouts at the new size.
-        let cb = self.resize_callback.borrow_mut().take();
-        if let Some(mut cb) = cb {
-            cb(new_size, new_scale);
-            // Restore the callback for future resize events.
-            let mut slot = self.resize_callback.borrow_mut();
-            if slot.is_none() {
-                *slot = Some(cb);
+            log::info!(
+                "GPUI iOS: Layout changed — {:?} @{:.1}x → {:?} @{:.1}x ({:?})",
+                old_bounds.size,
+                old_scale,
+                new_size,
+                new_scale,
+                metrics.layout_mode(),
+            );
+
+            // Update stored bounds (in logical pixels, matching GPUI convention).
+            let new_bounds = Bounds {
+                origin: Default::default(),
+                size: new_size,
+            };
+            self.bounds.set(new_bounds);
+            self.scale_factor.set(new_scale);
+            self.mark_dirty();
+            crate::accessibility::update_accesskit_scale_factor(new_scale);
+
+            // SAFETY: `self.view` is this window's live Metal UIView on the
+            // main thread; `layer`/`setContentsScale:` are standard UIKit/CA
+            // selectors.
+            unsafe {
+                // Update the Metal layer's contentsScale so the drawable has the correct pixel dimensions.
+                let layer: *mut Object = msg_send![self.view, layer];
+                let scale = new_scale as core_graphics::base::CGFloat;
+                let _: () = msg_send![layer, setContentsScale: scale];
             }
-        }
+
+            // Update the wgpu renderer's surface configuration.
+            let pixel_w = (new_w * new_scale).round().max(1.0) as i32;
+            let pixel_h = (new_h * new_scale).round().max(1.0) as i32;
+            {
+                let mut guard = self.renderer.lock();
+                if let Some(renderer) = guard.as_mut() {
+                    renderer.update_drawable_size(size(
+                        DevicePixels(pixel_w),
+                        DevicePixels(pixel_h),
+                    ));
+                }
+            }
+
+            // Fire the resize callback so GPUI re-layouts at the new size.
+            let cb = self.resize_callback.borrow_mut().take();
+            if let Some(mut cb) = cb {
+                cb(new_size, new_scale);
+                // Restore the callback for future resize events.
+                let mut slot = self.resize_callback.borrow_mut();
+                if slot.is_none() {
+                    *slot = Some(cb);
+                }
+            }
+        });
     }
 }
 
@@ -1303,6 +1367,7 @@ impl PlatformWindow for IosWindow {
         if let Some(renderer) = self.renderer.lock().as_mut() {
             renderer.update_transparency(transparent);
         }
+        self.mark_dirty();
     }
 
     fn minimize(&self) {
@@ -1321,8 +1386,13 @@ impl PlatformWindow for IosWindow {
         !self.window.is_null()
     }
 
+    fn schedule_frame(&self) {
+        self.mark_dirty();
+    }
+
     fn on_request_frame(&self, callback: Box<dyn FnMut(RequestFrameOptions)>) {
         *self.request_frame_callback.borrow_mut() = Some(callback);
+        self.mark_dirty();
     }
 
     fn on_input(&self, callback: Box<dyn FnMut(PlatformInput) -> DispatchEventResult>) {
@@ -1372,10 +1442,12 @@ impl PlatformWindow for IosWindow {
     }
 
     fn draw(&self, scene: &Scene) {
-        // Applies a debounced foreign resize when one is due; no-op on
-        // the app path.
-        self.poll_foreign_surface_size();
-        self.draw_scene(scene);
+        objc::rc::autoreleasepool(|| {
+            // Applies a debounced foreign resize when one is due; no-op on
+            // the app path.
+            let _ = self.poll_foreign_surface_size();
+            self.draw_scene(scene);
+        });
     }
 
     fn sprite_atlas(&self) -> Arc<dyn PlatformAtlas> {

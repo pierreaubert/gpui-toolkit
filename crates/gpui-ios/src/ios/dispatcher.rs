@@ -95,7 +95,7 @@ impl PlatformDispatcher for IosDispatcher {
         if let Err(e) = thread::Builder::new()
             .name("gpui-ios-realtime".into())
             .spawn(move || {
-                f();
+                objc::rc::autoreleasepool(f);
             })
         {
             log::error!("Failed to spawn realtime thread: {e}");
@@ -104,6 +104,11 @@ impl PlatformDispatcher for IosDispatcher {
 }
 
 unsafe extern "C" fn trampoline(runnable: *mut c_void) {
-    let task = unsafe { RunnableVariant::from_raw(NonNull::new_unchecked(runnable as *mut ())) };
-    task.run();
+    objc::rc::autoreleasepool(|| {
+        // SAFETY: GCD passes back the non-null task pointer leaked by
+        // `RunnableVariant::into_raw`; `from_raw` reclaims ownership once here.
+        let task =
+            unsafe { RunnableVariant::from_raw(NonNull::new_unchecked(runnable.cast::<()>())) };
+        task.run();
+    });
 }

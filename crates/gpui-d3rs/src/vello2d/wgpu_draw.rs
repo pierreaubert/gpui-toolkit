@@ -2,7 +2,7 @@
 //! the shared wgpu device, then alpha-composite into the GPUI frame.
 
 use crate::mesh::BufferUploadCache;
-use crate::vello2d::{ChartScene, to_vello_scene};
+use crate::vello2d::{ChartScene, encode_into_vello_scene};
 use gpui::{Bounds, CustomDraw, Pixels};
 use gpui_wgpu::{WgpuContext, WgpuCustomDraw, WgpuCustomDrawAdapter};
 use std::cell::{Cell, RefCell};
@@ -24,6 +24,9 @@ pub struct SharedScene {
     pub revision: u64,
     /// Element-local logical size the scene was built for.
     pub logical_size: (f32, f32),
+    /// Active GPUI content mask in logical window coordinates, used by the
+    /// Metal custom draw to scissor charts clipped inside scroll views.
+    pub clip_bounds: Option<Bounds<Pixels>>,
 }
 
 /// Shared scene handle + lazily-initialized GPU state.
@@ -45,10 +48,10 @@ struct GpuState {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct SceneStamp {
-    revision: u64,
-    size: [u32; 2],
-    logical_size: [u32; 2],
+pub(crate) struct SceneStamp {
+    pub(crate) revision: u64,
+    pub(crate) size: [u32; 2],
+    pub(crate) logical_size: [u32; 2],
 }
 
 /// Encoded vello scene retained until the chart revision or physical scale
@@ -71,7 +74,7 @@ impl EncodedScene {
     }
 }
 
-fn scene_needs_rasterization(previous: Option<SceneStamp>, current: SceneStamp) -> bool {
+pub(crate) fn scene_needs_rasterization(previous: Option<SceneStamp>, current: SceneStamp) -> bool {
     previous != Some(current)
 }
 
@@ -375,16 +378,22 @@ impl WgpuCustomDraw for WgpuVelloDraw {
                 size[0] as f32,
                 size[1] as f32,
             );
-            let scene = {
-                let shared = self.scene.borrow();
-                to_vello_scene(&shared.scene, Affine::scale_non_uniform(sx, sy))
-            };
-            gpu.encoded_scene = Some(EncodedScene {
+            let encoded = gpu.encoded_scene.get_or_insert_with(|| EncodedScene {
                 revision,
                 size,
                 logical_size,
-                scene,
+                scene: vello::Scene::new(),
             });
+            let shared = self.scene.borrow();
+            encode_into_vello_scene(
+                &shared.scene,
+                Affine::scale_non_uniform(sx, sy),
+                &mut encoded.scene,
+            );
+            drop(shared);
+            encoded.revision = revision;
+            encoded.size = size;
+            encoded.logical_size = logical_size;
         }
 
         if gpu.offscreen_view.is_none() || gpu.composite.is_none() {

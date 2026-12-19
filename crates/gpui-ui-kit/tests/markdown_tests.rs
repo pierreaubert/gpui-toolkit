@@ -601,6 +601,77 @@ fn stream_buffer_ref_def_window_spans_chunk_boundary() {
     );
 }
 
+#[test]
+fn stream_buffer_reuses_sealed_prefix_without_full_reparse_and_preserves_retained_snapshots() {
+    let mut full = String::new();
+    for i in 0..40 {
+        full.push_str(&format!(
+            "## Repeated Section\n\n\
+             Paragraph {i} with **bold**, *italic*, and `code_{i}`.\n\n\
+             - item A-{i}\n\
+             - item B-{i}\n\n\
+             > Quote block {i}\n\n\
+             ```rust\n\
+             let x_{i} = {i} + 1;\n\
+             ```\n\n\
+             | Col A | Col B |\n\
+             | :--- | ---: |\n\
+             | v{i} | {i} |\n\n"
+        ));
+    }
+
+    let parse_before = MarkdownDocument::thread_parse_count();
+    let mut stream = MarkdownStreamBuffer::new();
+    let mut retained_mid_snapshot = None;
+    let mut retained_mid_len = 0usize;
+
+    // Stream in varied small chunks (including 1, 7, 8, 13 bytes to stress
+    // IncrementalSourceHasher's 8-byte buffer and block sealing boundaries).
+    let steps = [1usize, 7, 8, 13, 5, 11];
+    let mut pos = 0usize;
+    let mut step_idx = 0usize;
+    while pos < full.len() {
+        let mut next = (pos + steps[step_idx % steps.len()]).min(full.len());
+        while next < full.len() && !full.is_char_boundary(next) {
+            next += 1;
+        }
+        stream.push_chunk(&full[pos..next]);
+        let doc = stream.document();
+        assert_eq!(doc.source_len, next);
+        if retained_mid_snapshot.is_none() && pos > full.len() / 2 {
+            retained_mid_len = doc.blocks.len();
+            retained_mid_snapshot = Some(doc);
+        }
+        pos = next;
+        step_idx += 1;
+    }
+
+    // Incremental path must never invoke whole-document `MarkdownDocument::parse`.
+    assert_eq!(
+        MarkdownDocument::thread_parse_count(),
+        parse_before,
+        "incremental MarkdownStreamBuffer must not trigger full-document re-parses"
+    );
+
+    let final_doc = stream.document();
+    let reference_doc = MarkdownDocument::parse(&full);
+
+    // Retained snapshot must remain immutable even after subsequent pushes.
+    let mid_doc = retained_mid_snapshot.expect("should have captured midpoint snapshot");
+    assert_eq!(mid_doc.blocks.len(), retained_mid_len);
+    assert!(mid_doc.blocks.len() < final_doc.blocks.len());
+
+    // Exact parity across every field, including deduplicated heading slugs.
+    assert_eq!(final_doc.blocks, reference_doc.blocks);
+    assert_eq!(final_doc.toc, reference_doc.toc);
+    assert_eq!(final_doc.footnotes, reference_doc.footnotes);
+    assert_eq!(final_doc.plain_text, reference_doc.plain_text);
+    assert_eq!(final_doc.block_plain_ranges, reference_doc.block_plain_ranges);
+    assert_eq!(final_doc.block_source_ranges, reference_doc.block_source_ranges);
+    assert_eq!(final_doc.source_hash, reference_doc.source_hash);
+    assert_eq!(final_doc.source_len, reference_doc.source_len);
+}
+
 // ============================================================================
 // 6. Headless GPUI Window Tests (`#[gpui::test]`)
 // ============================================================================

@@ -2,6 +2,165 @@ use d3rs::render2d::{Renderer2D, VelloBackend};
 use gpui::*;
 use std::f32::consts::PI;
 
+#[cfg(feature = "vello")]
+mod vello_cache {
+    use super::VolumeKnobFillElement;
+    use d3rs::vello2d::ChartScene;
+    use d3rs::vello2d::kurbo::{BezPath, Circle, PathEl, Shape, Stroke};
+    use d3rs::vello2d::peniko::{Brush, Color};
+    use gpui::Rgba;
+    use std::cell::RefCell;
+    use std::collections::HashMap;
+    use std::f32::consts::PI;
+    use std::sync::Arc;
+
+    pub(super) const VOLUME_KNOB_SCENE_CACHE_CAPACITY: usize = 128;
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+    pub(super) struct VolumeKnobSceneCacheKey {
+        size_q: i32,
+        value_q: i32,
+        bg_color: [u32; 4],
+        fill_color: [u32; 4],
+        ring_color: [u32; 4],
+        ring_width_q: i32,
+    }
+
+    fn quantize_f32(value: f32, scale: f32) -> i32 {
+        if value.is_nan() {
+            return i32::MIN;
+        }
+        if value.is_infinite() {
+            return if value.is_sign_positive() {
+                i32::MAX
+            } else {
+                i32::MIN + 1
+            };
+        }
+        (value * scale).round() as i32
+    }
+
+    fn canonical_f32_bits(value: f32) -> u32 {
+        if value.is_nan() {
+            f32::NAN.to_bits()
+        } else if value == 0.0 {
+            0.0_f32.to_bits()
+        } else {
+            value.to_bits()
+        }
+    }
+
+    fn rgba_bits(color: Rgba) -> [u32; 4] {
+        [
+            canonical_f32_bits(color.r),
+            canonical_f32_bits(color.g),
+            canonical_f32_bits(color.b),
+            canonical_f32_bits(color.a),
+        ]
+    }
+
+    impl VolumeKnobSceneCacheKey {
+        pub(super) fn from_element(element: &VolumeKnobFillElement) -> Self {
+            let size_f32 = element.size.to_f64() as f32;
+            Self {
+                size_q: quantize_f32(size_f32, 16.0),
+                value_q: quantize_f32(element.value.clamp(0.0, 1.0), 2048.0),
+                bg_color: rgba_bits(element.bg_color),
+                fill_color: rgba_bits(element.fill_color),
+                ring_color: rgba_bits(element.ring_color),
+                ring_width_q: quantize_f32(element.ring_width, 16.0),
+            }
+        }
+    }
+
+    thread_local! {
+        pub(super) static VOLUME_KNOB_SCENE_CACHE: RefCell<HashMap<VolumeKnobSceneCacheKey, Arc<ChartScene>>> =
+            RefCell::new(HashMap::new());
+    }
+
+    pub(super) fn cached_volume_knob_scene(element: &VolumeKnobFillElement) -> Arc<ChartScene> {
+        let key = VolumeKnobSceneCacheKey::from_element(element);
+        VOLUME_KNOB_SCENE_CACHE.with(|cache| {
+            if let Some(scene) = cache.borrow().get(&key) {
+                return Arc::clone(scene);
+            }
+            let scene = Arc::new(build_volume_knob_scene(element));
+            let mut cache = cache.borrow_mut();
+            if cache.len() >= VOLUME_KNOB_SCENE_CACHE_CAPACITY
+                && let Some(evicted_key) = cache.keys().next().copied()
+            {
+                cache.remove(&evicted_key);
+            }
+            cache.insert(key, Arc::clone(&scene));
+            scene
+        })
+    }
+
+    fn build_volume_knob_scene(element: &VolumeKnobFillElement) -> ChartScene {
+        let size_f32 = element.size.to_f64() as f32;
+        let radius = size_f32 / 2.0;
+        let mut scene = ChartScene::new();
+        let color = |c: Rgba| Brush::Solid(Color::new([c.r, c.g, c.b, c.a]));
+        scene.fill_path(
+            Circle::new((f64::from(radius), f64::from(radius)), f64::from(radius)).to_path(0.1),
+            color(element.bg_color),
+        );
+        if element.value > 0.001 {
+            let value = element.value.clamp(0.0, 1.0);
+            let center = radius;
+            let water = center + radius - value * 2.0 * radius;
+            let dy = water - center;
+            let dx2 = radius * radius - dy * dy;
+            if dx2 > 0.0 {
+                let dx = dx2.sqrt();
+                let left = center - dx;
+                let start = (dy / radius).clamp(-1.0, 1.0).asin();
+                let end = PI - start;
+                let mut path = BezPath::from_vec(Vec::with_capacity(34));
+                path.push(PathEl::MoveTo((f64::from(left), f64::from(water)).into()));
+                for index in 1..=32 {
+                    let t = index as f32 / 32.0;
+                    let angle = PI - (start + t * (end - start));
+                    path.push(PathEl::LineTo(
+                        (
+                            f64::from(center + radius * angle.cos()),
+                            f64::from(center + radius * angle.sin()),
+                        )
+                            .into(),
+                    ));
+                }
+                path.push(PathEl::ClosePath);
+                scene.fill_path(path, color(element.fill_color));
+            } else if value > 0.99 {
+                scene.fill_path(
+                    Circle::new(
+                        (f64::from(radius), f64::from(radius)),
+                        f64::from(radius - 1.0),
+                    )
+                    .to_path(0.1),
+                    color(element.fill_color),
+                );
+            }
+        }
+        let ring = Rgba {
+            r: element.ring_color.r,
+            g: element.ring_color.g,
+            b: element.ring_color.b,
+            a: element.ring_color.a * 0.3,
+        };
+        scene.stroke_path(
+            Circle::new(
+                (f64::from(radius), f64::from(radius)),
+                f64::from(radius - 3.0),
+            )
+            .to_path(0.1),
+            Stroke::new(f64::from(element.ring_width)),
+            color(ring),
+        );
+        scene
+    }
+}
+
 /// Custom element that paints the volume knob fill using paths
 pub(super) struct VolumeKnobFillElement {
     pub(super) id: ElementId,
@@ -124,78 +283,20 @@ impl Element for VolumeKnobFillElement {
         #[cfg(not(feature = "vello"))]
         let _ = id;
 
+        #[cfg(feature = "vello")]
+        if self.renderer_2d == Renderer2D::Vello {
+            let scene = vello_cache::cached_volume_knob_scene(self);
+            self.painter.set_backend(self.vello_backend);
+            self.painter
+                .paint_retained(id, scene.as_ref(), bounds, window);
+            return;
+        }
+
         // Extract bounds into f32 for calculations
         let size_f32 = self.size.to_f64() as f32;
         let origin_x = bounds.origin.x;
         let origin_y = bounds.origin.y;
         let radius = size_f32 / 2.0;
-
-        #[cfg(feature = "vello")]
-        if self.renderer_2d == Renderer2D::Vello {
-            use d3rs::vello2d::kurbo::{BezPath, Circle, PathEl, Shape, Stroke};
-            use d3rs::vello2d::peniko::{Brush, Color};
-            let mut scene = d3rs::vello2d::ChartScene::new();
-            let color = |c: Rgba| Brush::Solid(Color::new([c.r, c.g, c.b, c.a]));
-            scene.fill_path(
-                Circle::new((f64::from(radius), f64::from(radius)), f64::from(radius)).to_path(0.1),
-                color(self.bg_color),
-            );
-            if self.value > 0.001 {
-                let value = self.value.clamp(0.0, 1.0);
-                let center = radius;
-                let water = center + radius - value * 2.0 * radius;
-                let dy = water - center;
-                let dx2 = radius * radius - dy * dy;
-                if dx2 > 0.0 {
-                    let dx = dx2.sqrt();
-                    let left = center - dx;
-                    let start = (dy / radius).clamp(-1.0, 1.0).asin();
-                    let end = PI - start;
-                    let mut path = BezPath::new();
-                    path.push(PathEl::MoveTo((f64::from(left), f64::from(water)).into()));
-                    for index in 1..=32 {
-                        let t = index as f32 / 32.0;
-                        let angle = PI - (start + t * (end - start));
-                        path.push(PathEl::LineTo(
-                            (
-                                f64::from(center + radius * angle.cos()),
-                                f64::from(center + radius * angle.sin()),
-                            )
-                                .into(),
-                        ));
-                    }
-                    path.push(PathEl::ClosePath);
-                    scene.fill_path(path, color(self.fill_color));
-                } else if value > 0.99 {
-                    scene.fill_path(
-                        Circle::new(
-                            (f64::from(radius), f64::from(radius)),
-                            f64::from(radius - 1.0),
-                        )
-                        .to_path(0.1),
-                        color(self.fill_color),
-                    );
-                }
-            }
-            let ring = Rgba {
-                r: self.ring_color.r,
-                g: self.ring_color.g,
-                b: self.ring_color.b,
-                a: self.ring_color.a * 0.3,
-            };
-            scene.stroke_path(
-                Circle::new(
-                    (f64::from(radius), f64::from(radius)),
-                    f64::from(radius - 3.0),
-                )
-                .to_path(0.1),
-                Stroke::new(f64::from(self.ring_width)),
-                color(ring),
-            );
-            self.painter.set_backend(self.vello_backend);
-            self.painter.paint_retained(id, &scene, bounds, window);
-            return;
-        }
 
         // Transparent color for borders we don't want to render
         let transparent = Rgba {
@@ -312,6 +413,51 @@ impl Element for VolumeKnobFillElement {
             border_widths: Edges::all(px(self.ring_width)),
             border_color: ring_with_opacity.into(),
             border_style: BorderStyle::default(),
+        });
+    }
+}
+
+#[cfg(all(test, feature = "vello"))]
+mod tests {
+    use super::VolumeKnobFillElement;
+    use super::vello_cache::{
+        VOLUME_KNOB_SCENE_CACHE, VOLUME_KNOB_SCENE_CACHE_CAPACITY, cached_volume_knob_scene,
+    };
+    use gpui::{ElementId, px, rgba};
+    use std::sync::Arc;
+
+    fn sample_knob(value: f32) -> VolumeKnobFillElement {
+        VolumeKnobFillElement::new(
+            ElementId::from("test-volume-knob"),
+            px(48.0),
+            value,
+            rgba(0x1f1f1fff),
+            rgba(0x38bdf8ff),
+            rgba(0xffffffff),
+        )
+    }
+
+    #[test]
+    fn static_volume_knob_reuses_cached_scene_and_revision() {
+        let a = cached_volume_knob_scene(&sample_knob(0.5));
+        let b = cached_volume_knob_scene(&sample_knob(0.5));
+        assert!(Arc::ptr_eq(&a, &b));
+        assert_eq!(a.revision(), b.revision());
+        assert!(!a.is_empty());
+
+        let c = cached_volume_knob_scene(&sample_knob(0.75));
+        assert!(!Arc::ptr_eq(&a, &c));
+        assert_ne!(a.revision(), c.revision());
+    }
+
+    #[test]
+    fn volume_knob_scene_cache_is_bounded() {
+        for step in 0..=(VOLUME_KNOB_SCENE_CACHE_CAPACITY + 8) {
+            let value = step as f32 / (VOLUME_KNOB_SCENE_CACHE_CAPACITY as f32 + 16.0);
+            let _ = cached_volume_knob_scene(&sample_knob(value));
+        }
+        VOLUME_KNOB_SCENE_CACHE.with(|cache| {
+            assert!(cache.borrow().len() <= VOLUME_KNOB_SCENE_CACHE_CAPACITY);
         });
     }
 }

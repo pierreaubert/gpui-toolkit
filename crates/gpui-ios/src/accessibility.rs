@@ -523,6 +523,11 @@ fn is_main_thread() -> bool {
 }
 
 #[cfg(any(target_os = "ios", target_os = "tvos"))]
+pub(crate) fn is_accessibility_snapshot_dirty() -> bool {
+    ACCESSIBILITY_SNAPSHOT_DIRTY.load(Ordering::Acquire)
+}
+
+#[cfg(any(target_os = "ios", target_os = "tvos"))]
 pub(crate) fn take_accessibility_snapshot_dirty() -> bool {
     ACCESSIBILITY_SNAPSHOT_DIRTY.swap(false, Ordering::AcqRel)
 }

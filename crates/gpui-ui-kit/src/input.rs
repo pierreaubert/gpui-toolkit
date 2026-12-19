@@ -109,7 +109,7 @@ mod types;
 pub use cleanup::{cleanup_input_state, cleanup_stale_input_states};
 use edit_state::EditState;
 pub use input_size::InputSize;
-use misc::keystroke_to_char;
+use misc::{MAX_THREAD_LOCAL_INPUT_STATES, keystroke_to_char, trim_input_storage_if_needed};
 pub use misc::{clear_all_input_states, input_state_count, is_input_editing};
 pub use types::{InputTheme, InputVariant};
 
@@ -1599,10 +1599,19 @@ impl Element for InputElement {
             };
             let origin_x = f32::from(bounds.origin.x) + border + f32::from(h_pad) + icon_offset;
             model.last_text_origin_x.set(Some(origin_x));
-            let id = model.props.id.clone();
-            TEXT_ORIGINS.with(|o| {
-                o.borrow_mut().insert(id, origin_x);
+            let should_trim = TEXT_ORIGINS.with(|o| {
+                let mut origins = o.borrow_mut();
+                if let Some(slot) = origins.get_mut(&model.props.id) {
+                    *slot = origin_x;
+                    false
+                } else {
+                    origins.insert(model.props.id.clone(), origin_x);
+                    origins.len() > MAX_THREAD_LOCAL_INPUT_STATES
+                }
             });
+            if should_trim {
+                trim_input_storage_if_needed(&model.props.id);
+            }
             model.edit_state.borrow().editing
         };
 
@@ -1994,12 +2003,16 @@ pub struct InputEntity {
 impl RenderOnce for Input {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let id = self.id.clone();
+        let mut inserted = false;
         let focus_handle = self.focus_handle.clone().unwrap_or_else(|| {
             FOCUS_HANDLES.with(|handles| {
                 let mut handles = handles.borrow_mut();
                 handles
                     .entry(id.clone())
-                    .or_insert_with(|| cx.focus_handle().tab_stop(true))
+                    .or_insert_with(|| {
+                        inserted = true;
+                        cx.focus_handle().tab_stop(true)
+                    })
                     .clone()
             })
         });
@@ -2007,7 +2020,10 @@ impl RenderOnce for Input {
             let mut states = states.borrow_mut();
             states
                 .entry(id.clone())
-                .or_insert_with(|| Rc::new(RefCell::new(EditState::default())))
+                .or_insert_with(|| {
+                    inserted = true;
+                    Rc::new(RefCell::new(EditState::default()))
+                })
                 .clone()
         });
 
@@ -2030,6 +2046,7 @@ impl RenderOnce for Input {
                 display_password_mask: RefCell::new(None),
             });
             map.insert(id.clone(), entity.downgrade());
+            inserted = true;
             entity
         });
 
@@ -2049,8 +2066,13 @@ impl RenderOnce for Input {
                     }
                 });
                 subs.insert(id.clone(), (window_id, sub));
+                inserted = true;
             }
         });
+
+        if inserted {
+            trim_input_storage_if_needed(&id);
+        }
 
         entity.update(cx, |model, _cx| {
             edit_state

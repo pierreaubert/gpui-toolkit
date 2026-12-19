@@ -4,6 +4,7 @@ use crate::audio_design_tokens::AudioDesignTokens;
 use gpui::prelude::*;
 use gpui::*;
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::panic;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -18,6 +19,85 @@ struct SpectrumBarSpan {
     height: f32,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct SpectrumColumnMap {
+    bin_start: usize,
+    bin_end: usize,
+    x0: f32,
+    x1: f32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct SpectrumMappingKey {
+    bin_count: usize,
+    width_bits: u32,
+    min_freq_bits: u32,
+    max_freq_bits: u32,
+    gap_bits: u32,
+}
+
+fn canonical_f32_bits(value: f32) -> u32 {
+    if value.is_nan() {
+        f32::NAN.to_bits()
+    } else if value == 0.0 {
+        0.0_f32.to_bits()
+    } else {
+        value.to_bits()
+    }
+}
+
+#[cfg(feature = "vello")]
+fn rgba_bits(color: Rgba) -> [u32; 4] {
+    [
+        canonical_f32_bits(color.r),
+        canonical_f32_bits(color.g),
+        canonical_f32_bits(color.b),
+        canonical_f32_bits(color.a),
+    ]
+}
+
+impl SpectrumMappingKey {
+    fn new(bin_count: usize, total_width: f32, min_freq: f32, max_freq: f32, gap: f32) -> Self {
+        Self {
+            bin_count,
+            width_bits: canonical_f32_bits(total_width),
+            min_freq_bits: canonical_f32_bits(min_freq),
+            max_freq_bits: canonical_f32_bits(max_freq),
+            gap_bits: canonical_f32_bits(gap),
+        }
+    }
+}
+
+const SPECTRUM_MAPPING_CACHE_CAPACITY: usize = 32;
+
+thread_local! {
+    static SPECTRUM_MAPPING_CACHE: RefCell<HashMap<SpectrumMappingKey, Arc<[SpectrumColumnMap]>>> =
+        RefCell::new(HashMap::new());
+}
+
+#[cfg(feature = "vello")]
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct SpectrumSceneStyleKey {
+    width_bits: u32,
+    height_bits: u32,
+    corner_radius_bits: u32,
+    peak_height_bits: u32,
+    peak_hold: bool,
+    background: [u32; 4],
+    low: [u32; 4],
+    mid: [u32; 4],
+    high: [u32; 4],
+    peak: [u32; 4],
+}
+
+#[cfg(feature = "vello")]
+struct CachedSpectrumScene {
+    style: SpectrumSceneStyleKey,
+    bars: Vec<SpectrumBarSpan>,
+    peaks: Vec<f32>,
+    scene: d3rs::vello2d::ChartScene,
+}
+
 struct SpectrumPaintState {
     scratch: Vec<f32>,
     bars: Vec<SpectrumBarSpan>,
@@ -25,6 +105,16 @@ struct SpectrumPaintState {
     peaks: SpectrumPeakHold,
     started: Instant,
     frequency_range: (f32, f32),
+    mapping_key: Option<SpectrumMappingKey>,
+    mapping: Arc<[SpectrumColumnMap]>,
+    #[cfg(feature = "vello")]
+    band_paths: [d3rs::vello2d::kurbo::BezPath; 3],
+    #[cfg(feature = "vello")]
+    peak_path: d3rs::vello2d::kurbo::BezPath,
+    #[cfg(feature = "vello")]
+    paths_capacitated_for: usize,
+    #[cfg(feature = "vello")]
+    cached_scene: Option<CachedSpectrumScene>,
 }
 
 use d3rs::render2d::{Renderer2D, VelloBackend};
@@ -44,28 +134,15 @@ fn inset_bar_span(raw_x0: f32, raw_x1: f32, gap: f32) -> (f32, f32) {
     (raw_x0 + half_gap, raw_x1 - half_gap)
 }
 
-/// Map uniform linear FFT bins `0..heights.len()` covering `[min_freq, max_freq]`
-/// onto logarithmic screen X spans `[0, total_width]`, matching
-/// `render_spectrum_frequency_axis`.
-///
-/// - Low-frequency bins stretch across their true logarithmic octave width
-///   `[x(f_k), x(f_{k+1})]` so e.g. a 1 kHz bin lines up with the 1 kHz axis tick.
-/// - High-frequency bins narrower than one visual column are grouped together with
-///   max-pooling so narrowband tones are never lost or collapsed to zero width.
-/// - Invalid frequency ranges (`min_freq <= 0.0 || max_freq <= min_freq` or NaN/Inf)
-///   fall back cleanly to linear column projection.
-fn project_spectrum_bars(
-    heights: &[f32],
+fn build_spectrum_column_mapping(
+    bin_count: usize,
     total_width: f32,
     min_freq: f32,
     max_freq: f32,
     gap: f32,
-    out: &mut Vec<SpectrumBarSpan>,
-) {
-    out.clear();
-    let bin_count = heights.len();
+) -> Arc<[SpectrumColumnMap]> {
     if bin_count == 0 || !total_width.is_finite() || total_width <= 0.0 {
-        return;
+        return Arc::from([]);
     }
 
     let min_col_width = (gap.max(0.0) + 1.0).min(total_width.max(1.0));
@@ -75,30 +152,32 @@ fn project_spectrum_bars(
     if !use_log {
         let step_width = total_width / bin_count as f32;
         if step_width >= min_col_width {
-            out.reserve(bin_count);
-            for (index, &height) in heights.iter().enumerate() {
+            let mut cols = Vec::with_capacity(bin_count);
+            for index in 0..bin_count {
                 let (x0, x1) = bar_x_bounds(total_width, bin_count, gap, index);
-                out.push(SpectrumBarSpan { x0, x1, height });
-            }
-        } else {
-            let col_count = ((total_width / min_col_width).floor() as usize).clamp(1, bin_count);
-            out.reserve(col_count);
-            for col in 0..col_count {
-                let start = col * bin_count / col_count;
-                let end = ((col + 1) * bin_count / col_count).max(start + 1);
-                let max_h = heights[start..end]
-                    .iter()
-                    .copied()
-                    .fold(0.0_f32, f32::max);
-                let (x0, x1) = bar_x_bounds(total_width, col_count, gap, col);
-                out.push(SpectrumBarSpan {
+                cols.push(SpectrumColumnMap {
+                    bin_start: index,
+                    bin_end: index + 1,
                     x0,
                     x1,
-                    height: max_h,
                 });
             }
+            return Arc::from(cols);
         }
-        return;
+        let col_count = ((total_width / min_col_width).floor() as usize).clamp(1, bin_count);
+        let mut cols = Vec::with_capacity(col_count);
+        for col in 0..col_count {
+            let start = col * bin_count / col_count;
+            let end = ((col + 1) * bin_count / col_count).max(start + 1);
+            let (x0, x1) = bar_x_bounds(total_width, col_count, gap, col);
+            cols.push(SpectrumColumnMap {
+                bin_start: start,
+                bin_end: end,
+                x0,
+                x1,
+            });
+        }
+        return Arc::from(cols);
     }
 
     let ln_min = min_freq.ln();
@@ -116,38 +195,229 @@ fn project_spectrum_bars(
         }
     };
 
+    let estimated_cols = ((total_width / min_col_width).ceil() as usize)
+        .min(bin_count)
+        .max(1);
+    let mut cols = Vec::with_capacity(estimated_cols);
     let mut index = 0;
     let mut cur_x0 = edge_x(0);
     while index < bin_count {
         let next_x = edge_x(index + 1);
         if next_x - cur_x0 >= min_col_width || index + 1 == bin_count {
             let (x0, x1) = inset_bar_span(cur_x0, next_x, gap);
-            out.push(SpectrumBarSpan {
+            cols.push(SpectrumColumnMap {
+                bin_start: index,
+                bin_end: index + 1,
                 x0,
                 x1,
-                height: heights[index],
             });
             cur_x0 = next_x;
             index += 1;
         } else {
-            let mut max_h = heights[index];
             let mut end = index + 1;
             let mut col_x1 = next_x;
             while end < bin_count && (col_x1 - cur_x0) < min_col_width {
-                max_h = max_h.max(heights[end]);
                 end += 1;
                 col_x1 = edge_x(end);
             }
             let (x0, x1) = inset_bar_span(cur_x0, col_x1, gap);
-            out.push(SpectrumBarSpan {
+            cols.push(SpectrumColumnMap {
+                bin_start: index,
+                bin_end: end,
                 x0,
                 x1,
-                height: max_h,
             });
             cur_x0 = col_x1;
             index = end;
         }
     }
+    Arc::from(cols)
+}
+
+fn get_spectrum_column_mapping(
+    bin_count: usize,
+    total_width: f32,
+    min_freq: f32,
+    max_freq: f32,
+    gap: f32,
+) -> Arc<[SpectrumColumnMap]> {
+    if bin_count == 0 || !total_width.is_finite() || total_width <= 0.0 {
+        return Arc::from([]);
+    }
+    let key = SpectrumMappingKey::new(bin_count, total_width, min_freq, max_freq, gap);
+    SPECTRUM_MAPPING_CACHE.with(|cache| {
+        if let Some(mapping) = cache.borrow().get(&key) {
+            return Arc::clone(mapping);
+        }
+        let mapping =
+            build_spectrum_column_mapping(bin_count, total_width, min_freq, max_freq, gap);
+        let mut cache = cache.borrow_mut();
+        if cache.len() >= SPECTRUM_MAPPING_CACHE_CAPACITY
+            && let Some(evicted_key) = cache.keys().next().copied()
+        {
+            cache.remove(&evicted_key);
+        }
+        cache.insert(key, Arc::clone(&mapping));
+        mapping
+    })
+}
+
+fn project_spectrum_bars_with_mapping(
+    heights: &[f32],
+    columns: &[SpectrumColumnMap],
+    out: &mut Vec<SpectrumBarSpan>,
+) {
+    out.clear();
+    if columns.is_empty() || heights.is_empty() {
+        return;
+    }
+    if out.capacity() < columns.len() {
+        out.reserve(columns.len() - out.capacity());
+    }
+    for col in columns {
+        let slice = &heights[col.bin_start..col.bin_end];
+        let mut max_h = slice[0];
+        for &h in &slice[1..] {
+            max_h = max_h.max(h);
+        }
+        out.push(SpectrumBarSpan {
+            x0: col.x0,
+            x1: col.x1,
+            height: max_h,
+        });
+    }
+}
+
+/// Map uniform linear FFT bins `0..heights.len()` covering `[min_freq, max_freq]`
+/// onto logarithmic screen X spans `[0, total_width]`, matching
+/// `render_spectrum_frequency_axis`.
+///
+/// - Low-frequency bins stretch across their true logarithmic octave width
+///   `[x(f_k), x(f_{k+1})]` so e.g. a 1 kHz bin lines up with the 1 kHz axis tick.
+/// - High-frequency bins narrower than one visual column are grouped together with
+///   max-pooling so narrowband tones are never lost or collapsed to zero width.
+/// - Invalid frequency ranges (`min_freq <= 0.0 || max_freq <= min_freq` or NaN/Inf)
+///   fall back cleanly to linear column projection.
+#[cfg_attr(not(test), allow(dead_code))]
+fn project_spectrum_bars(
+    heights: &[f32],
+    total_width: f32,
+    min_freq: f32,
+    max_freq: f32,
+    gap: f32,
+    out: &mut Vec<SpectrumBarSpan>,
+) {
+    let mapping = get_spectrum_column_mapping(heights.len(), total_width, min_freq, max_freq, gap);
+    project_spectrum_bars_with_mapping(heights, &mapping, out);
+}
+
+#[cfg(feature = "vello")]
+#[allow(clippy::too_many_arguments)]
+fn build_spectrum_vello_scene(
+    bars: &[SpectrumBarSpan],
+    peak_heights: &[f32],
+    width: f32,
+    height: f32,
+    corner_radius: f32,
+    yellow_threshold: f32,
+    red_threshold: f32,
+    peak_hold: bool,
+    peak_height: f32,
+    colors: &SpectrumColors,
+    peak_color: Rgba,
+    band_paths: &mut [d3rs::vello2d::kurbo::BezPath; 3],
+    peak_path: &mut d3rs::vello2d::kurbo::BezPath,
+    paths_capacitated_for: &mut usize,
+) -> d3rs::vello2d::ChartScene {
+    use d3rs::vello2d::ChartScene;
+    use d3rs::vello2d::kurbo::{BezPath, PathEl, Rect};
+    use d3rs::vello2d::peniko::{Brush, Color};
+
+    if bars.len() > *paths_capacitated_for {
+        let needed = bars.len().saturating_mul(5);
+        for path in band_paths.iter_mut() {
+            *path = BezPath::from_vec(Vec::with_capacity(needed));
+        }
+        *peak_path = BezPath::from_vec(Vec::with_capacity(needed));
+        *paths_capacitated_for = bars.len();
+    } else {
+        for path in band_paths.iter_mut() {
+            path.truncate(0);
+        }
+        peak_path.truncate(0);
+    }
+
+    let mut scene = ChartScene::new();
+    let color_brush = |color: Rgba| Brush::Solid(Color::new([color.r, color.g, color.b, color.a]));
+    scene.fill_rounded_rect(
+        Rect::new(0.0, 0.0, f64::from(width), f64::from(height)),
+        f64::from(corner_radius),
+        color_brush(colors.background),
+    );
+
+    let y = |value: f32| f64::from(height - height * value);
+    for bar in bars {
+        let x0 = f64::from(bar.x0);
+        let x1 = f64::from(bar.x1);
+        let ratio = bar.height;
+        let segments = [
+            (0usize, ratio.min(yellow_threshold)),
+            (
+                1usize,
+                (ratio - yellow_threshold).clamp(0.0, red_threshold - yellow_threshold),
+            ),
+            (2usize, (ratio - red_threshold).max(0.0)),
+        ];
+        for (band, amount) in segments {
+            if amount <= 0.0 {
+                continue;
+            }
+            let bottom = match band {
+                0 => 0.0,
+                1 => yellow_threshold,
+                _ => red_threshold,
+            };
+            let top = match band {
+                0 => amount,
+                1 => yellow_threshold + amount,
+                _ => red_threshold + amount,
+            };
+            let yb = y(bottom);
+            let yt = y(top);
+            let path = &mut band_paths[band];
+            path.push(PathEl::MoveTo((x0, yb).into()));
+            path.push(PathEl::LineTo((x1, yb).into()));
+            path.push(PathEl::LineTo((x1, yt).into()));
+            path.push(PathEl::LineTo((x0, yt).into()));
+            path.push(PathEl::ClosePath);
+        }
+    }
+
+    for (path, color) in band_paths.iter().zip([colors.low, colors.mid, colors.high]) {
+        if !path.elements().is_empty() {
+            scene.fill_path(path.clone(), color_brush(color));
+        }
+    }
+
+    if peak_hold {
+        let max_y = (height - peak_height).max(0.0);
+        for (bar, &peak) in bars.iter().zip(peak_heights.iter()) {
+            let y0 = f64::from((height * (1.0 - peak)).clamp(0.0, max_y));
+            let y1 = y0 + f64::from(peak_height);
+            let x0 = f64::from(bar.x0);
+            let x1 = f64::from(bar.x1);
+            peak_path.push(PathEl::MoveTo((x0, y0).into()));
+            peak_path.push(PathEl::LineTo((x1, y0).into()));
+            peak_path.push(PathEl::LineTo((x1, y1).into()));
+            peak_path.push(PathEl::LineTo((x0, y1).into()));
+            peak_path.push(PathEl::ClosePath);
+        }
+        if !peak_path.elements().is_empty() {
+            scene.fill_path(peak_path.clone(), color_brush(peak_color));
+        }
+    }
+
+    scene
 }
 
 /// GPU-accelerated spectrum analyzer element.
@@ -407,8 +677,9 @@ impl Element for SpectrumElement {
         let peak_height = self.effective_peak_height();
 
         // Elements are recreated on every view render. Retain the scratch
-        // buffer under the element's GlobalElementId so the backing allocation
-        // survives those reconstructions and GPUI releases it with the element.
+        // buffer, cached column mapping, reusable BezPaths, and last scene
+        // under the element's GlobalElementId so backing allocations survive
+        // reconstructions and GPUI releases them with the element.
         let make_state = || {
             Rc::new(RefCell::new(SpectrumPaintState {
                 scratch: Vec::new(),
@@ -417,6 +688,20 @@ impl Element for SpectrumElement {
                 peaks: SpectrumPeakHold::default(),
                 started: Instant::now(),
                 frequency_range: (self.min_freq, self.max_freq),
+                mapping_key: None,
+                mapping: Arc::from([]),
+                #[cfg(feature = "vello")]
+                band_paths: [
+                    d3rs::vello2d::kurbo::BezPath::new(),
+                    d3rs::vello2d::kurbo::BezPath::new(),
+                    d3rs::vello2d::kurbo::BezPath::new(),
+                ],
+                #[cfg(feature = "vello")]
+                peak_path: d3rs::vello2d::kurbo::BezPath::new(),
+                #[cfg(feature = "vello")]
+                paths_capacitated_for: 0,
+                #[cfg(feature = "vello")]
+                cached_scene: None,
             }))
         };
         let state = if let Some(id) = id {
@@ -428,9 +713,27 @@ impl Element for SpectrumElement {
             make_state()
         };
         let mut state = state.borrow_mut();
-        let SpectrumPaintState { scratch, bars, .. } = &mut *state;
+        let SpectrumPaintState {
+            scratch,
+            bars,
+            mapping_key,
+            mapping,
+            ..
+        } = &mut *state;
         self.update_scratch_heights(scratch);
-        project_spectrum_bars(scratch, width, self.min_freq, self.max_freq, gap, bars);
+        let desired_key =
+            SpectrumMappingKey::new(scratch.len(), width, self.min_freq, self.max_freq, gap);
+        if *mapping_key != Some(desired_key) {
+            *mapping = get_spectrum_column_mapping(
+                scratch.len(),
+                width,
+                self.min_freq,
+                self.max_freq,
+                gap,
+            );
+            *mapping_key = Some(desired_key);
+        }
+        project_spectrum_bars_with_mapping(scratch, mapping, bars);
         if state.frequency_range != (self.min_freq, self.max_freq) || !self.peak_hold {
             state.peaks = SpectrumPeakHold::default();
             state.frequency_range = (self.min_freq, self.max_freq);
@@ -447,85 +750,86 @@ impl Element for SpectrumElement {
             peaks_scratch.extend(bars.iter().map(|bar| bar.height));
             peaks.update(peaks_scratch, now);
         }
-        let bars = &state.bars;
 
         #[cfg(feature = "vello")]
         if self.renderer_2d.is_vello() {
-            use d3rs::vello2d::ChartScene;
-            use d3rs::vello2d::kurbo::{BezPath, PathEl, Rect};
-            use d3rs::vello2d::peniko::{Brush, Color};
-
             let height: f32 = bounds.size.height.into();
-            let mut scene = ChartScene::new();
-            let color_brush =
-                |color: Rgba| Brush::Solid(Color::new([color.r, color.g, color.b, color.a]));
-            scene.fill_rounded_rect(
-                Rect::new(0.0, 0.0, f64::from(width), f64::from(height)),
-                f64::from(self.effective_corner_radius()),
-                color_brush(self.colors.background),
-            );
-
-            let mut bands = [BezPath::new(), BezPath::new(), BezPath::new()];
-            for bar in bars {
-                let (x0, x1, ratio) = (bar.x0, bar.x1, bar.height);
-                let y = |value: f32| height - height * value;
-                let segments = [
-                    (0usize, ratio.min(yellow_threshold), self.colors.low),
-                    (
-                        1usize,
-                        (ratio - yellow_threshold).clamp(0.0, red_threshold - yellow_threshold),
-                        self.colors.mid,
-                    ),
-                    (2usize, (ratio - red_threshold).max(0.0), self.colors.high),
-                ];
-                for (band, amount, _) in segments {
-                    if amount <= 0.0 {
-                        continue;
+            let corner_radius = self.effective_corner_radius();
+            let peak_color = self.peak_color.unwrap_or(self.colors.high);
+            let style_key = SpectrumSceneStyleKey {
+                width_bits: canonical_f32_bits(width),
+                height_bits: canonical_f32_bits(height),
+                corner_radius_bits: canonical_f32_bits(corner_radius),
+                peak_height_bits: canonical_f32_bits(peak_height),
+                peak_hold: self.peak_hold,
+                background: rgba_bits(self.colors.background),
+                low: rgba_bits(self.colors.low),
+                mid: rgba_bits(self.colors.mid),
+                high: rgba_bits(self.colors.high),
+                peak: rgba_bits(peak_color),
+            };
+            let SpectrumPaintState {
+                bars,
+                peaks,
+                band_paths,
+                peak_path,
+                paths_capacitated_for,
+                cached_scene,
+                ..
+            } = &mut *state;
+            let cache_hit = cached_scene.as_ref().is_some_and(|cached| {
+                cached.style == style_key
+                    && cached.bars == *bars
+                    && (!self.peak_hold || cached.peaks == peaks.heights)
+            });
+            if !cache_hit {
+                let scene = build_spectrum_vello_scene(
+                    bars,
+                    &peaks.heights,
+                    width,
+                    height,
+                    corner_radius,
+                    yellow_threshold,
+                    red_threshold,
+                    self.peak_hold,
+                    peak_height,
+                    &self.colors,
+                    peak_color,
+                    band_paths,
+                    peak_path,
+                    paths_capacitated_for,
+                );
+                if let Some(cached) = cached_scene.as_mut() {
+                    cached.style = style_key;
+                    cached.bars.clear();
+                    cached.bars.extend_from_slice(bars);
+                    cached.peaks.clear();
+                    if self.peak_hold {
+                        cached.peaks.extend_from_slice(&peaks.heights);
                     }
-                    let bottom = match band {
-                        0 => 0.0,
-                        1 => yellow_threshold,
-                        _ => red_threshold,
-                    };
-                    let top = match band {
-                        0 => amount,
-                        1 => yellow_threshold + amount,
-                        _ => red_threshold + amount,
-                    };
-                    bands[band].push(PathEl::MoveTo((f64::from(x0), f64::from(y(bottom))).into()));
-                    bands[band].push(PathEl::LineTo((f64::from(x1), f64::from(y(bottom))).into()));
-                    bands[band].push(PathEl::LineTo((f64::from(x1), f64::from(y(top))).into()));
-                    bands[band].push(PathEl::LineTo((f64::from(x0), f64::from(y(top))).into()));
-                    bands[band].push(PathEl::ClosePath);
+                    cached.scene = scene;
+                } else {
+                    *cached_scene = Some(CachedSpectrumScene {
+                        style: style_key,
+                        bars: bars.clone(),
+                        peaks: if self.peak_hold {
+                            peaks.heights.clone()
+                        } else {
+                            Vec::new()
+                        },
+                        scene,
+                    });
                 }
             }
-            for (path, color) in
-                bands
-                    .into_iter()
-                    .zip([self.colors.low, self.colors.mid, self.colors.high])
-            {
-                if !path.elements().is_empty() {
-                    scene.fill_path(path, color_brush(color));
-                }
+            if let Some(cached) = cached_scene.as_ref() {
+                self.painter.set_backend(self.vello_backend);
+                self.painter
+                    .paint_retained(id, &cached.scene, bounds, window);
             }
-            if self.peak_hold {
-                for (bar, &peak) in bars.iter().zip(state.peaks.heights.iter()) {
-                    let y = (height * (1.0 - peak)).clamp(0.0, (height - peak_height).max(0.0));
-                    scene.fill_rect(
-                        Rect::new(
-                            f64::from(bar.x0),
-                            f64::from(y),
-                            f64::from(bar.x1),
-                            f64::from(y + peak_height),
-                        ),
-                        color_brush(self.peak_color.unwrap_or(self.colors.high)),
-                    );
-                }
-            }
-            self.painter.set_backend(self.vello_backend);
-            self.painter.paint_retained(id, &scene, bounds, window);
             return;
         }
+
+        let bars = &state.bars;
 
         window.paint_quad(PaintQuad {
             bounds,
@@ -743,5 +1047,91 @@ mod tests {
         assert_eq!(bars.len(), 3);
         assert_eq!((bars[0].x0, bars[0].x1), (1.0, 19.0));
         assert_eq!((bars[1].x0, bars[1].x1), (21.0, 39.0));
+    }
+
+    #[test]
+    fn column_mapping_cache_reuses_arc_and_is_bounded() {
+        use super::{
+            SPECTRUM_MAPPING_CACHE, SPECTRUM_MAPPING_CACHE_CAPACITY, get_spectrum_column_mapping,
+        };
+        use std::sync::Arc;
+
+        let map_a = get_spectrum_column_mapping(1024, 600.0, 20.0, 20_000.0, 1.0);
+        let map_b = get_spectrum_column_mapping(1024, 600.0, 20.0, 20_000.0, 1.0);
+        assert!(Arc::ptr_eq(&map_a, &map_b));
+        assert!(!map_a.is_empty());
+
+        let map_c = get_spectrum_column_mapping(1024, 800.0, 20.0, 20_000.0, 1.0);
+        assert!(!Arc::ptr_eq(&map_a, &map_c));
+
+        for step in 0..=(SPECTRUM_MAPPING_CACHE_CAPACITY + 8) {
+            let width = 300.0 + step as f32;
+            let _ = get_spectrum_column_mapping(512, width, 20.0, 20_000.0, 1.0);
+        }
+        SPECTRUM_MAPPING_CACHE.with(|cache| {
+            assert!(cache.borrow().len() <= SPECTRUM_MAPPING_CACHE_CAPACITY);
+        });
+    }
+
+    #[cfg(feature = "vello")]
+    #[test]
+    fn vello_spectrum_batches_peak_caps_and_reuses_bezpath_buffers() {
+        use super::{SpectrumBarSpan, build_spectrum_vello_scene};
+        use d3rs::vello2d::kurbo::BezPath;
+
+        let bars: Vec<SpectrumBarSpan> = (0..64)
+            .map(|i| SpectrumBarSpan {
+                x0: i as f32 * 8.0 + 0.5,
+                x1: (i + 1) as f32 * 8.0 - 0.5,
+                height: 0.99,
+            })
+            .collect();
+        let peaks = vec![0.99_f32; 64];
+        let colors = SpectrumColors::default();
+        let mut band_paths = [BezPath::new(), BezPath::new(), BezPath::new()];
+        let mut peak_path = BezPath::new();
+        let mut cap_for = 0;
+
+        let scene1 = build_spectrum_vello_scene(
+            &bars,
+            &peaks,
+            512.0,
+            120.0,
+            4.0,
+            0.91,
+            0.96,
+            true,
+            2.0,
+            &colors,
+            colors.high,
+            &mut band_paths,
+            &mut peak_path,
+            &mut cap_for,
+        );
+        // 1 background rounded rect + 3 band fills + 1 batched peak-hold fill = 5 commands
+        // (instead of 1 + 3 + 64 = 68 commands before batching).
+        assert_eq!(scene1.len(), 5);
+        assert_eq!(cap_for, 64);
+        assert_eq!(peak_path.elements().len(), 64 * 5);
+
+        let scene2 = build_spectrum_vello_scene(
+            &bars,
+            &peaks,
+            512.0,
+            120.0,
+            4.0,
+            0.91,
+            0.96,
+            true,
+            2.0,
+            &colors,
+            colors.high,
+            &mut band_paths,
+            &mut peak_path,
+            &mut cap_for,
+        );
+        assert_eq!(scene2.len(), 5);
+        assert_eq!(cap_for, 64);
+        assert_eq!(peak_path.elements().len(), 64 * 5);
     }
 }

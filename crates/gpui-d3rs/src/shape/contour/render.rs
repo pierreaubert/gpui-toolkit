@@ -90,6 +90,7 @@ where
 /// Explicit `render_contour` and `render_contour_vello` entry points remain
 /// available for callers that need to pin a backend for diagnostics.
 #[cfg(feature = "gpui")]
+#[track_caller]
 pub fn render_contour_selected<XS, YS>(
     contours: impl Into<Arc<[Contour]>>,
     x_scale: &XS,
@@ -111,6 +112,7 @@ where
 
 /// Dispatch contour bands through the renderer selected on [`ContourConfig`].
 #[cfg(feature = "gpui")]
+#[track_caller]
 pub fn render_contour_bands_selected<XS, YS>(
     bands: impl Into<Arc<[ContourBand]>>,
     x_scale: &XS,
@@ -152,6 +154,152 @@ where
 }
 
 #[cfg(feature = "vello-gpui")]
+fn hash_contour_scales_and_config<XS, YS>(
+    key: &mut crate::vello2d::SceneCacheKey,
+    x_scale: &XS,
+    y_scale: &YS,
+    config: &ContourConfig,
+) where
+    XS: Scale<f64, f64> + 'static,
+    YS: Scale<f64, f64> + 'static,
+{
+    let (xd0, xd1) = x_scale.domain();
+    let (xr0, xr1) = x_scale.range();
+    let (yd0, yd1) = y_scale.domain();
+    let (yr0, yr1) = y_scale.range();
+    key.add(std::any::TypeId::of::<XS>())
+        .add(std::any::TypeId::of::<YS>())
+        .add_f64(xd0)
+        .add_f64(xd1)
+        .add_f64(xr0)
+        .add_f64(xr1)
+        .add_f64(yd0)
+        .add_f64(yd1)
+        .add_f64(yr0)
+        .add_f64(yr1)
+        .add_f32(config.stroke_width)
+        .add(config.fill)
+        .add_f32(config.fill_opacity)
+        .add_f32(config.stroke_opacity)
+        .add_f32(config.stroke_color.r)
+        .add_f32(config.stroke_color.g)
+        .add_f32(config.stroke_color.b)
+        .add_f32(config.stroke_color.a)
+        .add_f32(config.fill_color.r)
+        .add_f32(config.fill_color.g)
+        .add_f32(config.fill_color.b)
+        .add_f32(config.fill_color.a)
+        .add(config.smooth_strokes)
+        .add(config.smoothing_iterations)
+        .add_f32(config.smoothing_max_deviation_px);
+    match config.value_range {
+        Some((min, max)) => {
+            key.add(1_u8).add_f64(min).add_f64(max);
+        }
+        None => {
+            key.add(0_u8);
+        }
+    }
+    match config.color_scale.as_ref() {
+        Some(scale) => {
+            key.add(1_u8);
+            for t in [0.0, 0.25, 0.5, 0.75, 1.0] {
+                let c = scale(t);
+                key.add_f32(c.r).add_f32(c.g).add_f32(c.b).add_f32(c.a);
+            }
+        }
+        None => {
+            key.add(0_u8);
+        }
+    }
+}
+
+#[cfg(feature = "vello-gpui")]
+fn contour_scene_cache_key<XS, YS>(
+    contours: &[Contour],
+    x_scale: &XS,
+    y_scale: &YS,
+    config: &ContourConfig,
+) -> u64
+where
+    XS: Scale<f64, f64> + 'static,
+    YS: Scale<f64, f64> + 'static,
+{
+    let mut key = crate::vello2d::SceneCacheKey::new();
+    hash_contour_scales_and_config(&mut key, x_scale, y_scale, config);
+    key.add(contours.len());
+    for contour in contours {
+        key.add_f64(contour.value).add(contour.coordinates.len());
+        for ring in &contour.coordinates {
+            key.add(ring.points.len());
+            for pt in &ring.points {
+                key.add_f64(pt.x).add_f64(pt.y);
+            }
+        }
+    }
+    key.finish()
+}
+
+#[cfg(feature = "vello-gpui")]
+fn contour_bands_scene_cache_key<XS, YS>(
+    bands: &[ContourBand],
+    x_scale: &XS,
+    y_scale: &YS,
+    config: &ContourConfig,
+) -> u64
+where
+    XS: Scale<f64, f64> + 'static,
+    YS: Scale<f64, f64> + 'static,
+{
+    let mut key = crate::vello2d::SceneCacheKey::new();
+    hash_contour_scales_and_config(&mut key, x_scale, y_scale, config);
+    key.add(bands.len());
+    for band in bands {
+        key.add_f64(band.lower)
+            .add_f64(band.upper)
+            .add(band.polygons.len());
+        for ring in &band.polygons {
+            key.add(ring.points.len());
+            for pt in &ring.points {
+                key.add_f64(pt.x).add_f64(pt.y);
+            }
+        }
+    }
+    key.finish()
+}
+
+#[cfg(feature = "vello-gpui")]
+fn heatmap_scene_cache_key<XS, YS>(
+    data: &HeatmapData,
+    x_scale: &XS,
+    y_scale: &YS,
+    config: &ContourConfig,
+) -> u64
+where
+    XS: Scale<f64, f64> + 'static,
+    YS: Scale<f64, f64> + 'static,
+{
+    let mut key = crate::vello2d::SceneCacheKey::new();
+    hash_contour_scales_and_config(&mut key, x_scale, y_scale, config);
+    key.add(data.width)
+        .add(data.height)
+        .add(data.x_values.len())
+        .add(data.y_values.len())
+        .add(data.values.len());
+    for &x in &data.x_values {
+        key.add_f64(x);
+    }
+    for &y in &data.y_values {
+        key.add_f64(y);
+    }
+    for &v in data.values.iter() {
+        key.add_f64(v);
+    }
+    key.finish()
+}
+
+#[cfg(feature = "vello-gpui")]
+#[track_caller]
 pub fn render_contour_vello<XS, YS>(
     contours: impl Into<Arc<[Contour]>>,
     x_scale: &XS,
@@ -164,12 +312,14 @@ where
     YS: Scale<f64, f64> + Clone + 'static,
 {
     let contours: Arc<[Contour]> = contours.into();
+    let cache_key = contour_scene_cache_key(&contours, x_scale, y_scale, config);
     let x_scale = x_scale.clone();
     let y_scale = y_scale.clone();
     let config = config.clone();
     crate::vello2d::VelloChartElement::with_builder(move |width, height| {
         contour_chart_scene(&contours, &x_scale, &y_scale, &config, width, height)
     })
+    .cache_key(cache_key)
     .backend(backend)
     .absolute()
 }
@@ -314,6 +464,7 @@ fn contour_ring_has_jump(points: &[StrokePoint], x_threshold: f32, y_threshold: 
 }
 
 #[cfg(feature = "vello-gpui")]
+#[track_caller]
 pub fn render_contour_bands_vello<XS, YS>(
     bands: impl Into<Arc<[ContourBand]>>,
     x_scale: &XS,
@@ -326,12 +477,14 @@ where
     YS: Scale<f64, f64> + Clone + 'static,
 {
     let bands: Arc<[ContourBand]> = bands.into();
+    let cache_key = contour_bands_scene_cache_key(&bands, x_scale, y_scale, config);
     let x_scale = x_scale.clone();
     let y_scale = y_scale.clone();
     let config = config.clone();
     crate::vello2d::VelloChartElement::with_builder(move |width, height| {
         contour_bands_chart_scene(&bands, &x_scale, &y_scale, &config, width, height)
     })
+    .cache_key(cache_key)
     .backend(backend)
     .absolute()
 }
@@ -434,12 +587,14 @@ where
     XS: Scale<f64, f64> + Clone + 'static,
     YS: Scale<f64, f64> + Clone + 'static,
 {
+    let cache_key = heatmap_scene_cache_key(&data, x_scale, y_scale, config);
     let x_scale = x_scale.clone();
     let y_scale = y_scale.clone();
     let config = config.clone();
     crate::vello2d::VelloChartElement::with_builder(move |width, height| {
         heatmap_chart_scene(&data, &x_scale, &y_scale, &config, width, height)
     })
+    .cache_key(cache_key)
     .backend(backend)
     .absolute()
 }
@@ -527,4 +682,66 @@ where
         }
     }
     scene
+}
+
+#[cfg(all(test, feature = "vello-gpui"))]
+mod cache_key_tests {
+    use super::{
+        ContourConfig, HeatmapData, contour_bands_scene_cache_key, contour_scene_cache_key,
+        heatmap_scene_cache_key,
+    };
+    use crate::contour::ContourGenerator;
+    use crate::scale::{LinearScale, LogScale};
+
+    #[test]
+    fn contour_and_heatmap_cache_keys_are_stable_and_content_sensitive() {
+        let values = vec![
+            0.0, 0.2, 0.4, 0.2, //
+            0.2, 0.8, 0.9, 0.3, //
+            0.4, 0.9, 1.0, 0.4, //
+            0.1, 0.2, 0.3, 0.1,
+        ];
+        let generator = ContourGenerator::new(4, 4);
+        let contours = generator.contours(&values, &[0.5]);
+        let bands = generator.contour_bands(&values, &[0.2, 0.5, 0.8]);
+        let x_scale = LinearScale::new().domain(1.0, 4.0).range(0.0, 200.0);
+        let y_scale = LinearScale::new().domain(1.0, 4.0).range(0.0, 200.0);
+        let config = ContourConfig::new();
+
+        // Identical inputs yield identical cache keys.
+        let c1 = contour_scene_cache_key(&contours, &x_scale, &y_scale, &config);
+        let c2 = contour_scene_cache_key(&contours, &x_scale, &y_scale, &config);
+        assert_eq!(c1, c2);
+
+        // Changing config or scale type changes the cache key.
+        let thick = ContourConfig::new().stroke_width(4.0);
+        assert_ne!(
+            c1,
+            contour_scene_cache_key(&contours, &x_scale, &y_scale, &thick)
+        );
+        let log_x = LogScale::new().domain(1.0, 4.0).range(0.0, 200.0);
+        assert_ne!(
+            c1,
+            contour_scene_cache_key(&contours, &log_x, &y_scale, &config)
+        );
+
+        let b1 = contour_bands_scene_cache_key(&bands, &x_scale, &y_scale, &config);
+        let b2 = contour_bands_scene_cache_key(&bands, &x_scale, &y_scale, &config);
+        assert_eq!(b1, b2);
+        assert_ne!(
+            b1,
+            contour_bands_scene_cache_key(&bands, &x_scale, &y_scale, &thick)
+        );
+
+        let heatmap = HeatmapData::new(vec![1.0, 2.0], vec![1.0, 2.0], vec![0.1, 0.2, 0.3, 0.4]);
+        let h1 = heatmap_scene_cache_key(&heatmap, &x_scale, &y_scale, &config);
+        let h2 = heatmap_scene_cache_key(&heatmap, &x_scale, &y_scale, &config);
+        assert_eq!(h1, h2);
+        let changed_heatmap =
+            HeatmapData::new(vec![1.0, 2.0], vec![1.0, 2.0], vec![0.1, 0.2, 0.3, 0.9]);
+        assert_ne!(
+            h1,
+            heatmap_scene_cache_key(&changed_heatmap, &x_scale, &y_scale, &config)
+        );
+    }
 }

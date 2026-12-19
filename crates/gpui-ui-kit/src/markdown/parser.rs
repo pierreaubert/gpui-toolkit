@@ -14,7 +14,7 @@ use pulldown_cmark::{
 };
 use rustc_hash::FxHasher;
 use std::collections::HashMap;
-use std::hash::{Hash, Hasher};
+use std::hash::Hasher;
 use std::ops::Range;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -239,10 +239,79 @@ pub struct MarkdownDocument {
     pub source_len: usize,
 }
 
+/// Chunk-boundary-invariant streaming 64-bit `FxHash` over Markdown source bytes.
+#[derive(Clone)]
+pub(crate) struct IncrementalSourceHasher {
+    hasher: FxHasher,
+    pending: [u8; 8],
+    pending_len: usize,
+    total_len: usize,
+}
+
+impl std::fmt::Debug for IncrementalSourceHasher {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("IncrementalSourceHasher")
+            .field("pending_len", &self.pending_len)
+            .field("total_len", &self.total_len)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Default for IncrementalSourceHasher {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl IncrementalSourceHasher {
+    pub(crate) fn new() -> Self {
+        Self {
+            hasher: FxHasher::default(),
+            pending: [0; 8],
+            pending_len: 0,
+            total_len: 0,
+        }
+    }
+
+    pub(crate) fn update(&mut self, mut bytes: &[u8]) {
+        self.total_len += bytes.len();
+        if self.pending_len > 0 {
+            let take = (8 - self.pending_len).min(bytes.len());
+            self.pending[self.pending_len..self.pending_len + take]
+                .copy_from_slice(&bytes[..take]);
+            self.pending_len += take;
+            bytes = &bytes[take..];
+            if self.pending_len == 8 {
+                self.hasher.write_u64(u64::from_le_bytes(self.pending));
+                self.pending_len = 0;
+            }
+        }
+        let (chunks, rem) = bytes.as_chunks::<8>();
+        for &word in chunks {
+            self.hasher.write_u64(u64::from_le_bytes(word));
+        }
+        if !rem.is_empty() {
+            self.pending[..rem.len()].copy_from_slice(rem);
+            self.pending_len = rem.len();
+        }
+    }
+
+    pub(crate) fn finish(&self) -> u64 {
+        let mut hasher = self.hasher.clone();
+        if self.pending_len > 0 {
+            let mut tail = [0u8; 8];
+            tail[..self.pending_len].copy_from_slice(&self.pending[..self.pending_len]);
+            hasher.write_u64(u64::from_le_bytes(tail));
+        }
+        hasher.write_usize(self.total_len);
+        hasher.finish()
+    }
+}
+
 /// Compute the deterministic 64-bit `FxHash` used to key `MarkdownDocument` caches.
 pub fn hash_markdown_source(source: &str) -> u64 {
-    let mut hasher = FxHasher::default();
-    source.hash(&mut hasher);
+    let mut hasher = IncrementalSourceHasher::new();
+    hasher.update(source.as_bytes());
     hasher.finish()
 }
 
@@ -496,6 +565,15 @@ struct ActiveImage {
 pub(crate) fn parse_slice_with_state(
     source: &str,
     state: &mut IncrementalParseState,
+    record_toc: bool,
+) -> ParsedSlice {
+    parse_slice_with_state_and_base_slugs(source, state, None, record_toc)
+}
+
+pub(crate) fn parse_slice_with_state_and_base_slugs(
+    source: &str,
+    state: &mut IncrementalParseState,
+    base_slug_counts: Option<&HashMap<String, usize>>,
     record_toc: bool,
 ) -> ParsedSlice {
     let mut top_blocks: Vec<MdBlock> = Vec::new();
@@ -870,7 +948,11 @@ pub(crate) fn parse_slice_with_state(
                             .explicit_id
                             .filter(|s| !s.is_empty())
                             .unwrap_or_else(|| slugify_heading(runs.as_str()));
-                        let slug = SharedString::from(dedup_slug(raw_slug, &mut state.slug_counts));
+                        let slug = SharedString::from(dedup_slug(
+                            raw_slug,
+                            base_slug_counts,
+                            &mut state.slug_counts,
+                        ));
                         let block_idx = current_top_block_index(
                             &containers,
                             top_blocks.len(),
@@ -1528,8 +1610,16 @@ pub fn slugify_heading(title: &str) -> String {
     }
 }
 
-fn dedup_slug(base: String, counts: &mut HashMap<String, usize>) -> String {
-    let count = counts.entry(base.clone()).or_insert(0);
+fn dedup_slug(
+    base: String,
+    base_counts: Option<&HashMap<String, usize>>,
+    counts: &mut HashMap<String, usize>,
+) -> String {
+    let count = counts.entry(base.clone()).or_insert_with(|| {
+        base_counts
+            .and_then(|b| b.get(&base).copied())
+            .unwrap_or(0)
+    });
     let result = if *count == 0 {
         base
     } else {

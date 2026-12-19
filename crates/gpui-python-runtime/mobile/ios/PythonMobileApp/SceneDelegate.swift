@@ -19,6 +19,10 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
             UnsafeMutableRawPointer(Unmanaged.passUnretained(scene).toOpaque()))
     }
 
+    private var appDelegate: AppDelegate? {
+        UIApplication.shared.delegate as? AppDelegate
+    }
+
     // Scene life cycle replaces the app-delegate foreground/background
     // callbacks, so forward scene state to the GPUI window from here.
     func sceneWillEnterForeground(_ scene: UIScene) {
@@ -26,14 +30,17 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
     }
 
     func sceneDidBecomeActive(_ scene: UIScene) {
+        appDelegate?.setDisplayLinkPaused(false)
         gpui_ios_lifecycle_forwarding_did_become_active(gpui_ios_get_window())
     }
 
     func sceneWillResignActive(_ scene: UIScene) {
+        appDelegate?.setDisplayLinkPaused(true)
         gpui_ios_lifecycle_forwarding_will_resign_active(gpui_ios_get_window())
     }
 
     func sceneDidEnterBackground(_ scene: UIScene) {
+        appDelegate?.setDisplayLinkPaused(true)
         gpui_ios_lifecycle_forwarding_did_enter_background(gpui_ios_get_window())
     }
 }

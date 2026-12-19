@@ -50,50 +50,6 @@
         // Never trap the user behind the splash if the marker never arrives.
         setTimeout(function () { if (splash.isConnected) done(); }, 60000);
       })();
-      // Touch-drag scrolling: the GPUI canvas sets touch-action:none and only
-      // scrolls on wheel events, so single-finger drags are re-emitted as
-      // wheel events at the touch point. Sign matches native touch scrolling
-      // (drag up moves content up).
-      (function () {
-        var last = null;
-        function onStart(e) {
-          if (e.touches.length === 1) {
-            var t = e.touches[0];
-            last = { x: t.clientX, y: t.clientY, id: t.identifier };
-          } else {
-            last = null;
-          }
-        }
-        function onMove(e) {
-          if (!last) return;
-          var t = null;
-          for (var i = 0; i < e.changedTouches.length; i++) {
-            if (e.changedTouches[i].identifier === last.id) { t = e.changedTouches[i]; break; }
-          }
-          if (!t) return;
-          if (e.cancelable) e.preventDefault();
-          var dx = last.x - t.clientX;
-          var dy = last.y - t.clientY;
-          last = { x: t.clientX, y: t.clientY, id: t.identifier };
-          if (dx === 0 && dy === 0) return;
-          var canvas = document.querySelector('canvas');
-          if (!canvas) return;
-          canvas.dispatchEvent(new WheelEvent('wheel', {
-            deltaX: dx, deltaY: dy, clientX: t.clientX, clientY: t.clientY,
-            bubbles: true, cancelable: true
-          }));
-        }
-        function onEnd(e) {
-          if (!last) return;
-          for (var i = 0; i < e.changedTouches.length; i++) {
-            if (e.changedTouches[i].identifier === last.id) { last = null; break; }
-          }
-        }
-        window.addEventListener('touchstart', onStart, { passive: true });
-        window.addEventListener('touchmove', onMove, { passive: false });
-        window.addEventListener('touchend', onEnd, { passive: true });
-        window.addEventListener('touchcancel', onEnd, { passive: true });
-      })();
     </script>
   </body>
 </html>

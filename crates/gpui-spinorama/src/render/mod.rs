@@ -1,10 +1,13 @@
 use d3rs::axis::{AxisConfig, render_axis};
 use d3rs::grid::{GridConfig, render_grid};
 use d3rs::scale::{LinearScale, LogScale, Scale};
-use d3rs::shape::{CurveType, LineConfig, LinePoint, render_line};
+use d3rs::shape::{CurveType, LineConfig, LinePoint, PathCommand, Symbol, SymbolType, render_line};
 use gpui::prelude::FluentBuilder;
 use gpui::prelude::IntoElement;
-use gpui::{Div, ParentElement, Styled, div, px};
+use gpui::{
+    BorderStyle, Bounds, Corners, Div, Edges, PaintQuad, ParentElement, PathBuilder, Rgba, Styled,
+    canvas, div, px, transparent_black,
+};
 use gpui_ui_kit::theme::Theme;
 
 use super::types::{BrushOverlay, PlotCurve, SecondaryAxisConfig};
@@ -36,7 +39,127 @@ fn marker_points<XS: Scale<f64, f64>>(xs: &XS, points: &[LinePoint]) -> Vec<Line
         .collect()
 }
 
-/// Draws the complete curve and a sparse overlay of measurement symbols.
+/// Projects sparse marker points into normalized `(0..=1, 0..=1)` plot
+/// coordinates matching `d3rs::shape::render_line`'s y-axis convention,
+/// dropping markers outside the visible plot region.
+fn normalized_marker_positions<XS, YS>(
+    xs: &XS,
+    ys: &YS,
+    markers: &[LinePoint],
+) -> Vec<(f32, f32)>
+where
+    XS: Scale<f64, f64>,
+    YS: Scale<f64, f64>,
+{
+    let (x_min, x_max) = xs.range();
+    let (y_min, y_max) = ys.range();
+    let x_range_span = x_max - x_min;
+    let y_range_span = y_max - y_min;
+
+    markers
+        .iter()
+        .filter_map(|point| {
+            let x_range = xs.scale(point.x);
+            let x_rel = if x_range_span == 0.0 {
+                0.5_f32
+            } else {
+                ((x_range - x_min) / x_range_span) as f32
+            };
+            let y_range = ys.scale(point.y);
+            let y_rel = if y_range_span == 0.0 {
+                0.5_f32
+            } else if y_min > y_max {
+                ((y_range - y_max) / (y_min - y_max)) as f32
+            } else {
+                ((y_range - y_min) / y_range_span) as f32
+            };
+            ((0.0..=1.0).contains(&x_rel) && (0.0..=1.0).contains(&y_rel))
+                .then_some((x_rel, y_rel))
+        })
+        .collect()
+}
+
+/// Renders all measurement markers for a curve in a single batched GPUI
+/// `canvas` element (instead of spawning one `render_line` element per marker).
+fn render_batched_markers(
+    rel_points: Vec<(f32, f32)>,
+    config: &LineConfig,
+) -> impl IntoElement {
+    let point_symbol = config.point_symbol;
+    let point_radius =
+        config.point_radius * crate::utils::markers::scale(point_symbol) as f32;
+    let point_fill = config
+        .point_fill_color
+        .as_ref()
+        .unwrap_or(&config.stroke_color)
+        .to_rgba();
+    let color_with_opacity = Rgba {
+        r: point_fill.r,
+        g: point_fill.g,
+        b: point_fill.b,
+        a: point_fill.a * config.opacity,
+    };
+
+    canvas(
+        move |_bounds, _window, _cx| (),
+        move |bounds, (), window, _cx| {
+            let width: f32 = bounds.size.width.into();
+            let height: f32 = bounds.size.height.into();
+            let origin_x: f32 = bounds.origin.x.into();
+            let origin_y: f32 = bounds.origin.y.into();
+
+            if point_symbol == SymbolType::Circle {
+                let diameter = px(point_radius * 2.0);
+                let radii = Corners::all(px(point_radius));
+                for &(x_rel, y_rel) in &rel_points {
+                    let px_x = origin_x + x_rel * width;
+                    let px_y = origin_y + y_rel * height;
+                    window.paint_quad(PaintQuad {
+                        bounds: Bounds {
+                            origin: gpui::point(px(px_x - point_radius), px(px_y - point_radius)),
+                            size: gpui::size(diameter, diameter),
+                        },
+                        corner_radii: radii,
+                        background: color_with_opacity.into(),
+                        border_widths: Edges::default(),
+                        border_color: transparent_black(),
+                        border_style: BorderStyle::default(),
+                    });
+                }
+            } else {
+                let size = f64::from(point_radius) * 2.0;
+                let symbol = Symbol::new(point_symbol, size * size);
+                let mut builder = PathBuilder::fill();
+                let mut any = false;
+                for &(x_rel, y_rel) in &rel_points {
+                    let cx = f64::from(origin_x + x_rel * width);
+                    let cy = f64::from(origin_y + y_rel * height);
+                    for cmd in symbol.generate_at(cx, cy).commands() {
+                        match *cmd {
+                            PathCommand::MoveTo { x, y } => {
+                                builder.move_to(gpui::point(px(x as f32), px(y as f32)));
+                                any = true;
+                            }
+                            PathCommand::LineTo { x, y } => {
+                                builder.line_to(gpui::point(px(x as f32), px(y as f32)));
+                            }
+                            PathCommand::ClosePath => builder.close(),
+                            _ => {}
+                        }
+                    }
+                }
+                if any && let Ok(path) = builder.build() {
+                    window.paint_path(path, color_with_opacity);
+                }
+            }
+        },
+    )
+    .size_full()
+    .absolute()
+    .inset_0()
+}
+
+/// Draws the complete curve and a sparse batched overlay of measurement symbols.
 fn render_marked_line<XS, YS>(xs: &XS, ys: &YS, points: &[LinePoint], config: &LineConfig) -> Div
 where
     XS: Scale<f64, f64>,
@@ -48,13 +171,10 @@ where
         .inset_0()
         .child(render_line(xs, ys, points, &line));
     if config.show_points {
-        let markers = config.clone().point_radius(
-            config.point_radius * crate::utils::markers::scale(config.point_symbol) as f32,
-        );
-        for point in marker_points(xs, points) {
-            // A single point has no line segments, so symbols never add shortcuts
-            // across peaks or dips in the full-resolution measurement curve.
-            layer = layer.child(render_line(xs, ys, &[point], &markers));
+        let markers = marker_points(xs, points);
+        let rel_points = normalized_marker_positions(xs, ys, &markers);
+        if !rel_points.is_empty() {
+            layer = layer.child(render_batched_markers(rel_points, config));
         }
     }
     layer
@@ -591,5 +711,34 @@ mod marker_tests {
             );
         }
         assert!(marker_points(&LinearScale::new(), &[]).is_empty());
+    }
+
+    #[test]
+    fn normalized_marker_positions_clip_and_match_line_orientation() {
+        let xs = LinearScale::new().domain(0.0, 10.0).range(0.0, 200.0);
+        // Inverted Y (typical SPL axis: bottom=200, top=0): higher y value sits near top (y_rel -> 0).
+        let ys_inv = LinearScale::new().domain(-40.0, 10.0).range(200.0, 0.0);
+        let pts = vec![
+            LinePoint::new(0.0, 10.0),
+            LinePoint::new(5.0, -15.0),
+            LinePoint::new(10.0, -40.0),
+            LinePoint::new(5.0, 25.0), // outside y domain -> clipped
+        ];
+        let rel = normalized_marker_positions(&xs, &ys_inv, &pts);
+        assert_eq!(rel.len(), 3);
+        assert!((rel[0].0 - 0.0).abs() < 1e-6 && (rel[0].1 - 0.0).abs() < 1e-6);
+        assert!((rel[1].0 - 0.5).abs() < 1e-6 && (rel[1].1 - 0.5).abs() < 1e-6);
+        assert!((rel[2].0 - 1.0).abs() < 1e-6 && (rel[2].1 - 1.0).abs() < 1e-6);
+
+        // Non-inverted Y: domain min sits at y_rel=0, max at y_rel=1.
+        let ys_norm = LinearScale::new().domain(0.0, 100.0).range(0.0, 200.0);
+        let rel_norm = normalized_marker_positions(
+            &xs,
+            &ys_norm,
+            &[LinePoint::new(0.0, 0.0), LinePoint::new(10.0, 100.0)],
+        );
+        assert_eq!(rel_norm.len(), 2);
+        assert!((rel_norm[0].1 - 0.0).abs() < 1e-6);
+        assert!((rel_norm[1].1 - 1.0).abs() < 1e-6);
     }
 }

@@ -63,6 +63,15 @@ impl ForeignBounds {
         drawable_size(self.width, self.height, self.scale)
             .expect("ForeignBounds is always valid by construction")
     }
+
+    /// True when `next` differs from `self` in logical dimensions or backing
+    /// scale, so redundant host resize calls can short-circuit cleanly.
+    #[must_use]
+    pub fn differs_from(&self, next: Self) -> bool {
+        self.width != next.width
+            || self.height != next.height
+            || self.scale.to_bits() != next.scale.to_bits()
+    }
 }
 
 #[cfg(test)]
@@ -108,5 +117,14 @@ mod tests {
         );
         assert_eq!(bounds.size(), (101, 203));
         assert_eq!(bounds.scale(), 1.5);
+    }
+
+    #[test]
+    fn identical_bounds_do_not_trigger_redundant_resize() {
+        let base = ForeignBounds::new(800, 600, 2.0).expect("valid bounds");
+        assert!(!base.differs_from(ForeignBounds::new(800, 600, 2.0).expect("valid")));
+        assert!(base.differs_from(ForeignBounds::new(801, 600, 2.0).expect("valid")));
+        assert!(base.differs_from(ForeignBounds::new(800, 601, 2.0).expect("valid")));
+        assert!(base.differs_from(ForeignBounds::new(800, 600, 1.5).expect("valid")));
     }
 }

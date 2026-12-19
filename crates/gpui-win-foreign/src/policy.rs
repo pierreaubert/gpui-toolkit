@@ -77,6 +77,18 @@ pub fn validate_geometry(width: f32, height: f32, scale: f32) -> Option<ForeignG
     })
 }
 
+/// True when `next` differs from `current` in physical extent or scale.
+///
+/// Used by `gpui_win_resize` to short-circuit no-op host resize notifications
+/// without re-running `SetWindowPos`, swapchain reconfiguration, or dirty
+/// invalidation.
+#[must_use]
+pub fn should_apply_resize(current: ForeignGeometry, next: ForeignGeometry) -> bool {
+    current.width != next.width
+        || current.height != next.height
+        || current.scale.to_bits() != next.scale.to_bits()
+}
+
 /// Drawable size: `max(1, round(logical × scale))` per axis.
 ///
 /// The rounding matches the swapchain sizing the backend applies; the
@@ -200,5 +212,29 @@ mod tests {
         assert_ne!(first, 0);
         assert_ne!(second, 0);
         assert_ne!(first, second);
+    }
+
+    #[test]
+    fn noop_resize_is_short_circuited_and_any_axis_or_scale_change_applies() {
+        let base = validate_geometry(800.0, 600.0, 2.0).expect("valid");
+        assert!(!should_apply_resize(base, base));
+        assert!(should_apply_resize(
+            base,
+            validate_geometry(801.0, 600.0, 2.0).expect("valid")
+        ));
+        assert!(should_apply_resize(
+            base,
+            validate_geometry(800.0, 601.0, 2.0).expect("valid")
+        ));
+        assert!(should_apply_resize(
+            base,
+            validate_geometry(800.0, 600.0, 1.5).expect("valid")
+        ));
+        // Same physical dimensions at a different backing scale still requires
+        // a resize so GPUI updates logical bounds and scale factor.
+        assert!(should_apply_resize(
+            base,
+            validate_geometry(1600.0, 1200.0, 1.0).expect("valid")
+        ));
     }
 }

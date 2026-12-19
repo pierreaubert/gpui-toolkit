@@ -268,7 +268,7 @@ fn upload_plan(
             (&geometry.primitives.lines, 2usize),
             (&geometry.primitives.points, 1),
         ] {
-            if ids.len() == 0 {
+            if ids.is_empty() {
                 continue;
             }
             primitive_capacity(buffer_limit.min(limits.max_primitive_staging_bytes), arity)?;
@@ -931,7 +931,7 @@ impl GpuRenderer {
             (PrimitiveKind::Line, &cells.lines, 2usize),
             (PrimitiveKind::Point, &cells.points, 1),
         ] {
-            if ids.len() == 0 {
+            if ids.is_empty() {
                 continue;
             }
             let capacity = primitive_capacity(

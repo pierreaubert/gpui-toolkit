@@ -1,7 +1,8 @@
 use criterion::{Criterion, criterion_group, criterion_main};
 use gpui_keybinding::{
     DocumentedKeybinding, KeybindingCategory, command_palette_entries, format_key_label,
-    search_command_palette_cached,
+    keybinding_hints_cached, keybinding_hints_cached_rc, keybinding_hints_cached_with_revision,
+    search_command_palette, search_command_palette_cached,
 };
 use std::hint::black_box;
 use std::rc::Rc;
@@ -43,6 +44,60 @@ fn bench_search_command_palette_cached(c: &mut Criterion) {
                     black_box(query),
                 ));
             }
+        });
+    });
+}
+
+fn bench_search_command_palette_fuzzy(c: &mut Criterion) {
+    let bindings = generate_bindings();
+    let entries = command_palette_entries(&bindings);
+    let queries = ["of", "sp", "tnt", "zznomatch"];
+
+    c.bench_function("search_command_palette_fuzzy", |b| {
+        b.iter(|| {
+            for query in queries {
+                black_box(search_command_palette(
+                    black_box(&entries),
+                    black_box(query),
+                ));
+            }
+        });
+    });
+}
+
+fn bench_keybinding_hints_cached(c: &mut Criterion) {
+    let bindings = generate_bindings();
+    let rc_bindings: Rc<[DocumentedKeybinding]> = bindings.clone().into();
+
+    let _ = keybinding_hints_cached(&bindings, "ctrl-k");
+    let _ = keybinding_hints_cached_rc(Rc::clone(&rc_bindings), "ctrl-k");
+    let _ = keybinding_hints_cached_with_revision(&bindings, 1, "ctrl-k");
+
+    c.bench_function("keybinding_hints_cached_slice", |b| {
+        b.iter(|| {
+            black_box(keybinding_hints_cached(
+                black_box(&bindings),
+                black_box("ctrl-k"),
+            ));
+        });
+    });
+
+    c.bench_function("keybinding_hints_cached_rc", |b| {
+        b.iter(|| {
+            black_box(keybinding_hints_cached_rc(
+                black_box(Rc::clone(&rc_bindings)),
+                black_box("ctrl-k"),
+            ));
+        });
+    });
+
+    c.bench_function("keybinding_hints_cached_with_revision", |b| {
+        b.iter(|| {
+            black_box(keybinding_hints_cached_with_revision(
+                black_box(&bindings),
+                black_box(1),
+                black_box("ctrl-k"),
+            ));
         });
     });
 }
@@ -157,6 +212,8 @@ fn generate_bindings() -> Vec<DocumentedKeybinding> {
 criterion_group!(
     benches,
     bench_format_key_label,
-    bench_search_command_palette_cached
+    bench_search_command_palette_cached,
+    bench_search_command_palette_fuzzy,
+    bench_keybinding_hints_cached
 );
 criterion_main!(benches);

@@ -5,7 +5,7 @@
 use crate::retained::SceneRevision;
 use crate::{Camera, ClipPlane, Scene, SceneError, TransferFunction};
 
-#[derive(PartialEq)]
+#[derive(Clone, PartialEq)]
 struct MaterialKey {
     color: [f32; 4],
     transfer: Option<TransferFunction>,
@@ -22,6 +22,7 @@ impl MaterialKey {
     }
 }
 
+#[derive(Clone)]
 pub(crate) struct RenderKey {
     prepared: SceneRevision,
     camera: Camera,
@@ -35,8 +36,8 @@ pub(crate) struct RenderKey {
 
 impl RenderKey {
     #[cfg(feature = "gpui-gpu")]
-    pub(crate) fn geometry_matches(&self, scene: &Scene) -> Result<bool, SceneError> {
-        self.prepared.matches(scene)
+    pub(crate) fn same_geometry(&self, other: &Self) -> bool {
+        self.prepared.same_identities(&other.prepared)
     }
 
     #[cfg(feature = "gpui-gpu")]

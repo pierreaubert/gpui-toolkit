@@ -2,6 +2,7 @@ impl SpinoramaApp {
     /// Render contour plot from directivity data (old format, typically -60 to +60 range)
     fn render_contour_from_directivity(
         &self,
+        heatmap_id: &'static str,
         title: &str,
         render_mode: ContourRenderMode,
         colormap: Colormap,
@@ -248,11 +249,21 @@ impl SpinoramaApp {
                                         })
                                         // Render heatmap (for Heatmap mode) - zero-copy Arc<HeatmapData>
                                         .when_some(heatmap_data, |el, data| {
+                                            let cache_key = arc_heatmap_cache_key(
+                                                self.contour_data_revision,
+                                                &data,
+                                                colormap,
+                                                &freq_scale,
+                                                &angle_scale,
+                                                &contour_config,
+                                            );
                                             el.child(render_arc_heatmap(
                                                 data,
                                                 &freq_scale,
                                                 &angle_scale,
                                                 &contour_config,
+                                                heatmap_id,
+                                                cache_key,
                                             ))
                                         })
                                         // In Surface/Heatmap mode, render grid on top

@@ -147,7 +147,10 @@ impl PlatformTextSystem for AuTextSystem {
     }
 
     fn layout_line(&self, text: &str, font_size: Pixels, runs: &[FontRun]) -> Arc<LineLayout> {
-        if let Some(layout) = self.0.read().cached_layout_line(text, font_size, runs) {
+        // Read-lock fast path checks only the current generation so entries
+        // living in `previous` fall through to the write lock and get promoted
+        // back into `current` instead of being evicted on the next swap.
+        if let Some(layout) = self.0.read().cached_layout_line_current(text, font_size, runs) {
             return layout;
         }
         self.0.write().layout_line(text, font_size, runs)
@@ -165,7 +168,7 @@ impl PlatformTextSystem for AuTextSystem {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gpui::{Font, FontFeatures, FontStyle, FontWeight};
+    use gpui::{Font, FontFeatures, FontStyle, FontWeight, px};
 
     fn test_font(family: &str) -> Font {
         Font {
@@ -185,5 +188,57 @@ mod tests {
         let id2 = system.font_id(&font).unwrap();
         assert_eq!(id1, id2);
         assert!(system.0.read().font_selections.contains_key(&font));
+    }
+
+    #[test]
+    fn test_layout_line_promotes_previous_generation_entries() {
+        let system = AuTextSystem::new();
+        let font = test_font(".AppleSystemUIFont");
+        let Ok(font_id) = system.font_id(&font) else {
+            return;
+        };
+
+        let hot_text = "hot string across generations";
+        let hot_runs = [FontRun {
+            font_id,
+            len: hot_text.len(),
+        }];
+        let initial = system.layout_line(hot_text, px(12.0), &hot_runs);
+
+        // Fill the current generation to trigger rotation so `hot_text` moves
+        // into `previous`.
+        for i in 0..512 {
+            let text = format!("gen0 filler {i}");
+            let runs = [FontRun {
+                font_id,
+                len: text.len(),
+            }];
+            let _ = system.layout_line(&text, px(12.0), &runs);
+        }
+
+        // Accessing `hot_text` through `PlatformTextSystem::layout_line` must
+        // promote it from `previous` into `current` without re-shaping.
+        let promoted = system.layout_line(hot_text, px(12.0), &hot_runs);
+        assert!(
+            Arc::ptr_eq(&initial, &promoted),
+            "previous-gen hit should reuse and promote the cached Arc<LineLayout>"
+        );
+
+        // Trigger another generation rotation; if promotion failed, `hot_text`
+        // would be evicted here and a fresh Arc would be allocated.
+        for i in 0..512 {
+            let text = format!("gen1 filler {i}");
+            let runs = [FontRun {
+                font_id,
+                len: text.len(),
+            }];
+            let _ = system.layout_line(&text, px(12.0), &runs);
+        }
+
+        let after_second_swap = system.layout_line(hot_text, px(12.0), &hot_runs);
+        assert!(
+            Arc::ptr_eq(&initial, &after_second_swap),
+            "promoted hot string must survive the subsequent generation swap"
+        );
     }
 }

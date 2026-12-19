@@ -264,6 +264,231 @@ pub fn horizontal_meter_accessibility_summary(
     }
 }
 
+#[cfg(feature = "vello")]
+mod vello_cache {
+    use super::{MeterColors, db_to_position, meter_gradient_endpoints_and_alphas};
+    use d3rs::vello2d::ChartScene;
+    use d3rs::vello2d::kurbo::{Rect, RoundedRect, RoundedRectRadii, Shape};
+    use d3rs::vello2d::peniko::{Brush, Color, Gradient};
+    use gpui::Rgba;
+    use std::cell::RefCell;
+    use std::collections::HashMap;
+    use std::sync::Arc;
+
+    pub(super) const GRADIENT_METER_SCENE_CACHE_CAPACITY: usize = 128;
+    pub(super) const LEVEL_METER_SCENE_CACHE_CAPACITY: usize = 128;
+
+    fn quantize_f32(value: f32, scale: f32) -> i32 {
+        if value.is_nan() {
+            return i32::MIN;
+        }
+        if value.is_infinite() {
+            return if value.is_sign_positive() {
+                i32::MAX
+            } else {
+                i32::MIN + 1
+            };
+        }
+        (value * scale).round() as i32
+    }
+
+    fn canonical_f32_bits(value: f32) -> u32 {
+        if value.is_nan() {
+            f32::NAN.to_bits()
+        } else if value == 0.0 {
+            0.0_f32.to_bits()
+        } else {
+            value.to_bits()
+        }
+    }
+
+    fn rgba_bits(color: Rgba) -> [u32; 4] {
+        [
+            canonical_f32_bits(color.r),
+            canonical_f32_bits(color.g),
+            canonical_f32_bits(color.b),
+            canonical_f32_bits(color.a),
+        ]
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+    pub(super) struct GradientMeterSceneCacheKey {
+        width_q: i32,
+        height_q: i32,
+        bar_color: [u32; 4],
+        vertical: bool,
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+    pub(super) struct LevelMeterSceneCacheKey {
+        width_q: i32,
+        height_q: i32,
+        bar_radius_q: i32,
+        fill_ratio_q: i32,
+        peak_pos_q: Option<i32>,
+        is_clipping: bool,
+        background: [u32; 4],
+        green: [u32; 4],
+        yellow: [u32; 4],
+        red: [u32; 4],
+        peak: [u32; 4],
+    }
+
+    thread_local! {
+        pub(super) static GRADIENT_METER_SCENE_CACHE: RefCell<
+            HashMap<GradientMeterSceneCacheKey, Arc<ChartScene>>,
+        > = RefCell::new(HashMap::new());
+        pub(super) static LEVEL_METER_SCENE_CACHE: RefCell<
+            HashMap<LevelMeterSceneCacheKey, Arc<ChartScene>>,
+        > = RefCell::new(HashMap::new());
+    }
+
+    pub(super) fn cached_gradient_meter_scene(
+        width: f32,
+        height: f32,
+        bar_color: Rgba,
+        vertical: bool,
+    ) -> Arc<ChartScene> {
+        let key = GradientMeterSceneCacheKey {
+            width_q: quantize_f32(width, 4.0),
+            height_q: quantize_f32(height, 4.0),
+            bar_color: rgba_bits(bar_color),
+            vertical,
+        };
+        GRADIENT_METER_SCENE_CACHE.with(|cache| {
+            if let Some(scene) = cache.borrow().get(&key) {
+                return Arc::clone(scene);
+            }
+            let mut scene = ChartScene::new();
+            let color =
+                |alpha| Color::new([bar_color.r, bar_color.g, bar_color.b, bar_color.a * alpha]);
+            let (start, end, start_alpha, end_alpha) =
+                meter_gradient_endpoints_and_alphas(width, height, vertical);
+            scene.fill_rect(
+                Rect::new(0.0, 0.0, f64::from(width), f64::from(height)),
+                Brush::Gradient(
+                    Gradient::new_linear(start, end)
+                        .with_stops([(0.0, color(start_alpha)), (1.0, color(end_alpha))]),
+                ),
+            );
+            let scene = Arc::new(scene);
+            let mut cache = cache.borrow_mut();
+            if cache.len() >= GRADIENT_METER_SCENE_CACHE_CAPACITY
+                && let Some(evicted_key) = cache.keys().next().copied()
+            {
+                cache.remove(&evicted_key);
+            }
+            cache.insert(key, Arc::clone(&scene));
+            scene
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn cached_level_meter_gradient_scene(
+        meter_w_f: f32,
+        meter_height_f: f32,
+        bar_radius: f32,
+        fill_ratio: f32,
+        yellow_threshold: f32,
+        red_threshold: f32,
+        peak_db: Option<f64>,
+        is_clipping: bool,
+        colors: &MeterColors,
+    ) -> Arc<ChartScene> {
+        let peak_pos = peak_db.map(db_to_position);
+        let key = LevelMeterSceneCacheKey {
+            width_q: quantize_f32(meter_w_f, 4.0),
+            height_q: quantize_f32(meter_height_f, 4.0),
+            bar_radius_q: quantize_f32(bar_radius, 16.0),
+            fill_ratio_q: quantize_f32(fill_ratio, 512.0),
+            peak_pos_q: peak_pos.map(|pos| quantize_f32(pos, 512.0)),
+            is_clipping,
+            background: rgba_bits(colors.background),
+            green: rgba_bits(colors.green),
+            yellow: rgba_bits(colors.yellow),
+            red: rgba_bits(colors.red),
+            peak: rgba_bits(colors.peak),
+        };
+        LEVEL_METER_SCENE_CACHE.with(|cache| {
+            if let Some(scene) = cache.borrow().get(&key) {
+                return Arc::clone(scene);
+            }
+            let mut scene = ChartScene::new();
+            let brush = |color: Rgba, alpha: f32| {
+                Brush::Solid(Color::new([color.r, color.g, color.b, color.a * alpha]))
+            };
+            // Mirror the CPU path: rounded background plus bottom-rounded
+            // lowest segment so backend output and design tokens agree.
+            let radius = f64::from(bar_radius);
+            scene.fill_rounded_rect(
+                Rect::new(0.0, 0.0, f64::from(meter_w_f), f64::from(meter_height_f)),
+                radius,
+                brush(colors.background, 1.0),
+            );
+            let segments = [
+                (0.0_f32, fill_ratio.min(yellow_threshold), colors.green),
+                (
+                    yellow_threshold,
+                    (fill_ratio - yellow_threshold).min(red_threshold - yellow_threshold)
+                        + yellow_threshold,
+                    colors.yellow,
+                ),
+                (red_threshold, fill_ratio, colors.red),
+            ];
+            for (bottom, top, color) in segments {
+                if top <= bottom {
+                    continue;
+                }
+                let y0 = meter_height_f * (1.0 - top.clamp(0.0, 1.0));
+                let y1 = meter_height_f * (1.0 - bottom.clamp(0.0, 1.0));
+                let rect = Rect::new(0.0, f64::from(y0), f64::from(meter_w_f), f64::from(y1));
+                // Only the segment touching the bar bottom rounds its lower
+                // corners, matching the CPU `paint_segment(is_bottom)` path.
+                let path = if bottom <= 0.0 && radius > 0.0 {
+                    RoundedRect::from_rect(rect, RoundedRectRadii::new(0.0, 0.0, radius, radius))
+                        .to_path(0.1)
+                } else {
+                    rect.to_path(0.1)
+                };
+                // A single GPU gradient replaces the twelve solid fill
+                // strips previously used to approximate this fade.
+                scene.fill_path(
+                    path,
+                    Brush::Gradient(
+                        Gradient::new_linear((0.0, f64::from(y0)), (0.0, f64::from(y1)))
+                            .with_stops([
+                                (0.0, Color::new([color.r, color.g, color.b, color.a])),
+                                (1.0, Color::new([color.r, color.g, color.b, color.a * 0.4])),
+                            ]),
+                    ),
+                );
+            }
+            if let Some(peak_pos) = peak_pos {
+                let y = meter_height_f * (1.0 - peak_pos);
+                let color = if is_clipping { colors.red } else { colors.peak };
+                scene.fill_rect(
+                    Rect::new(
+                        0.0,
+                        f64::from((y - 1.0).max(0.0)),
+                        f64::from(meter_w_f),
+                        f64::from(y + 1.0),
+                    ),
+                    brush(color, 1.0),
+                );
+            }
+            let scene = Arc::new(scene);
+            let mut cache = cache.borrow_mut();
+            if cache.len() >= LEVEL_METER_SCENE_CACHE_CAPACITY
+                && let Some(evicted_key) = cache.keys().next().copied()
+            {
+                cache.remove(&evicted_key);
+            }
+            cache.insert(key, Arc::clone(&scene));
+            scene
+        })
+    }
+}
+
 /// Single-element gradient fill for horizontal or vertical meter bars.
 ///
 /// Paints the gradient directly instead of creating a child `div` per strip,
@@ -367,28 +592,15 @@ impl Element for GradientMeterFillElement {
 
         #[cfg(feature = "vello")]
         if self.renderer_2d == Renderer2D::Vello {
-            use d3rs::vello2d::kurbo::Rect;
-            use d3rs::vello2d::peniko::{Brush, Color, Gradient};
-            let mut scene = d3rs::vello2d::ChartScene::new();
-            let color = |alpha| {
-                Color::new([
-                    self.bar_color.r,
-                    self.bar_color.g,
-                    self.bar_color.b,
-                    self.bar_color.a * alpha,
-                ])
-            };
-            let (start, end, start_alpha, end_alpha) =
-                meter_gradient_endpoints_and_alphas(width, height, self.vertical);
-            scene.fill_rect(
-                Rect::new(0.0, 0.0, f64::from(width), f64::from(height)),
-                Brush::Gradient(
-                    Gradient::new_linear(start, end)
-                        .with_stops([(0.0, color(start_alpha)), (1.0, color(end_alpha))]),
-                ),
+            let scene = vello_cache::cached_gradient_meter_scene(
+                width,
+                height,
+                self.bar_color,
+                self.vertical,
             );
             self.painter.set_backend(self.vello_backend);
-            self.painter.paint_retained(id, &scene, bounds, window);
+            self.painter
+                .paint_retained(id, scene.as_ref(), bounds, window);
             return;
         }
 
@@ -647,6 +859,17 @@ impl LevelMeterElement {
             .map_or(self.colors.use_gradient, |tokens| tokens.meter_use_gradient)
     }
 
+    /// Solid-color meters paint directly with native GPUI quads (at most 5
+    /// quads per channel) to avoid launching an offscreen Vello pass per
+    /// meter; Vello is reserved for gradient fills where it replaces the
+    /// multi-strip fade with a single GPU linear gradient.
+    #[cfg_attr(not(feature = "vello"), allow(dead_code))]
+    fn uses_vello_path(&self) -> bool {
+        cfg!(feature = "vello")
+            && self.renderer_2d == Renderer2D::Vello
+            && self.effective_use_gradient()
+    }
+
     pub fn peak(mut self, peak_db: f64) -> Self {
         self.peak_db = Some(peak_db);
         self
@@ -810,84 +1033,21 @@ impl Element for LevelMeterElement {
         let corner_radii = Corners::all(px(bar_radius));
 
         #[cfg(feature = "vello")]
-        if self.renderer_2d == Renderer2D::Vello {
-            use d3rs::vello2d::kurbo::{Rect, RoundedRect, RoundedRectRadii, Shape};
-            use d3rs::vello2d::peniko::{Brush, Color, Gradient};
-            let mut scene = d3rs::vello2d::ChartScene::new();
-            let brush = |color: Rgba, alpha: f32| {
-                Brush::Solid(Color::new([color.r, color.g, color.b, color.a * alpha]))
-            };
-            // Mirror the CPU path: rounded background plus bottom-rounded
-            // lowest segment so backend output and design tokens agree.
-            let radius = f64::from(bar_radius);
-            scene.fill_rounded_rect(
-                Rect::new(0.0, 0.0, f64::from(meter_w_f), f64::from(meter_height_f)),
-                radius,
-                brush(self.colors.background, 1.0),
+        if self.uses_vello_path() {
+            let scene = vello_cache::cached_level_meter_gradient_scene(
+                meter_w_f,
+                meter_height_f,
+                bar_radius,
+                fill_ratio,
+                yellow_threshold,
+                red_threshold,
+                self.peak_db,
+                self.is_clipping,
+                &self.colors,
             );
-            let segments = [
-                (0.0_f32, fill_ratio.min(yellow_threshold), self.colors.green),
-                (
-                    yellow_threshold,
-                    (fill_ratio - yellow_threshold).min(red_threshold - yellow_threshold)
-                        + yellow_threshold,
-                    self.colors.yellow,
-                ),
-                (red_threshold, fill_ratio, self.colors.red),
-            ];
-            for (bottom, top, color) in segments {
-                if top <= bottom {
-                    continue;
-                }
-                let y0 = meter_height_f * (1.0 - top.clamp(0.0, 1.0));
-                let y1 = meter_height_f * (1.0 - bottom.clamp(0.0, 1.0));
-                let rect = Rect::new(0.0, f64::from(y0), f64::from(meter_w_f), f64::from(y1));
-                // Only the segment touching the bar bottom rounds its lower
-                // corners, matching the CPU `paint_segment(is_bottom)` path.
-                let path = if bottom <= 0.0 && radius > 0.0 {
-                    RoundedRect::from_rect(rect, RoundedRectRadii::new(0.0, 0.0, radius, radius))
-                        .to_path(0.1)
-                } else {
-                    rect.to_path(0.1)
-                };
-                if self.effective_use_gradient() {
-                    // A single GPU gradient replaces the twelve solid fill
-                    // strips previously used to approximate this fade.
-                    scene.fill_path(
-                        path,
-                        Brush::Gradient(
-                            Gradient::new_linear((0.0, f64::from(y0)), (0.0, f64::from(y1)))
-                                .with_stops([
-                                    (0.0, Color::new([color.r, color.g, color.b, color.a])),
-                                    (1.0, Color::new([color.r, color.g, color.b, color.a * 0.4])),
-                                ]),
-                        ),
-                    );
-                } else {
-                    scene.fill_path(path, brush(color, 1.0));
-                }
-            }
-            if let Some(peak_db) = self.peak_db {
-                let peak_pos = db_to_position(peak_db);
-                let y = meter_height_f * (1.0 - peak_pos);
-                let color = if self.is_clipping {
-                    self.colors.red
-                } else {
-                    self.colors.peak
-                };
-                scene.fill_rect(
-                    Rect::new(
-                        0.0,
-                        f64::from((y - 1.0).max(0.0)),
-                        f64::from(meter_w_f),
-                        f64::from(y + 1.0),
-                    ),
-                    brush(color, 1.0),
-                );
-            }
             self.painter.set_backend(self.vello_backend);
             self.painter
-                .paint_retained(id, &scene, meter_bounds, window);
+                .paint_retained(id, scene.as_ref(), meter_bounds, window);
             return;
         }
 
@@ -1017,7 +1177,7 @@ impl Element for LevelMeterElement {
                 bounds: Bounds {
                     origin: point(
                         meter_bounds.origin.x,
-                        px(peak_center_y - peak_thickness / 2.0),
+                        px((peak_center_y - peak_thickness / 2.0).max(meter_origin_y_f)),
                     ),
                     size: size(meter_bounds.size.width, px(peak_thickness)),
                 },
@@ -1328,5 +1488,109 @@ mod tests {
         assert_eq!(v_end, (0.0, 200.0));
         assert!((v_a0 - 1.0).abs() < 1e-6);
         assert!((v_a1 - 0.35).abs() < 1e-6);
+    }
+
+    #[::core::prelude::v1::test]
+    fn solid_level_meter_defaults_to_native_gpui_quads_and_gradient_uses_vello() {
+        let solid = LevelMeterElement::new(-12.0, "L");
+        assert!(!solid.effective_use_gradient());
+        assert!(!solid.uses_vello_path());
+
+        let gradient = LevelMeterElement::new(-12.0, "R").colors(MeterColors {
+            use_gradient: true,
+            ..Default::default()
+        });
+        assert!(gradient.effective_use_gradient());
+        assert_eq!(gradient.uses_vello_path(), cfg!(feature = "vello"));
+
+        let gradient_legacy = LevelMeterElement::new(-12.0, "C")
+            .colors(MeterColors {
+                use_gradient: true,
+                ..Default::default()
+            })
+            .renderer_2d(Renderer2D::Legacy);
+        assert!(!gradient_legacy.uses_vello_path());
+    }
+
+    #[cfg(feature = "vello")]
+    #[::core::prelude::v1::test]
+    fn gradient_meter_and_level_meter_scenes_cache_revisions_and_stay_bounded() {
+        use super::vello_cache::{
+            GRADIENT_METER_SCENE_CACHE, GRADIENT_METER_SCENE_CACHE_CAPACITY,
+            LEVEL_METER_SCENE_CACHE, LEVEL_METER_SCENE_CACHE_CAPACITY, cached_gradient_meter_scene,
+            cached_level_meter_gradient_scene,
+        };
+        use std::sync::Arc;
+
+        let color = rgba(0x38bdf8ff);
+        let grad_a = cached_gradient_meter_scene(120.0, 16.0, color, false);
+        let grad_b = cached_gradient_meter_scene(120.0, 16.0, color, false);
+        assert!(Arc::ptr_eq(&grad_a, &grad_b));
+        assert_eq!(grad_a.revision(), grad_b.revision());
+        let grad_c = cached_gradient_meter_scene(140.0, 16.0, color, false);
+        assert!(!Arc::ptr_eq(&grad_a, &grad_c));
+        assert_ne!(grad_a.revision(), grad_c.revision());
+
+        for step in 0..=(GRADIENT_METER_SCENE_CACHE_CAPACITY + 8) {
+            let _ = cached_gradient_meter_scene(10.0 + step as f32, 16.0, color, false);
+        }
+        GRADIENT_METER_SCENE_CACHE.with(|cache| {
+            assert!(cache.borrow().len() <= GRADIENT_METER_SCENE_CACHE_CAPACITY);
+        });
+
+        let colors = MeterColors {
+            use_gradient: true,
+            ..Default::default()
+        };
+        let yellow = db_to_position(-6.0);
+        let red = db_to_position(-1.0);
+        let lvl_a = cached_level_meter_gradient_scene(
+            16.0,
+            180.0,
+            2.0,
+            0.7,
+            yellow,
+            red,
+            Some(-3.0),
+            false,
+            &colors,
+        );
+        let lvl_b = cached_level_meter_gradient_scene(
+            16.0,
+            180.0,
+            2.0,
+            0.7,
+            yellow,
+            red,
+            Some(-3.0),
+            false,
+            &colors,
+        );
+        assert!(Arc::ptr_eq(&lvl_a, &lvl_b));
+        assert_eq!(lvl_a.revision(), lvl_b.revision());
+
+        let lvl_c = cached_level_meter_gradient_scene(
+            16.0,
+            180.0,
+            2.0,
+            0.85,
+            yellow,
+            red,
+            Some(-3.0),
+            false,
+            &colors,
+        );
+        assert!(!Arc::ptr_eq(&lvl_a, &lvl_c));
+        assert_ne!(lvl_a.revision(), lvl_c.revision());
+
+        for step in 0..=(LEVEL_METER_SCENE_CACHE_CAPACITY + 8) {
+            let ratio = step as f32 / (LEVEL_METER_SCENE_CACHE_CAPACITY as f32 + 16.0);
+            let _ = cached_level_meter_gradient_scene(
+                16.0, 180.0, 2.0, ratio, yellow, red, None, false, &colors,
+            );
+        }
+        LEVEL_METER_SCENE_CACHE.with(|cache| {
+            assert!(cache.borrow().len() <= LEVEL_METER_SCENE_CACHE_CAPACITY);
+        });
     }
 }

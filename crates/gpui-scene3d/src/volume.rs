@@ -752,7 +752,7 @@ impl VolumeRenderer {
         let bg = options.background;
 
         let mut rgba = crate::limits::frame_buffer(pixels * 4, 0u8)?;
-        if grid.tets.is_empty() {
+        if grid.tets.is_empty() || options.sample_budget == Some(0) {
             for index in (0..rgba.len()).step_by(4) {
                 write_pixel(&mut rgba, index, bg);
             }
@@ -764,10 +764,13 @@ impl VolumeRenderer {
         }
         let opacity_lut: [f32; 256] =
             std::array::from_fn(|i| step_opacity(i as f64 / 255.0, step, diagonal));
+        // When `options.sample_budget` is `None`, each ray is already bounded by
+        // `MAX_MARCH_STEPS_PER_RAY`, so avoid touching any shared atomic counter.
+        // When a budget is set, batch ray-local counts into `samples_used` every
+        // `SAMPLE_BUDGET_BATCH` samples and at ray end to avoid per-step RMWs.
+        const SAMPLE_BUDGET_BATCH: u64 = 64;
+        let sample_budget = options.sample_budget;
         let samples_used = std::sync::atomic::AtomicU64::new(0);
-        let sample_budget = Some(options.sample_budget.unwrap_or_else(|| {
-            (pixels as u64).saturating_mul(u64::from(MAX_MARCH_STEPS_PER_RAY))
-        }));
         let row_stride = width as usize * 4;
 
         let render_rows = |y_start: u32, out_slice: &mut [u8]| {
@@ -782,13 +785,16 @@ impl VolumeRenderer {
                 }
                 for x in 0..width {
                     let idx = (local_y as usize * width as usize + x as usize) * 4;
-                    if sample_budget.is_some_and(|budget| {
-                        budget == 0
-                            || samples_used.load(std::sync::atomic::Ordering::Relaxed) >= budget
-                    }) {
-                        write_pixel(out_slice, idx, bg);
-                        continue;
-                    }
+                    let mut ray_remaining = if let Some(budget) = sample_budget {
+                        let used = samples_used.load(std::sync::atomic::Ordering::Relaxed);
+                        if used >= budget {
+                            write_pixel(out_slice, idx, bg);
+                            continue;
+                        }
+                        budget - used
+                    } else {
+                        u64::MAX
+                    };
                     // Analytic near/far-plane rays preserve both orthographic
                     // projection and local precision, without per-pixel inversion.
                     let ndc_x = (x as f32 + 0.5) / width as f32 * 2.0 - 1.0;
@@ -812,14 +818,10 @@ impl VolumeRenderer {
                     let mut last_tet: Option<u32> = None;
                     let mut t = t_enter;
                     let mut steps = 0u32;
+                    let mut ray_samples = 0u64;
                     while t < t_exit && accumulated[3] < 0.98 {
                         steps += 1;
                         if steps > MAX_MARCH_STEPS_PER_RAY {
-                            break;
-                        }
-                        if sample_budget.is_some_and(|budget| {
-                            samples_used.load(std::sync::atomic::Ordering::Relaxed) >= budget
-                        }) {
                             break;
                         }
                         let point = [
@@ -840,11 +842,22 @@ impl VolumeRenderer {
                         if planes.iter().any(|plane| plane.distance(point) < 0.0) {
                             continue;
                         }
-                        if let Some(budget) = sample_budget
-                            && samples_used.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-                                >= budget
-                        {
-                            break;
+                        if let Some(budget) = sample_budget {
+                            if ray_remaining == 0 {
+                                break;
+                            }
+                            if ray_samples >= SAMPLE_BUDGET_BATCH {
+                                let total = samples_used
+                                    .fetch_add(ray_samples, std::sync::atomic::Ordering::Relaxed)
+                                    .saturating_add(ray_samples);
+                                ray_samples = 0;
+                                if total >= budget {
+                                    break;
+                                }
+                                ray_remaining = budget - total;
+                            }
+                            ray_samples += 1;
+                            ray_remaining -= 1;
                         }
                         let Some(value) = grid.sample_with_hint(
                             positions,
@@ -864,6 +877,9 @@ impl VolumeRenderer {
                         accumulated[1] += weight * colour[1];
                         accumulated[2] += weight * colour[2];
                         accumulated[3] += weight;
+                    }
+                    if ray_samples > 0 {
+                        samples_used.fetch_add(ray_samples, std::sync::atomic::Ordering::Relaxed);
                     }
                     let remaining = 1.0 - accumulated[3];
                     let alpha = accumulated[3] + remaining * bg[3];
@@ -1262,6 +1278,52 @@ mod tests {
                 .0
                 .iter()
                 .all(|p| *p == [51, 102, 153, 255])
+        );
+        // A small positive budget (smaller than a full frame's samples) must
+        // stop marching early and leave remaining pixels at background.
+        let full = renderer
+            .render(
+                &TransferFunction::viridis([0.0, 1.0]),
+                &camera,
+                16,
+                16,
+                &VolumeOptions {
+                    background,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let budgeted = renderer
+            .render(
+                &TransferFunction::viridis([0.0, 1.0]),
+                &camera,
+                16,
+                16,
+                &VolumeOptions {
+                    background,
+                    sample_budget: Some(32),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let bg_pixel = [51, 102, 153, 255];
+        let full_lit = full
+            .rgba
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|p| **p != bg_pixel)
+            .count();
+        let budgeted_lit = budgeted
+            .rgba
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|p| **p != bg_pixel)
+            .count();
+        assert!(
+            budgeted_lit < full_lit,
+            "budgeted render ({budgeted_lit} lit) should march fewer pixels than full ({full_lit} lit)"
         );
     }
 

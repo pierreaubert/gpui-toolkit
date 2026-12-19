@@ -8,19 +8,28 @@ use gpui_mesh::{Association, Bounds, Cells, Field, FieldData};
 use std::collections::HashMap;
 use std::sync::Arc;
 
+type SliceId = (usize, usize);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct ScalarSourceId {
+    association: Association,
+    values: SliceId,
+    valid: Option<SliceId>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct GeometryIdentity {
-    positions: usize,
-    cell_types: usize,
-    offsets: usize,
-    connectivity: usize,
-    scalar: Option<(Association, usize, Option<usize>)>,
+    positions: SliceId,
+    cell_types: SliceId,
+    offsets: SliceId,
+    connectivity: SliceId,
+    scalar: Option<ScalarSourceId>,
     wireframe: bool,
     scalar_transport: crate::scalar::ScalarIdentity,
 }
 
-fn arc_id<T>(values: &Arc<[T]>) -> usize {
-    Arc::as_ptr(values).cast::<T>() as usize
+fn arc_id<T>(values: &Arc<[T]>) -> SliceId {
+    (Arc::as_ptr(values).cast::<T>() as usize, values.len())
 }
 
 pub(crate) fn selected_field(actor: &Actor) -> Result<Option<(Association, &Field)>, SceneError> {
@@ -38,11 +47,28 @@ pub(crate) fn selected_field(actor: &Actor) -> Result<Option<(Association, &Fiel
         .transpose()
 }
 
+#[cfg(test)]
+thread_local! {
+    static SCALAR_PATTERN_SCANS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn scalar_pattern_scans() -> u64 {
+    SCALAR_PATTERN_SCANS.with(std::cell::Cell::get)
+}
+
+#[cfg(test)]
+pub(crate) fn reset_scalar_pattern_scans() {
+    SCALAR_PATTERN_SCANS.with(|scans| scans.set(0));
+}
+
 /// FNV-style signature of a scalar field's validity pattern (mask +
 /// finiteness per entry). Triangle survival in preparation depends
 /// only on this pattern, so an equal signature under equal topology
 /// makes a scalar-only rebuild sound.
 fn scalar_pattern(field: &Field) -> u64 {
+    #[cfg(test)]
+    SCALAR_PATTERN_SCANS.with(|scans| scans.set(scans.get() + 1));
     let FieldData::Scalar(values) = &field.data else {
         return 0;
     };
@@ -68,7 +94,7 @@ impl GeometryIdentity {
     }
 
     pub(crate) fn scalar_association(self) -> Option<Association> {
-        self.scalar.map(|(association, _, _)| association)
+        self.scalar.map(|scalar| scalar.association)
     }
 
     fn source_identity(mut self) -> Self {
@@ -90,11 +116,11 @@ impl GeometryIdentity {
             let FieldData::Scalar(values) = &field.data else {
                 unreachable!("scalar field checked")
             };
-            (
+            ScalarSourceId {
                 association,
-                arc_id(values),
-                field.valid.as_ref().map(arc_id),
-            )
+                values: arc_id(values),
+                valid: field.valid.as_ref().map(arc_id),
+            }
         });
         Ok(Self {
             positions: arc_id(&actor.dataset.positions),
@@ -129,8 +155,9 @@ impl GeometrySource {
 
 /// Pins canonical source allocations without retaining derived CPU buffers.
 #[cfg(any(feature = "gpu", feature = "gpui", test))]
+#[derive(Clone)]
 pub(crate) struct SceneRevision {
-    actors: Vec<Option<(GeometryIdentity, GeometrySource, u64)>>,
+    actors: Vec<Option<(GeometryIdentity, GeometrySource, Option<u64>)>>,
 }
 
 #[cfg(any(feature = "gpu", feature = "gpui", test))]
@@ -142,10 +169,13 @@ impl SceneRevision {
             .iter()
             .map(|actor| {
                 if actor.visible {
+                    // Pointer + length identity in GeometryIdentity (pinned by
+                    // GeometrySource) invalidates on any scalar/mask change in
+                    // O(1) without scanning field values on every camera frame.
                     Ok(Some((
                         GeometryIdentity::of(actor)?,
                         GeometrySource::of(actor)?,
-                        selected_field(actor)?.map_or(0, |(_, field)| scalar_pattern(field)),
+                        None,
                     )))
                 } else {
                     Ok(None)
@@ -153,6 +183,20 @@ impl SceneRevision {
             })
             .collect::<Result<_, SceneError>>()?;
         Ok(Self { actors })
+    }
+
+    #[cfg(feature = "gpui-gpu")]
+    pub(crate) fn same_identities(&self, other: &Self) -> bool {
+        self.actors.len() == other.actors.len()
+            && self
+                .actors
+                .iter()
+                .zip(&other.actors)
+                .all(|(left, right)| match (left, right) {
+                    (None, None) => true,
+                    (Some((a, _, _)), Some((b, _, _))) => a == b,
+                    _ => false,
+                })
     }
 
     #[cfg(feature = "gpu")]
@@ -164,7 +208,7 @@ impl SceneRevision {
                 .map(|geometry| {
                     geometry
                         .as_ref()
-                        .map(|g| (g.identity, g.source.clone(), g.scalar_pattern))
+                        .map(|g| (g.identity, g.source.clone(), Some(g.scalar_pattern)))
                 })
                 .collect(),
         }
@@ -201,9 +245,9 @@ impl SceneRevision {
                     if !identity.same_topology(geometry.identity)
                         || identity.scalar_transport != geometry.identity.scalar_transport
                         || identity.scalar_association() != Some(Association::Point)
-                        || *pattern != geometry.scalar_pattern
-                        || !geometry.primitives.lines.len() == 0
-                        || !geometry.primitives.points.len() == 0
+                        || *pattern != Some(geometry.scalar_pattern)
+                        || !geometry.primitives.lines.is_empty()
+                        || !geometry.primitives.points.is_empty()
                     {
                         return false;
                     }
@@ -431,22 +475,31 @@ impl PreparationCache {
             // fields fall through (their splits depend on values).
             // Search every reusable geometry, not just this identity's
             // bucket: the bucket key still contains the old scalar Arc.
-            let scalar_reuse = compatible
-                .is_none()
-                .then(|| {
-                    reusable.values().flatten().find(|geometry| {
-                        geometry.identity.same_topology(identity)
-                            && geometry.identity.scalar_transport == identity.scalar_transport
-                            && identity.scalar_association() == Some(Association::Point)
-                            && selected_field(actor).is_ok_and(|selected| {
-                                selected.is_some_and(|(_, field)| {
-                                    scalar_pattern(field) == geometry.scalar_pattern
-                                })
-                            })
-                    })
-                })
-                .flatten()
-                .cloned();
+            let mut computed_pattern = None;
+            let scalar_reuse = if compatible.is_none()
+                && identity.scalar_association() == Some(Association::Point)
+            {
+                let mut found = None;
+                for geometry in reusable.values().flatten() {
+                    if geometry.identity.same_topology(identity)
+                        && geometry.identity.scalar_transport == identity.scalar_transport
+                    {
+                        let pattern = *computed_pattern.get_or_insert_with(|| {
+                            selected_field(actor)
+                                .ok()
+                                .flatten()
+                                .map_or(0, |(_, field)| scalar_pattern(field))
+                        });
+                        if pattern == geometry.scalar_pattern {
+                            found = Some(geometry.clone());
+                            break;
+                        }
+                    }
+                }
+                found
+            } else {
+                None
+            };
             let entries = reusable.entry(identity.source_identity()).or_default();
             let geometry = if let Some(geometry) = compatible {
                 geometry
@@ -472,11 +525,14 @@ impl PreparationCache {
                         .iter()
                         .map(|ids| (ids.len() * 4) as u64)
                         .sum::<u64>();
+                let pattern = match computed_pattern {
+                    Some(pattern) => pattern,
+                    None => selected_field(actor)?.map_or(0, |(_, field)| scalar_pattern(field)),
+                };
                 let geometry = Arc::new(PreparedGeometry {
                     identity,
                     point_ids,
-                    scalar_pattern: selected_field(actor)?
-                        .map_or(0, |(_, field)| scalar_pattern(field)),
+                    scalar_pattern: pattern,
                     source: GeometrySource::of(actor)?,
                     chunks,
                     primitives,
@@ -642,5 +698,64 @@ mod tests {
         assert_eq!(scene.preparation_stats().geometry_builds, 2);
         scene.clear_preparation();
         assert_eq!(scene.preparation_stats().retained_bytes, 0);
+    }
+
+    #[test]
+    fn scene_revision_new_skips_scalar_pattern_scan_and_invalidates_on_scalar_change() {
+        let mut scene = scene();
+        reset_scalar_pattern_scans();
+        let revision = SceneRevision::new(&scene).unwrap();
+        assert_eq!(
+            scalar_pattern_scans(),
+            0,
+            "SceneRevision::new must key by Arc identity without scanning scalar values"
+        );
+        assert!(revision.matches(&scene).unwrap());
+        assert_eq!(scalar_pattern_scans(), 0);
+        scene.actors[0].dataset.point_data[0].data = FieldData::Scalar(vec![0.25; 64].into());
+        assert!(!revision.matches(&scene).unwrap());
+        assert_eq!(scalar_pattern_scans(), 0);
+    }
+
+    #[cfg(feature = "gpu")]
+    #[test]
+    fn scalar_only_matches_rejects_line_and_point_primitives() {
+        use gpui_mesh::{CellType, Cells};
+
+        // Surface-only mesh allows scalar-only update.
+        let mut surface = scene();
+        let before = surface.prepare().unwrap();
+        let rev = SceneRevision::from_prepared(&before);
+        surface.actors[0].dataset.point_data[0].data = FieldData::Scalar(vec![0.25; 64].into());
+        let after = surface.prepare().unwrap();
+        assert!(rev.scalar_only_matches(&after));
+
+        // Mesh with line or point primitives embeds scalars in primitive buffers
+        // and must NOT report scalar_only_matches == true.
+        for kind in [CellType::Line, CellType::Vertex] {
+            let nodes: &[u32] = if kind == CellType::Line {
+                &[0, 1]
+            } else {
+                &[0]
+            };
+            let data = DataSet::new(
+                "primitives",
+                vec![[-1.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
+                Cells::from_cells(&[(CellType::Triangle, &[0, 1, 2]), (kind, nodes)]),
+            )
+            .with_field(Field::scalar("p", vec![0.0, 0.5, 1.0]));
+            let mut prim_scene = Scene::new().with_actor(
+                Actor::new(data).coloured_by("p", TransferFunction::viridis([0.0, 1.0])),
+            );
+            let first = prim_scene.prepare().unwrap();
+            let first_rev = SceneRevision::from_prepared(&first);
+            prim_scene.actors[0].dataset.point_data[0].data =
+                FieldData::Scalar(vec![0.2, 0.6, 0.9].into());
+            let second = prim_scene.prepare().unwrap();
+            assert!(
+                !first_rev.scalar_only_matches(&second),
+                "primitive kind {kind:?} must require full primitive upload"
+            );
+        }
     }
 }

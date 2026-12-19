@@ -26,8 +26,12 @@ impl CellIds {
             .map(|&i| i as usize)
             .chain(self.wide.iter().copied())
     }
+    #[cfg(feature = "gpu")]
     pub(crate) fn len(&self) -> usize {
         self.small.len() + self.wide.len()
+    }
+    pub(crate) fn is_empty(&self) -> bool {
+        self.small.is_empty() && self.wide.is_empty()
     }
     fn compact(&mut self) {
         self.small.shrink_to_fit();

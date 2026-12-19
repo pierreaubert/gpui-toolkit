@@ -187,7 +187,8 @@ impl PythonAppIr {
     /// a namespace make targeting ambiguous. (A section and its root
     /// content deliberately share an id in the Python API.)
     fn ensure_unique_ids(&self) -> Result<(), UiIrError> {
-        let mut section_ids: std::collections::HashSet<&str> = std::collections::HashSet::new();
+        let mut section_ids: std::collections::HashSet<&str> =
+            std::collections::HashSet::with_capacity(self.sections.len());
         for section in &self.sections {
             if !section_ids.insert(section.id.as_str()) {
                 return Err(UiIrError::InvalidPatch {
@@ -195,32 +196,17 @@ impl PythonAppIr {
                 });
             }
         }
-        let tree = serde_json::to_value(self).map_err(|error| UiIrError::InvalidPatch {
-            message: error.to_string(),
-        })?;
         let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
-        let mut stack: Vec<&Value> = vec![&tree];
-        while let Some(value) = stack.pop() {
-            match value {
-                Value::Object(object) => {
-                    // Only tagged UiNodes (`type` or `kind`) are patch
-                    // targets. Nested payload specs repeat their
-                    // owner's id by design (e.g. mesh_plot spec.id).
-                    let addressable =
-                        object.contains_key("type") || object.contains_key("kind");
-                    if addressable
-                        && let Some(id) = object.get("id").and_then(Value::as_str)
-                        && !seen.insert(id)
-                    {
-                        return Err(UiIrError::InvalidPatch {
-                            message: format!("duplicate id '{id}' in UI tree"),
-                        });
-                    }
-                    stack.extend(object.values());
-                }
-                Value::Array(values) => stack.extend(values.iter()),
-                _ => {}
+        let mut stack: Vec<&UiNode> = self.sections.iter().map(|section| &section.content).collect();
+        while let Some(node) = stack.pop() {
+            if let Some(id) = node.node_id()
+                && !seen.insert(id)
+            {
+                return Err(UiIrError::InvalidPatch {
+                    message: format!("duplicate id '{id}' in UI tree"),
+                });
             }
+            node.push_children(&mut stack);
         }
         Ok(())
     }
@@ -784,6 +770,208 @@ impl Drop for ValidateScope {
 }
 
 impl UiNode {
+    /// Returns this component node's patch-addressable `id`, if present.
+    ///
+    /// Exhaustively matched (no wildcard) so any new `UiNode` variant must
+    /// explicitly declare its id for `PythonAppIr::ensure_unique_ids`.
+    fn node_id(&self) -> Option<&str> {
+        match self {
+            Self::Vstack(node) | Self::Hstack(node) | Self::Wrap(node) => node.id.as_deref(),
+            Self::Heading(node) | Self::Text(node) | Self::Code(node) => node.id.as_deref(),
+            Self::SectionHeader(node) => node.id.as_deref(),
+            Self::Card(node) => node.id.as_deref(),
+            Self::Form(node) => Some(node.id.as_str()),
+            Self::Button(node) => node.id.as_deref(),
+            Self::Badge(node) => node.id.as_deref(),
+            Self::Metric(node) => node.id.as_deref(),
+            Self::Progress(node) => node.id.as_deref(),
+            Self::Spinner(node) => node.id.as_deref(),
+            Self::ThinkingOrb(node) => Some(node.id.as_str()),
+            Self::Breadcrumbs(node) => Some(node.id.as_str()),
+            Self::Alert(node) => Some(node.id.as_str()),
+            Self::Toast(node) => Some(node.id.as_str()),
+            Self::Tooltip(node) => Some(node.id.as_str()),
+            Self::EmptyState(node) => node.id.as_deref(),
+            Self::Dialog(node) => Some(node.id.as_str()),
+            Self::ConfirmDialog(node) => Some(node.id.as_str()),
+            Self::Menu(node) => Some(node.id.as_str()),
+            Self::MenuBar(node) => Some(node.id.as_str()),
+            Self::ContextMenu(node) => Some(node.id.as_str()),
+            Self::AppShell(node) => Some(node.id.as_str()),
+            Self::TopNav(node) => Some(node.id.as_str()),
+            Self::MobileNav(node) => Some(node.id.as_str()),
+            Self::Popover(node) => Some(node.id.as_str()),
+            Self::Tabs(node) => node.id.as_deref(),
+            Self::Stepper(node) => Some(node.id.as_str()),
+            Self::Accordion(node) => Some(node.id.as_str()),
+            Self::ListEditor(node) => Some(node.id.as_str()),
+            Self::Table(node) => node.id.as_deref(),
+            Self::TableV2(node) => Some(node.id.as_str()),
+            Self::TextInput(node) => Some(node.id.as_str()),
+            Self::NumberInput(node) => Some(node.id.as_str()),
+            Self::Slider(node) => Some(node.id.as_str()),
+            Self::AudioPotentiometer(node)
+            | Self::AudioVerticalSlider(node)
+            | Self::AudioVolumeKnob(node) => Some(node.id.as_str()),
+            Self::AudioHorizontalMeter(node) | Self::AudioLevelMeter(node) => {
+                Some(node.id.as_str())
+            }
+            Self::AudioSpectrum(node) => Some(node.id.as_str()),
+            Self::Select(node) => Some(node.id.as_str()),
+            Self::ColorPicker(node) => Some(node.id.as_str()),
+            Self::PathInput(node) => Some(node.id.as_str()),
+            Self::Checkbox(node) | Self::Toggle(node) => Some(node.id.as_str()),
+            Self::DateRangeInput(node) => Some(node.id.as_str()),
+            Self::TimeInput(node) => Some(node.id.as_str()),
+            Self::DateTimeInput(node) => Some(node.id.as_str()),
+            Self::Chat(node) => Some(node.id.as_str()),
+            Self::Markdown(node) => node.id.as_deref(),
+            Self::Blockquote(node) => node.id.as_deref(),
+            Self::Carousel(node) => node.id.as_deref(),
+            Self::SelectableCard(node) => node.id.as_deref(),
+            Self::Citation(node) => node.id.as_deref(),
+            Self::Timestamp(node) => node.id.as_deref(),
+            Self::MetadataList(node) => node.id.as_deref(),
+            Self::FileInput(node) => Some(node.id.as_str()),
+            Self::Tokenizer(node) => Some(node.id.as_str()),
+            Self::Field(node) => node.id.as_deref(),
+            Self::FieldStatus(node) => node.id.as_deref(),
+            Self::Skeleton(node) => node.id.as_deref(),
+            Self::Lightbox(node) => node.id.as_deref(),
+            Self::HoverCard(node) => node.id.as_deref(),
+            Self::Layer(node) => node.id.as_deref(),
+            Self::Calendar(node) => node.id.as_deref(),
+            Self::Pagination(node) => node.id.as_deref(),
+            Self::List(node) => node.id.as_deref(),
+            Self::Divider(node) | Self::Spacer(node) => node.id.as_deref(),
+            Self::Grid(node) => node.id.as_deref(),
+            Self::Center(node) => node.id.as_deref(),
+            Self::AspectRatio(node) => node.id.as_deref(),
+            Self::Resizable(node) => node.id.as_deref(),
+            Self::VisuallyHidden(node) => node.id.as_deref(),
+            Self::PxChartV2(node) => Some(node.id.as_str()),
+            Self::Scene3d(node) => Some(node.id.as_str()),
+            Self::Scene2D(node) => Some(node.id.as_str()),
+            Self::MeshPlot(node) => Some(node.id.as_str()),
+        }
+    }
+
+    /// Pushes all nested child `UiNode`s onto `stack` for iterative traversal.
+    ///
+    /// Exhaustively matched (no wildcard) so any new container variant must
+    /// enumerate its child `UiNode` slots here.
+    fn push_children<'a>(&'a self, stack: &mut Vec<&'a Self>) {
+        match self {
+            Self::Vstack(node) | Self::Hstack(node) | Self::Wrap(node) => {
+                stack.extend(&node.children);
+            }
+            Self::Card(node) => stack.extend(&node.children),
+            Self::Form(node) => stack.extend(&node.children),
+            Self::Grid(node) => stack.extend(&node.children),
+            Self::Center(node) => stack.extend(&node.children),
+            Self::AspectRatio(node) => stack.extend(&node.children),
+            Self::Resizable(node) => stack.extend(&node.children),
+            Self::VisuallyHidden(node) => stack.extend(&node.children),
+            Self::Layer(node) => stack.extend(&node.children),
+            Self::Tooltip(node) => stack.push(&node.child),
+            Self::EmptyState(node) => {
+                if let Some(action) = &node.action {
+                    stack.push(action);
+                }
+            }
+            Self::Dialog(node) => {
+                stack.extend(&node.content);
+                stack.extend(&node.footer);
+            }
+            Self::AppShell(node) => {
+                for slot in [&node.header, &node.sidebar, &node.content, &node.footer]
+                    .into_iter()
+                    .flatten()
+                {
+                    stack.push(slot);
+                }
+            }
+            Self::Popover(node) => {
+                stack.push(&node.trigger);
+                stack.extend(&node.content);
+            }
+            Self::Accordion(node) => {
+                for item in &node.items {
+                    stack.extend(&item.children);
+                }
+            }
+            Self::Field(node) => {
+                if let Some(child) = &node.child {
+                    stack.push(child);
+                }
+            }
+            Self::Heading(_)
+            | Self::Text(_)
+            | Self::Code(_)
+            | Self::SectionHeader(_)
+            | Self::Button(_)
+            | Self::Badge(_)
+            | Self::Metric(_)
+            | Self::Progress(_)
+            | Self::Spinner(_)
+            | Self::ThinkingOrb(_)
+            | Self::Breadcrumbs(_)
+            | Self::Alert(_)
+            | Self::Toast(_)
+            | Self::ConfirmDialog(_)
+            | Self::Menu(_)
+            | Self::MenuBar(_)
+            | Self::ContextMenu(_)
+            | Self::TopNav(_)
+            | Self::MobileNav(_)
+            | Self::Tabs(_)
+            | Self::Stepper(_)
+            | Self::ListEditor(_)
+            | Self::Table(_)
+            | Self::TableV2(_)
+            | Self::TextInput(_)
+            | Self::NumberInput(_)
+            | Self::Slider(_)
+            | Self::AudioPotentiometer(_)
+            | Self::AudioVerticalSlider(_)
+            | Self::AudioVolumeKnob(_)
+            | Self::AudioHorizontalMeter(_)
+            | Self::AudioLevelMeter(_)
+            | Self::AudioSpectrum(_)
+            | Self::Select(_)
+            | Self::ColorPicker(_)
+            | Self::PathInput(_)
+            | Self::Checkbox(_)
+            | Self::Toggle(_)
+            | Self::DateRangeInput(_)
+            | Self::TimeInput(_)
+            | Self::DateTimeInput(_)
+            | Self::Chat(_)
+            | Self::Markdown(_)
+            | Self::Blockquote(_)
+            | Self::Carousel(_)
+            | Self::SelectableCard(_)
+            | Self::Citation(_)
+            | Self::Timestamp(_)
+            | Self::MetadataList(_)
+            | Self::FileInput(_)
+            | Self::Tokenizer(_)
+            | Self::FieldStatus(_)
+            | Self::Skeleton(_)
+            | Self::Lightbox(_)
+            | Self::HoverCard(_)
+            | Self::Calendar(_)
+            | Self::Pagination(_)
+            | Self::List(_)
+            | Self::Divider(_)
+            | Self::Spacer(_)
+            | Self::PxChartV2(_)
+            | Self::Scene3d(_)
+            | Self::Scene2D(_)
+            | Self::MeshPlot(_) => {}
+        }
+    }
+
     fn validate(&self) -> Result<(), UiIrError> {
         let depth = VALIDATE_DEPTH.with(|d| {
             d.set(d.get() + 1);
@@ -5120,6 +5308,30 @@ mod tests {
                 {"kind": "text", "id": "dup", "text": "a"},
                 {"kind": "text", "id": "dup", "text": "b"}
             ]
+        }));
+    }
+
+    #[test]
+    fn duplicate_component_ids_inside_nested_containers_are_rejected() {
+        // Covers non-`children` container slots (dialog footer, popover trigger,
+        // tooltip child, accordion item children, app_shell slots, field child).
+        assert_invalid_content(serde_json::json!({
+            "kind": "app_shell",
+            "id": "shell",
+            "header": {"kind": "text", "id": "shared", "text": "top"},
+            "content": {
+                "kind": "popover",
+                "id": "pop",
+                "trigger": {"kind": "button", "id": "trig", "label": "Open"},
+                "content": [
+                    {
+                        "kind": "tooltip",
+                        "id": "tip",
+                        "content": "Info",
+                        "child": {"kind": "text", "id": "shared", "text": "dup"}
+                    }
+                ]
+            }
         }));
     }
 

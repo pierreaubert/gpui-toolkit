@@ -14,6 +14,8 @@ mod gpu_snapshot;
 
 #[cfg(feature = "vello-gpui")]
 mod element;
+#[cfg(all(target_os = "macos", feature = "vello-metal"))]
+pub(crate) mod metal_draw;
 #[cfg(feature = "vello-gpui")]
 pub(crate) mod wgpu_draw;
 
@@ -24,7 +26,7 @@ pub use kurbo;
 pub use peniko;
 
 pub use cpu::CpuRasterizer;
-pub use gpu_scene::to_vello_scene;
+pub use gpu_scene::{encode_into_vello_scene, to_vello_scene};
 #[cfg(all(feature = "vello", feature = "gpu-2d", not(target_family = "wasm")))]
 pub use gpu_snapshot::{
     GpuSceneSnapshotter, PixelDiff, SnapshotError, compare_rgba, compare_rgba_downsampled2,

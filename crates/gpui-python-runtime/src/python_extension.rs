@@ -231,6 +231,32 @@ fn interpolation_arguments(a: f64, b: f64, t: f64) -> PyResult<()> {
     finite("t", t)
 }
 
+const FNV1A_64_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
+const FNV1A_64_PRIME: u64 = 0x0100_0000_01b3;
+const FNV1A_64_DETACH_THRESHOLD_BYTES: usize = 64 * 1024;
+
+#[inline]
+fn fnv1a_64_slice(data: &[u8], seed: u64) -> u64 {
+    let mut hash = seed;
+    for &byte in data {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(FNV1A_64_PRIME);
+    }
+    hash
+}
+
+/// Compute 64-bit FNV-1a checksum over raw bytes, optionally continuing from
+/// `seed` for multi-chunk streaming. Releases the GIL for payloads > 64 KiB.
+#[pyfunction]
+#[pyo3(signature = (data, seed = FNV1A_64_OFFSET_BASIS))]
+fn fnv1a_64(py: Python<'_>, data: &[u8], seed: u64) -> u64 {
+    if data.len() > FNV1A_64_DETACH_THRESHOLD_BYTES {
+        py.detach(|| fnv1a_64_slice(data, seed))
+    } else {
+        fnv1a_64_slice(data, seed)
+    }
+}
+
 #[pyfunction]
 fn interpolate_number(a: f64, b: f64, t: f64) -> PyResult<f64> {
     interpolation_arguments(a, b, t)?;
@@ -9437,6 +9463,7 @@ fn native_module(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(ease_bounce_in_out, module)?)?;
     module.add_function(wrap_pyfunction!(abi3_minimum_python, module)?)?;
     module.add_function(wrap_pyfunction!(dataset_arrow_ipc, module)?)?;
+    module.add_function(wrap_pyfunction!(fnv1a_64, module)?)?;
     module.add_function(wrap_pyfunction!(timer_now, module)?)?;
     module.add_function(wrap_pyfunction!(timer_set_now, module)?)?;
     module.add_function(wrap_pyfunction!(timer_flush, module)?)?;
@@ -9543,5 +9570,19 @@ mod tests {
         assert_err(d3_color_from_f32(f32::NAN, 0.2, 0.3, None));
         assert_err(d3_color_from_f32(0.1, 0.2, 0.3, Some(f32::INFINITY)));
         assert_err(d3_color_from_hsl(120.0, f32::NAN, 0.5));
+    }
+
+    #[test]
+    fn fnv1a_64_matches_mesh_and_dataset_frame_checksums_and_streams() {
+        let payload = b"hello gpui-python-runtime fnv1a-64";
+        let full = fnv1a_64_slice(payload, FNV1A_64_OFFSET_BASIS);
+        assert_eq!(full, crate::mesh_frames::MeshFrame::checksum(payload));
+        assert_eq!(full, crate::dataset_frames::DatasetFrame::checksum(payload));
+        let split = 13;
+        let streamed = fnv1a_64_slice(
+            &payload[split..],
+            fnv1a_64_slice(&payload[..split], FNV1A_64_OFFSET_BASIS),
+        );
+        assert_eq!(full, streamed);
     }
 }

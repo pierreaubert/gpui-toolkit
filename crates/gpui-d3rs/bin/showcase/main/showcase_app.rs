@@ -502,8 +502,9 @@ impl ShowcaseApp {
                             } else {
                                 "Small (Simp)"
                             })
-                            .on_click(cx.listener(|this, _, _, _| {
+                            .on_click(cx.listener(|this, _, _, cx| {
                                 this.use_large_data = !this.use_large_data;
+                                cx.notify();
                             })),
                     )
                     .child(
@@ -553,8 +554,9 @@ impl ShowcaseApp {
                     .hover(move |s| s.bg(hover_bg))
                     .text_color(text_color)
                     .child(section.label())
-                    .on_click(cx.listener(move |this, _, _window, _cx| {
+                    .on_click(cx.listener(move |this, _, _window, cx| {
                         this.current_section = section;
+                        cx.notify();
                     }))
             }))
     }
