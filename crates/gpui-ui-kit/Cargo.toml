@@ -255,6 +255,10 @@ harness = false
 required-features = ["bench"]
 
 [[bench]]
+name = "scene2d_and_markdown"
+harness = false
+
+[[bench]]
 name = "table"
 harness = false
 required-features = ["bench"]

@@ -1,10 +1,10 @@
-use hashbrown::HashMap;
-use hashbrown::hash_map::RawEntryMut;
+use hashbrown::{DefaultHashBuilder, HashTable};
 /// Text measurement abstraction and caching, ported from chenglou/pretext.
 ///
 /// Instead of the browser's canvas `measureText()`, users provide a [`TextMeasure`]
 /// implementation backed by their text rendering system (e.g., GPUI, CoreText, etc.).
 use std::cell::{Cell, RefCell};
+use std::hash::BuildHasher;
 use std::sync::Arc;
 
 use unicode_segmentation::UnicodeSegmentation;
@@ -18,6 +18,8 @@ thread_local! {
     static GRAPHEME_SCRATCH: RefCell<Vec<(usize, usize)>> = const { RefCell::new(Vec::new()) };
     /// Reusable f64 buffer for per-grapheme and prefix widths.
     static WIDTH_SCRATCH: RefCell<Vec<f64>> = const { RefCell::new(Vec::new()) };
+    /// Reusable measurement cache shared across `prepare()` calls on the same thread.
+    static PREPARE_MEASURE_CACHE: RefCell<Option<MeasureCache>> = const { RefCell::new(None) };
     static SCRATCH_REVISION: Cell<u64> = const { Cell::new(0) };
 }
 
@@ -40,6 +42,35 @@ pub fn trim_measurement_scratch() {
     SCRATCH_REVISION.set(SCRATCH_REVISION.get().wrapping_add(1));
     GRAPHEME_SCRATCH.with_borrow_mut(|scratch| *scratch = Vec::new());
     WIDTH_SCRATCH.with_borrow_mut(|scratch| *scratch = Vec::new());
+    PREPARE_MEASURE_CACHE.with_borrow_mut(|cache| *cache = None);
+}
+
+/// Runs `operation` with a reusable thread-local [`MeasureCache`].
+///
+/// Takes the cache out of TLS across the callback so nested/re-entrant
+/// preparation cannot borrow-conflict and panics never poison TLS.
+pub(crate) fn with_prepare_measure_cache<R>(
+    measure: &dyn TextMeasure,
+    operation: impl FnOnce(&mut MeasureCache) -> R,
+) -> R {
+    let revision = SCRATCH_REVISION.get();
+    let mut cache = PREPARE_MEASURE_CACHE
+        .with_borrow_mut(Option::take)
+        .unwrap_or_default();
+    let result = operation(&mut cache);
+    if !measure.cache_key_is_stable() {
+        // Discard unkeyed entries so Arc<str> keys aren't retained across
+        // calls, while keeping hash-table and slot capacities warm.
+        cache.clear();
+    }
+    if revision == SCRATCH_REVISION.get() {
+        PREPARE_MEASURE_CACHE.with_borrow_mut(|retained| {
+            if retained.is_none() {
+                *retained = Some(cache);
+            }
+        });
+    }
+    result
 }
 
 fn with_scratch<T: 'static, R>(
@@ -247,24 +278,43 @@ pub struct MeasureCacheStats {
     pub evictions: u64,
 }
 
-struct CacheEntry {
-    metrics: SegmentMetrics,
-    referenced: bool,
+const NONE_SLOT: u32 = u32::MAX;
+const ASCII_CACHE_START: u8 = 0x20;
+const ASCII_CACHE_LEN: usize = 96; // 0x20..=0x7F
+
+enum CacheSlot {
+    Occupied {
+        key: Arc<str>,
+        metrics: SegmentMetrics,
+        prev: u32,
+        next: u32,
+        referenced: bool,
+    },
+    Vacant {
+        next_free: u32,
+    },
 }
 
 /// Caches segment metrics with bounded retained storage and clock eviction.
 ///
-/// Hits mark a second-chance bit in O(1). Admission walks the clock queue,
-/// clearing those bits before evicting an entry. Byte limits include keys,
-/// grapheme arrays, Arc headers and conservative container-capacity charges.
-/// Returned metric snapshots belong to callers and can outlive cache eviction.
+/// Hits mark a second-chance bit in O(1). Admission walks an intrusive
+/// doubly-linked clock ring over pre-allocated slots in O(1), clearing
+/// second-chance bits before evicting an entry without shrinking containers
+/// on eviction. Byte limits include keys, grapheme arrays, Arc headers and
+/// conservative container-capacity charges. Returned metric snapshots belong
+/// to callers and can outlive cache eviction.
 ///
 /// Raw lookups retain measurements only when [`TextMeasure::cache_key_is_stable`]
 /// is true. Use [`Self::scope`] for repeated lookups with an unkeyed provider;
 /// the session borrows one provider and cannot accidentally switch instances.
 pub struct MeasureCache {
-    cache: HashMap<Arc<str>, CacheEntry>,
-    order: std::collections::VecDeque<Arc<str>>,
+    index: HashTable<u32>,
+    hash_builder: DefaultHashBuilder,
+    slots: Vec<CacheSlot>,
+    head: u32,
+    tail: u32,
+    free_head: u32,
+    ascii_widths: [f64; ASCII_CACHE_LEN],
     capacity: usize,
     max_bytes: usize,
     payload_bytes: usize,
@@ -286,6 +336,11 @@ pub struct MeasureCache {
 pub const DEFAULT_MEASURE_CACHE_CAPACITY: usize = 4096;
 /// Default retained-memory charge budget (4 MiB).
 pub const DEFAULT_MEASURE_CACHE_MAX_BYTES: usize = 4 * 1024 * 1024;
+
+#[inline]
+fn hash_str(hash_builder: &DefaultHashBuilder, s: &str) -> u64 {
+    hash_builder.hash_one(s)
+}
 
 fn metric_payload_bytes(seg_bytes: usize, metrics: &SegmentMetrics) -> usize {
     let arc_header = 2 * std::mem::size_of::<usize>() + std::mem::align_of::<usize>() - 1;
@@ -326,11 +381,16 @@ impl MeasureCache {
     /// A zero entry/byte limit disables retention. Oversized results are returned
     /// without being retained. This does not limit the measurer's own transient
     /// work, result arrays retained by callers, or allocator bookkeeping.
-    /// Hash-table growth/shrink working memory can temporarily exceed the limit.
+    /// Hash-table growth working memory can temporarily exceed the limit.
     pub fn with_budgets(capacity: usize, max_bytes: usize) -> Self {
         Self {
-            cache: HashMap::new(),
-            order: std::collections::VecDeque::new(),
+            index: HashTable::new(),
+            hash_builder: DefaultHashBuilder::default(),
+            slots: Vec::new(),
+            head: NONE_SLOT,
+            tail: NONE_SLOT,
+            free_head: NONE_SLOT,
+            ascii_widths: [f64::NAN; ASCII_CACHE_LEN],
             capacity,
             max_bytes,
             payload_bytes: 0,
@@ -384,10 +444,10 @@ impl MeasureCache {
     }
 
     pub fn len(&self) -> usize {
-        self.cache.len()
+        self.index.len()
     }
     pub fn is_empty(&self) -> bool {
-        self.cache.is_empty()
+        self.index.is_empty()
     }
     pub fn capacity(&self) -> usize {
         self.capacity
@@ -397,7 +457,7 @@ impl MeasureCache {
     pub fn stats(&self) -> MeasureCacheStats {
         let container_bytes = self.container_bytes();
         MeasureCacheStats {
-            entries: self.cache.len(),
+            entries: self.index.len(),
             payload_bytes: self.payload_bytes,
             container_bytes,
             retained_bytes: self.payload_bytes.saturating_add(container_bytes),
@@ -410,8 +470,12 @@ impl MeasureCache {
 
     /// Discards metrics while preserving reusable container capacity and counters.
     pub fn clear(&mut self) {
-        self.cache.clear();
-        self.order.clear();
+        self.index.clear();
+        self.slots.clear();
+        self.head = NONE_SLOT;
+        self.tail = NONE_SLOT;
+        self.free_head = NONE_SLOT;
+        self.ascii_widths.fill(f64::NAN);
         self.payload_bytes = 0;
         self.measurement_key = None;
     }
@@ -419,8 +483,8 @@ impl MeasureCache {
     /// Releases all cache-owned allocations, preserving cumulative counters.
     pub fn trim(&mut self) {
         self.clear();
-        self.cache = HashMap::new();
-        self.order = std::collections::VecDeque::new();
+        self.index = HashTable::new();
+        self.slots = Vec::new();
     }
 
     /// Borrows one measurement provider for a series of cached lookups.
@@ -469,86 +533,313 @@ impl MeasureCache {
     }
 
     fn container_bytes(&self) -> usize {
-        self.cache.allocation_size().saturating_add(
-            self.order
+        self.index.allocation_size().saturating_add(
+            self.slots
                 .capacity()
-                .saturating_mul(std::mem::size_of::<Arc<str>>()),
+                .saturating_mul(std::mem::size_of::<CacheSlot>()),
         )
     }
 
-    fn evict_one(&mut self) {
-        while let Some(key) = self.order.pop_front() {
-            match self.cache.raw_entry_mut().from_key(key.as_ref()) {
-                RawEntryMut::Occupied(mut entry) if entry.get().referenced => {
-                    entry.get_mut().referenced = false;
-                    self.order.push_back(key);
+    #[inline]
+    fn retained_bytes(&self) -> usize {
+        self.payload_bytes.saturating_add(self.container_bytes())
+    }
+
+    #[inline]
+    fn find_slot(&self, seg: &str) -> Option<u32> {
+        let hash = hash_str(&self.hash_builder, seg);
+        self.index
+            .find(hash, |&slot_idx| {
+                matches!(
+                    &self.slots[slot_idx as usize],
+                    CacheSlot::Occupied { key, .. } if key.as_ref() == seg
+                )
+            })
+            .copied()
+    }
+
+    #[inline]
+    fn link_tail(&mut self, idx: u32) {
+        let old_tail = self.tail;
+        if let CacheSlot::Occupied { prev, next, .. } = &mut self.slots[idx as usize] {
+            *prev = old_tail;
+            *next = NONE_SLOT;
+        }
+        if old_tail == NONE_SLOT {
+            self.head = idx;
+        } else if let CacheSlot::Occupied { next, .. } = &mut self.slots[old_tail as usize] {
+            *next = idx;
+        }
+        self.tail = idx;
+    }
+
+    #[inline]
+    fn unlink(&mut self, idx: u32) {
+        let (prev_idx, next_idx) = match &self.slots[idx as usize] {
+            CacheSlot::Occupied { prev, next, .. } => (*prev, *next),
+            CacheSlot::Vacant { .. } => return,
+        };
+        if prev_idx == NONE_SLOT {
+            self.head = next_idx;
+        } else if let CacheSlot::Occupied { next, .. } = &mut self.slots[prev_idx as usize] {
+            *next = next_idx;
+        }
+        if next_idx == NONE_SLOT {
+            self.tail = prev_idx;
+        } else if let CacheSlot::Occupied { prev, .. } = &mut self.slots[next_idx as usize] {
+            *prev = prev_idx;
+        }
+        if let CacheSlot::Occupied { prev, next, .. } = &mut self.slots[idx as usize] {
+            *prev = NONE_SLOT;
+            *next = NONE_SLOT;
+        }
+    }
+
+    fn alloc_slot(&mut self, key: Arc<str>, metrics: SegmentMetrics) -> Option<u32> {
+        let slot = CacheSlot::Occupied {
+            key,
+            metrics,
+            prev: NONE_SLOT,
+            next: NONE_SLOT,
+            referenced: false,
+        };
+        if self.free_head != NONE_SLOT {
+            let idx = self.free_head;
+            let next_free = match &self.slots[idx as usize] {
+                CacheSlot::Vacant { next_free } => *next_free,
+                CacheSlot::Occupied { .. } => NONE_SLOT,
+            };
+            self.free_head = next_free;
+            self.slots[idx as usize] = slot;
+            return Some(idx);
+        }
+        let idx = u32::try_from(self.slots.len()).ok()?;
+        if idx == NONE_SLOT {
+            return None;
+        }
+        if self.slots.capacity() == 0 && self.capacity < 4 {
+            self.slots.reserve_exact(self.capacity.max(1));
+        }
+        self.slots.push(slot);
+        Some(idx)
+    }
+
+    fn evict_one(&mut self) -> bool {
+        while self.head != NONE_SLOT {
+            let idx = self.head;
+            let referenced = match &mut self.slots[idx as usize] {
+                CacheSlot::Occupied { referenced, .. } => {
+                    let was_ref = *referenced;
+                    if was_ref {
+                        *referenced = false;
+                    }
+                    was_ref
                 }
-                RawEntryMut::Occupied(entry) => {
-                    let (_, entry) = entry.remove_entry();
-                    self.payload_bytes = self
-                        .payload_bytes
-                        .saturating_sub(metric_payload_bytes(key.len(), &entry.metrics));
-                    self.evictions = self.evictions.saturating_add(1);
-                    return;
+                CacheSlot::Vacant { .. } => {
+                    self.head = NONE_SLOT;
+                    self.tail = NONE_SLOT;
+                    return false;
                 }
-                RawEntryMut::Vacant(_) => {}
+            };
+            if referenced {
+                self.unlink(idx);
+                self.link_tail(idx);
+                continue;
+            }
+            self.unlink(idx);
+            let evicted = std::mem::replace(
+                &mut self.slots[idx as usize],
+                CacheSlot::Vacant {
+                    next_free: self.free_head,
+                },
+            );
+            self.free_head = idx;
+            if let CacheSlot::Occupied { key, metrics, .. } = evicted {
+                let hash = hash_str(&self.hash_builder, &key);
+                if let Ok(entry) = self.index.find_entry(hash, |&slot_idx| slot_idx == idx) {
+                    entry.remove();
+                }
+                self.payload_bytes = self
+                    .payload_bytes
+                    .saturating_sub(metric_payload_bytes(key.len(), &metrics));
+                self.evictions = self.evictions.saturating_add(1);
+                return true;
             }
         }
+        false
     }
 
     fn enforce_budget(&mut self) {
-        while self.cache.len() > self.capacity || self.stats().retained_bytes > self.max_bytes {
-            if self.cache.is_empty() {
-                self.cache = HashMap::new();
-                self.order = std::collections::VecDeque::new();
+        while self.index.len() > self.capacity || self.retained_bytes() > self.max_bytes {
+            if self.index.is_empty() {
+                self.index = HashTable::new();
+                self.slots = Vec::new();
+                self.head = NONE_SLOT;
+                self.tail = NONE_SLOT;
+                self.free_head = NONE_SLOT;
                 break;
             }
-            self.evict_one();
-            // Admission, never a hit, may shrink oversized retained capacities.
-            self.cache.shrink_to_fit();
-            self.order.shrink_to_fit();
+            if !self.evict_one() {
+                break;
+            }
         }
-        self.high_water_bytes = self.high_water_bytes.max(self.stats().retained_bytes);
+        self.high_water_bytes = self.high_water_bytes.max(self.retained_bytes());
     }
 
-    fn store(
-        &mut self,
-        seg: &str,
-        metrics: &SegmentMetrics,
-        existing: Option<(Arc<str>, CacheEntry)>,
-    ) {
+    fn store(&mut self, seg: &str, metrics: &SegmentMetrics) {
         if !self.retain_current {
             return;
         }
-        if let Some((key, entry)) = &existing {
-            self.payload_bytes = self
-                .payload_bytes
-                .saturating_sub(metric_payload_bytes(key.len(), &entry.metrics));
-            self.order.retain(|candidate| candidate.as_ref() != seg);
-        }
         let bytes = metric_payload_bytes(seg.len(), metrics);
+
+        if let Some(idx) = self.find_slot(seg) {
+            let old_bytes = match &self.slots[idx as usize] {
+                CacheSlot::Occupied { key, metrics, .. } => {
+                    metric_payload_bytes(key.len(), metrics)
+                }
+                CacheSlot::Vacant { .. } => 0,
+            };
+            self.payload_bytes = self.payload_bytes.saturating_sub(old_bytes);
+            if self.capacity == 0 || bytes > self.max_bytes {
+                self.unlink(idx);
+                let evicted = std::mem::replace(
+                    &mut self.slots[idx as usize],
+                    CacheSlot::Vacant {
+                        next_free: self.free_head,
+                    },
+                );
+                self.free_head = idx;
+                if let CacheSlot::Occupied { key, .. } = evicted {
+                    let hash = hash_str(&self.hash_builder, &key);
+                    if let Ok(entry) = self.index.find_entry(hash, |&slot_idx| slot_idx == idx) {
+                        entry.remove();
+                    }
+                }
+                self.evictions = self.evictions.saturating_add(1);
+                self.enforce_budget();
+                return;
+            }
+            // Unlink while making room so evict_one cannot evict the slot being updated.
+            self.unlink(idx);
+            while self.head != NONE_SLOT
+                && self
+                    .payload_bytes
+                    .saturating_add(bytes)
+                    .saturating_add(self.container_bytes())
+                    > self.max_bytes
+            {
+                if !self.evict_one() {
+                    break;
+                }
+            }
+            if let CacheSlot::Occupied {
+                metrics: slot_metrics,
+                referenced,
+                ..
+            } = &mut self.slots[idx as usize]
+            {
+                *slot_metrics = metrics.clone();
+                *referenced = false;
+            }
+            self.payload_bytes = self.payload_bytes.saturating_add(bytes);
+            self.link_tail(idx);
+            self.enforce_budget();
+            return;
+        }
+
         if self.capacity == 0 || bytes > self.max_bytes {
             self.evictions = self.evictions.saturating_add(1);
             self.enforce_budget();
             return;
         }
-        while !self.cache.is_empty()
-            && (self.cache.len() >= self.capacity
-                || self.payload_bytes.saturating_add(bytes) > self.max_bytes)
-        {
-            self.evict_one();
+
+        // Prevent container growth from blowing the byte budget when we can
+        // evict and reuse an existing slot/bucket in O(1) instead.
+        if !self.index.is_empty() && self.free_head == NONE_SLOT && self.slots.len() == self.slots.capacity() {
+            let next_slots_cap = self.slots.capacity().saturating_mul(2).max(4);
+            let projected_slots_bytes =
+                next_slots_cap.saturating_mul(std::mem::size_of::<CacheSlot>());
+            let projected_container = self
+                .index
+                .allocation_size()
+                .saturating_add(projected_slots_bytes);
+            if self
+                .payload_bytes
+                .saturating_add(bytes)
+                .saturating_add(projected_container)
+                > self.max_bytes
+            {
+                self.evict_one();
+            }
         }
-        let key = existing.map_or_else(|| Arc::from(seg), |(key, _)| key);
+        if !self.index.is_empty() && self.index.len() == self.index.capacity() {
+            let projected_index_bytes = self.index.allocation_size().saturating_mul(2).max(64);
+            let projected_container = projected_index_bytes.saturating_add(
+                self.slots
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<CacheSlot>()),
+            );
+            if self
+                .payload_bytes
+                .saturating_add(bytes)
+                .saturating_add(projected_container)
+                > self.max_bytes
+            {
+                self.evict_one();
+            }
+        }
+
+        while !self.index.is_empty()
+            && (self.index.len() >= self.capacity
+                || self
+                    .payload_bytes
+                    .saturating_add(bytes)
+                    .saturating_add(self.container_bytes())
+                    > self.max_bytes)
+        {
+            if !self.evict_one() {
+                break;
+            }
+        }
+
+        let key: Arc<str> = Arc::from(seg);
+        let Some(idx) = self.alloc_slot(key, metrics.clone()) else {
+            self.evictions = self.evictions.saturating_add(1);
+            return;
+        };
+        let hash = hash_str(&self.hash_builder, seg);
+        let hash_builder = &self.hash_builder;
+        let slots = &self.slots;
+        self.index
+            .insert_unique(hash, idx, |&existing_idx| match &slots[existing_idx as usize] {
+                CacheSlot::Occupied { key, .. } => hash_str(hash_builder, key),
+                CacheSlot::Vacant { .. } => 0,
+            });
         self.payload_bytes = self.payload_bytes.saturating_add(bytes);
-        self.order.push_back(key.clone());
-        self.cache.insert(
-            key,
-            CacheEntry {
-                metrics: metrics.clone(),
-                referenced: false,
-            },
-        );
+        self.link_tail(idx);
         self.enforce_budget();
+    }
+
+    #[inline]
+    fn ascii_char_width(&mut self, byte: u8, slice: &str, measure: &dyn TextMeasure) -> f64 {
+        if self.retain_current
+            && self.capacity > 0
+            && self.max_bytes > 0
+            && byte >= ASCII_CACHE_START
+        {
+            let idx = usize::from(byte - ASCII_CACHE_START);
+            let cached = self.ascii_widths[idx];
+            if !cached.is_nan() {
+                return cached;
+            }
+            let w = measure.measure_width(slice);
+            if !w.is_nan() {
+                self.ascii_widths[idx] = w;
+            }
+            w
+        } else {
+            measure.measure_width(slice)
+        }
     }
 
     /// Returns an owned metrics snapshot; oversized snapshots are not retained.
@@ -559,11 +850,16 @@ impl MeasureCache {
 
     fn segment_metrics(&mut self, seg: &str, measure: &dyn TextMeasure) -> SegmentMetrics {
         if self.retain_current
-            && let Some(entry) = self.cache.get_mut(seg)
+            && let Some(idx) = self.find_slot(seg)
+            && let CacheSlot::Occupied {
+                metrics,
+                referenced,
+                ..
+            } = &mut self.slots[idx as usize]
         {
-            entry.referenced = true;
+            *referenced = true;
             self.hits = self.hits.saturating_add(1);
-            return entry.metrics.clone();
+            return metrics.clone();
         }
         self.measure_segment(seg, measure)
     }
@@ -572,13 +868,11 @@ impl MeasureCache {
         self.misses = self.misses.saturating_add(1);
         let metrics = SegmentMetrics {
             width: measure.measure_width(seg),
-            contains_cjk: is_cjk(seg),
+            contains_cjk: !seg.is_ascii() && is_cjk(seg),
             grapheme_widths: None,
             grapheme_prefix_widths: None,
         };
-        // The caller already established absence, so do not hash the key again
-        // merely to check for a replacement before admission.
-        self.store(seg, &metrics, None);
+        self.store(seg, &metrics);
         metrics
     }
 
@@ -589,11 +883,16 @@ impl MeasureCache {
 
     fn width(&mut self, seg: &str, measure: &dyn TextMeasure) -> f64 {
         if self.retain_current
-            && let Some(entry) = self.cache.get_mut(seg)
+            && let Some(idx) = self.find_slot(seg)
+            && let CacheSlot::Occupied {
+                metrics,
+                referenced,
+                ..
+            } = &mut self.slots[idx as usize]
         {
-            entry.referenced = true;
+            *referenced = true;
             self.hits = self.hits.saturating_add(1);
-            return entry.metrics.width;
+            return metrics.width;
         }
         self.measure_segment(seg, measure).width
     }
@@ -610,36 +909,56 @@ impl MeasureCache {
 
     fn grapheme_widths(&mut self, seg: &str, measure: &dyn TextMeasure) -> Option<Arc<[f64]>> {
         if self.retain_current
-            && let Some(entry) = self.cache.get_mut(seg)
-            && let Some(widths) = &entry.metrics.grapheme_widths
+            && let Some(idx) = self.find_slot(seg)
+            && let CacheSlot::Occupied {
+                metrics,
+                referenced,
+                ..
+            } = &mut self.slots[idx as usize]
+            && let Some(widths) = &metrics.grapheme_widths
         {
-            entry.referenced = true;
+            *referenced = true;
             self.hits = self.hits.saturating_add(1);
             return (!widths.is_empty()).then(|| widths.clone());
         }
         let mut metrics = self.segment_metrics(seg, measure);
-        let widths: Arc<[f64]> = with_scratch(&GRAPHEME_SCRATCH, |graphemes| {
-            graphemes.extend(
-                seg.grapheme_indices(true)
-                    .map(|(start, g)| (start, start + g.len())),
-            );
-            with_scratch(&WIDTH_SCRATCH, |widths| {
-                if graphemes.len() > 1 {
-                    widths.extend(
-                        graphemes
-                            .iter()
-                            .map(|(start, end)| measure.measure_width(&seg[*start..*end])),
-                    );
-                }
-                Arc::from(widths.as_slice())
+        let widths: Arc<[f64]> = if seg.is_ascii() && !seg.contains('\r') {
+            if seg.len() <= 1 {
+                Arc::from([])
+            } else {
+                with_scratch(&WIDTH_SCRATCH, |widths| {
+                    widths.reserve(seg.len());
+                    for (i, &b) in seg.as_bytes().iter().enumerate() {
+                        widths.push(self.ascii_char_width(b, &seg[i..=i], measure));
+                    }
+                    Arc::from(widths.as_slice())
+                })
+            }
+        } else {
+            with_scratch(&GRAPHEME_SCRATCH, |graphemes| {
+                graphemes.extend(
+                    seg.grapheme_indices(true)
+                        .map(|(start, g)| (start, start + g.len())),
+                );
+                with_scratch(&WIDTH_SCRATCH, |widths| {
+                    if graphemes.len() > 1 {
+                        widths.reserve(graphemes.len());
+                        for &(start, end) in graphemes.iter() {
+                            let slice = &seg[start..end];
+                            let w = if slice.len() == 1 {
+                                self.ascii_char_width(slice.as_bytes()[0], slice, measure)
+                            } else {
+                                measure.measure_width(slice)
+                            };
+                            widths.push(w);
+                        }
+                    }
+                    Arc::from(widths.as_slice())
+                })
             })
-        });
+        };
         metrics.grapheme_widths = Some(widths.clone());
-        let existing = self
-            .retain_current
-            .then(|| self.cache.remove_entry(seg))
-            .flatten();
-        self.store(seg, &metrics, existing);
+        self.store(seg, &metrics);
         (!widths.is_empty()).then_some(widths)
     }
 
@@ -659,10 +978,15 @@ impl MeasureCache {
         measure: &dyn TextMeasure,
     ) -> Option<Arc<[f64]>> {
         if self.retain_current
-            && let Some(entry) = self.cache.get_mut(seg)
-            && let Some(widths) = &entry.metrics.grapheme_prefix_widths
+            && let Some(idx) = self.find_slot(seg)
+            && let CacheSlot::Occupied {
+                metrics,
+                referenced,
+                ..
+            } = &mut self.slots[idx as usize]
+            && let Some(widths) = &metrics.grapheme_prefix_widths
         {
-            entry.referenced = true;
+            *referenced = true;
             self.hits = self.hits.saturating_add(1);
             return (!widths.is_empty()).then(|| widths.clone());
         }
@@ -683,12 +1007,13 @@ impl MeasureCache {
         // without remaining in the map. Its ownership still belongs to the result.
         metrics.grapheme_widths = Some(widths.unwrap_or_else(|| Arc::from([])));
         metrics.grapheme_prefix_widths = Some(prefix.clone());
-        let existing = self
-            .retain_current
-            .then(|| self.cache.remove_entry(seg))
-            .flatten();
-        self.store(seg, &metrics, existing);
+        self.store(seg, &metrics);
         (!prefix.is_empty()).then_some(prefix)
+    }
+
+    #[cfg(test)]
+    fn contains_key(&self, seg: &str) -> bool {
+        self.find_slot(seg).is_some()
     }
 }
 
@@ -1180,7 +1505,7 @@ mod tests {
     #[test]
     fn test_measure_cache_default() {
         let cache = MeasureCache::default();
-        assert!(cache.cache.is_empty());
+        assert!(cache.is_empty());
     }
 
     #[test]
@@ -1195,9 +1520,9 @@ mod tests {
         let _ = cache.get_width("aaa", &measure);
         let _ = cache.get_width("ccc", &measure);
         assert_eq!(cache.len(), 2);
-        assert!(cache.cache.contains_key("aaa"));
-        assert!(cache.cache.contains_key("ccc"));
-        assert!(!cache.cache.contains_key("bbb"));
+        assert!(cache.contains_key("aaa"));
+        assert!(cache.contains_key("ccc"));
+        assert!(!cache.contains_key("bbb"));
     }
 
     #[test]

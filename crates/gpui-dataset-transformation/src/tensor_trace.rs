@@ -74,16 +74,15 @@ pub fn hyperstreamlines(
             .unwrap_or(0);
         Some([vectors[0][major], vectors[1][major], vectors[2][major]])
     };
-    let mut positions: Vec<[f64; 3]> = Vec::new();
-    let mut cells = Vec::new();
-    for seed in seeds {
+    let trace_seed = |seed: [f64; 3]| -> [Vec<[f64; 3]>; 2] {
         let mut seed_cell = None;
-        let Some(seed_dir) = sample(*seed, &mut seed_cell) else {
-            continue;
+        let Some(seed_dir) = sample(seed, &mut seed_cell) else {
+            return [Vec::new(), Vec::new()];
         };
-        for direction_sign in [1.0, -1.0] {
-            let mut line: Vec<[f64; 3]> = vec![*seed];
-            let mut p = *seed;
+        let mut pair = [Vec::new(), Vec::new()];
+        for (dir_idx, direction_sign) in [1.0, -1.0].into_iter().enumerate() {
+            let mut line: Vec<[f64; 3]> = vec![seed];
+            let mut p = seed;
             let mut curr_dir = seed_dir;
             let mut last_cell = seed_cell;
             let mut previous: Option<[f64; 3]> = None;
@@ -124,16 +123,32 @@ pub fn hyperstreamlines(
             if direction_sign < 0.0 {
                 line.reverse();
             }
-            if line.len() < 2 {
-                continue;
-            }
-            let base = crate::geometry::output_base(positions.len(), line.len())?;
-            positions.extend(line.iter().copied());
-            for i in 0..line.len() - 1 {
-                cells.push([base + i as u32, base + i as u32 + 1]);
+            if line.len() >= 2 {
+                pair[dir_idx] = line;
             }
         }
-    }
+        pair
+    };
+    let (positions, cells) = if seeds.len() >= 4 {
+        let traced = crate::parallel::parallel_map_with_min(seeds.len(), 4, |i| trace_seed(seeds[i]));
+        crate::streamline::stitch_seed_lines(traced)?
+    } else {
+        let mut positions: Vec<[f64; 3]> = Vec::new();
+        let mut cells = Vec::new();
+        for &seed in seeds {
+            for line in trace_seed(seed) {
+                if line.len() < 2 {
+                    continue;
+                }
+                let base = crate::geometry::output_base(positions.len(), line.len())?;
+                positions.extend(line.iter().copied());
+                for i in 0..line.len() - 1 {
+                    cells.push([base + i as u32, base + i as u32 + 1]);
+                }
+            }
+        }
+        (positions, cells)
+    };
     Ok(DataSet::new(
         format!("{}-hyperstreamlines", dataset.id),
         positions,

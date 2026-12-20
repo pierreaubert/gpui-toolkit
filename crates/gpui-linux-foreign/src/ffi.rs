@@ -48,13 +48,13 @@ use crate::editor::{
     ForeignBackend, LinuxForeignContext, frame_stats, permits_create, with_editor,
 };
 use crate::wayland::{
-    linux_wayland_create_placeholder, linux_wayland_destroy, linux_wayland_key,
+    dispatch_wayland_key, linux_wayland_create_placeholder, linux_wayland_destroy,
     linux_wayland_modifiers, linux_wayland_mouse_button, linux_wayland_mouse_move,
     linux_wayland_request_frame, linux_wayland_resize, linux_wayland_scroll,
     linux_wayland_set_active, linux_wayland_set_hovered,
 };
 use crate::x11::{
-    linux_x11_create_placeholder, linux_x11_destroy, linux_x11_key, linux_x11_mouse_button,
+    dispatch_x11_key, linux_x11_create_placeholder, linux_x11_destroy, linux_x11_mouse_button,
     linux_x11_mouse_move, linux_x11_request_frame, linux_x11_resize, linux_x11_scroll,
     linux_x11_set_active, linux_x11_set_hovered,
 };
@@ -243,11 +243,11 @@ pub unsafe extern "C" fn gpui_linux_x11_key(
 ) {
     ffi_boundary((), || {
         if let Some(editor_id) = editor_id(context) {
-            with_editor(editor_id, ForeignBackend::X11, |_| {
+            with_editor(editor_id, ForeignBackend::X11, |editor| {
                 // SAFETY: null or a valid string by contract; copied out immediately.
                 let text = unsafe { optional_c_string(text) };
-                linux_x11_key(
-                    editor_id,
+                dispatch_x11_key(
+                    editor,
                     keysym,
                     pressed != 0,
                     is_repeat != 0,
@@ -479,11 +479,11 @@ pub unsafe extern "C" fn gpui_linux_wayland_key(
 ) {
     ffi_boundary((), || {
         if let Some(editor_id) = editor_id(context) {
-            with_editor(editor_id, ForeignBackend::Wayland, |_| {
+            with_editor(editor_id, ForeignBackend::Wayland, |editor| {
                 // SAFETY: null or a valid string by contract; copied out immediately.
                 let text = unsafe { optional_c_string(text) };
-                linux_wayland_key(
-                    editor_id,
+                dispatch_wayland_key(
+                    editor,
                     keysym,
                     pressed != 0,
                     is_repeat != 0,

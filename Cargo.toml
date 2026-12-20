@@ -387,3 +387,17 @@ lto = "fat"
 codegen-units = 1
 incremental = false
 strip = "symbols"
+
+# Size-optimised release profile for shipping browser WASM bundles.
+# Inherits from `release` and pairs `opt-level = "s"`, fat LTO, a single
+# codegen unit, `panic = "abort"` (matching `-Z build-std=std,panic_abort`),
+# and `strip = "debuginfo"`. Note: `strip = "symbols"` strips the WASM
+# `target_features` custom section before `wasm-bindgen` / `wasm-opt`, breaking
+# `+atomics`/`+bulk-memory` detection; `wasm-opt` strips the final name section.
+[profile.wasm-release]
+inherits = "release"
+opt-level = "s"
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "debuginfo"

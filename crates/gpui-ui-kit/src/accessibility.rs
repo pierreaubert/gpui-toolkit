@@ -10,7 +10,8 @@ use crate::collection_diff::{CollectionPatch, diff_by_key};
 use gpui::prelude::StatefulInteractiveElement;
 use gpui::{App, Div, ElementId, EntityId, Global, Role, SharedString, Stateful, Window};
 use smallvec::SmallVec;
-use std::collections::{HashMap, VecDeque};
+use rustc_hash::FxHashMap;
+use std::collections::VecDeque;
 
 /// Schema version for platform-neutral accessibility bridge snapshots.
 pub const ACCESSIBILITY_BRIDGE_SCHEMA_VERSION: u32 = 1;
@@ -936,10 +937,10 @@ const MAX_ACCESSIBILITY_TREE_NODES: usize = 4096;
 /// Runtime accessibility tree with bounded unscoped capacity and per-entity
 /// partitioning for `gpui-fast` retained views.
 pub struct AccessibilityTree {
-    nodes: HashMap<ElementId, AccessibilityNode>,
+    nodes: FxHashMap<ElementId, AccessibilityNode>,
     order: VecDeque<ElementId>,
-    last_seen: HashMap<ElementId, u64>,
-    entity_partitions: HashMap<EntityId, Vec<ElementId>>,
+    last_seen: FxHashMap<ElementId, u64>,
+    entity_partitions: FxHashMap<EntityId, Vec<ElementId>>,
     generation: u64,
     frame_active: bool,
 }
@@ -949,10 +950,10 @@ impl Global for AccessibilityTree {}
 impl AccessibilityTree {
     pub fn new() -> Self {
         Self {
-            nodes: HashMap::new(),
+            nodes: FxHashMap::default(),
             order: VecDeque::new(),
-            last_seen: HashMap::new(),
-            entity_partitions: HashMap::new(),
+            last_seen: FxHashMap::default(),
+            entity_partitions: FxHashMap::default(),
             generation: 0,
             frame_active: false,
         }
@@ -1183,8 +1184,8 @@ impl AccessibilityTree {
             return patches;
         }
 
-        let mut replacement: HashMap<ElementId, AccessibilityNode> =
-            HashMap::with_capacity(next.len());
+        let mut replacement: FxHashMap<ElementId, AccessibilityNode> =
+            FxHashMap::with_capacity_and_hasher(next.len(), Default::default());
         let mut order = VecDeque::with_capacity(next.len());
         for node in next {
             let id = node.element_id.clone();

@@ -1,6 +1,8 @@
 #[cfg(feature = "gpui")]
 use super::design_ext::DesignExt;
 #[cfg(feature = "gpui")]
+use super::design_language::DesignLanguage;
+#[cfg(feature = "gpui")]
 use super::design_system::DesignSystem;
 
 #[cfg(feature = "gpui")]
@@ -15,7 +17,13 @@ impl gpui::Global for DesignSystemState {}
 impl DesignSystemState {
     pub fn new() -> Self {
         Self {
-            system: std::sync::Arc::new(DesignSystem::platform_default()),
+            system: DesignSystem::shared_platform_default(),
+        }
+    }
+
+    pub fn with_language(language: DesignLanguage) -> Self {
+        Self {
+            system: DesignSystem::shared_for_language(language),
         }
     }
 
@@ -37,14 +45,7 @@ impl Default for DesignSystemState {
 impl DesignExt for gpui::App {
     fn design(&self) -> std::sync::Arc<DesignSystem> {
         self.try_global::<DesignSystemState>().map_or_else(
-            || {
-                static DEFAULT_DESIGN_SYSTEM: std::sync::OnceLock<std::sync::Arc<DesignSystem>> =
-                    std::sync::OnceLock::new();
-                std::sync::Arc::clone(
-                    DEFAULT_DESIGN_SYSTEM
-                        .get_or_init(|| std::sync::Arc::new(DesignSystem::platform_default())),
-                )
-            },
+            DesignSystem::shared_platform_default,
             |s| std::sync::Arc::clone(&s.system),
         )
     }

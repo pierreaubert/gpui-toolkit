@@ -84,9 +84,15 @@ impl Scene2DState {
     /// Returns a validation error when the scene contains malformed geometry or identities.
     pub fn new(scene: Scene2DScene) -> Result<Self, Scene2DValidationError> {
         scene.validate()?;
-        Ok(Self {
+        Ok(Self::from_validated_arc(Arc::new(scene)))
+    }
+
+    /// Creates retained state from an already-validated shared scene snapshot,
+    /// avoiding deep clones and redundant validation for cached static diagrams.
+    pub(crate) fn from_validated_arc(scene: Arc<Scene2DScene>) -> Self {
+        Self {
             inner: Rc::new(RefCell::new(Scene2DStateInner {
-                scene: Arc::new(scene),
+                scene,
                 animations: HashMap::new(),
                 removals: Vec::new(),
                 completed_transitions: VecDeque::new(),
@@ -103,7 +109,7 @@ impl Scene2DState {
             focus_handle: Rc::new(RefCell::new(None)),
             focus_subscription: Rc::new(RefCell::new(None)),
             input_handler: Rc::new(RefCell::new(None)),
-        })
+        }
     }
 
     pub(crate) fn focus_handle(&self, cx: &mut App) -> FocusHandle {

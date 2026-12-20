@@ -16,8 +16,14 @@ use crate::mesh::{BufferUploadCache, upload_chunks};
 use crate::mesh::{MeshUpload, expand_cell_shading};
 #[cfg(not(test))]
 use glam::Vec3Swizzles;
-#[cfg(not(test))]
 use std::borrow::Cow;
+#[cfg(not(test))]
+use std::cell::RefCell;
+#[cfg(not(test))]
+use std::collections::HashMap;
+#[cfg(not(test))]
+use std::rc::{Rc, Weak};
+use std::sync::Arc;
 #[cfg(not(test))]
 use web_time::Instant;
 
@@ -33,7 +39,7 @@ pub struct Mesh3DRenderer<B = RetainedMeshRenderer> {
     camera: Camera3D,
     color: MeshColorConfig,
     cell_shading: bool,
-    upload: Option<MeshUpload>,
+    upload: Option<Arc<MeshUpload>>,
     field_revision: Option<FieldRevision>,
     upload_count: u64,
     upload_bytes: u64,
@@ -108,7 +114,7 @@ impl<B: MeshGpuRenderer> Mesh3DRenderer<B> {
         if let (Some(upload), Some(revision)) =
             (self.upload.clone(), self.backend.geometry_revision())
         {
-            self.upload_geometry_inner(revision, &upload, true);
+            self.upload_geometry_inner(revision, upload, true);
         }
     }
 
@@ -134,19 +140,25 @@ impl<B: MeshGpuRenderer> Mesh3DRenderer<B> {
         self.field_revision
     }
 
+    /// Upload a shared [`MeshUpload`] without cloning it into the facade's
+    /// internal cache slot.
+    pub fn upload_geometry_arc(&mut self, rev: GeometryRevision, upload: Arc<MeshUpload>) {
+        self.upload_geometry_inner(rev, upload, false);
+    }
+
     /// Upload the representation selected by the current shading mode.
-    fn upload_for_mode(&self, upload: &MeshUpload) -> MeshUpload {
+    fn upload_for_mode<'a>(&self, upload: &'a MeshUpload) -> Cow<'a, MeshUpload> {
         if self.cell_shading {
-            expand_cell_shading(upload)
+            Cow::Owned(expand_cell_shading(upload))
         } else {
-            upload.clone()
+            Cow::Borrowed(upload)
         }
     }
 
     fn upload_geometry_inner(
         &mut self,
         revision: GeometryRevision,
-        upload: &MeshUpload,
+        upload: Arc<MeshUpload>,
         force: bool,
     ) {
         // Geometry preparation is also asynchronous. Never let a late lower
@@ -162,17 +174,18 @@ impl<B: MeshGpuRenderer> Mesh3DRenderer<B> {
         // the same revision must not recreate GPU buffers unless the vertex
         // representation itself changed (for example, flat shading toggled).
         if !force && self.backend.geometry_revision() == Some(revision) {
-            self.upload = Some(upload.clone());
+            self.upload = Some(upload);
             return;
         }
 
-        let prepared = self.upload_for_mode(upload);
-        self.backend.upload_geometry(revision, &prepared);
-        self.upload = Some(upload.clone());
+        let prepared_bytes = {
+            let prepared = self.upload_for_mode(&upload);
+            self.backend.upload_geometry(revision, prepared.as_ref());
+            prepared.geometry_byte_len()
+        };
+        self.upload = Some(upload);
         self.upload_count += 1;
-        self.upload_bytes = self
-            .upload_bytes
-            .saturating_add(prepared.geometry_byte_len());
+        self.upload_bytes = self.upload_bytes.saturating_add(prepared_bytes);
     }
 }
 
@@ -191,7 +204,14 @@ impl Default for Mesh3DRenderer<RetainedMeshRenderer> {
 
 impl<B: MeshGpuRenderer> MeshGpuRenderer for Mesh3DRenderer<B> {
     fn upload_geometry(&mut self, rev: GeometryRevision, upload: &MeshUpload) {
-        self.upload_geometry_inner(rev, upload, false);
+        if self
+            .backend
+            .geometry_revision()
+            .is_some_and(|current| rev.0 < current.0)
+        {
+            return;
+        }
+        self.upload_geometry_inner(rev, Arc::new(upload.clone()), false);
     }
 
     fn write_field(&mut self, rev: FieldRevision, values: &[f32]) {
@@ -225,10 +245,207 @@ pub struct WgpuMesh3DRenderer {
     custom_id: gpui::CustomDrawId,
 }
 
+/// Compiled 3D WGSL shader pipelines and bind group layout shared across
+/// geometry swaps and 3D mesh renderers on the same `(wgpu::Device, TextureFormat)`.
+#[cfg(not(test))]
+struct WgpuMesh3DPipelines {
+    bind_group_layout: wgpu::BindGroupLayout,
+    surface_pipeline: wgpu::RenderPipeline,
+    wire_pipeline: wgpu::RenderPipeline,
+    triad_pipeline: wgpu::RenderPipeline,
+}
+
+#[cfg(not(test))]
+thread_local! {
+    static WGPU_MESH_3D_PIPELINES: RefCell<HashMap<(usize, wgpu::TextureFormat), Weak<WgpuMesh3DPipelines>>> =
+        RefCell::default();
+}
+
+#[cfg(not(test))]
+fn cached_mesh_3d_pipelines(
+    ctx: &gpui_wgpu::WgpuContext,
+    target_format: wgpu::TextureFormat,
+) -> Rc<WgpuMesh3DPipelines> {
+    let device_id = Arc::as_ptr(&ctx.device) as usize;
+    let key = (device_id, target_format);
+    WGPU_MESH_3D_PIPELINES.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        cache.retain(|_, entry| entry.upgrade().is_some());
+        if let Some(pipelines) = cache.get(&key).and_then(Weak::upgrade) {
+            return pipelines;
+        }
+
+        let device = &ctx.device;
+        let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("mesh_3d_bind_group_layout"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::VERTEX,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+            ],
+        });
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("mesh_3d_shader"),
+            source: wgpu::ShaderSource::Wgsl(super::shaders3d::wgsl().into()),
+        });
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("mesh_3d_pipeline_layout"),
+            bind_group_layouts: &[Some(&bind_group_layout)],
+            immediate_size: 0,
+        });
+        let vertex_layout = wgpu::VertexBufferLayout {
+            array_stride: std::mem::size_of::<Mesh3DVertex>() as u64,
+            step_mode: wgpu::VertexStepMode::Vertex,
+            attributes: &[
+                wgpu::VertexAttribute {
+                    format: wgpu::VertexFormat::Float32x3,
+                    offset: 0,
+                    shader_location: 0,
+                },
+                wgpu::VertexAttribute {
+                    format: wgpu::VertexFormat::Float32x3,
+                    offset: 12,
+                    shader_location: 1,
+                },
+                wgpu::VertexAttribute {
+                    format: wgpu::VertexFormat::Float32x4,
+                    offset: 24,
+                    shader_location: 2,
+                },
+            ],
+        };
+        let make_pipeline = |topology, depth_bias: wgpu::DepthBiasState| {
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("mesh_3d_pipeline"),
+                layout: Some(&pipeline_layout),
+                vertex: wgpu::VertexState {
+                    module: &shader,
+                    entry_point: Some("vs_main"),
+                    buffers: std::slice::from_ref(&vertex_layout),
+                    compilation_options: Default::default(),
+                },
+                primitive: wgpu::PrimitiveState {
+                    topology,
+                    strip_index_format: None,
+                    front_face: wgpu::FrontFace::Ccw,
+                    // Scientific meshes may have inconsistent winding. Keep
+                    // both sides visible and let the shader use two-sided light.
+                    cull_mode: None,
+                    unclipped_depth: false,
+                    polygon_mode: wgpu::PolygonMode::Fill,
+                    conservative: false,
+                },
+                depth_stencil: Some(wgpu::DepthStencilState {
+                    format: wgpu::TextureFormat::Depth32Float,
+                    depth_write_enabled: Some(true),
+                    depth_compare: Some(wgpu::CompareFunction::LessEqual),
+                    stencil: Default::default(),
+                    bias: depth_bias,
+                }),
+                multisample: wgpu::MultisampleState::default(),
+                fragment: Some(wgpu::FragmentState {
+                    module: &shader,
+                    entry_point: Some(if topology == wgpu::PrimitiveTopology::LineList {
+                        "fs_wireframe"
+                    } else {
+                        "fs_main"
+                    }),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: target_format,
+                        blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                    compilation_options: Default::default(),
+                }),
+                cache: None,
+                multiview_mask: None,
+            })
+        };
+        let surface_pipeline =
+            make_pipeline(wgpu::PrimitiveTopology::TriangleList, Default::default());
+        let wire_pipeline = make_pipeline(
+            wgpu::PrimitiveTopology::LineList,
+            // WGPU rejects depth bias for line topology. The depth comparison
+            // remains LessEqual so mesh edges are still visible on coplanar
+            // surfaces without creating an invalid adapter pipeline.
+            Default::default(),
+        );
+        let triad_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("mesh_3d_orientation_triad_pipeline"),
+            layout: Some(&pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_triad"),
+                buffers: std::slice::from_ref(&vertex_layout),
+                compilation_options: Default::default(),
+            },
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::LineList,
+                strip_index_format: None,
+                front_face: wgpu::FrontFace::Ccw,
+                cull_mode: None,
+                unclipped_depth: false,
+                polygon_mode: wgpu::PolygonMode::Fill,
+                conservative: false,
+            },
+            // This is an overlay, but it shares the surface pass so its
+            // pipeline must declare the same depth format. `Always` with
+            // writes disabled keeps the triad visible without changing the
+            // surface depth buffer.
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: wgpu::TextureFormat::Depth32Float,
+                depth_write_enabled: Some(false),
+                depth_compare: Some(wgpu::CompareFunction::Always),
+                stencil: Default::default(),
+                bias: Default::default(),
+            }),
+            multisample: wgpu::MultisampleState::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs_triad"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: target_format,
+                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: Default::default(),
+            }),
+            cache: None,
+            multiview_mask: None,
+        });
+        let pipelines = Rc::new(WgpuMesh3DPipelines {
+            bind_group_layout,
+            surface_pipeline,
+            wire_pipeline,
+            triad_pipeline,
+        });
+        cache.insert(key, Rc::downgrade(&pipelines));
+        pipelines
+    })
+}
+
 #[cfg(not(test))]
 struct WgpuMesh3DResources {
     geometry_rev: GeometryRevision,
     field_rev: FieldRevision,
+    target_format: wgpu::TextureFormat,
     vertices: wgpu::Buffer,
     values: wgpu::Buffer,
     indices: wgpu::Buffer,
@@ -241,9 +458,7 @@ struct WgpuMesh3DResources {
     /// queue write.
     triad_cache: BufferUploadCache,
     bind_group: wgpu::BindGroup,
-    surface_pipeline: wgpu::RenderPipeline,
-    wire_pipeline: wgpu::RenderPipeline,
-    triad_pipeline: wgpu::RenderPipeline,
+    pipelines: Rc<WgpuMesh3DPipelines>,
     triad: wgpu::Buffer,
     index_count: u32,
     edge_count: u32,
@@ -298,6 +513,7 @@ struct WgpuMesh3DDraw {
     state: std::rc::Rc<std::cell::RefCell<crate::mesh::gpu::MeshSceneState>>,
     camera: std::rc::Rc<std::cell::RefCell<Camera3D>>,
     resources: std::rc::Rc<std::cell::RefCell<Option<WgpuMesh3DResources>>>,
+    cached_pipelines: RefCell<Option<(usize, wgpu::TextureFormat, Rc<WgpuMesh3DPipelines>)>>,
 }
 
 #[cfg(not(test))]
@@ -342,8 +558,10 @@ struct Mesh3DUniforms {
 impl WgpuMesh3DResources {
     fn new(
         ctx: &gpui_wgpu::WgpuContext,
+        target_format: wgpu::TextureFormat,
         state: &crate::mesh::gpu::MeshSceneState,
         revision: GeometryRevision,
+        pipelines: Rc<WgpuMesh3DPipelines>,
     ) -> Self {
         let empty_upload = MeshUpload {
             positions_f32: Vec::new(),
@@ -412,34 +630,9 @@ impl WgpuMesh3DResources {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("mesh_3d_bind_group_layout"),
-            entries: &[
-                wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: wgpu::ShaderStages::VERTEX,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Storage { read_only: true },
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                },
-            ],
-        });
         let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("mesh_3d_bind_group"),
-            layout: &bind_group_layout,
+            layout: &pipelines.bind_group_layout,
             entries: &[
                 wgpu::BindGroupEntry {
                     binding: 0,
@@ -451,138 +644,11 @@ impl WgpuMesh3DResources {
                 },
             ],
         });
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("mesh_3d_shader"),
-            source: wgpu::ShaderSource::Wgsl(super::shaders3d::wgsl().into()),
-        });
-        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("mesh_3d_pipeline_layout"),
-            bind_group_layouts: &[Some(&bind_group_layout)],
-            immediate_size: 0,
-        });
-        let vertex_layout = wgpu::VertexBufferLayout {
-            array_stride: std::mem::size_of::<Mesh3DVertex>() as u64,
-            step_mode: wgpu::VertexStepMode::Vertex,
-            attributes: &[
-                wgpu::VertexAttribute {
-                    format: wgpu::VertexFormat::Float32x3,
-                    offset: 0,
-                    shader_location: 0,
-                },
-                wgpu::VertexAttribute {
-                    format: wgpu::VertexFormat::Float32x3,
-                    offset: 12,
-                    shader_location: 1,
-                },
-                wgpu::VertexAttribute {
-                    format: wgpu::VertexFormat::Float32x4,
-                    offset: 24,
-                    shader_location: 2,
-                },
-            ],
-        };
-        let pipeline = |topology, depth_bias: wgpu::DepthBiasState| {
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some("mesh_3d_pipeline"),
-                layout: Some(&pipeline_layout),
-                vertex: wgpu::VertexState {
-                    module: &shader,
-                    entry_point: Some("vs_main"),
-                    buffers: std::slice::from_ref(&vertex_layout),
-                    compilation_options: Default::default(),
-                },
-                primitive: wgpu::PrimitiveState {
-                    topology,
-                    strip_index_format: None,
-                    front_face: wgpu::FrontFace::Ccw,
-                    // Scientific meshes may have inconsistent winding. Keep
-                    // both sides visible and let the shader use two-sided light.
-                    cull_mode: None,
-                    unclipped_depth: false,
-                    polygon_mode: wgpu::PolygonMode::Fill,
-                    conservative: false,
-                },
-                depth_stencil: Some(wgpu::DepthStencilState {
-                    format: wgpu::TextureFormat::Depth32Float,
-                    depth_write_enabled: Some(true),
-                    depth_compare: Some(wgpu::CompareFunction::LessEqual),
-                    stencil: Default::default(),
-                    bias: depth_bias,
-                }),
-                multisample: wgpu::MultisampleState::default(),
-                fragment: Some(wgpu::FragmentState {
-                    module: &shader,
-                    entry_point: Some(if topology == wgpu::PrimitiveTopology::LineList {
-                        "fs_wireframe"
-                    } else {
-                        "fs_main"
-                    }),
-                    targets: &[Some(wgpu::ColorTargetState {
-                        format: ctx.color_texture_format(),
-                        blend: Some(wgpu::BlendState::ALPHA_BLENDING),
-                        write_mask: wgpu::ColorWrites::ALL,
-                    })],
-                    compilation_options: Default::default(),
-                }),
-                cache: None,
-                multiview_mask: None,
-            })
-        };
-        let surface_pipeline = pipeline(wgpu::PrimitiveTopology::TriangleList, Default::default());
-        let wire_pipeline = pipeline(
-            wgpu::PrimitiveTopology::LineList,
-            // WGPU rejects depth bias for line topology. The depth comparison
-            // remains LessEqual so mesh edges are still visible on coplanar
-            // surfaces without creating an invalid adapter pipeline.
-            Default::default(),
-        );
-        let triad_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("mesh_3d_orientation_triad_pipeline"),
-            layout: Some(&pipeline_layout),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vs_triad"),
-                buffers: std::slice::from_ref(&vertex_layout),
-                compilation_options: Default::default(),
-            },
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::LineList,
-                strip_index_format: None,
-                front_face: wgpu::FrontFace::Ccw,
-                cull_mode: None,
-                unclipped_depth: false,
-                polygon_mode: wgpu::PolygonMode::Fill,
-                conservative: false,
-            },
-            // This is an overlay, but it shares the surface pass so its
-            // pipeline must declare the same depth format. `Always` with
-            // writes disabled keeps the triad visible without changing the
-            // surface depth buffer.
-            depth_stencil: Some(wgpu::DepthStencilState {
-                format: wgpu::TextureFormat::Depth32Float,
-                depth_write_enabled: Some(false),
-                depth_compare: Some(wgpu::CompareFunction::Always),
-                stencil: Default::default(),
-                bias: Default::default(),
-            }),
-            multisample: wgpu::MultisampleState::default(),
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fs_triad"),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: ctx.color_texture_format(),
-                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-                compilation_options: Default::default(),
-            }),
-            cache: None,
-            multiview_mask: None,
-        });
         let (depth_texture, depth_view) = make_targets(ctx, 1, 1);
         Self {
             geometry_rev: revision,
             field_rev: FieldRevision(0),
+            target_format,
             vertices: vertex_buffer,
             values: value_buffer,
             indices: index_buffer,
@@ -591,9 +657,7 @@ impl WgpuMesh3DResources {
             uniform_cache: BufferUploadCache::new(),
             triad_cache: BufferUploadCache::new(),
             bind_group,
-            surface_pipeline,
-            wire_pipeline,
-            triad_pipeline,
+            pipelines,
             triad,
             index_count: render_upload.indices.len() as u32,
             edge_count: render_upload.edge_indices.len() as u32,
@@ -869,9 +933,9 @@ fn triad_vertices(camera: &Camera3D) -> [Mesh3DVertex; 6] {
 }
 
 #[cfg(not(test))]
-fn expand_cell_upload(upload: &MeshUpload) -> MeshUpload {
+fn expand_cell_upload(upload: &MeshUpload) -> Cow<'_, MeshUpload> {
     if upload.cell_values_f32.is_none() {
-        return upload.clone();
+        return Cow::Borrowed(upload);
     }
 
     let mut expanded = crate::mesh::expand_cell_shading(upload);
@@ -894,7 +958,7 @@ fn expand_cell_upload(upload: &MeshUpload) -> MeshUpload {
             ]
         })
         .collect();
-    expanded
+    Cow::Owned(expanded)
 }
 
 #[cfg(not(test))]
@@ -925,7 +989,7 @@ impl gpui_wgpu::WgpuCustomDraw for WgpuMesh3DDraw {
         ctx: &gpui_wgpu::WgpuContext,
         encoder: &mut wgpu::CommandEncoder,
         target: &wgpu::TextureView,
-        _target_format: wgpu::TextureFormat,
+        target_format: wgpu::TextureFormat,
         target_size: [u32; 2],
         bounds: gpui::Bounds<gpui::Pixels>,
         _full_bounds: gpui::Bounds<gpui::Pixels>,
@@ -952,11 +1016,27 @@ impl gpui_wgpu::WgpuCustomDraw for WgpuMesh3DDraw {
         let mut geometry_upload_time = None;
         if resources.as_ref().is_none_or(|resource| {
             resource.geometry_rev != revision
+                || resource.target_format != target_format
                 || resource.value_count != expected_field_layout.value_count
                 || resource.value_is_cell != expected_field_layout.is_cell
         }) {
             let geometry_started = Instant::now();
-            let mut created = WgpuMesh3DResources::new(ctx, &state, revision);
+            let device_id = Arc::as_ptr(&ctx.device) as usize;
+            let pipelines = {
+                let mut cached = self.cached_pipelines.borrow_mut();
+                if let Some((cached_dev, cached_fmt, ref pipes)) = *cached
+                    && cached_dev == device_id
+                    && cached_fmt == target_format
+                {
+                    Rc::clone(pipes)
+                } else {
+                    let pipes = cached_mesh_3d_pipelines(ctx, target_format);
+                    *cached = Some((device_id, target_format, Rc::clone(&pipes)));
+                    pipes
+                }
+            };
+            let mut created =
+                WgpuMesh3DResources::new(ctx, target_format, &state, revision, pipelines);
             // The newly allocated scalar buffer is initialized from the
             // current retained upload, so do not count that initialization as
             // a later field-only queue write.
@@ -1052,15 +1132,15 @@ impl gpui_wgpu::WgpuCustomDraw for WgpuMesh3DDraw {
             pass.set_scissor_rect(x, y, viewport_width, viewport_height);
             pass.set_bind_group(0, &resources.bind_group, &[]);
             pass.set_vertex_buffer(0, resources.vertices.slice(..));
-            pass.set_pipeline(&resources.surface_pipeline);
+            pass.set_pipeline(&resources.pipelines.surface_pipeline);
             pass.set_index_buffer(resources.indices.slice(..), wgpu::IndexFormat::Uint32);
             pass.draw_indexed(0..resources.index_count, 0, 0..1);
             if state.color.wireframe && resources.edge_count > 0 {
-                pass.set_pipeline(&resources.wire_pipeline);
+                pass.set_pipeline(&resources.pipelines.wire_pipeline);
                 pass.set_index_buffer(resources.edges.slice(..), wgpu::IndexFormat::Uint32);
                 pass.draw_indexed(0..resources.edge_count, 0, 0..1);
             }
-            pass.set_pipeline(&resources.triad_pipeline);
+            pass.set_pipeline(&resources.pipelines.triad_pipeline);
             pass.set_vertex_buffer(0, resources.triad.slice(..));
             pass.draw(0..resources.triad_count, 0..1);
         };
@@ -1096,6 +1176,7 @@ impl WgpuMesh3DRenderer {
                 state: state.clone(),
                 camera: camera.clone(),
                 resources: resources.clone(),
+                cached_pipelines: RefCell::new(None),
             })),
         );
         let custom_id = gpui::register_custom_draw(draw);

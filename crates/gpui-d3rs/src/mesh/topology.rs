@@ -1,4 +1,47 @@
 use std::collections::HashMap;
+use std::hash::{BuildHasherDefault, Hasher};
+
+/// Fast non-cryptographic Fx-style hasher for packed `u64` undirected edge keys.
+/// Avoids `SipHash` overhead during `MeshTopology::build` on 100k–200k triangle meshes.
+#[derive(Default)]
+struct FxHasher {
+    hash: u64,
+}
+
+impl FxHasher {
+    const K: u64 = 0x517c_c1b7_2722_0a95;
+
+    #[inline]
+    fn add_word(&mut self, word: u64) {
+        self.hash = (self.hash.rotate_left(5) ^ word).wrapping_mul(Self::K);
+    }
+}
+
+impl Hasher for FxHasher {
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        for &byte in bytes {
+            self.add_word(u64::from(byte));
+        }
+    }
+
+    #[inline]
+    fn write_u32(&mut self, i: u32) {
+        self.add_word(u64::from(i));
+    }
+
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.add_word(i);
+    }
+
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.hash
+    }
+}
+
+type FxHashMap<K, V> = HashMap<K, V, BuildHasherDefault<FxHasher>>;
 
 /// Unique-edge and adjacency data derived once per geometry revision.
 /// Edge endpoints are stored sorted (min, max); winding-independent.
@@ -19,7 +62,8 @@ impl MeshTopology {
     /// Build via a hash map on sorted endpoint pairs, then canonicalize the
     /// unique-edge order for deterministic downstream uploads.
     pub fn build(triangles: &[[u32; 3]]) -> Self {
-        let mut edge_index: HashMap<(u32, u32), u32> = HashMap::with_capacity(triangles.len() * 2);
+        let mut edge_index: FxHashMap<u64, u32> =
+            FxHashMap::with_capacity_and_hasher(triangles.len() * 2, BuildHasherDefault::default());
         let mut unique_edges: Vec<[u32; 2]> = Vec::with_capacity(triangles.len() * 2);
         let mut edge_triangles: Vec<[u32; 2]> = Vec::with_capacity(triangles.len() * 2);
         let mut triangle_edges: Vec<[u32; 3]> = Vec::with_capacity(triangles.len());
@@ -30,10 +74,11 @@ impl MeshTopology {
             for slot in 0..3 {
                 let a = tri[(slot + 1) % 3];
                 let b = tri[(slot + 2) % 3];
-                let key = if a < b { (a, b) } else { (b, a) };
+                let (lo, hi) = if a < b { (a, b) } else { (b, a) };
+                let key = (u64::from(lo) << 32) | u64::from(hi);
                 let ei = *edge_index.entry(key).or_insert_with(|| {
                     let e = unique_edges.len() as u32;
-                    unique_edges.push([key.0, key.1]);
+                    unique_edges.push([lo, hi]);
                     edge_triangles.push([u32::MAX, u32::MAX]);
                     e
                 });
@@ -52,7 +97,7 @@ impl MeshTopology {
         // deterministic: independent of triangle order and winding.
         // Remap triangle_edges and edge_triangles accordingly.
         let mut order: Vec<u32> = (0..unique_edges.len() as u32).collect();
-        order.sort_by_key(|&i| unique_edges[i as usize]);
+        order.sort_unstable_by_key(|&i| unique_edges[i as usize]);
         let mut remap = vec![0u32; unique_edges.len()];
         for (new_i, &old_i) in order.iter().enumerate() {
             remap[old_i as usize] = new_i as u32;

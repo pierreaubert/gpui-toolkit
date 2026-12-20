@@ -33,3 +33,23 @@ fn dropdown_placement_flips_when_space_below_is_short() {
     assert!(up);
     assert_eq!(cap, 192.0);
 }
+
+#[test]
+fn bounded_select_cache_evicts_oldest_without_clearing_live_entries() {
+    let mut cache = super::BoundedSelectCache::new(3);
+    cache.insert("a", 1);
+    cache.insert("b", 2);
+    cache.insert("c", 3);
+    // Updating an existing key must not evict or duplicate order entries.
+    assert_eq!(cache.insert("b", 20), Some(2));
+    assert_eq!(cache.get(&"a"), Some(&1));
+    assert_eq!(cache.get(&"b"), Some(&20));
+    assert_eq!(cache.get(&"c"), Some(&3));
+
+    // Inserting a fourth key evicts only the oldest ("a"), preserving "b" and "c".
+    cache.insert("d", 4);
+    assert_eq!(cache.get(&"a"), None);
+    assert_eq!(cache.get(&"b"), Some(&20));
+    assert_eq!(cache.get(&"c"), Some(&3));
+    assert_eq!(cache.get(&"d"), Some(&4));
+}

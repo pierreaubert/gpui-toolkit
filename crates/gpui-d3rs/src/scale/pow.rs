@@ -33,6 +33,14 @@ pub struct PowScale {
     range_max: f64,
     exponent: f64,
     clamped: bool,
+    // Precomputed endpoint transcendentals and reciprocal spans to avoid
+    // repeating 2x `powf` + divisions on every `scale()` / `invert()` call.
+    pow_min: f64,
+    pow_span: f64,
+    inv_pow_span: f64,
+    inv_exponent: f64,
+    range_span: f64,
+    inv_range_span: f64,
 }
 
 impl Default for PowScale {
@@ -44,20 +52,62 @@ impl Default for PowScale {
 impl PowScale {
     /// Create a new power scale with default domain [0, 1], range [0, 1], and exponent 1
     pub fn new() -> Self {
-        Self {
+        let mut scale = Self {
             domain_min: 0.0,
             domain_max: 1.0,
             range_min: 0.0,
             range_max: 1.0,
             exponent: 1.0,
             clamped: false,
+            pow_min: 0.0,
+            pow_span: 1.0,
+            inv_pow_span: 1.0,
+            inv_exponent: 1.0,
+            range_span: 1.0,
+            inv_range_span: 1.0,
+        };
+        scale.recompute_cache();
+        scale
+    }
+
+    #[inline]
+    fn pow_with_exp(x: f64, exponent: f64) -> f64 {
+        if exponent == 1.0 {
+            x
+        } else if exponent == 0.5 {
+            if x < 0.0 { -(-x).sqrt() } else { x.sqrt() }
+        } else if exponent == 2.0 {
+            if x < 0.0 { -(x * x) } else { x * x }
+        } else if x < 0.0 {
+            -(-x).powf(exponent)
+        } else {
+            x.powf(exponent)
         }
+    }
+
+    fn recompute_cache(&mut self) {
+        self.pow_min = Self::pow_with_exp(self.domain_min, self.exponent);
+        let pow_max = Self::pow_with_exp(self.domain_max, self.exponent);
+        self.pow_span = pow_max - self.pow_min;
+        self.inv_pow_span = if self.pow_span == 0.0 {
+            0.0
+        } else {
+            1.0 / self.pow_span
+        };
+        self.inv_exponent = 1.0 / self.exponent;
+        self.range_span = self.range_max - self.range_min;
+        self.inv_range_span = if self.range_span == 0.0 {
+            0.0
+        } else {
+            1.0 / self.range_span
+        };
     }
 
     /// Set the domain (input extent)
     pub fn domain(mut self, min: f64, max: f64) -> Self {
         self.domain_min = min;
         self.domain_max = max;
+        self.recompute_cache();
         self
     }
 
@@ -65,6 +115,7 @@ impl PowScale {
     pub fn range(mut self, min: f64, max: f64) -> Self {
         self.range_min = min;
         self.range_max = max;
+        self.recompute_cache();
         self
     }
 
@@ -76,6 +127,7 @@ impl PowScale {
     /// - 2.0: quadratic
     pub fn exponent(mut self, exp: f64) -> Self {
         self.exponent = exp;
+        self.recompute_cache();
         self
     }
 
@@ -96,6 +148,7 @@ impl PowScale {
         let step = nice_number(range / (count as f64), true);
         self.domain_min = (self.domain_min / step).floor() * step;
         self.domain_max = (self.domain_max / step).ceil() * step;
+        self.recompute_cache();
         self
     }
 
@@ -125,21 +178,15 @@ impl PowScale {
     }
 
     /// Apply power transform (handles negative values)
+    #[inline]
     fn pow(&self, x: f64) -> f64 {
-        if x < 0.0 {
-            -(-x).powf(self.exponent)
-        } else {
-            x.powf(self.exponent)
-        }
+        Self::pow_with_exp(x, self.exponent)
     }
 
     /// Apply inverse power transform (handles negative values)
+    #[inline]
     fn pow_inv(&self, x: f64) -> f64 {
-        if x < 0.0 {
-            -(-x).powf(1.0 / self.exponent)
-        } else {
-            x.powf(1.0 / self.exponent)
-        }
+        Self::pow_with_exp(x, self.inv_exponent)
     }
 }
 
@@ -151,16 +198,13 @@ impl Scale<f64, f64> for PowScale {
             value
         };
 
-        let pow_min = self.pow(self.domain_min);
-        let pow_max = self.pow(self.domain_max);
-        let pow_span = pow_max - pow_min;
-        if pow_span == 0.0 {
+        if self.pow_span == 0.0 {
             return f64::midpoint(self.range_min, self.range_max);
         }
         let pow_value = self.pow(value);
 
-        let t = (pow_value - pow_min) / pow_span;
-        self.range_min + t * (self.range_max - self.range_min)
+        let t = (pow_value - self.pow_min) * self.inv_pow_span;
+        self.range_min + t * self.range_span
     }
 
     fn invert(&self, value: f64) -> Option<f64> {
@@ -170,15 +214,12 @@ impl Scale<f64, f64> for PowScale {
             value
         };
 
-        let range_span = self.range_max - self.range_min;
-        if range_span == 0.0 {
+        if self.range_span == 0.0 {
             return Some(f64::midpoint(self.domain_min, self.domain_max));
         }
 
-        let t = (value - self.range_min) / range_span;
-        let pow_min = self.pow(self.domain_min);
-        let pow_max = self.pow(self.domain_max);
-        let pow_value = pow_min + t * (pow_max - pow_min);
+        let t = (value - self.range_min) * self.inv_range_span;
+        let pow_value = self.pow_min + t * self.pow_span;
 
         Some(self.pow_inv(pow_value))
     }

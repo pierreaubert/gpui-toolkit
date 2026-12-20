@@ -31,11 +31,14 @@ use d3rs::render2d::{Renderer2D, VelloBackend};
 use d3rs::text::{GlyphTextConfig, render_glyph_text};
 use gpui::prelude::*;
 use gpui::{
-    ElementId, IntoElement, PathBuilder, Rgba, canvas, div, hsla, point, px, rgb,
+    Bounds, ElementId, IntoElement, MouseButton, PathBuilder, Pixels, Rgba, canvas, div, hsla,
+    point, px, rgb,
 };
 use gpui_design::DesignSystem;
+use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::fmt::Write;
+use std::panic::Location;
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -57,6 +60,9 @@ use tiling_method::compute_treemap;
 /// Treemap chart builder.
 #[allow(clippy::type_complexity)]
 pub struct Treemap {
+    id: Option<ElementId>,
+    #[cfg_attr(not(feature = "vello"), allow(dead_code))]
+    caller: &'static Location<'static>,
     root: TreemapNode,
     title: Option<String>,
     tiling_method: TilingMethod,
@@ -97,6 +103,23 @@ fn treemap_canvas_handles(
 }
 
 impl Treemap {
+    /// Set an explicit GPUI element ID for stable retained rendering across sibling charts.
+    pub fn id(mut self, id: impl Into<ElementId>) -> Self {
+        self.id = Some(id.into());
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn resolved_vello_id(&self) -> ElementId {
+        crate::resolved_chart_element_id(
+            self.id.as_ref(),
+            self.caller,
+            self.title.as_deref(),
+            "px-treemap",
+            0,
+        )
+    }
+
     /// Compute renderer-independent layout rectangles in a zero-based viewport.
     pub fn layout(&self, width: f64, height: f64) -> Result<Vec<TreemapRect>, ChartError> {
         if !width.is_finite() || !height.is_finite() || width <= 0.0 || height <= 0.0 {
@@ -458,11 +481,7 @@ impl Treemap {
 
         let color_scheme = self.color_scheme.unwrap_or_else(ColorScheme::tableau10);
 
-        // Precompute per-rect colors and group by fill color so the canvas paint
-        // callback can emit one path per color group instead of one quad per rect.
         let mut draw_data: Vec<RectDrawData> = Vec::with_capacity(rects.len());
-        let mut groups: BTreeMap<(u32, u32, u32, u32), Vec<usize>> = BTreeMap::new();
-
         for rect in rects {
             let color = color_scheme.color(rect.category_index);
             let rgba = Rgba {
@@ -477,13 +496,6 @@ impl Treemap {
                 b: rgba.b * 0.7,
                 a: 1.0,
             };
-            let key = (
-                color.r.to_bits(),
-                color.g.to_bits(),
-                color.b.to_bits(),
-                color.a.to_bits(),
-            );
-            let idx = draw_data.len();
             draw_data.push(RectDrawData {
                 x0: rect.x0,
                 y0: rect.y0,
@@ -494,7 +506,6 @@ impl Treemap {
                 fill: rgba,
                 border,
             });
-            groups.entry(key).or_default().push(idx);
         }
 
         // Labels are emitted only for rects large enough to be legible.
@@ -530,63 +541,79 @@ impl Treemap {
             }
         }
 
+        #[cfg(feature = "vello")]
+        let vello_elem_id = crate::resolved_chart_element_id(
+            self.id.as_ref(),
+            self.caller,
+            self.title.as_deref(),
+            "px-treemap",
+            0,
+        );
         let draw_data = Rc::new(draw_data);
-        let groups = Rc::new(groups);
-
-        let draw_data_for_click = Rc::clone(&draw_data);
+        let draw_data_for_click = self.on_click.as_ref().map(|_| Rc::clone(&draw_data));
         let on_click = self.on_click;
         let renderer_2d = self.renderer_2d;
         let vello_backend = self.vello_backend;
-        #[cfg(feature = "vello")]
-        let vello_draw_data = (renderer_2d == Renderer2D::Vello).then(|| Rc::clone(&draw_data));
 
-        let legacy_canvas_element = canvas(
-            move |_bounds, _window, _cx| treemap_canvas_handles(&draw_data, &groups),
-            move |bounds, (draw_data, groups), window, _cx| {
-                let origin_x: f32 = bounds.origin.x.into();
-                let origin_y: f32 = bounds.origin.y.into();
+        let build_legacy_canvas = |draw_data: SharedRectDrawData| {
+            let mut groups: RectGroups = BTreeMap::new();
+            for (idx, rect) in draw_data.iter().enumerate() {
+                let key = (
+                    rect.fill.r.to_bits(),
+                    rect.fill.g.to_bits(),
+                    rect.fill.b.to_bits(),
+                    rect.fill.a.to_bits(),
+                );
+                groups.entry(key).or_default().push(idx);
+            }
+            let groups = Rc::new(groups);
+            canvas(
+                move |_bounds, _window, _cx| treemap_canvas_handles(&draw_data, &groups),
+                move |bounds, (draw_data, groups), window, _cx| {
+                    let origin_x: f32 = bounds.origin.x.into();
+                    let origin_y: f32 = bounds.origin.y.into();
 
-                for indices in groups.values() {
-                    if indices.is_empty() {
-                        continue;
+                    for indices in groups.values() {
+                        if indices.is_empty() {
+                            continue;
+                        }
+
+                        let mut fill_builder = PathBuilder::fill();
+                        let mut stroke_builder = PathBuilder::stroke(px(1.0));
+
+                        for &idx in indices {
+                            let rect = &draw_data[idx];
+                            let x = origin_x + rect.x0 as f32;
+                            let y = origin_y + rect.y0 as f32;
+                            let w = (rect.x1 - rect.x0) as f32;
+                            let h = (rect.y1 - rect.y0) as f32;
+
+                            add_rect_to_path(&mut fill_builder, x, y, w, h);
+                            add_rect_to_path(&mut stroke_builder, x, y, w, h);
+                        }
+
+                        let first = &draw_data[indices[0]];
+                        if let Ok(path) = fill_builder.build() {
+                            window.paint_path(path, first.fill);
+                        }
+                        if let Ok(path) = stroke_builder.build() {
+                            window.paint_path(path, first.border);
+                        }
                     }
-
-                    let mut fill_builder = PathBuilder::fill();
-                    let mut stroke_builder = PathBuilder::stroke(px(1.0));
-
-                    for &idx in indices {
-                        let rect = &draw_data[idx];
-                        let x = origin_x + rect.x0 as f32;
-                        let y = origin_y + rect.y0 as f32;
-                        let w = (rect.x1 - rect.x0) as f32;
-                        let h = (rect.y1 - rect.y0) as f32;
-
-                        add_rect_to_path(&mut fill_builder, x, y, w, h);
-                        add_rect_to_path(&mut stroke_builder, x, y, w, h);
-                    }
-
-                    let first = &draw_data[indices[0]];
-                    if let Ok(path) = fill_builder.build() {
-                        window.paint_path(path, first.fill);
-                    }
-                    if let Ok(path) = stroke_builder.build() {
-                        window.paint_path(path, first.border);
-                    }
-                }
-            },
-        )
-        .w(px(plot_width as f32))
-        .h(px(plot_height as f32))
-        .absolute();
+                },
+            )
+            .w(px(plot_width as f32))
+            .h(px(plot_height as f32))
+            .absolute()
+            .into_any_element()
+        };
 
         let canvas_element: gpui::AnyElement = {
             #[cfg(feature = "vello")]
             if renderer_2d == Renderer2D::Vello {
-                let vello_draw_data = vello_draw_data
-                    .expect("Vello draw data is retained when the Vello renderer is selected");
                 let mut cache_key = d3rs::vello2d::SceneCacheKey::new();
                 cache_key.add_f64(plot_width).add_f64(plot_height);
-                for rect in vello_draw_data.iter() {
+                for rect in draw_data.iter() {
                     cache_key
                         .add_f64(rect.x0)
                         .add_f64(rect.y0)
@@ -603,23 +630,20 @@ impl Treemap {
                 }
                 let cache_key = cache_key.finish();
                 d3rs::vello2d::VelloChartElement::with_builder(move |width, height| {
-                    let rects: Vec<_> = vello_draw_data
-                        .iter()
-                        .map(|rect| (rect.x0, rect.y0, rect.x1, rect.y1, rect.fill, rect.border))
-                        .collect();
-                    treemap_chart_scene(&rects, plot_width, plot_height, width, height)
+                    treemap_draw_data_scene(&draw_data, plot_width, plot_height, width, height)
                 })
+                .id(vello_elem_id)
                 .cache_key(cache_key)
                 .backend(vello_backend)
                 .absolute()
                 .into_any_element()
             } else {
-                legacy_canvas_element.into_any_element()
+                build_legacy_canvas(draw_data)
             }
             #[cfg(not(feature = "vello"))]
             {
                 let _ = (renderer_2d, vello_backend);
-                legacy_canvas_element.into_any_element()
+                build_legacy_canvas(draw_data)
             }
         };
 
@@ -638,34 +662,56 @@ impl Treemap {
             plot_content = plot_content.child(label);
         }
 
-        // Attach interactive hit-test regions per tile so `.on_click(...)` works
-        // identically on both the default Vello path and the legacy GPUI path.
-        if let Some(handler) = on_click {
-            let hover_enabled = self.hover_enabled;
-            for (idx, rect) in draw_data_for_click.iter().enumerate() {
-                let w = (rect.x1 - rect.x0).max(0.0) as f32;
-                let h = (rect.y1 - rect.y0).max(0.0) as f32;
-                if w <= 0.0 || h <= 0.0 {
-                    continue;
-                }
-                let handler = Rc::clone(&handler);
-                let name = rect.name.clone();
-                let value = rect.value;
-                let mut hit = div()
-                    .id(ElementId::NamedInteger("treemap-tile".into(), idx as u64))
-                    .absolute()
-                    .left(px(rect.x0 as f32))
-                    .top(px(rect.y0 as f32))
-                    .w(px(w))
-                    .h(px(h))
-                    .on_click(move |_event, _window, _cx| {
-                        handler(&name, value);
-                    });
-                if hover_enabled {
-                    hit = hit.cursor_pointer();
-                }
-                plot_content = plot_content.child(hit);
+        // Single overlay hit-test handler for `.on_click(...)` across both the
+        // default Vello path and the legacy GPUI path — avoids O(N) per-tile
+        // GPUI divs and boxed closures.
+        if let (Some(handler), Some(draw_data_for_click)) = (on_click, draw_data_for_click) {
+            let bounds_cell: Rc<Cell<Option<Bounds<Pixels>>>> = Rc::new(Cell::new(None));
+            let bounds_for_prepaint = Rc::clone(&bounds_cell);
+            let bounds_tracker = canvas(
+                move |bounds, _window, _cx| {
+                    bounds_for_prepaint.set(Some(bounds));
+                },
+                |_bounds, (), _window, _cx| {},
+            )
+            .size_full();
+
+            let mut overlay = div()
+                .absolute()
+                .inset_0()
+                .size_full()
+                .child(bounds_tracker)
+                .on_mouse_down(MouseButton::Left, move |event, _window, _cx| {
+                    let Some(bounds) = bounds_cell.get() else {
+                        return;
+                    };
+                    let bw = f64::from(f32::from(bounds.size.width));
+                    let bh = f64::from(f32::from(bounds.size.height));
+                    if bw <= 0.0 || bh <= 0.0 {
+                        return;
+                    }
+                    let local_x =
+                        f64::from(f32::from(event.position.x) - f32::from(bounds.origin.x));
+                    let local_y =
+                        f64::from(f32::from(event.position.y) - f32::from(bounds.origin.y));
+                    let px_x = if plot_width > 0.0 {
+                        local_x * (plot_width / bw)
+                    } else {
+                        local_x
+                    };
+                    let px_y = if plot_height > 0.0 {
+                        local_y * (plot_height / bh)
+                    } else {
+                        local_y
+                    };
+                    if let Some(rect) = hit_test_treemap_rect(&draw_data_for_click, px_x, px_y) {
+                        handler(&rect.name, rect.value);
+                    }
+                });
+            if self.hover_enabled {
+                overlay = overlay.cursor_pointer();
             }
+            plot_content = plot_content.child(overlay);
         }
 
         // Build container
@@ -705,8 +751,21 @@ impl Treemap {
     }
 }
 
+/// Hit-test a point in plot-local coordinates against prepared treemap tiles.
+fn hit_test_treemap_rect(rects: &[RectDrawData], x: f64, y: f64) -> Option<&RectDrawData> {
+    rects.iter().rev().find(|rect| {
+        rect.x1 > rect.x0
+            && rect.y1 > rect.y0
+            && x >= rect.x0
+            && x <= rect.x1
+            && y >= rect.y0
+            && y <= rect.y1
+    })
+}
+
 /// Build a backend-neutral Vello scene for prepared treemap rectangles.
 #[cfg(feature = "vello")]
+#[allow(dead_code)]
 pub fn treemap_chart_scene(
     rectangles: &[(f64, f64, f64, f64, Rgba, Rgba)],
     source_width: f64,
@@ -714,7 +773,43 @@ pub fn treemap_chart_scene(
     width: f32,
     height: f32,
 ) -> d3rs::vello2d::ChartScene {
-    use d3rs::vello2d::kurbo::{Rect, Shape, Stroke};
+    treemap_scene_from_iter(
+        rectangles.iter().copied(),
+        source_width,
+        source_height,
+        width,
+        height,
+    )
+}
+
+#[cfg(feature = "vello")]
+fn treemap_draw_data_scene(
+    draw_data: &[RectDrawData],
+    source_width: f64,
+    source_height: f64,
+    width: f32,
+    height: f32,
+) -> d3rs::vello2d::ChartScene {
+    treemap_scene_from_iter(
+        draw_data
+            .iter()
+            .map(|r| (r.x0, r.y0, r.x1, r.y1, r.fill, r.border)),
+        source_width,
+        source_height,
+        width,
+        height,
+    )
+}
+
+#[cfg(feature = "vello")]
+fn treemap_scene_from_iter(
+    rectangles: impl Iterator<Item = (f64, f64, f64, f64, Rgba, Rgba)>,
+    source_width: f64,
+    source_height: f64,
+    width: f32,
+    height: f32,
+) -> d3rs::vello2d::ChartScene {
+    use d3rs::vello2d::kurbo::{BezPath, Stroke};
     use d3rs::vello2d::peniko::{Brush, Color};
 
     let sx = if source_width > 0.0 {
@@ -727,16 +822,41 @@ pub fn treemap_chart_scene(
     } else {
         1.0
     };
+
+    // Batch disjoint treemap rectangles by fill and border color so each color
+    // group emits a single `BezPath` with zero `Rect::to_path` allocations.
+    let color_key = |c: Rgba| (c.r.to_bits(), c.g.to_bits(), c.b.to_bits(), c.a.to_bits());
+    let mut fill_groups: BTreeMap<RectGroupKey, (Rgba, BezPath)> = BTreeMap::new();
+    let mut border_groups: BTreeMap<RectGroupKey, (Rgba, BezPath)> = BTreeMap::new();
+
+    for (x0, y0, x1, y1, fill, border) in rectangles {
+        let rx0 = x0 * sx;
+        let ry0 = y0 * sy;
+        let rx1 = x1 * sx;
+        let ry1 = y1 * sy;
+        let (_, fill_path) = fill_groups
+            .entry(color_key(fill))
+            .or_insert_with(|| (fill, BezPath::new()));
+        crate::push_rect_path(fill_path, rx0, ry0, rx1, ry1);
+
+        let (_, border_path) = border_groups
+            .entry(color_key(border))
+            .or_insert_with(|| (border, BezPath::new()));
+        crate::push_rect_path(border_path, rx0, ry0, rx1, ry1);
+    }
+
     let mut scene = d3rs::vello2d::ChartScene::new();
-    for &(x0, y0, x1, y1, fill, border) in rectangles {
-        let rect = Rect::new(x0 * sx, y0 * sy, x1 * sx, y1 * sy);
-        scene.fill_rect(
-            rect,
+    for (fill, path) in fill_groups.into_values() {
+        scene.fill_path(
+            path,
             Brush::Solid(Color::new([fill.r, fill.g, fill.b, fill.a])),
         );
+    }
+    let stroke = Stroke::new(1.0);
+    for (border, path) in border_groups.into_values() {
         scene.stroke_path(
-            rect.to_path(0.1),
-            Stroke::new(1.0),
+            path,
+            stroke.clone(),
             Brush::Solid(Color::new([border.r, border.g, border.b, border.a])),
         );
     }

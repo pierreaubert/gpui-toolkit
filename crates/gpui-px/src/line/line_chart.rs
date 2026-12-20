@@ -1621,7 +1621,7 @@ impl LineChart {
         if matches!(self.y_scale_type, ScaleType::Log) && self.y_tick_format.is_none() {
             let y_ticks = generate_log_ticks(y_min, y_max);
             y_axis_config = y_axis_config
-                .with_tick_values(y_ticks)
+                .with_tick_values(y_ticks.to_vec())
                 .with_formatter(format_log_tick);
         }
         if let Some(ref label) = self.y_label {
@@ -1632,7 +1632,7 @@ impl LineChart {
         if matches!(self.x_scale_type, ScaleType::Log) && self.x_tick_format.is_none() {
             let x_ticks = generate_log_ticks(x_min, x_max);
             x_axis_config = x_axis_config
-                .with_tick_values(x_ticks)
+                .with_tick_values(x_ticks.to_vec())
                 .with_label_angle(-45.0)
                 .with_formatter(format_log_tick);
         } else {

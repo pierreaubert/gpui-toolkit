@@ -13,12 +13,12 @@ use gpui::{
     AnyElement, App, Div, ElementId, FocusHandle, FontWeight, Hsla, MouseButton, SharedString,
     Stateful, TransformationMatrix, Window, canvas, div, px,
 };
+use rustc_hash::FxHashMap;
 use std::cell::RefCell;
-use std::collections::HashMap;
 
 thread_local! {
-    static ACCORDION_FOCUS_HANDLES: RefCell<HashMap<String, FocusHandle>> =
-        RefCell::new(HashMap::new());
+    static ACCORDION_FOCUS_HANDLES: RefCell<FxHashMap<String, FocusHandle>> =
+        RefCell::new(FxHashMap::default());
 }
 
 const MAX_ACCORDION_FOCUS_HANDLES: usize = 1024;
@@ -65,7 +65,7 @@ pub struct Accordion {
     /// Per-header focus handles resolved at render time (keyed by header
     /// element id). Empty when built without a render context; headers then
     /// stay mouse-only as before.
-    header_focus: HashMap<String, FocusHandle>,
+    header_focus: FxHashMap<String, FocusHandle>,
     header_wrapper: Option<Box<dyn Fn(&SharedString, Stateful<Div>) -> AnyElement>>,
 }
 
@@ -84,7 +84,7 @@ impl Accordion {
             bordered: true,
             rounded: true,
             content_padding: true,
-            header_focus: HashMap::new(),
+            header_focus: FxHashMap::default(),
             header_wrapper: None,
         }
     }
@@ -323,7 +323,7 @@ impl Accordion {
         bordered: bool,
         rounded: bool,
         content_padding: bool,
-        header_focus: HashMap<String, FocusHandle>,
+        header_focus: FxHashMap<String, FocusHandle>,
     ) -> Div {
         let mut container = div().flex().flex_col().w_full().min_w_0();
         if bordered {
@@ -540,7 +540,7 @@ impl Accordion {
         bordered: bool,
         rounded: bool,
         content_padding: bool,
-        header_focus: HashMap<String, FocusHandle>,
+        header_focus: FxHashMap<String, FocusHandle>,
     ) -> Div {
         let active_index = items
             .iter()

@@ -304,6 +304,16 @@ fn encode_block(raw: &[u8], compress: bool) -> String {
     }
 }
 
+fn positions_block_mode(positions: &[[f64; 3]], compress: bool) -> String {
+    let mut raw = Vec::with_capacity(positions.len() * 24);
+    for p in positions {
+        raw.extend_from_slice(&p[0].to_le_bytes());
+        raw.extend_from_slice(&p[1].to_le_bytes());
+        raw.extend_from_slice(&p[2].to_le_bytes());
+    }
+    encode_block(&raw, compress)
+}
+
 fn f64_block_mode(values: &[f64], compress: bool) -> String {
     let mut raw = Vec::with_capacity(values.len() * 8);
     for v in values {
@@ -376,13 +386,12 @@ fn write_vtu_inner(dataset: &DataSet, compress: bool) -> String {
         dataset.cell_count()
     );
     out.push_str("<Points>");
-    let points: Vec<f64> = dataset.positions.iter().flatten().copied().collect();
     data_array(
         &mut out,
         "Float64",
         None,
         3,
-        &f64_block_mode(&points, compress),
+        &positions_block_mode(&dataset.positions, compress),
     );
     out.push_str("</Points><Cells>");
     let mut conn_raw = Vec::with_capacity(dataset.cells.connectivity.len() * 4);
@@ -430,12 +439,25 @@ fn write_vtu_inner(dataset: &DataSet, compress: bool) -> String {
 
 /// One parsed `DataArray` element.
 struct RawArray<'a> {
-    name: Option<String>,
-    ty: String,
+    name: Option<&'a str>,
+    ty: &'a str,
     components: usize,
-    format: String,
+    format: &'a str,
     body: &'a str,
     offset: Option<usize>,
+}
+
+fn xml_attr<'a>(tag: &'a str, key: &str) -> Option<&'a str> {
+    let mut rest = tag;
+    while let Some(pos) = rest.find(key) {
+        let after = &rest[pos + key.len()..];
+        if let Some(quoted) = after.strip_prefix("=\"") {
+            let end = quoted.find('"')?;
+            return Some(&quoted[..end]);
+        }
+        rest = after;
+    }
+    None
 }
 
 fn parse_arrays<'a>(
@@ -456,12 +478,6 @@ fn parse_arrays<'a>(
         let after = &rest[start..];
         let tag_end = after.find('>').ok_or("unterminated VTU DataArray tag")?;
         let tag = &after[..tag_end];
-        let attr = |key: &str| -> Option<String> {
-            let pattern = format!("{key}=\"");
-            let idx = tag.find(&pattern)? + pattern.len();
-            let end = tag[idx..].find('"')? + idx;
-            Some(tag[idx..end].to_string())
-        };
         let self_closing = tag.ends_with('/');
         let (body, advance) = if self_closing {
             ("", tag_end + 1)
@@ -476,14 +492,14 @@ fn parse_arrays<'a>(
             )
         };
         arrays.push(RawArray {
-            name: attr("Name"),
-            ty: attr("type").unwrap_or_default(),
-            components: attr("NumberOfComponents")
+            name: xml_attr(tag, "Name"),
+            ty: xml_attr(tag, "type").unwrap_or(""),
+            components: xml_attr(tag, "NumberOfComponents")
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(1),
-            format: attr("format").unwrap_or_else(|| "ascii".into()),
+            format: xml_attr(tag, "format").unwrap_or("ascii"),
             body,
-            offset: attr("offset").and_then(|v| v.parse().ok()),
+            offset: xml_attr(tag, "offset").and_then(|v| v.parse().ok()),
         });
         rest = &after[advance.min(after.len())..];
         if advance == 0 {
@@ -507,7 +523,7 @@ fn decode_array(
     compressed: bool,
     budget: &mut VtuBudget,
 ) -> Result<Vec<u8>, VtuError> {
-    match array.format.as_str() {
+    match array.format {
         "binary" => {
             let payload = base64::decode(array.body)?;
             if compressed {
@@ -588,7 +604,7 @@ fn array_f64(
     budget: &mut VtuBudget,
 ) -> Result<Vec<f64>, VtuError> {
     let raw = decode_array(array, appended, compressed, budget)?;
-    let element_size = match array.ty.as_str() {
+    let element_size = match array.ty {
         "Float64" | "Double" => 8,
         "Float32" | "Float" => 4,
         other => {
@@ -606,7 +622,7 @@ fn array_f64(
             .ok_or("numeric VTU size overflow")?,
     )?;
     let count = raw.len() / element_size;
-    match array.ty.as_str() {
+    match array.ty {
         "Float64" | "Double" => collect_fallible(
             raw.as_chunks::<8>()
                 .0
@@ -634,7 +650,7 @@ fn array_i64(
     budget: &mut VtuBudget,
 ) -> Result<Vec<i64>, VtuError> {
     let raw = decode_array(array, appended, compressed, budget)?;
-    let element_size = match array.ty.as_str() {
+    let element_size = match array.ty {
         "Int64" => 8,
         "Int32" | "UInt32" => 4,
         "UInt8" => 1,
@@ -653,7 +669,7 @@ fn array_i64(
             .ok_or("numeric VTU size overflow")?,
     )?;
     let count = raw.len() / element_size;
-    match array.ty.as_str() {
+    match array.ty {
         "Int64" => collect_fallible(
             raw.as_chunks::<8>()
                 .0
@@ -689,12 +705,12 @@ fn field_from_array(
     association: Association,
     budget: &mut VtuBudget,
 ) -> Result<Option<Field>, VtuError> {
-    let Some(name) = &array.name else {
+    let Some(name) = array.name else {
         return Ok(None);
     };
     let values = array_f64(array, appended, compressed, budget)?;
     let mut field = match array.components {
-        1 => Field::scalar(name.clone(), values),
+        1 => Field::scalar(name.to_string(), values),
         3 => {
             if values.len() % 3 != 0 {
                 return Err(VtuError::Malformed(format!(
@@ -702,7 +718,7 @@ fn field_from_array(
                 )));
             }
             Field::vector(
-                name.clone(),
+                name.to_string(),
                 values
                     .as_chunks::<3>()
                     .0
@@ -717,7 +733,7 @@ fn field_from_array(
                     "tensor field '{name}' length is not a multiple of 6"
                 )));
             }
-            let mut field = Field::scalar(name.clone(), Vec::<f64>::new());
+            let mut field = Field::scalar(name.to_string(), Vec::<f64>::new());
             field.data = FieldData::Tensor(
                 values
                     .as_chunks::<6>()
@@ -735,7 +751,7 @@ fn field_from_array(
                     "complex field '{name}' length is not even"
                 )));
             }
-            let mut field = Field::scalar(name.clone(), Vec::<f64>::new());
+            let mut field = Field::scalar(name.to_string(), Vec::<f64>::new());
             field.data = FieldData::Complex(
                 values
                     .as_chunks::<2>()
@@ -847,7 +863,7 @@ fn read_vtu_impl(
     let find = |name: &str| {
         cell_arrays
             .iter()
-            .find(|a| a.name.as_deref() == Some(name))
+            .find(|a| a.name == Some(name))
             .ok_or_else(|| format!("VTU Cells section lacks '{name}'"))
     };
     let connectivity: Vec<u32> = array_i64(find("connectivity")?, appended, compressed, budget)?
@@ -1020,9 +1036,9 @@ mod tests {
         let body = binary_block(&[0; 7]);
         let array = RawArray {
             name: None,
-            ty: "Float64".into(),
+            ty: "Float64",
             components: 1,
-            format: "binary".into(),
+            format: "binary",
             body: &body,
             offset: None,
         };

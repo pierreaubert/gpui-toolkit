@@ -4,9 +4,8 @@ use super::super::types::{
 };
 use crate::api::Runtime;
 use crate::api::{
-    ContourPlotData, extract_cea2034_curves_original, fetch_available_speakers, fetch_contour_data,
-    fetch_directivity_data, fetch_measurement_plot_data, is_auth_error, measurement_image_url,
-    parse_plot,
+    ContourPlotData, fetch_available_speakers, fetch_directivity_data, fetch_measurement_plot_data,
+    fetch_speaker_data_bundle, is_auth_error, measurement_image_url, parse_plot,
 };
 use crate::auth::{ApiKey, delete_api_key, load_api_key, mask_key, save_api_key};
 use crate::render::{
@@ -55,6 +54,28 @@ pub(super) struct DirectivityGeometryCache {
     pub(super) contours: Option<Arc<[d3rs::contour::Contour]>>,
     pub(super) bands: Option<Arc<[d3rs::contour::ContourBand]>>,
     pub(super) heatmap: Option<Arc<d3rs::shape::HeatmapData>>,
+}
+
+/// Fingerprint for the memoized Vello polar contour scene.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct PolarContourCacheKey {
+    pub(super) data_revision: u64,
+    pub(super) freq_min_bits: u64,
+    pub(super) freq_max_bits: u64,
+    pub(super) colormap: Colormap,
+    pub(super) chart_only: bool,
+    pub(super) chart_size_bits: u32,
+    pub(super) grid_color_bits: [u32; 4],
+}
+
+/// Memoized batched Vello scene and SPL bounds for the polar contour view.
+#[derive(Clone)]
+pub(super) struct PolarContourCache {
+    pub(super) key: PolarContourCacheKey,
+    pub(super) scene_cache_key: u64,
+    pub(super) spl_min: f64,
+    pub(super) spl_max: f64,
+    pub(super) scene: Arc<d3rs::vello2d::ChartScene>,
 }
 
 /// Whether the API-key popup may appear in this host context.
@@ -133,6 +154,7 @@ pub struct SpinoramaApp {
     pub(super) contour_data_revision: u64,
     pub(super) contour_geometry_cache: Rc<RefCell<Option<ContourGeometryCache>>>,
     pub(super) directivity_geometry_cache: Rc<RefCell<Option<DirectivityGeometryCache>>>,
+    pub(super) polar_contour_cache: Rc<RefCell<Option<PolarContourCache>>>,
     pub data_load_state: LoadState,
     // UI state
     pub current_section: PlotSection,
@@ -211,7 +233,7 @@ pub struct SpinoramaApp {
     /// API at `https://api.spinorama.org/demo/v1`.
     pub use_demo_api: bool,
     // Generic graph (all spinorama.org plots) state
-    pub generic_plot: Option<PlotData>,
+    pub generic_plot: Option<Arc<PlotData>>,
     pub generic_load_state: LoadState,
     pub selected_graph_index: usize,
     pub graph_dropdown_open: bool,
@@ -489,6 +511,7 @@ impl SpinoramaApp {
             contour_data_revision: 0,
             contour_geometry_cache: Rc::new(RefCell::new(None)),
             directivity_geometry_cache: Rc::new(RefCell::new(None)),
+            polar_contour_cache: Rc::new(RefCell::new(None)),
             data_load_state: LoadState::Idle,
             current_section: crate::spinorama_section::initial_section(),
             speaker_dropdown_open: false,
@@ -571,6 +594,7 @@ impl SpinoramaApp {
         self.contour_data_revision = self.contour_data_revision.wrapping_add(1);
         self.contour_geometry_cache.borrow_mut().take();
         self.directivity_geometry_cache.borrow_mut().take();
+        self.polar_contour_cache.borrow_mut().take();
     }
 
     pub(super) fn load_speakers(&mut self, cx: &mut Context<Self>) {
@@ -657,7 +681,7 @@ impl SpinoramaApp {
         cx.spawn(async move |this: WeakEntity<Self>, cx| {
             // Fetch on the runtime (Send), apply state on the GPUI thread.
             enum Loaded {
-                Plot(Box<PlotData>),
+                Plot(Arc<PlotData>),
                 Contour(ContourPlotData),
                 Directivity(DirectivityData),
             }
@@ -691,7 +715,7 @@ impl SpinoramaApp {
                                     use_demo,
                                 )
                                 .await?;
-                                Ok(Loaded::Plot(Box::new(parse_plot(&raw)?)))
+                                Ok(Loaded::Plot(Arc::new(parse_plot(&raw)?)))
                             }
                         }
                     }
@@ -701,11 +725,12 @@ impl SpinoramaApp {
                 .and_then(|r| r);
             let _ = this.update(cx, |app, cx| {
                 match result {
-                    Ok(Loaded::Plot(plot)) => app.generic_plot = Some(*plot),
+                    Ok(Loaded::Plot(plot)) => app.generic_plot = Some(plot),
                     Ok(Loaded::Contour(data)) => {
                         app.contour_data = Some(data);
                         app.contour_data_revision = app.contour_data_revision.wrapping_add(1);
                         app.contour_geometry_cache.borrow_mut().take();
+                        app.polar_contour_cache.borrow_mut().take();
                     }
                     Ok(Loaded::Directivity(data)) => {
                         app.directivity_data = Some(data);
@@ -812,62 +837,31 @@ impl SpinoramaApp {
         let measurement = self.selected_measurement.clone();
 
         cx.spawn(async move |this: WeakEntity<Self>, cx| {
-            // Fetch CEA2034 data
-            let cea2034_result: Result<HashMap<String, Curve>, String> = runtime
+            // Launch all 4 independent API fetches concurrently:
+            // CEA2034, SPL Horizontal, SPL Vertical, and SPL Horizontal Contour.
+            let bundle_result = runtime
                 .spawn({
                     let speaker = speaker.clone();
                     let version = version.clone();
                     let measurement = measurement.clone();
                     let api_key = api_key.clone();
                     async move {
-                        let plot_data = fetch_measurement_plot_data(
-                            &speaker,
-                            &version,
-                            &measurement,
-                            api_key.as_deref(),
+                        fetch_speaker_data_bundle(
+                            speaker,
+                            version,
+                            measurement,
+                            api_key,
                             use_demo,
                         )
                         .await
-                        .map_err(|e| e.clone())?;
-                        extract_cea2034_curves_original(&plot_data, &measurement)
-                            .map_err(|e| e.clone())
                     }
                 })
-                .await
-                .map_err(|e| e.clone())
-                .and_then(|r| r);
+                .await;
 
-            // Fetch directivity data
-            let directivity_result: Option<DirectivityData> = runtime
-                .spawn({
-                    let speaker = speaker.clone();
-                    let version = version.clone();
-                    let api_key = api_key.clone();
-                    async move {
-                        fetch_directivity_data(&speaker, &version, api_key.as_deref(), use_demo)
-                            .await
-                            .ok()
-                    }
-                })
-                .await
-                .ok()
-                .flatten();
-
-            // Fetch contour data (SPL Horizontal Contour)
-            let contour_result: Option<ContourPlotData> = runtime
-                .spawn({
-                    let speaker = speaker.clone();
-                    let version = version.clone();
-                    let api_key = api_key.clone();
-                    async move {
-                        fetch_contour_data(&speaker, &version, "horizontal", api_key.as_deref(), use_demo)
-                            .await
-                            .ok()
-                    }
-                })
-                .await
-                .ok()
-                .flatten();
+            let (cea2034_result, directivity_result, contour_result) = match bundle_result {
+                Ok(bundle) => (bundle.cea2034, bundle.directivity, bundle.contour),
+                Err(e) => (Err(e), None, None),
+            };
 
             match cea2034_result {
                 Ok(curves) => {
@@ -883,6 +877,7 @@ impl SpinoramaApp {
                         app.contour_data_revision = app.contour_data_revision.wrapping_add(1);
                         app.contour_geometry_cache.borrow_mut().take();
                         app.directivity_geometry_cache.borrow_mut().take();
+                        app.polar_contour_cache.borrow_mut().take();
                         app.data_load_state = LoadState::Loaded;
                         if app.is_generic_section() {
                             app.load_generic_data(cx);
@@ -1697,8 +1692,8 @@ impl SpinoramaApp {
                     GraphRenderer::Contour => self.render_contour_plot(cx),
                     GraphRenderer::Surface3d => self.render_surface_3d_plot(cx),
                     GraphRenderer::Sphere => self.render_sphere_plot(cx),
-                    GraphRenderer::PolarChart => match self.generic_plot {
-                        Some(ref plot) => {
+                    GraphRenderer::PolarChart => match self.generic_plot.as_ref().map(Arc::clone) {
+                        Some(plot) => {
                             // Headless pictures fill the frame; the
                             // interactive view keeps its compact size.
                             let size = if self.chart_only {
@@ -1713,7 +1708,7 @@ impl SpinoramaApp {
                                 .items_center()
                                 .gap(px(ds.spacing.section_gap))
                                 .child(render_generic_polar(
-                                    plot,
+                                    &plot,
                                     &self.hidden_generic_traces,
                                     size,
                                     &theme,
@@ -1742,13 +1737,13 @@ impl SpinoramaApp {
                         }
                         None => self.render_welcome(cx),
                     },
-                    GraphRenderer::BarChart => match self.generic_plot {
-                        Some(ref plot) => div()
+                    GraphRenderer::BarChart => match self.generic_plot.as_ref().map(Arc::clone) {
+                        Some(plot) => div()
                             .flex()
                             .flex_col()
                             .gap(px(ds.spacing.section_gap))
                             .child(render_generic_bars(
-                                plot,
+                                &plot,
                                 &self.hidden_generic_traces,
                                 w,
                                 h,
@@ -1757,14 +1752,14 @@ impl SpinoramaApp {
                             .child(self.render_generic_legend(cx)),
                         None => self.render_welcome(cx),
                     },
-                    _ => match self.generic_plot.clone() {
-                        Some(ref plot) => {
+                    _ => match self.generic_plot.as_ref().map(Arc::clone) {
+                        Some(plot) => {
                             let chart = div()
                                 .flex()
                                 .flex_col()
                                 .gap(px(ds.spacing.section_gap))
                                 .child(render_generic_freq_chart(
-                                    plot,
+                                    &plot,
                                     def,
                                     &self.hidden_generic_traces,
                                     w,
@@ -1880,7 +1875,7 @@ impl SpinoramaApp {
     pub fn render_generic_legend(&mut self, cx: &mut Context<Self>) -> Div {
         let theme = cx.theme();
         let ds = cx.design();
-        let Some(plot) = self.generic_plot.clone() else {
+        let Some(plot) = self.generic_plot.as_ref().map(Arc::clone) else {
             return div();
         };
         // Same look and feel as the CEA2034 legend (render_legend):

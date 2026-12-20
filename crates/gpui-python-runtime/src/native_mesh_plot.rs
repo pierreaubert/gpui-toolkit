@@ -6,7 +6,7 @@
 //! mutates a retained plot or its last valid frame.
 
 use crate::cache::structural_fingerprint;
-use crate::dataset_frames::{DatasetFrameStore, dense_dtype_width, dense_number};
+use crate::dataset_frames::{DatasetFrameError, DatasetFrameStore, DenseDtype};
 use crate::mesh_frames::MeshFrameStore;
 use crate::meshplot::MeshPlotSpec;
 use d3rs::mesh::{ContourLevels, MissingValuePolicy, RevolveSpec};
@@ -575,17 +575,18 @@ fn array_payload<'a>(
     reference: &ArrayResourceRef<'_>,
     arrays: &'a DatasetFrameStore,
     name: &str,
-) -> Result<&'a [u8], String> {
+) -> Result<(&'a [u8], DenseDtype, usize), String> {
     let payload = arrays
         .raw_payload_at(reference.id, reference.generation)
         .ok_or_else(|| format!("{name} ArrayData generation is not available"))?;
+    let dtype = DenseDtype::parse(reference.dtype).map_err(|error| error.to_string())?;
     let elements = reference
         .shape
         .iter()
         .try_fold(1_usize, |total, dimension| total.checked_mul(*dimension))
         .ok_or_else(|| format!("{name} ArrayData shape is too large"))?;
     let expected = elements
-        .checked_mul(dense_dtype_width(reference.dtype).map_err(|error| error.to_string())?)
+        .checked_mul(dtype.width())
         .ok_or_else(|| format!("{name} ArrayData payload is too large"))?;
     if payload.len() != expected {
         return Err(format!(
@@ -593,20 +594,17 @@ fn array_payload<'a>(
             payload.len()
         ));
     }
-    Ok(payload)
+    Ok((payload, dtype, elements))
 }
 
 fn array_numbers(value: &Value, arrays: &DatasetFrameStore, name: &str) -> ShapedNumbers {
     let Some(reference) = array_resource_ref(value, name)? else {
         return Ok(None);
     };
-    let payload = array_payload(&reference, arrays, name)?;
-    let elements = reference.shape.iter().product();
-    let values = (0..elements)
-        .map(|index| {
-            dense_number(payload, reference.dtype, index).map_err(|error| error.to_string())
-        })
-        .collect::<Result<Vec<_>, _>>()?;
+    let (payload, dtype, elements) = array_payload(&reference, arrays, name)?;
+    let values = dtype
+        .decode_all_f64(payload, elements)
+        .map_err(|error| error.to_string())?;
     Ok(Some((values, reference.shape)))
 }
 
@@ -614,26 +612,15 @@ fn array_unsigned(value: &Value, arrays: &DatasetFrameStore, name: &str) -> Shap
     let Some(reference) = array_resource_ref(value, name)? else {
         return Ok(None);
     };
-    let payload = array_payload(&reference, arrays, name)?;
-    let width = dense_dtype_width(reference.dtype).map_err(|error| error.to_string())?;
-    let elements: usize = reference.shape.iter().product();
-    let values = (0..elements)
-        .map(|index| {
-            let start = index
-                .checked_mul(width)
-                .ok_or_else(|| format!("{name} offset overflow"))?;
-            let bytes = payload
-                .get(start..start + width)
-                .ok_or_else(|| format!("{name} payload is truncated"))?;
-            match reference.dtype.to_ascii_lowercase().as_str() {
-                "u8" | "uint8" => Ok(u64::from(bytes[0])),
-                "u16" | "uint16" => Ok(u64::from(u16::from_le_bytes(bytes.try_into().unwrap()))),
-                "u32" | "uint32" => Ok(u64::from(u32::from_le_bytes(bytes.try_into().unwrap()))),
-                "u64" | "uint64" => Ok(u64::from_le_bytes(bytes.try_into().unwrap())),
-                _ => Err(format!("{name} ArrayData dtype must be unsigned integer")),
+    let (payload, dtype, elements) = array_payload(&reference, arrays, name)?;
+    let values = dtype
+        .decode_all_u64(payload, elements)
+        .map_err(|error| match error {
+            DatasetFrameError::Decode(_) => {
+                format!("{name} ArrayData dtype must be unsigned integer")
             }
-        })
-        .collect::<Result<Vec<_>, _>>()?;
+            other => other.to_string(),
+        })?;
     Ok(Some((values, reference.shape)))
 }
 

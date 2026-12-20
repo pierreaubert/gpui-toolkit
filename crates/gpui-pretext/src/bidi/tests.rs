@@ -1,21 +1,22 @@
 use super::*;
 
 #[test]
-fn compute_bidi_levels_reuses_scratch() {
+fn compute_segment_levels_reuses_char_starts_scratch() {
     let text = "Hello مرحبا world";
+    let starts = [0, 6, 17];
 
-    // First call primes the thread-local scratch buffers.
-    let _ = compute_bidi_levels(text);
-    let cap_after_first = bidi_types_scratch_capacity();
+    // First call primes the char-starts thread-local scratch buffer.
+    let _ = compute_segment_levels(text, &starts);
+    let cap_after_first = bidi_char_starts_scratch_capacity();
     assert!(cap_after_first >= text.chars().count());
 
     // Second call with the same text must reuse the allocated scratch rather
-    // than grow or reallocate a fresh Vec<BidiType>.
-    let _ = compute_bidi_levels(text);
-    let cap_after_second = bidi_types_scratch_capacity();
+    // than grow or reallocate a fresh Vec<usize>.
+    let _ = compute_segment_levels(text, &starts);
+    let cap_after_second = bidi_char_starts_scratch_capacity();
     assert_eq!(
         cap_after_first, cap_after_second,
-        "bidi types scratch buffer should be reused, not reallocated"
+        "bidi char-starts scratch buffer should be reused, not reallocated"
     );
 }
 
@@ -188,11 +189,6 @@ fn oversized_bidi_outlier_shrinks_tls_scratch_and_skips_oversized_cache() {
     let starts = vec![0, 11];
     let levels = compute_segment_levels(&huge, &starts).unwrap();
     assert_eq!(levels.len(), 2);
-    assert!(
-        bidi_types_scratch_capacity() <= MAX_BIDI_SCRATCH_BYTES * 2,
-        "types cap {}",
-        bidi_types_scratch_capacity()
-    );
     assert!(
         bidi_char_starts_scratch_capacity() * std::mem::size_of::<usize>()
             <= MAX_BIDI_SCRATCH_BYTES * 2,

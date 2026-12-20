@@ -1,6 +1,7 @@
 use super::editor_theme::EditorTheme;
 use super::misc::Color;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, Serializer};
+use std::fmt::{self, Write as _};
 
 /// A single design token in Style Dictionary shape.
 ///
@@ -14,32 +15,92 @@ pub struct ThemeDesignToken {
     pub token_type: String,
 }
 
+const TOKEN_ALIASES: &[(&str, &str)] = &[
+    ("palette.primary.main", "accent"),
+    ("palette.primary.hover", "accent-hover"),
+    ("palette.primary.muted", "accent-muted"),
+    ("palette.background.default", "background"),
+    ("palette.background.paper", "surface"),
+    ("palette.background.sunken", "background-secondary"),
+    ("palette.text.primary", "text-primary"),
+    ("palette.text.secondary", "text-secondary"),
+    ("palette.text.disabled", "text-disabled"),
+    ("palette.divider", "border"),
+    ("palette.action.focus", "border-focused"),
+    ("palette.success.main", "success"),
+    ("palette.warning.main", "warning"),
+    ("palette.error.main", "error"),
+    ("palette.info.main", "info"),
+];
+
+/// Stack-formatted `#rrggbb` / `#rrggbbaa` color without heap allocation.
+#[derive(Clone, Copy)]
+struct HexColor(Color);
+
+impl fmt::Display for HexColor {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let c = self.0;
+        if c.a == 255 {
+            write!(f, "#{:02x}{:02x}{:02x}", c.r, c.g, c.b)
+        } else {
+            write!(f, "#{:02x}{:02x}{:02x}{:02x}", c.r, c.g, c.b, c.a)
+        }
+    }
+}
+
+impl Serialize for HexColor {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        let c = self.0;
+        let mut buf = [0_u8; 9];
+        buf[0] = b'#';
+        buf[1] = HEX[usize::from(c.r >> 4)];
+        buf[2] = HEX[usize::from(c.r & 0x0f)];
+        buf[3] = HEX[usize::from(c.g >> 4)];
+        buf[4] = HEX[usize::from(c.g & 0x0f)];
+        buf[5] = HEX[usize::from(c.b >> 4)];
+        buf[6] = HEX[usize::from(c.b & 0x0f)];
+        let len = if c.a == 255 {
+            7
+        } else {
+            buf[7] = HEX[usize::from(c.a >> 4)];
+            buf[8] = HEX[usize::from(c.a & 0x0f)];
+            9
+        };
+        let s = std::str::from_utf8(&buf[..len]).expect("hex digits are valid ASCII");
+        serializer.serialize_str(s)
+    }
+}
+
+/// Zero-alloc `"color.<key>"` serializer for Style Dictionary JSON export.
+struct ColorTokenName(&'static str);
+
+impl Serialize for ColorTokenName {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_str(&format_args!("color.{}", self.0))
+    }
+}
+
+#[derive(Serialize)]
+struct StyleDictionaryJsonEntry {
+    name: ColorTokenName,
+    path: [&'static str; 2],
+    value: HexColor,
+    #[serde(rename = "type")]
+    token_type: &'static str,
+}
+
+#[derive(Serialize)]
+struct StyleDictionaryJsonDoc {
+    color: [StyleDictionaryJsonEntry; 20],
+}
+
 /// MUI-style token alias (`alias` -> theme field key).
 ///
 /// Aliases give tiered access (`palette.primary.main`) over the flat
 /// `EditorTheme` fields.
 pub fn token_aliases() -> &'static [(&'static str, &'static str)] {
-    use std::sync::OnceLock;
-    static ALIASES: OnceLock<Vec<(&'static str, &'static str)>> = OnceLock::new();
-    ALIASES.get_or_init(|| {
-        vec![
-            ("palette.primary.main", "accent"),
-            ("palette.primary.hover", "accent-hover"),
-            ("palette.primary.muted", "accent-muted"),
-            ("palette.background.default", "background"),
-            ("palette.background.paper", "surface"),
-            ("palette.background.sunken", "background-secondary"),
-            ("palette.text.primary", "text-primary"),
-            ("palette.text.secondary", "text-secondary"),
-            ("palette.text.disabled", "text-disabled"),
-            ("palette.divider", "border"),
-            ("palette.action.focus", "border-focused"),
-            ("palette.success.main", "success"),
-            ("palette.warning.main", "warning"),
-            ("palette.error.main", "error"),
-            ("palette.info.main", "info"),
-        ]
-    })
+    TOKEN_ALIASES
 }
 
 impl EditorTheme {
@@ -81,8 +142,8 @@ impl EditorTheme {
         self.named_color(key)
     }
 
-    fn core_token_pairs(&self) -> Vec<(&'static str, Color)> {
-        vec![
+    fn core_token_pairs(&self) -> [(&'static str, Color); 20] {
+        [
             ("background", self.background),
             ("background-secondary", self.background_secondary),
             ("background-tertiary", self.background_tertiary),
@@ -106,49 +167,57 @@ impl EditorTheme {
         ]
     }
 
+    fn sorted_core_token_pairs(&self) -> [(&'static str, Color); 20] {
+        let mut pairs = self.core_token_pairs();
+        pairs.sort_unstable_by(|a, b| a.0.cmp(b.0));
+        pairs
+    }
+
     /// Export core tokens in Style Dictionary shape (sorted by name).
     pub fn style_dictionary_tokens(&self) -> Vec<ThemeDesignToken> {
-        let mut tokens: Vec<ThemeDesignToken> = self
-            .core_token_pairs()
+        self.sorted_core_token_pairs()
             .into_iter()
             .map(|(key, color)| {
-                let name = format!("color.{key}");
+                let mut name = String::with_capacity("color.".len() + key.len());
+                name.push_str("color.");
+                name.push_str(key);
                 ThemeDesignToken {
-                    path: name.split('.').map(str::to_string).collect(),
+                    path: vec!["color".to_string(), key.to_string()],
                     name,
                     value: color.to_hex_string(),
                     token_type: "color".to_string(),
                 }
             })
-            .collect();
-        tokens.sort_by(|a, b| a.name.cmp(&b.name));
-        tokens
+            .collect()
     }
 
-    /// Serialize core tokens as Style Dictionary JSON.
+    /// Serialize core tokens as Style Dictionary JSON without intermediate
+    /// `serde_json::Value` trees or per-token heap allocations.
     pub fn to_style_dictionary_json(&self) -> Result<String, serde_json::Error> {
-        serde_json::to_string_pretty(&serde_json::json!({
-            "color": self.style_dictionary_tokens().iter().map(|token| {
-                serde_json::json!({
-                    "name": token.name,
-                    "path": token.path,
-                    "value": token.value,
-                    "type": token.token_type,
-                })
-            }).collect::<Vec<_>>(),
-        }))
+        let pairs = self.sorted_core_token_pairs();
+        let entries = pairs.map(|(key, color)| StyleDictionaryJsonEntry {
+            name: ColorTokenName(key),
+            path: ["color", key],
+            value: HexColor(color),
+            token_type: "color",
+        });
+        serde_json::to_string_pretty(&StyleDictionaryJsonDoc { color: entries })
     }
 
     /// Export core colors as CSS custom properties under `:root`.
     pub fn to_css_variables(&self) -> String {
-        let mut out = String::from(":root {\n");
+        let mut out = String::with_capacity(1400);
+        out.push_str(":root {\n");
         for (key, color) in self.core_token_pairs() {
-            out.push_str(&format!("  --color-{key}: {};\n", color.to_hex_string()));
+            let _ = writeln!(out, "  --color-{key}: {};", HexColor(color));
         }
-        for (alias, key) in token_aliases() {
+        for &(alias, key) in token_aliases() {
             if let Some(color) = self.named_color(key) {
-                let var = alias.replace('.', "-");
-                out.push_str(&format!("  --{var}: {};\n", color.to_hex_string()));
+                out.push_str("  --");
+                for ch in alias.chars() {
+                    out.push(if ch == '.' { '-' } else { ch });
+                }
+                let _ = writeln!(out, ": {};", HexColor(color));
             }
         }
         out.push_str("}\n");

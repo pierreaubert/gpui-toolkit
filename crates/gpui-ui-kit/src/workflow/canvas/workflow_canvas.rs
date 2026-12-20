@@ -11,8 +11,7 @@ use super::super::state::{
     WorkflowGraph, WorkflowNodeData,
 };
 use super::super::theme::WorkflowTheme;
-use super::draw::draw_connection;
-use super::draw::draw_connection_preview;
+use super::draw::{CONNECTION_ROUTING_MARGIN, draw_connection, draw_connection_preview};
 use super::misc::{node_effective_dimensions, port_screen_position, port_world_position};
 use super::types::ClipboardData;
 use super::types::GraphChangeCallback;
@@ -26,18 +25,11 @@ use gpui::{
     MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Render, ScrollDelta,
     ScrollWheelEvent, SharedString, StatefulInteractiveElement, Styled, Window, canvas, div, px,
 };
-use rustc_hash::FxHashSet;
-use std::cell::RefCell;
+use rustc_hash::{FxHashMap, FxHashSet, FxHasher};
 use std::collections::HashMap;
-use std::hash::{DefaultHasher, Hash, Hasher};
+use std::hash::{Hash, Hasher};
 use std::rc::Rc;
 use std::sync::Arc;
-
-thread_local! {
-    /// Reusable obstacle buffer for connection routing. Retains capacity across
-    /// frames so we avoid allocating a fresh `Vec` for every connection.
-    static CONNECTION_OBSTACLES: RefCell<Vec<ObstacleRect>> = const { RefCell::new(Vec::new()) };
-}
 
 type ConnectionRenderData = (Position, Position, bool, LinkType, NodeId, NodeId);
 
@@ -46,6 +38,7 @@ struct WorkflowRenderSnapshot {
     key: u64,
     connections: Arc<[ConnectionRenderData]>,
     node_world_rects: Arc<[(NodeId, ObstacleRect)]>,
+    max_node_width: f32,
 }
 
 /// Workflow canvas component
@@ -373,7 +366,7 @@ impl WorkflowCanvas {
         let center = Position::new(f32::midpoint(min_x, max_x), f32::midpoint(min_y, max_y));
 
         // Map old IDs to new IDs
-        let mut id_map: HashMap<NodeId, NodeId> = HashMap::new();
+        let mut id_map: FxHashMap<NodeId, NodeId> = FxHashMap::default();
 
         // Clear current selection
         self.state.selection.clear();
@@ -973,7 +966,7 @@ impl WorkflowCanvas {
     /// Keyed in world/canvas coordinates + zoom (independent of `viewport.offset` so
     /// panning achieves 100% snapshot and connection-path cache hits).
     fn render_snapshot_key(&self, zoom: f32) -> u64 {
-        let mut hasher = DefaultHasher::new();
+        let mut hasher = FxHasher::default();
         zoom.to_bits().hash(&mut hasher);
         self.state.graph.nodes.len().hash(&mut hasher);
         for node in self.state.graph.nodes.values() {
@@ -1001,12 +994,13 @@ impl WorkflowCanvas {
         hasher.finish()
     }
 
-    /// Snapshot inputs for the render cache: connection endpoints and node
-    /// obstacle rects, both in world/canvas coordinates.
+    /// Snapshot inputs for the render cache: connection endpoints and x-sorted node
+    /// obstacle rects (plus maximum node width for binary-search AABB early-reject),
+    /// both in world/canvas coordinates.
     fn snapshot_inputs(
         &self,
         zoom: f32,
-    ) -> (Arc<[ConnectionRenderData]>, Arc<[(NodeId, ObstacleRect)]>) {
+    ) -> (Arc<[ConnectionRenderData]>, Arc<[(NodeId, ObstacleRect)]>, f32) {
         let connections: Arc<[ConnectionRenderData]> = Arc::from(
             self.state
                 .graph
@@ -1031,26 +1025,27 @@ impl WorkflowCanvas {
                 .collect::<Vec<_>>(),
         );
 
-        let node_world_rects: Arc<[(NodeId, ObstacleRect)]> = Arc::from(
-            self.state
-                .graph
-                .nodes
-                .values()
-                .map(|node| {
-                    let (_, effective_h) = node_effective_dimensions(node);
-                    (
-                        node.id,
-                        ObstacleRect::new(
-                            node.position.x,
-                            node.position.y,
-                            node.width,
-                            effective_h,
-                        ),
-                    )
-                })
-                .collect::<Vec<_>>(),
-        );
-        (connections, node_world_rects)
+        let mut rects: Vec<(NodeId, ObstacleRect)> = self
+            .state
+            .graph
+            .nodes
+            .values()
+            .map(|node| {
+                let (_, effective_h) = node_effective_dimensions(node);
+                (
+                    node.id,
+                    ObstacleRect::new(node.position.x, node.position.y, node.width, effective_h),
+                )
+            })
+            .collect();
+        rects.sort_by(|(id_a, a), (id_b, b)| {
+            a.x.total_cmp(&b.x)
+                .then_with(|| a.y.total_cmp(&b.y))
+                .then_with(|| id_a.cmp(id_b))
+        });
+        let max_node_width = rects.iter().map(|(_, r)| r.w).fold(0.0_f32, f32::max);
+        let node_world_rects: Arc<[(NodeId, ObstacleRect)]> = Arc::from(rects);
+        (connections, node_world_rects, max_node_width)
     }
     /// Drag preview endpoints. Derived (not cloned) from the drag state so
     /// mouse-move renders avoid copying the graph.
@@ -1105,6 +1100,7 @@ impl WorkflowCanvas {
         connection_preview_data: Option<(Position, Position, bool)>,
         bulk_preview_data: Option<(Position, Position)>,
         node_world_rects: &Arc<[(NodeId, ObstacleRect)]>,
+        max_node_width: f32,
         viewport: ViewportState,
         entity: Entity<Self>,
         theme: &WorkflowTheme,
@@ -1154,6 +1150,7 @@ impl WorkflowCanvas {
                 let origin_x: f32 = bounds.origin.x.into();
                 let origin_y: f32 = bounds.origin.y.into();
 
+                let pad = CONNECTION_ROUTING_MARGIN * 2.0 + world_port_radius;
                 for (from_pos, to_pos, selected, link_type, from_node_id, to_node_id) in
                     connections.iter()
                 {
@@ -1163,29 +1160,38 @@ impl WorkflowCanvas {
                         LinkType::Thin => conn_width_thin,
                     };
 
-                    CONNECTION_OBSTACLES.with(|obstacles| {
-                        let mut obstacles = obstacles.borrow_mut();
-                        obstacles.clear();
-                        obstacles.extend(
-                            node_world_rects
-                                .iter()
-                                .filter(|(id, _)| id != from_node_id && id != to_node_id)
-                                .map(|(_, r)| *r),
-                        );
+                    // Binary-search the x-sorted obstacle slice and AABB early-reject
+                    // nodes outside the connection's expanded bounding box.
+                    let min_x = from_pos.x.min(to_pos.x) - pad;
+                    let max_x = from_pos.x.max(to_pos.x) + pad;
+                    let min_y = from_pos.y.min(to_pos.y) - pad;
+                    let max_y = from_pos.y.max(to_pos.y) + pad;
+                    let start_idx =
+                        node_world_rects.partition_point(|(_, r)| r.x < min_x - max_node_width);
+                    let candidates = node_world_rects[start_idx..]
+                        .iter()
+                        .take_while(|(_, r)| r.x <= max_x)
+                        .filter(|(id, r)| {
+                            id != from_node_id
+                                && id != to_node_id
+                                && r.x + r.w >= min_x
+                                && r.y + r.h >= min_y
+                                && r.y <= max_y
+                        })
+                        .map(|(_, r)| *r);
 
-                        draw_connection(
-                            window,
-                            *from_pos,
-                            *to_pos,
-                            color,
-                            width,
-                            world_port_radius,
-                            &obstacles,
-                            viewport,
-                            origin_x,
-                            origin_y,
-                        );
-                    });
+                    draw_connection(
+                        window,
+                        *from_pos,
+                        *to_pos,
+                        color,
+                        width,
+                        world_port_radius,
+                        candidates,
+                        viewport,
+                        origin_x,
+                        origin_y,
+                    );
                 }
 
                 if let Some((from, to, from_is_port)) = connection_preview_data {
@@ -1240,7 +1246,8 @@ impl WorkflowCanvas {
                 .border_color(theme.selection_border)
         })
     }
-    /// Node elements at screen positions with selection/drag state.
+    /// Node elements at screen positions with selection/drag state, frustum-culled
+    /// against the viewport before cloning node data or building elements.
     fn render_node_elements(
         &self,
         viewport: ViewportState,
@@ -1251,15 +1258,30 @@ impl WorkflowCanvas {
             .node_drag
             .as_ref()
             .map_or_default(|d| d.dragging_nodes.iter().copied().collect());
+        let cull_enabled = viewport.size.0 > 0.0 && viewport.size.1 > 0.0;
+        let cull_margin = scaled_theme.port_radius * 2.0 + 32.0;
 
         self.state
             .graph
             .nodes
             .values()
-            .map(|node| {
-                let screen_pos = viewport.canvas_to_screen(&node.position);
-                let selected = self.state.selection.is_node_selected(node.id);
+            .filter_map(|node| {
                 let dragging = !dragging_set.is_empty() && dragging_set.contains(&node.id);
+                let screen_pos = viewport.canvas_to_screen(&node.position);
+                if cull_enabled && !dragging {
+                    let (_, effective_h) = node_effective_dimensions(node);
+                    let screen_w = node.width * viewport.zoom;
+                    let screen_h = effective_h * viewport.zoom;
+                    if screen_pos.x + screen_w < -cull_margin
+                        || screen_pos.x > viewport.size.0 + cull_margin
+                        || screen_pos.y + screen_h < -cull_margin
+                        || screen_pos.y > viewport.size.1 + cull_margin
+                    {
+                        return None;
+                    }
+                }
+
+                let selected = self.state.selection.is_node_selected(node.id);
 
                 // Create a modified node data with screen position
                 let mut screen_node = node.clone();
@@ -1267,10 +1289,12 @@ impl WorkflowCanvas {
                 screen_node.width *= viewport.zoom;
                 screen_node.height *= viewport.zoom;
 
-                WorkflowNode::new(SharedString::from(format!("node-{}", node.id)), screen_node)
-                    .selected(selected)
-                    .dragging(dragging)
-                    .theme(scaled_theme.clone())
+                Some(
+                    WorkflowNode::new(SharedString::from(format!("node-{}", node.id)), screen_node)
+                        .selected(selected)
+                        .dragging(dragging)
+                        .theme(scaled_theme.clone()),
+                )
             })
             .collect()
     }
@@ -1371,11 +1395,13 @@ impl Render for WorkflowCanvas {
             .as_ref()
             .is_none_or(|snapshot| snapshot.key != snapshot_key)
         {
-            let (connections, node_world_rects) = self.snapshot_inputs(viewport.zoom);
+            let (connections, node_world_rects, max_node_width) =
+                self.snapshot_inputs(viewport.zoom);
             self.render_snapshot = Some(WorkflowRenderSnapshot {
                 key: snapshot_key,
                 connections,
                 node_world_rects,
+                max_node_width,
             });
         }
         let snapshot = self
@@ -1384,6 +1410,7 @@ impl Render for WorkflowCanvas {
             .expect("workflow render snapshot was initialized");
         let connections = snapshot.connections.clone();
         let node_world_rects = snapshot.node_world_rects.clone();
+        let max_node_width = snapshot.max_node_width;
 
         let (connection_preview_data, bulk_preview_data) = self.drag_previews(viewport);
 
@@ -1394,6 +1421,7 @@ impl Render for WorkflowCanvas {
             connection_preview_data,
             bulk_preview_data,
             &node_world_rects,
+            max_node_width,
             viewport,
             entity,
             &theme,
@@ -1525,5 +1553,36 @@ impl Render for WorkflowCanvas {
             // Make focusable to receive keyboard events
             .focusable()
             .track_focus(&self.focus_handle)
+    }
+}
+
+#[cfg(test)]
+mod culling_tests {
+    use super::*;
+    use gpui::{AppContext, TestAppContext};
+
+    #[gpui::test]
+    fn render_node_elements_frustum_culls_offscreen_nodes(cx: &mut TestAppContext) {
+        let canvas = cx.new(WorkflowCanvas::new);
+        canvas.update(cx, |canvas, _| {
+            canvas.add_node(WorkflowNodeData::new("Visible", Position::new(100.0, 100.0)));
+            canvas.add_node(WorkflowNodeData::new("EdgeOverlap", Position::new(-50.0, 50.0)));
+            canvas.add_node(WorkflowNodeData::new("FarLeft", Position::new(-5000.0, 100.0)));
+            canvas.add_node(WorkflowNodeData::new("FarRight", Position::new(5000.0, 100.0)));
+            canvas.add_node(WorkflowNodeData::new("FarBelow", Position::new(100.0, 5000.0)));
+
+            let viewport = ViewportState {
+                offset: Position::new(0.0, 0.0),
+                zoom: 1.0,
+                size: (800.0, 600.0),
+            };
+            let theme = WorkflowTheme::default();
+            let elements = canvas.render_node_elements(viewport, &theme);
+            assert_eq!(
+                elements.len(),
+                2,
+                "only the visible and edge-overlapping nodes should be built"
+            );
+        });
     }
 }

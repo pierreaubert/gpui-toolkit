@@ -19,7 +19,11 @@ use crate::scene2d::{
 };
 use gpui::prelude::{InteractiveElement, ParentElement, StatefulInteractiveElement, Styled};
 use gpui::{App, ClipboardItem, ElementId, FontWeight, MouseButton, Rgba, SharedString, Window, div, px};
-use std::collections::HashMap;
+use rustc_hash::{FxHashMap, FxHashSet, FxHasher};
+use std::cell::RefCell;
+use std::collections::VecDeque;
+use std::hash::{Hash, Hasher};
+use std::sync::Arc;
 
 /// Error returned when a Mermaid snippet uses unsupported or empty syntax.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -400,7 +404,7 @@ fn parse_flowchart(
     lines: &[&str],
 ) -> Result<LayeredGraphLayout, MermaidError> {
     let mut nodes: Vec<RawFlowNode> = Vec::new();
-    let mut node_map: HashMap<String, usize> = HashMap::new();
+    let mut node_map: FxHashMap<String, usize> = FxHashMap::default();
     let mut edges: Vec<RawFlowEdge> = Vec::new();
 
     for raw_line in lines {
@@ -474,7 +478,7 @@ fn split_statements_outside_quotes(line: &str) -> Vec<&str> {
 
 fn upsert_node(
     nodes: &mut Vec<RawFlowNode>,
-    node_map: &mut HashMap<String, usize>,
+    node_map: &mut FxHashMap<String, usize>,
     spec: (String, Option<(String, FlowNodeShape)>),
 ) -> usize {
     let (id, explicit) = spec;
@@ -505,7 +509,7 @@ fn upsert_node(
 fn parse_flowchart_statement(
     stmt: &str,
     nodes: &mut Vec<RawFlowNode>,
-    node_map: &mut HashMap<String, usize>,
+    node_map: &mut FxHashMap<String, usize>,
     edges: &mut Vec<RawFlowEdge>,
 ) -> Result<(), MermaidError> {
     let mut cursor = stmt.trim();
@@ -838,8 +842,7 @@ fn layout_sugiyama(
         }
     }
     let mut color = vec![0u8; n]; // 0 = unvisited, 1 = active, 2 = done
-    let mut reversed_pairs: std::collections::HashSet<(usize, usize)> =
-        std::collections::HashSet::new();
+    let mut reversed_pairs: FxHashSet<(usize, usize)> = FxHashSet::default();
     // Iterative DFS with an explicit (node, child-index) stack: a
     // recursive walk overflows the call stack on a long user-supplied
     // chain (`A-->B-->C...`). Same color/back-edge semantics.
@@ -847,7 +850,7 @@ fn layout_sugiyama(
         start: usize,
         adj: &[Vec<usize>],
         color: &mut [u8],
-        reversed: &mut std::collections::HashSet<(usize, usize)>,
+        reversed: &mut FxHashSet<(usize, usize)>,
     ) {
         color[start] = 1;
         let mut stack: Vec<(usize, usize)> = vec![(start, 0)];
@@ -1147,7 +1150,7 @@ fn neighbor_barycenter(
 fn parse_state_diagram(lines: &[&str]) -> Result<LayeredGraphLayout, MermaidError> {
     let mut direction = FlowDirection::TopDown;
     let mut nodes: Vec<RawFlowNode> = Vec::new();
-    let mut node_map: HashMap<String, usize> = HashMap::new();
+    let mut node_map: FxHashMap<String, usize> = FxHashMap::default();
     let mut edges: Vec<RawFlowEdge> = Vec::new();
     let mut start_id: Option<usize> = None;
     let mut end_id: Option<usize> = None;
@@ -1291,7 +1294,7 @@ fn parse_state_diagram(lines: &[&str]) -> Result<LayeredGraphLayout, MermaidErro
 
 fn ensure_state_node(
     nodes: &mut Vec<RawFlowNode>,
-    node_map: &mut HashMap<String, usize>,
+    node_map: &mut FxHashMap<String, usize>,
     id: &str,
 ) -> usize {
     if let Some(&idx) = node_map.get(id) {
@@ -1315,14 +1318,14 @@ fn ensure_state_node(
 
 fn parse_sequence_diagram(lines: &[&str]) -> Result<SequenceDiagram, MermaidError> {
     let mut participants: Vec<SeqParticipant> = Vec::new();
-    let mut part_map: HashMap<String, usize> = HashMap::new();
+    let mut part_map: FxHashMap<String, usize> = FxHashMap::default();
     let mut messages: Vec<SeqMessage> = Vec::new();
 
     let ensure_part = |id: &str,
                        label: Option<String>,
                        is_actor: bool,
                        participants: &mut Vec<SeqParticipant>,
-                       part_map: &mut HashMap<String, usize>|
+                       part_map: &mut FxHashMap<String, usize>|
      -> usize {
         if let Some(&idx) = part_map.get(id) {
             if let Some(lbl) = label {
@@ -2551,8 +2554,85 @@ fn build_xychart_scene(xy: &XyChartDiagram, palette: &MermaidPalette) -> Scene2D
 }
 
 // ============================================================================
-// GPUI Block Element Builder + Fallback
+// Mermaid Scene Cache + GPUI Block Element Builder + Fallback
 // ============================================================================
+
+const MAX_MERMAID_SCENE_CACHE_ENTRIES: usize = 64;
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct MermaidSceneCacheKey {
+    source_hash: u64,
+    source_len: usize,
+    palette_hash: u64,
+}
+
+#[derive(Default)]
+struct MermaidSceneCache {
+    entries: FxHashMap<MermaidSceneCacheKey, Arc<Scene2DScene>>,
+    order: VecDeque<MermaidSceneCacheKey>,
+    #[cfg(test)]
+    misses: usize,
+}
+
+fn hash_mermaid_palette(palette: &MermaidPalette) -> u64 {
+    let mut hasher = FxHasher::default();
+    for color in [
+        palette.background,
+        palette.node_fill,
+        palette.node_stroke,
+        palette.text,
+        palette.muted,
+        palette.edge,
+        palette.accent,
+        palette.secondary,
+    ] {
+        color.r.to_bits().hash(&mut hasher);
+        color.g.to_bits().hash(&mut hasher);
+        color.b.to_bits().hash(&mut hasher);
+        color.a.to_bits().hash(&mut hasher);
+    }
+    hasher.finish()
+}
+
+thread_local! {
+    static MERMAID_SCENE_CACHE: RefCell<MermaidSceneCache> =
+        RefCell::new(MermaidSceneCache::default());
+}
+
+fn build_mermaid_scene_cached(
+    source: &str,
+    diagram: &MermaidDiagram,
+    palette: &MermaidPalette,
+) -> Option<Arc<Scene2DScene>> {
+    let mut hasher = FxHasher::default();
+    source.hash(&mut hasher);
+    let key = MermaidSceneCacheKey {
+        source_hash: hasher.finish(),
+        source_len: source.len(),
+        palette_hash: hash_mermaid_palette(palette),
+    };
+
+    MERMAID_SCENE_CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if let Some(cached) = cache.entries.get(&key) {
+            return Some(Arc::clone(cached));
+        }
+        #[cfg(test)]
+        let () = { cache.misses += 1 };
+        let scene = build_mermaid_scene(diagram, palette).ok()?;
+        scene.validate().ok()?;
+        let scene = Arc::new(scene);
+        while cache.entries.len() >= MAX_MERMAID_SCENE_CACHE_ENTRIES {
+            let Some(evict) = cache.order.pop_front() else {
+                break;
+            };
+            cache.entries.remove(&evict);
+        }
+        cache.order.push_back(key);
+        cache.entries.insert(key, Arc::clone(&scene));
+        Some(scene)
+    })
+}
 
 /// Render a Mermaid diagram block into a GPUI element, falling back to a styled
 /// `"Mermaid (source)"` code block if the snippet contains unsupported syntax.
@@ -2568,28 +2648,27 @@ pub fn render_mermaid_block(
 ) -> gpui::Stateful<gpui::Div> {
     let palette = MermaidPalette::from_markdown_theme(theme, accent);
     if let Ok(diagram) = parsed
-        && let Ok(scene) = build_mermaid_scene(diagram, &palette)
+        && let Some(scene) = build_mermaid_scene_cached(source.as_ref(), diagram, &palette)
     {
-        let surface_id = SharedString::from(format!("{id}-mermaid-surface"));
-        if let Ok(surface) = GameSurface::new(surface_id, scene) {
-            let h = diagram.estimated_height();
-            return div()
-                .id(id)
-                .w_full()
-                .h(px(h))
-                .rounded(px(6.0))
-                .border_1()
-                .border_color(border)
-                .bg(theme.code_background)
-                .overflow_hidden()
-                .child(surface.aria_role(AriaRole::Img));
-        }
+        let surface_id = ElementId::from((id.clone(), "mermaid-surface"));
+        let surface = GameSurface::from_validated_scene(surface_id, scene);
+        let h = diagram.estimated_height();
+        return div()
+            .id(id)
+            .w_full()
+            .h(px(h))
+            .rounded(px(6.0))
+            .border_1()
+            .border_color(border)
+            .bg(theme.code_background)
+            .overflow_hidden()
+            .child(surface.aria_role(AriaRole::Img));
     }
 
     // Graceful fallback: styled code block with subtle "Mermaid (source)" badge + Copy button
     let copied_state = window.use_keyed_state((id.clone(), "mermaid-copied"), cx, |_, _| false);
     let is_copied = *copied_state.read(cx);
-    let copy_source = source.to_string();
+    let copy_source = source.clone();
 
     cx.register_accessible(AccessibilityNode {
         element_id: id.clone(),
@@ -2621,7 +2700,7 @@ pub fn render_mermaid_block(
                 .cursor_pointer()
                 .text_color(theme.body)
                 .on_mouse_down(MouseButton::Left, move |_, window, cx| {
-                    cx.write_to_clipboard(ClipboardItem::new_string(copy_source.clone()));
+                    cx.write_to_clipboard(ClipboardItem::new_string(copy_source.to_string()));
                     copied_state.update(cx, |v, _| *v = true);
                     window.refresh();
                 })
@@ -2681,5 +2760,21 @@ mod tests {
         let huge = format!("flowchart TD\n{}", "A --> B\n".repeat(40_000));
         let error = parse_mermaid(&huge).unwrap_err();
         assert!(error.message.contains("exceeds maximum"), "{error:?}");
+    }
+
+    #[test]
+    fn mermaid_scene_cache_reuses_compiled_scene() {
+        let source = "flowchart TD\nCacheA --> CacheB\n";
+        let diagram = parse_mermaid(source).expect("parses");
+        let palette = super::MermaidPalette::default();
+        let before = super::MERMAID_SCENE_CACHE.with(|c| c.borrow().misses);
+        let first = super::build_mermaid_scene_cached(source, &diagram, &palette).expect("scene");
+        let after_first = super::MERMAID_SCENE_CACHE.with(|c| c.borrow().misses);
+        let second = super::build_mermaid_scene_cached(source, &diagram, &palette).expect("scene");
+        let after_second = super::MERMAID_SCENE_CACHE.with(|c| c.borrow().misses);
+
+        assert_eq!(after_first, before + 1);
+        assert_eq!(after_second, after_first, "second call should hit cache");
+        assert!(std::sync::Arc::ptr_eq(&first, &second));
     }
 }

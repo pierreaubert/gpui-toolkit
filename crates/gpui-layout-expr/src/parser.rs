@@ -244,10 +244,10 @@ impl Parser<'_> {
                     ))
                 })?;
             if repeat > 1 {
-                let base = nodes.clone();
-                nodes.reserve(base.len() * (repeat - 1));
+                let base_len = nodes.len();
+                nodes.reserve(base_len * (repeat - 1));
                 for _ in 1..repeat {
-                    nodes.extend(base.iter().cloned());
+                    nodes.extend_from_within(..base_len);
                 }
             }
             let single = nodes.len() == 1;
@@ -399,27 +399,53 @@ impl Parser<'_> {
     /// Parses a double-quoted string with `\"` and `\\` escapes.
     fn parse_quoted(&mut self) -> Result<String, ParseError> {
         self.offset += 1;
-        let mut out = Vec::new();
+        let start = self.offset;
+        // Fast path: scan directly over `self.text` (already valid UTF-8) and
+        // slice once when there are no backslash escapes. Both `"` and `\` are
+        // ASCII so byte offsets at them are guaranteed UTF-8 char boundaries.
+        while let Some(byte) = self.peek() {
+            match byte {
+                b'"' => {
+                    let s = self.text[start..self.offset].to_owned();
+                    self.offset += 1;
+                    return Ok(s);
+                }
+                b'\\' => break,
+                _ => self.offset += 1,
+            }
+        }
+        if self.at_end() {
+            return Err(self.error("unterminated string"));
+        }
+
+        // Slow path: at least one escape is present; copy unescaped chunks
+        // directly from `self.text` into a `String` without intermediate `Vec<u8>`.
+        let mut out = String::from(&self.text[start..self.offset]);
         loop {
             match self.peek() {
                 None => return Err(self.error("unterminated string")),
                 Some(b'"') => {
                     self.offset += 1;
-                    return String::from_utf8(out)
-                        .map_err(|_| self.error("invalid UTF-8 in string"));
+                    return Ok(out);
                 }
                 Some(b'\\') => {
                     self.offset += 1;
                     match self.peek() {
-                        Some(b'"') => out.push(b'"'),
-                        Some(b'\\') => out.push(b'\\'),
+                        Some(b'"') => out.push('"'),
+                        Some(b'\\') => out.push('\\'),
                         _ => return Err(self.error("unknown escape; use \\\" or \\\\")),
                     }
                     self.offset += 1;
                 }
-                Some(byte) => {
-                    out.push(byte);
-                    self.offset += 1;
+                Some(_) => {
+                    let chunk_start = self.offset;
+                    while let Some(byte) = self.peek() {
+                        if byte == b'"' || byte == b'\\' {
+                            break;
+                        }
+                        self.offset += 1;
+                    }
+                    out.push_str(&self.text[chunk_start..self.offset]);
                 }
             }
         }
@@ -544,6 +570,28 @@ mod tests {
     fn expands_group_repeats() {
         let nodes = parse_layout("(B\"a\" + B\"b\")*2").unwrap();
         assert_eq!(nodes.len(), 4);
+        assert_eq!(nodes[0].payload.as_deref(), Some("a"));
+        assert_eq!(nodes[1].payload.as_deref(), Some("b"));
+        assert_eq!(nodes[2].payload.as_deref(), Some("a"));
+        assert_eq!(nodes[3].payload.as_deref(), Some("b"));
+    }
+
+    #[test]
+    fn parses_quoted_strings_with_utf8_and_escapes() {
+        let nodes = parse_layout("Tx\"héllo \\\"wörld\\\" \\\\ é\"").unwrap();
+        assert_eq!(nodes[0].payload.as_deref(), Some("héllo \"wörld\" \\ é"));
+
+        let empty = parse_layout("Tx\"\"").unwrap();
+        assert_eq!(empty[0].payload.as_deref(), Some(""));
+
+        let plain = parse_layout("Tx\"café\"").unwrap();
+        assert_eq!(plain[0].payload.as_deref(), Some("café"));
+
+        let err = parse_layout("Tx\"unterminated").unwrap_err();
+        assert!(err.message.contains("unterminated"));
+
+        let err = parse_layout("Tx\"bad\\x\"").unwrap_err();
+        assert!(err.message.contains("unknown escape"));
     }
 
     #[test]

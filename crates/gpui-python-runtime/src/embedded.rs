@@ -17,7 +17,7 @@
 
 // Rust guideline compliant 2026-10-09
 
-use std::io::{BufReader, PipeReader, Write};
+use std::io::{BufReader, BufWriter, PipeReader, Write};
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -97,7 +97,7 @@ pub struct EmbeddedSession {
     /// Python-to-host messages, one JSON value per line with binary frame
     /// payloads inline, exactly as on the desktop child-process stdout.
     pub reader: BufReader<PipeReader>,
-    writer: Option<std::io::PipeWriter>,
+    writer: Option<BufWriter<std::io::PipeWriter>>,
     thread: Option<EmbeddedThread>,
 }
 
@@ -154,8 +154,10 @@ impl EmbeddedSession {
             writer,
             thread,
         } = self;
-        let writer =
+        let mut writer =
             writer.expect("embedded session writer is present until shutdown or into_transport");
+        let _ = writer.flush();
+        let (writer, _) = writer.into_parts();
         let thread =
             thread.expect("embedded session thread is present until shutdown or into_transport");
         (reader, writer, thread)
@@ -212,7 +214,7 @@ pub fn spawn_embedded_session(
 
     Ok(EmbeddedSession {
         reader: BufReader::new(host_reader),
-        writer: Some(host_writer),
+        writer: Some(BufWriter::new(host_writer)),
         thread: Some(EmbeddedThread {
             handle: Some(thread),
         }),

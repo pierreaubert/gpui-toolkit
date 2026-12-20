@@ -56,4 +56,12 @@ fn layout_builds_headings_styled_text_and_spacing() {
             Hd "Plain",
         }
     };
+    let _plain_text_nested = layout! {
+        V {
+            H {
+                Tx "Standalone plain text",
+            },
+        }
+    };
+    assert_eq!(layout! { Tx "Just text" }, "Just text");
 }

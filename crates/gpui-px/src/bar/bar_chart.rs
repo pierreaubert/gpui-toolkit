@@ -23,6 +23,7 @@ use d3rs::text::{GlyphTextConfig, render_glyph_text};
 use gpui::prelude::*;
 use gpui::{AnyElement, ElementId, IntoElement, PathBuilder, Rgba, canvas, div, point, px, rgb};
 use gpui_design::DesignSystem;
+use std::panic::Location;
 use std::sync::Arc;
 
 /// Axis theme adapter driven by [`BarTheme`].
@@ -44,6 +45,8 @@ impl AxisTheme for BarAxisTheme {
 /// Bar chart builder.
 #[derive(Debug, Clone)]
 pub struct BarChart {
+    pub(super) id: Option<ElementId>,
+    pub(super) caller: &'static Location<'static>,
     // Primary series
     pub(super) categories: Vec<String>,
     pub(super) values: Arc<[f64]>,
@@ -81,6 +84,23 @@ pub struct BarChart {
 }
 
 impl BarChart {
+    /// Set an explicit GPUI element ID for stable retained rendering across sibling charts.
+    pub fn id(mut self, id: impl Into<ElementId>) -> Self {
+        self.id = Some(id.into());
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn resolved_vello_id(&self) -> ElementId {
+        crate::resolved_chart_element_id(
+            self.id.as_ref(),
+            self.caller,
+            self.title.as_deref(),
+            "px-bars",
+            0,
+        )
+    }
+
     /// Select the high-level 2D renderer. Vello is the default when enabled.
     pub fn renderer_2d(mut self, renderer: Renderer2D) -> Self {
         self.renderer_2d = renderer;
@@ -792,6 +812,13 @@ impl BarChart {
             None,
         );
 
+        let bars_elem_id = crate::resolved_chart_element_id(
+            self.id.as_ref(),
+            self.caller,
+            self.title.as_deref(),
+            "px-bars",
+            0,
+        );
         let (bars_element, error_bars) = render_bars_unified(
             &val_scale,
             self.y_scale_type,
@@ -809,6 +836,7 @@ impl BarChart {
             plot_height as f32,
             self.renderer_2d,
             self.vello_backend,
+            bars_elem_id,
         );
 
         let grid_el: AnyElement = if is_horizontal {
@@ -1071,8 +1099,11 @@ impl BarChart {
 ///     .build()?;
 /// # Ok::<(), gpui_px::ChartError>(())
 /// ```
+#[track_caller]
 pub fn bar<S: AsRef<str>>(categories: &[S], values: &[f64]) -> BarChart {
     BarChart {
+        id: None,
+        caller: Location::caller(),
         categories: categories.iter().map(|s| s.as_ref().to_string()).collect(),
         values: Arc::from(values),
         label: None,
@@ -1133,6 +1164,7 @@ fn render_bars_unified<VS>(
     plot_height: f32,
     renderer: Renderer2D,
     backend: VelloBackend,
+    elem_id: ElementId,
 ) -> (AnyElement, Vec<ErrorBarQuad>)
 where
     VS: Scale<f64, f64>,
@@ -1329,35 +1361,27 @@ where
 
     #[cfg(feature = "vello")]
     if renderer == Renderer2D::Vello {
-        let cache_key = grouped_bar_scene_cache_key(&quads, plot_width, plot_height, 1.0, border_radius);
-        let vello_quads = quads.clone();
+        let cache_key =
+            grouped_bar_scene_cache_key(&quads, plot_width, plot_height, 1.0, border_radius);
         let el = d3rs::vello2d::VelloChartElement::with_builder(move |width, height| {
-            let quads: Vec<_> = vello_quads
-                .iter()
-                .map(|quad| (quad.x, quad.y, quad.width, quad.height, quad.color))
-                .collect();
-            if border_radius <= 0.0 {
-                bar_chart_scene(&quads, plot_width, plot_height, width, height, 1.0)
-            } else {
-                bar_chart_scene_with_radius(
-                    &quads,
-                    plot_width,
-                    plot_height,
-                    width,
-                    height,
-                    1.0,
-                    border_radius,
-                )
-            }
+            grouped_bar_chart_scene(
+                &quads,
+                plot_width,
+                plot_height,
+                width,
+                height,
+                1.0,
+                border_radius,
+            )
         })
-        .id(ElementId::NamedInteger("px-bars".into(), 0))
+        .id(elem_id)
         .cache_key(cache_key)
         .backend(backend)
         .absolute()
         .into_any_element();
         return (el, error_bars);
     }
-    let _ = (renderer, backend);
+    let _ = (renderer, backend, elem_id);
 
     let el = canvas(
         move |_bounds, _window, _cx| quads,
@@ -1401,6 +1425,7 @@ where
 
 /// Build a backend-neutral Vello scene for prepared grouped-bar quads.
 #[cfg(feature = "vello")]
+#[allow(dead_code)]
 pub fn bar_chart_scene(
     quads: &[(f32, f32, f32, f32, D3Color)],
     source_width: f32,
@@ -1430,7 +1455,55 @@ fn bar_chart_scene_with_radius(
     opacity: f32,
     border_radius: f32,
 ) -> d3rs::vello2d::ChartScene {
-    use d3rs::vello2d::kurbo::Rect;
+    bar_scene_from_runs(
+        quads.len(),
+        |idx| quads[idx],
+        source_width,
+        source_height,
+        width,
+        height,
+        opacity,
+        border_radius,
+    )
+}
+
+#[cfg(feature = "vello")]
+fn grouped_bar_chart_scene(
+    quads: &[GroupedBarQuad],
+    source_width: f32,
+    source_height: f32,
+    width: f32,
+    height: f32,
+    opacity: f32,
+    border_radius: f32,
+) -> d3rs::vello2d::ChartScene {
+    bar_scene_from_runs(
+        quads.len(),
+        |idx| {
+            let q = &quads[idx];
+            (q.x, q.y, q.width, q.height, q.color)
+        },
+        source_width,
+        source_height,
+        width,
+        height,
+        opacity,
+        border_radius,
+    )
+}
+
+#[cfg(feature = "vello")]
+fn bar_scene_from_runs(
+    len: usize,
+    get: impl Fn(usize) -> (f32, f32, f32, f32, D3Color),
+    source_width: f32,
+    source_height: f32,
+    width: f32,
+    height: f32,
+    opacity: f32,
+    border_radius: f32,
+) -> d3rs::vello2d::ChartScene {
+    use d3rs::vello2d::kurbo::BezPath;
     use d3rs::vello2d::peniko::{Brush, Color};
 
     let sx = if source_width.abs() > f32::EPSILON {
@@ -1446,22 +1519,28 @@ fn bar_chart_scene_with_radius(
     let radius = f64::from(border_radius.max(0.0)) * f64::from(sx.abs().min(sy.abs()));
     let mut scene = d3rs::vello2d::ChartScene::new();
     let mut start = 0usize;
-    while start < quads.len() {
-        let color = quads[start].4;
+    while start < len {
+        let color = get(start).4;
         let mut end = start + 1;
-        while end < quads.len() && quads[end].4 == color {
+        while end < len && get(end).4 == color {
             end += 1;
         }
         let rgba = color.to_rgba();
-        for &(x, y, quad_width, quad_height, _) in &quads[start..end] {
-            scene.fill_rounded_rect(
-                Rect::new(
-                    f64::from(x * sx),
-                    f64::from(y * sy),
-                    f64::from((x + quad_width) * sx),
-                    f64::from((y + quad_height) * sy),
-                ),
+        let mut group_path = BezPath::new();
+        for idx in start..end {
+            let (x, y, quad_width, quad_height, _) = get(idx);
+            crate::push_rounded_rect_path(
+                &mut group_path,
+                f64::from(x * sx),
+                f64::from(y * sy),
+                f64::from((x + quad_width) * sx),
+                f64::from((y + quad_height) * sy),
                 radius,
+            );
+        }
+        if !group_path.is_empty() {
+            scene.fill_path(
+                group_path,
                 Brush::Solid(Color::new([rgba.r, rgba.g, rgba.b, rgba.a * opacity])),
             );
         }
@@ -1856,5 +1935,55 @@ mod tests {
         let mut builder = PathBuilder::fill();
         add_rounded_rect_to_path(&mut builder, 0.0, 0.0, 10.0, 20.0, 100.0);
         let _ = builder.build();
+    }
+
+    #[test]
+    fn bar_sibling_element_ids_do_not_collide_and_explicit_id_overrides() {
+        let cats = ["A", "B"];
+        let vals = [10.0, 20.0];
+        let a = bar(&cats, &vals);
+        let b = bar(&cats, &vals);
+        assert_ne!(a.resolved_vello_id(), b.resolved_vello_id());
+
+        let make = |title: &str| bar(&cats, &vals).title(title);
+        assert_ne!(make("B1").resolved_vello_id(), make("B2").resolved_vello_id());
+
+        let explicit = bar(&cats, &vals).id("custom-bars");
+        assert_eq!(
+            explicit.resolved_vello_id(),
+            ElementId::Name("custom-bars".into())
+        );
+    }
+
+    #[cfg(feature = "vello")]
+    #[test]
+    fn bar_vello_scene_batches_same_color_runs_into_single_fill_command() {
+        let color_a = D3Color::from_hex(0x1f77b4);
+        let color_b = D3Color::from_hex(0xff7f0e);
+        let quads = vec![
+            GroupedBarQuad {
+                x: 0.0,
+                y: 10.0,
+                width: 10.0,
+                height: 20.0,
+                color: color_a,
+            },
+            GroupedBarQuad {
+                x: 20.0,
+                y: 5.0,
+                width: 10.0,
+                height: 25.0,
+                color: color_a,
+            },
+            GroupedBarQuad {
+                x: 40.0,
+                y: 12.0,
+                width: 10.0,
+                height: 18.0,
+                color: color_b,
+            },
+        ];
+        let scene = grouped_bar_chart_scene(&quads, 60.0, 30.0, 60.0, 30.0, 1.0, 2.0);
+        assert_eq!(scene.commands().len(), 2);
     }
 }

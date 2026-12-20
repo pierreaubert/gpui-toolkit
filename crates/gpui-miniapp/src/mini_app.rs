@@ -488,6 +488,10 @@ impl MiniApp {
     }
 
     #[cfg(target_family = "wasm")]
+    #[allow(
+        clippy::unnecessary_wraps,
+        reason = "matches the fallible native CLI parser signature"
+    )]
     pub(super) fn config_with_cli_window_min_size(
         config: MiniAppConfig,
     ) -> Result<MiniAppConfig, String> {

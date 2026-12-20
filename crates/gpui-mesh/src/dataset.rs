@@ -3,7 +3,9 @@
 // Rust guideline compliant 2026-02-21
 
 use crate::field::{Association, Field, FieldData};
-use std::sync::Arc;
+use crate::structured_boundary::CachedHexGrid;
+use std::fmt;
+use std::sync::{Arc, OnceLock};
 
 /// Cell kinds supported by the dataset model.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -334,7 +336,6 @@ pub enum MeshError {
 }
 
 /// One dataset: positions, cells, and named point/cell fields.
-#[derive(Debug, Clone, PartialEq)]
 pub struct DataSet {
     /// Stable dataset identifier.
     pub id: Arc<str>,
@@ -346,6 +347,57 @@ pub struct DataSet {
     pub point_data: Vec<Field>,
     /// Fields stored per cell.
     pub cell_data: Vec<Field>,
+    /// Memoized canonical hexahedral-grid detection result, validated against
+    /// `cells` pointer identity and `point_count`.
+    canonical_hex_grid: OnceLock<CachedHexGrid>,
+}
+
+const _: () = {
+    const fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<DataSet>();
+};
+
+impl fmt::Debug for DataSet {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DataSet")
+            .field("id", &self.id)
+            .field("positions", &self.positions)
+            .field("cells", &self.cells)
+            .field("point_data", &self.point_data)
+            .field("cell_data", &self.cell_data)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Clone for DataSet {
+    fn clone(&self) -> Self {
+        let canonical_hex_grid = match self.canonical_hex_grid.get() {
+            Some(cached) if cached.matches(self) => {
+                let cell = OnceLock::new();
+                let _ = cell.set(cached.clone());
+                cell
+            }
+            _ => OnceLock::new(),
+        };
+        Self {
+            id: self.id.clone(),
+            positions: self.positions.clone(),
+            cells: self.cells.clone(),
+            point_data: self.point_data.clone(),
+            cell_data: self.cell_data.clone(),
+            canonical_hex_grid,
+        }
+    }
+}
+
+impl PartialEq for DataSet {
+    fn eq(&self, other: &Self) -> bool {
+        self.id == other.id
+            && self.positions == other.positions
+            && self.cells == other.cells
+            && self.point_data == other.point_data
+            && self.cell_data == other.cell_data
+    }
 }
 
 /// Immutable dataset view whose schema, geometry and fields were validated.
@@ -416,6 +468,19 @@ impl DataSet {
             cells,
             point_data: Vec::new(),
             cell_data: Vec::new(),
+            canonical_hex_grid: OnceLock::new(),
+        }
+    }
+
+    pub(crate) fn canonical_hex_grid_cache(&self) -> &OnceLock<CachedHexGrid> {
+        &self.canonical_hex_grid
+    }
+
+    pub(crate) fn inherit_cached_hex_grid_from(&self, source: &Self) {
+        if let Some(cached) = source.canonical_hex_grid.get()
+            && cached.matches(self)
+        {
+            let _ = self.canonical_hex_grid.set(cached.clone());
         }
     }
 

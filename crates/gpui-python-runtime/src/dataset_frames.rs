@@ -287,6 +287,46 @@ mod dense_array_tests {
             Err(DatasetFrameError::TooLarge)
         );
     }
+
+    #[test]
+    fn dense_dtype_decodes_all_supported_types_case_insensitively() {
+        assert_eq!(
+            dense_array_values(&[0_u8, 255], &[2], "UINT8").unwrap(),
+            vec![0.0, 255.0]
+        );
+        assert_eq!(
+            dense_array_values(&[(-12_i8).to_le_bytes()[0], 7], &[2], "Int8").unwrap(),
+            vec![-12.0, 7.0]
+        );
+        assert_eq!(
+            dense_array_values(&[0_u8, 1, 42], &[3], "BOOL").unwrap(),
+            vec![0.0, 1.0, 1.0]
+        );
+        let i16_bytes: Vec<u8> = [-300_i16, 400]
+            .into_iter()
+            .flat_map(i16::to_le_bytes)
+            .collect();
+        assert_eq!(
+            dense_array_values(&i16_bytes, &[2], "I16").unwrap(),
+            vec![-300.0, 400.0]
+        );
+        let f64_bytes: Vec<u8> = [1.25_f64, -9.5]
+            .into_iter()
+            .flat_map(f64::to_le_bytes)
+            .collect();
+        assert_eq!(
+            dense_array_values(&f64_bytes, &[2], "FLOAT64").unwrap(),
+            vec![1.25, -9.5]
+        );
+        assert!(matches!(
+            dense_array_values(&[0_u8, 0], &[1], "F16"),
+            Err(DatasetFrameError::Decode(_))
+        ));
+        assert_eq!(
+            dense_array_values(&[0_u8], &[1], "complex64"),
+            Err(DatasetFrameError::InvalidMetadata)
+        );
+    }
 }
 
 #[derive(Debug, Error, PartialEq)]
@@ -3314,7 +3354,8 @@ pub fn sample_dense_xy(
             ));
         }
     };
-    let width = dense_dtype_width(dtype)?;
+    let dtype = DenseDtype::parse(dtype)?;
+    let width = dtype.width();
     let expected = rows
         .checked_mul(stride)
         .and_then(|values| values.checked_mul(width))
@@ -3326,9 +3367,9 @@ pub fn sample_dense_xy(
     let mut x = Vec::with_capacity(rows.min(point_limit));
     let mut y = Vec::with_capacity(rows.min(point_limit));
     for row in (0..rows).step_by(step) {
-        let y_value = dense_number(payload, dtype, row * stride + y_column)?;
+        let y_value = dtype.decode_f64_at(payload, row * stride + y_column)?;
         let x_value = match x_column {
-            Some(column) => dense_number(payload, dtype, row * stride + column)?,
+            Some(column) => dtype.decode_f64_at(payload, row * stride + column)?,
             None => row as f64,
         };
         if x_value.is_finite() && y_value.is_finite() {
@@ -3362,16 +3403,14 @@ pub fn dense_grid(
     if values > MAX_GRID_VALUES {
         return Err(DatasetFrameError::TooLarge);
     }
+    let dtype = DenseDtype::parse(dtype)?;
     let bytes = values
-        .checked_mul(dense_dtype_width(dtype)?)
+        .checked_mul(dtype.width())
         .ok_or(DatasetFrameError::TooLarge)?;
     if payload.len() != bytes {
         return Err(DatasetFrameError::InvalidMetadata);
     }
-    let mut z = Vec::with_capacity(values);
-    for index in 0..values {
-        z.push(dense_number(payload, dtype, index)?);
-    }
+    let z = dtype.decode_all_f64(payload, values)?;
     Ok((z, *width, *height))
 }
 
@@ -3392,15 +3431,14 @@ pub fn dense_array_values(
     if count > MAX_DENSE_VALUES {
         return Err(DatasetFrameError::TooLarge);
     }
+    let dtype = DenseDtype::parse(dtype)?;
     let expected = count
-        .checked_mul(dense_dtype_width(dtype)?)
+        .checked_mul(dtype.width())
         .ok_or(DatasetFrameError::TooLarge)?;
     if payload.len() != expected {
         return Err(DatasetFrameError::InvalidMetadata);
     }
-    (0..count)
-        .map(|index| dense_number(payload, dtype, index))
-        .collect()
+    dtype.decode_all_f64(payload, count)
 }
 
 /// Decode bounded unsigned `ArrayData` exactly, for triangle index buffers.
@@ -3420,85 +3458,243 @@ pub fn dense_array_unsigned(
     if count > MAX_DENSE_VALUES {
         return Err(DatasetFrameError::TooLarge);
     }
-    let width = dense_dtype_width(dtype)?;
+    let dtype = DenseDtype::parse(dtype)?;
     let expected = count
-        .checked_mul(width)
+        .checked_mul(dtype.width())
         .ok_or(DatasetFrameError::TooLarge)?;
     if payload.len() != expected {
         return Err(DatasetFrameError::InvalidMetadata);
     }
-    (0..count)
-        .map(|index| {
-            let start = index
-                .checked_mul(width)
-                .ok_or(DatasetFrameError::TooLarge)?;
-            let bytes = payload
-                .get(start..start + width)
-                .ok_or(DatasetFrameError::InvalidMetadata)?;
-            match dtype.to_ascii_lowercase().as_str() {
-                "u8" | "uint8" => Ok(u64::from(bytes[0])),
-                "u16" | "uint16" => Ok(u64::from(u16::from_le_bytes(
-                    bytes.try_into().expect("validated u16 width"),
-                ))),
-                "u32" | "uint32" => Ok(u64::from(u32::from_le_bytes(
-                    bytes.try_into().expect("validated u32 width"),
-                ))),
-                "u64" | "uint64" => Ok(u64::from_le_bytes(
-                    bytes.try_into().expect("validated u64 width"),
-                )),
-                _ => Err(DatasetFrameError::Decode(
-                    "ArrayData index dtype must be unsigned integer".into(),
-                )),
-            }
-        })
-        .collect()
+    dtype.decode_all_u64(payload, count)
 }
 
-pub(crate) fn dense_dtype_width(dtype: &str) -> Result<usize, DatasetFrameError> {
-    match dtype.to_ascii_lowercase().as_str() {
-        "u8" | "uint8" | "i8" | "int8" | "bool" => Ok(1),
-        "u16" | "uint16" | "i16" | "int16" => Ok(2),
-        "u32" | "uint32" | "i32" | "int32" | "f32" | "float32" => Ok(4),
-        "u64" | "uint64" | "i64" | "int64" | "f64" | "float64" => Ok(8),
-        "f16" | "float16" => Err(DatasetFrameError::Decode(
-            "ArrayData f16 charts are not supported by this host".into(),
-        )),
-        _ => Err(DatasetFrameError::InvalidMetadata),
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DenseDtype {
+    U8,
+    I8,
+    Bool,
+    U16,
+    I16,
+    U32,
+    I32,
+    F32,
+    U64,
+    I64,
+    F64,
+}
+
+impl DenseDtype {
+    pub(crate) fn parse(dtype: &str) -> Result<Self, DatasetFrameError> {
+        if dtype.eq_ignore_ascii_case("u8") || dtype.eq_ignore_ascii_case("uint8") {
+            Ok(Self::U8)
+        } else if dtype.eq_ignore_ascii_case("i8") || dtype.eq_ignore_ascii_case("int8") {
+            Ok(Self::I8)
+        } else if dtype.eq_ignore_ascii_case("bool") {
+            Ok(Self::Bool)
+        } else if dtype.eq_ignore_ascii_case("u16") || dtype.eq_ignore_ascii_case("uint16") {
+            Ok(Self::U16)
+        } else if dtype.eq_ignore_ascii_case("i16") || dtype.eq_ignore_ascii_case("int16") {
+            Ok(Self::I16)
+        } else if dtype.eq_ignore_ascii_case("u32") || dtype.eq_ignore_ascii_case("uint32") {
+            Ok(Self::U32)
+        } else if dtype.eq_ignore_ascii_case("i32") || dtype.eq_ignore_ascii_case("int32") {
+            Ok(Self::I32)
+        } else if dtype.eq_ignore_ascii_case("f32") || dtype.eq_ignore_ascii_case("float32") {
+            Ok(Self::F32)
+        } else if dtype.eq_ignore_ascii_case("u64") || dtype.eq_ignore_ascii_case("uint64") {
+            Ok(Self::U64)
+        } else if dtype.eq_ignore_ascii_case("i64") || dtype.eq_ignore_ascii_case("int64") {
+            Ok(Self::I64)
+        } else if dtype.eq_ignore_ascii_case("f64") || dtype.eq_ignore_ascii_case("float64") {
+            Ok(Self::F64)
+        } else if dtype.eq_ignore_ascii_case("f16") || dtype.eq_ignore_ascii_case("float16") {
+            Err(DatasetFrameError::Decode(
+                "ArrayData f16 charts are not supported by this host".into(),
+            ))
+        } else {
+            Err(DatasetFrameError::InvalidMetadata)
+        }
     }
-}
 
-pub(crate) fn dense_number(
-    payload: &[u8],
-    dtype: &str,
-    index: usize,
-) -> Result<f64, DatasetFrameError> {
-    let width = dense_dtype_width(dtype)?;
-    let start = index
-        .checked_mul(width)
-        .ok_or(DatasetFrameError::TooLarge)?;
-    let bytes = payload
-        .get(start..start + width)
-        .ok_or(DatasetFrameError::InvalidMetadata)?;
-    Ok(match dtype.to_ascii_lowercase().as_str() {
-        "u8" | "uint8" => f64::from(bytes[0]),
-        "i8" | "int8" => f64::from(bytes[0] as i8),
-        "bool" => {
-            if bytes[0] == 0 {
-                0.0
-            } else {
-                1.0
+    #[inline]
+    pub(crate) const fn width(self) -> usize {
+        match self {
+            Self::U8 | Self::I8 | Self::Bool => 1,
+            Self::U16 | Self::I16 => 2,
+            Self::U32 | Self::I32 | Self::F32 => 4,
+            Self::U64 | Self::I64 | Self::F64 => 8,
+        }
+    }
+
+    #[inline]
+    #[allow(clippy::cast_precision_loss)]
+    pub(crate) fn decode_f64_at(
+        self,
+        payload: &[u8],
+        index: usize,
+    ) -> Result<f64, DatasetFrameError> {
+        let width = self.width();
+        let start = index
+            .checked_mul(width)
+            .ok_or(DatasetFrameError::TooLarge)?;
+        let bytes = payload
+            .get(start..start + width)
+            .ok_or(DatasetFrameError::InvalidMetadata)?;
+        Ok(match self {
+            Self::U8 => f64::from(bytes[0]),
+            Self::I8 => f64::from(i8::from_le_bytes([bytes[0]])),
+            Self::Bool => {
+                if bytes[0] == 0 {
+                    0.0
+                } else {
+                    1.0
+                }
+            }
+            Self::U16 => f64::from(u16::from_le_bytes([bytes[0], bytes[1]])),
+            Self::I16 => f64::from(i16::from_le_bytes([bytes[0], bytes[1]])),
+            Self::U32 => f64::from(u32::from_le_bytes([
+                bytes[0], bytes[1], bytes[2], bytes[3],
+            ])),
+            Self::I32 => f64::from(i32::from_le_bytes([
+                bytes[0], bytes[1], bytes[2], bytes[3],
+            ])),
+            Self::F32 => f64::from(f32::from_le_bytes([
+                bytes[0], bytes[1], bytes[2], bytes[3],
+            ])),
+            Self::U64 => u64::from_le_bytes([
+                bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+            ]) as f64,
+            Self::I64 => i64::from_le_bytes([
+                bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+            ]) as f64,
+            Self::F64 => f64::from_le_bytes([
+                bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+            ]),
+        })
+    }
+
+    #[allow(clippy::cast_precision_loss)]
+    pub(crate) fn decode_all_f64(
+        self,
+        payload: &[u8],
+        count: usize,
+    ) -> Result<Vec<f64>, DatasetFrameError> {
+        let expected = count
+            .checked_mul(self.width())
+            .ok_or(DatasetFrameError::TooLarge)?;
+        if payload.len() < expected {
+            return Err(DatasetFrameError::InvalidMetadata);
+        }
+        let slice = &payload[..expected];
+        let mut out = Vec::with_capacity(count);
+        match self {
+            Self::U8 => out.extend(slice.iter().map(|&b| f64::from(b))),
+            Self::I8 => out.extend(slice.iter().map(|&b| f64::from(i8::from_le_bytes([b])))),
+            Self::Bool => out.extend(slice.iter().map(|&b| if b == 0 { 0.0 } else { 1.0 })),
+            Self::U16 => out.extend(
+                slice
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|&c| f64::from(u16::from_le_bytes(c))),
+            ),
+            Self::I16 => out.extend(
+                slice
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|&c| f64::from(i16::from_le_bytes(c))),
+            ),
+            Self::U32 => out.extend(
+                slice
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|&c| f64::from(u32::from_le_bytes(c))),
+            ),
+            Self::I32 => out.extend(
+                slice
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|&c| f64::from(i32::from_le_bytes(c))),
+            ),
+            Self::F32 => out.extend(
+                slice
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|&c| f64::from(f32::from_le_bytes(c))),
+            ),
+            Self::U64 => out.extend(
+                slice
+                    .as_chunks::<8>()
+                    .0
+                    .iter()
+                    .map(|&c| u64::from_le_bytes(c) as f64),
+            ),
+            Self::I64 => out.extend(
+                slice
+                    .as_chunks::<8>()
+                    .0
+                    .iter()
+                    .map(|&c| i64::from_le_bytes(c) as f64),
+            ),
+            Self::F64 => out.extend(
+                slice
+                    .as_chunks::<8>()
+                    .0
+                    .iter()
+                    .map(|&c| f64::from_le_bytes(c)),
+            ),
+        }
+        Ok(out)
+    }
+
+    pub(crate) fn decode_all_u64(
+        self,
+        payload: &[u8],
+        count: usize,
+    ) -> Result<Vec<u64>, DatasetFrameError> {
+        let expected = count
+            .checked_mul(self.width())
+            .ok_or(DatasetFrameError::TooLarge)?;
+        if payload.len() < expected {
+            return Err(DatasetFrameError::InvalidMetadata);
+        }
+        let slice = &payload[..expected];
+        let mut out = Vec::with_capacity(count);
+        match self {
+            Self::U8 => out.extend(slice.iter().map(|&b| u64::from(b))),
+            Self::U16 => out.extend(
+                slice
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|&c| u64::from(u16::from_le_bytes(c))),
+            ),
+            Self::U32 => out.extend(
+                slice
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|&c| u64::from(u32::from_le_bytes(c))),
+            ),
+            Self::U64 => out.extend(
+                slice
+                    .as_chunks::<8>()
+                    .0
+                    .iter()
+                    .map(|&c| u64::from_le_bytes(c)),
+            ),
+            _ => {
+                return Err(DatasetFrameError::Decode(
+                    "ArrayData index dtype must be unsigned integer".into(),
+                ));
             }
         }
-        "u16" | "uint16" => f64::from(u16::from_le_bytes(bytes.try_into().unwrap())),
-        "i16" | "int16" => f64::from(i16::from_le_bytes(bytes.try_into().unwrap())),
-        "u32" | "uint32" => f64::from(u32::from_le_bytes(bytes.try_into().unwrap())),
-        "i32" | "int32" => f64::from(i32::from_le_bytes(bytes.try_into().unwrap())),
-        "f32" | "float32" => f64::from(f32::from_le_bytes(bytes.try_into().unwrap())),
-        "u64" | "uint64" => u64::from_le_bytes(bytes.try_into().unwrap()) as f64,
-        "i64" | "int64" => i64::from_le_bytes(bytes.try_into().unwrap()) as f64,
-        "f64" | "float64" => f64::from_le_bytes(bytes.try_into().unwrap()),
-        _ => return Err(DatasetFrameError::InvalidMetadata),
-    })
+        Ok(out)
+    }
 }
 
 #[cfg(test)]

@@ -212,6 +212,7 @@ impl PlotData {
     }
 
     /// Data extent over visible scatter/bar traces for one axis.
+    #[allow(dead_code, reason = "public query helper for generic consumers")]
     pub fn extent(&self, secondary: bool, y_axis: bool) -> Option<(f64, f64)> {
         let mut lo = f64::INFINITY;
         let mut hi = f64::NEG_INFINITY;

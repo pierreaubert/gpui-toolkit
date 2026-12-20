@@ -15,10 +15,10 @@ use std::cell::Cell;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use crate::lifecycle::AttachGuard;
+use crate::lifecycle::{AttachGuard, SharedContextSlot};
 use gpui::{
     App, AppContext as _, Context, Entity, IntoElement, KeyDownEvent, KeyUpEvent, Keystroke,
-    MouseDownEvent, MouseMoveEvent, PlatformInput, Render, ScrollDelta, ScrollWheelEvent,
+    MouseDownEvent, MouseMoveEvent, PlatformInput, QuitMode, Render, ScrollDelta, ScrollWheelEvent,
     Styled as _, Window, WindowOptions, div, point, px,
 };
 use gpui_foreign_parent::{FrameDecision, FrameScheduler, TransitionCell, ffi_boundary};
@@ -28,8 +28,9 @@ use gpui_linux::foreign_parent::{
 };
 
 use crate::editor::{
-    ForeignBackend, LinuxForeignContext, LinuxForeignEditor, PendingAttach, claim_ui_thread,
-    forward_input, register_editor, unregister_editor, with_editor,
+    ForeignBackend, LinuxForeignContext, LinuxForeignEditor, PendingAttach, SharedLinuxContext,
+    claim_ui_thread, dispatch_input, forward_input, permits_create, register_editor,
+    unregister_editor, with_editor,
 };
 use crate::geometry::ForeignBounds;
 use crate::input::{
@@ -49,6 +50,33 @@ impl Render for PlaceholderRootView {
     }
 }
 
+thread_local! {
+    /// Process-wide (UI-thread) `Weak`-held shared X11 platform, GPU context,
+    /// text system, and `AppCell` reused across concurrent X11 foreign editors.
+    static SHARED_X11_CONTEXT: SharedContextSlot<SharedLinuxContext> =
+        const { SharedContextSlot::new() };
+}
+
+fn shared_x11_context() -> Option<Rc<SharedLinuxContext>> {
+    let Ok(result) = SHARED_X11_CONTEXT.try_with(|slot| {
+        slot.get_or_try_init(|| {
+            ForeignParentPlatform::new_x11().map(|platform| {
+                let platform = Rc::new(platform);
+                let app = gpui::Application::with_platform(platform.clone())
+                    .with_quit_mode(QuitMode::Explicit);
+                // The foreign `run()` invokes the launch callback synchronously,
+                // syncing displays once without starting an event loop.
+                let app_cell = app.clone_app_cell();
+                app.run(|_| {});
+                SharedLinuxContext { app_cell, platform }
+            })
+        })
+    }) else {
+        return None;
+    };
+    result.ok()
+}
+
 /// Create a GPUI context embedded in a host X11 window, with content.
 ///
 /// Rust-native constructor behind `gpui_linux_x11_create`: plugin crates
@@ -65,6 +93,9 @@ pub fn linux_x11_create_with<V: Render + 'static>(
     build_root_view: impl FnOnce(&mut Window, &mut App) -> Entity<V> + 'static,
 ) -> *mut LinuxForeignContext {
     ffi_boundary(std::ptr::null_mut(), || {
+        if !permits_create() {
+            return std::ptr::null_mut();
+        }
         let (Some(host), Some(bounds)) = (
             X11ForeignParent::new(parent, width, height, scale),
             ForeignBounds::new(width, height, scale),
@@ -75,9 +106,8 @@ pub fn linux_x11_create_with<V: Render + 'static>(
             return std::ptr::null_mut();
         };
         let mut pending = PendingAttach::new();
-        let platform = match ForeignParentPlatform::new_x11() {
-            Ok(platform) => Rc::new(platform),
-            Err(_) => return std::ptr::null_mut(),
+        let Some(shared) = shared_x11_context() else {
+            return std::ptr::null_mut();
         };
 
         // Claim the UI thread only now that this create's own
@@ -87,21 +117,14 @@ pub fn linux_x11_create_with<V: Render + 'static>(
             return std::ptr::null_mut();
         }
 
-        // Stash the host record so `open_window` takes it one-shot during
-        // `app.run()`.
+        // Stash the host record so `open_window` takes it one-shot.
         stash_pending_x11_foreign_parent(host);
-        let app = gpui::Application::with_platform(platform.clone());
-        // The foreign `run()` invokes the launch callback synchronously, so
-        // pin the app cell for the lifetime of the editor.
-        let app_cell = app.clone_app_cell();
-        pending.pin = Some(app_cell.clone());
+        pending.pin = Some(Rc::clone(&shared));
 
-        let opened = Rc::new(Cell::new(None));
-        let opened_capture = Rc::clone(&opened);
         let guest_dirty = Rc::new(Cell::new(true));
         let guest_dirty_capture = Rc::clone(&guest_dirty);
-        let create_label = label.to_owned();
-        app.run(move |cx: &mut App| {
+        let opened_window = {
+            let mut cx = shared.app_cell.borrow_mut();
             match cx.open_window(
                 WindowOptions {
                     window_bounds: None,
@@ -124,20 +147,20 @@ pub fn linux_x11_create_with<V: Render + 'static>(
                 },
             ) {
                 // `WindowHandle` derefs to its `AnyWindowHandle`.
-                Ok(handle) => opened_capture.set(Some(*handle)),
+                Ok(handle) => Some(*handle),
                 Err(err) => {
-                    eprintln!(
-                        "gpui-linux-foreign: X11 open_window failed for {create_label}: {err:#}"
-                    );
+                    eprintln!("gpui-linux-foreign: X11 open_window failed for {label}: {err:#}");
+                    None
                 }
             }
-        });
+        };
 
-        let Some(window) = opened.get() else {
+        let Some(window) = opened_window else {
             clear_pending_x11_foreign_parent();
             return std::ptr::null_mut();
         };
 
+        let platform = Rc::clone(&shared.platform);
         let active = TransitionCell::new(false);
         let hovered = TransitionCell::new(false);
         let platform_capture = Rc::clone(&platform);
@@ -155,6 +178,7 @@ pub fn linux_x11_create_with<V: Render + 'static>(
 
         let editor = LinuxForeignEditor {
             platform,
+            app_cell: Rc::downgrade(&shared.app_cell),
             window,
             bounds: Cell::new(bounds),
             scheduler: FrameScheduler::new(),
@@ -168,7 +192,7 @@ pub fn linux_x11_create_with<V: Render + 'static>(
             last_click_at: Cell::new((0.0, 0.0)),
             click_count: Cell::new(0),
         };
-        register_editor(ForeignBackend::X11, editor, app_cell)
+        register_editor(ForeignBackend::X11, editor, shared)
     })
 }
 
@@ -260,9 +284,8 @@ pub fn linux_x11_mouse_move(editor_id: u64, x: f32, y: f32, state_mask: u16) {
     }
     with_editor(editor_id, ForeignBackend::X11, |editor| {
         let pressed_button = editor.pressed_button.get();
-        editor.scheduler.invalidate();
-        editor.platform.input_foreign(
-            editor.window,
+        dispatch_input(
+            editor,
             PlatformInput::MouseMove(MouseMoveEvent {
                 position: point(px(x), px(y)),
                 pressed_button,
@@ -305,9 +328,8 @@ pub fn linux_x11_mouse_button(
             editor.last_click_button.set(Some(button));
             editor.last_click_ms.set(now_ms);
             editor.last_click_at.set((x, y));
-            forward_input(
-                editor_id,
-                ForeignBackend::X11,
+            dispatch_input(
+                editor,
                 PlatformInput::MouseDown(MouseDownEvent {
                     button,
                     position,
@@ -320,9 +342,8 @@ pub fn linux_x11_mouse_button(
             if editor.pressed_button.get() == Some(button) {
                 editor.pressed_button.set(None);
             }
-            forward_input(
-                editor_id,
-                ForeignBackend::X11,
+            dispatch_input(
+                editor,
                 PlatformInput::MouseUp(gpui::MouseUpEvent {
                     button,
                     position,
@@ -358,6 +379,40 @@ pub fn linux_x11_scroll(
     );
 }
 
+/// Dispatches a forwarded X11 key event to an already-borrowed editor without
+/// re-entering the thread-local registry.
+pub(crate) fn dispatch_x11_key(
+    editor: &LinuxForeignEditor,
+    keysym: u32,
+    pressed: bool,
+    is_repeat: bool,
+    text: Option<&str>,
+    state_mask: u16,
+) {
+    let modifiers = x11_state_to_modifiers(state_mask);
+    let key = resolve_key_name(keysym, text);
+    let input = if pressed {
+        PlatformInput::KeyDown(KeyDownEvent {
+            keystroke: Keystroke {
+                modifiers,
+                key,
+                key_char: text.map(str::to_owned),
+            },
+            is_held: is_repeat,
+            prefer_character_input: false,
+        })
+    } else {
+        PlatformInput::KeyUp(KeyUpEvent {
+            keystroke: Keystroke {
+                modifiers,
+                key,
+                key_char: None,
+            },
+        })
+    };
+    dispatch_input(editor, input);
+}
+
 /// Forwarded key press/release: X11 keysym, optional commit text, and the
 /// X11 state mask. Repeats are held presses (`is_repeat`).
 pub fn linux_x11_key(
@@ -368,40 +423,9 @@ pub fn linux_x11_key(
     text: Option<&str>,
     state_mask: u16,
 ) {
-    let modifiers = x11_state_to_modifiers(state_mask);
-    let key = resolve_key_name(keysym, text);
-    let key_char = if pressed {
-        text.map(str::to_owned)
-    } else {
-        None
-    };
-    if pressed {
-        forward_input(
-            editor_id,
-            ForeignBackend::X11,
-            PlatformInput::KeyDown(KeyDownEvent {
-                keystroke: Keystroke {
-                    modifiers,
-                    key,
-                    key_char,
-                },
-                is_held: is_repeat,
-                prefer_character_input: false,
-            }),
-        );
-    } else {
-        forward_input(
-            editor_id,
-            ForeignBackend::X11,
-            PlatformInput::KeyUp(KeyUpEvent {
-                keystroke: Keystroke {
-                    modifiers,
-                    key,
-                    key_char: None,
-                },
-            }),
-        );
-    }
+    with_editor(editor_id, ForeignBackend::X11, |editor| {
+        dispatch_x11_key(editor, keysym, pressed, is_repeat, text, state_mask);
+    });
 }
 
 /// Placeholder-backed create for the C entry point (see [`linux_x11_create_with`]).

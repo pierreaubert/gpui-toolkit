@@ -14,16 +14,16 @@ use gpui::{
     Pixels, Rgba, ScrollAnchor, SharedString, Stateful, Window, div, px,
 };
 use gpui_design::DesignSystem;
+use rustc_hash::FxHashMap;
 use std::cell::RefCell;
-use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
 
 thread_local! {
-    static BUTTON_FOCUS_HANDLES: RefCell<HashMap<ElementId, FocusHandle>> =
-        RefCell::new(HashMap::new());
-    static BUTTON_SCROLL_ANCHORS: RefCell<HashMap<ElementId, ScrollAnchor>> =
-        RefCell::new(HashMap::new());
+    static BUTTON_FOCUS_HANDLES: RefCell<FxHashMap<ElementId, FocusHandle>> =
+        RefCell::new(FxHashMap::default());
+    static BUTTON_SCROLL_ANCHORS: RefCell<FxHashMap<ElementId, ScrollAnchor>> =
+        RefCell::new(FxHashMap::default());
 }
 
 fn set_button_scroll_anchor(id: &ElementId, anchor: Option<&ScrollAnchor>) {

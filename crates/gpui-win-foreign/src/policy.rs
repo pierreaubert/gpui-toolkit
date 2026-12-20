@@ -42,6 +42,42 @@ impl Drop for CreationGuard {
     }
 }
 
+/// Single-thread `Weak`-backed slot for sharing a platform/GPU/text/`AppCell`
+/// context across concurrent embedded editor instances.
+///
+/// The first live editor initializes the context; subsequent concurrent editors
+/// upgrade the `Weak` reference and reuse the same DirectX device, DirectWrite
+/// text system, and `AppCell`. When the last editor closes, the strong count
+/// reaches zero and the context is released automatically.
+#[cfg(any(target_os = "windows", test))]
+pub(crate) struct SharedContextSlot<T> {
+    inner: std::cell::RefCell<std::rc::Weak<T>>,
+}
+
+#[cfg(any(target_os = "windows", test))]
+impl<T> SharedContextSlot<T> {
+    pub(crate) const fn new() -> Self {
+        Self {
+            inner: std::cell::RefCell::new(std::rc::Weak::new()),
+        }
+    }
+
+    /// Return the live shared context, or initialize one with `init`.
+    ///
+    /// A failing `init` leaves the slot untouched.
+    pub(crate) fn get_or_try_init<E>(
+        &self,
+        init: impl FnOnce() -> Result<T, E>,
+    ) -> Result<std::rc::Rc<T>, E> {
+        if let Some(existing) = self.inner.borrow().upgrade() {
+            return Ok(existing);
+        }
+        let created = std::rc::Rc::new(init()?);
+        *self.inner.borrow_mut() = std::rc::Rc::downgrade(&created);
+        Ok(created)
+    }
+}
+
 /// Validated host geometry for an attach or resize: physical size plus
 /// the backing scale it was derived with.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -236,5 +272,56 @@ mod tests {
             base,
             validate_geometry(1600.0, 1200.0, 1.0).expect("valid")
         ));
+    }
+
+    #[test]
+    fn shared_context_slot_reuses_live_instance_and_recreates_after_last_drop() {
+        let slot = SharedContextSlot::new();
+        let mut init_calls = 0usize;
+
+        let first = slot
+            .get_or_try_init(|| -> Result<usize, ()> {
+                init_calls += 1;
+                Ok(init_calls)
+            })
+            .unwrap();
+        let second = slot
+            .get_or_try_init(|| -> Result<usize, ()> {
+                init_calls += 1;
+                Ok(init_calls)
+            })
+            .unwrap();
+        assert_eq!(init_calls, 1);
+        assert!(std::rc::Rc::ptr_eq(&first, &second));
+        assert_eq!(*second, 1);
+
+        drop(first);
+        let third = slot
+            .get_or_try_init(|| -> Result<usize, ()> {
+                init_calls += 1;
+                Ok(init_calls)
+            })
+            .unwrap();
+        assert_eq!(init_calls, 1);
+        assert!(std::rc::Rc::ptr_eq(&second, &third));
+
+        drop(second);
+        drop(third);
+        let recreated = slot
+            .get_or_try_init(|| -> Result<usize, ()> {
+                init_calls += 1;
+                Ok(init_calls)
+            })
+            .unwrap();
+        assert_eq!(init_calls, 2);
+        assert_eq!(*recreated, 2);
+    }
+
+    #[test]
+    fn shared_context_slot_leaves_slot_empty_on_init_error() {
+        let slot: SharedContextSlot<usize> = SharedContextSlot::new();
+        assert_eq!(slot.get_or_try_init(|| Err("boom")), Err("boom"));
+        let created = slot.get_or_try_init(|| Ok::<_, &str>(42)).unwrap();
+        assert_eq!(*created, 42);
     }
 }

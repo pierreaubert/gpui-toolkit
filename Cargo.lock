@@ -2659,6 +2659,7 @@ dependencies = [
 name = "gpui-audio-kit"
 version = "0.12.1"
 dependencies = [
+ "criterion",
  "gpui-d3rs",
  "gpui-design",
  "gpui-miniapp",

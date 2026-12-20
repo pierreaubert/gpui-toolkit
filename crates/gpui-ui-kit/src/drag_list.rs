@@ -21,8 +21,8 @@ use gpui::{
     AnyElement, App, CursorStyle, Div, ElementId, MouseButton, Pixels, Rgba, SharedString,
     Stateful, StyleRefinement, Window, div, px,
 };
+use rustc_hash::FxHashMap;
 use std::cell::RefCell;
-use std::collections::HashMap;
 use std::rc::Rc;
 
 /// Theme colors for drag list
@@ -76,8 +76,8 @@ pub enum DragListOrientation {
 
 // Thread-local drag state keyed by list element ID: `(source_index, hover_target_index)`.
 thread_local! {
-    static DRAG_LIST_DRAG_STATE: RefCell<HashMap<ElementId, (usize, Option<usize>)>> =
-        RefCell::new(HashMap::new());
+    static DRAG_LIST_DRAG_STATE: RefCell<FxHashMap<ElementId, (usize, Option<usize>)>> =
+        RefCell::new(FxHashMap::default());
 }
 
 /// A reorderable drag list component

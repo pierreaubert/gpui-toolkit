@@ -8,8 +8,7 @@
 // Rust guideline compliant 2026-02-21
 
 use crate::TransformError;
-use gpui_mesh::{CellType, Cells, DataSet, Field, boundary_triangles};
-use std::collections::BTreeMap;
+use gpui_mesh::{Cells, DataSet, Field, boundary_triangles};
 
 /// Appends a `normal` vector point field from boundary triangles.
 ///
@@ -22,7 +21,11 @@ pub fn surface_normals(dataset: &DataSet) -> Result<DataSet, TransformError> {
     dataset.validate()?;
     let mut normals = vec![[0.0f64; 3]; dataset.point_count()];
     for tri in boundary_triangles(dataset) {
-        let p: Vec<[f64; 3]> = tri.iter().map(|&n| dataset.positions[n as usize]).collect();
+        let p = [
+            dataset.positions[tri[0] as usize],
+            dataset.positions[tri[1] as usize],
+            dataset.positions[tri[2] as usize],
+        ];
         let n = face_normal(p[0], p[1], p[2]);
         // Angle weighting: corner angle at each vertex.
         for corner in 0..3 {
@@ -61,38 +64,53 @@ pub fn surface_normals(dataset: &DataSet) -> Result<DataSet, TransformError> {
 pub fn feature_edges(dataset: &DataSet, angle_degrees: f64) -> Result<DataSet, TransformError> {
     dataset.validate()?;
     let triangles = boundary_triangles(dataset);
-    // Map each undirected edge to its adjacent face normals.
-    let mut edges: BTreeMap<(u32, u32), Vec<[f64; 3]>> = BTreeMap::new();
+    // Flat edge -> adjacent face normal list sorted stably by undirected edge
+    // so normals stay in triangle order without per-edge BTree/Vec allocations.
+    let mut edge_normals: Vec<((u32, u32), [f64; 3])> = Vec::with_capacity(triangles.len() * 3);
     for tri in &triangles {
-        let p: Vec<[f64; 3]> = tri.iter().map(|&n| dataset.positions[n as usize]).collect();
+        let p = [
+            dataset.positions[tri[0] as usize],
+            dataset.positions[tri[1] as usize],
+            dataset.positions[tri[2] as usize],
+        ];
         let n = face_normal(p[0], p[1], p[2]);
         for e in 0..3 {
             let (a, b) = (tri[e], tri[(e + 1) % 3]);
             let key = if a < b { (a, b) } else { (b, a) };
-            edges.entry(key).or_default().push(n);
+            edge_normals.push((key, n));
         }
     }
+    edge_normals.sort_by_key(|&(edge, _)| edge);
+
     let threshold = angle_degrees.to_radians().cos();
-    let mut cells: Vec<(CellType, Vec<u32>)> = Vec::new();
-    for ((a, b), normals) in &edges {
-        let keep = if normals.len() == 1 {
+    let mut lines: Vec<[u32; 2]> = Vec::new();
+    let mut i = 0usize;
+    while i < edge_normals.len() {
+        let edge = edge_normals[i].0;
+        let mut end = i + 1;
+        while end < edge_normals.len() && edge_normals[end].0 == edge {
+            end += 1;
+        }
+        let group = &edge_normals[i..end];
+        let keep = if group.len() == 1 {
             true // boundary edge
         } else {
             // Sharp when any adjacent pair exceeds the threshold.
-            normals.windows(2).any(|pair| {
-                pair[0][0] * pair[1][0] + pair[0][1] * pair[1][1] + pair[0][2] * pair[1][2]
-                    < threshold
+            group.windows(2).any(|pair| {
+                let a = pair[0].1;
+                let b = pair[1].1;
+                a[0] * b[0] + a[1] * b[1] + a[2] * b[2] < threshold
             })
         };
         if keep {
-            cells.push((CellType::Line, vec![*a, *b]));
+            lines.push([edge.0, edge.1]);
         }
+        i = end;
     }
-    let refs: Vec<(CellType, &[u32])> = cells.iter().map(|(t, n)| (*t, n.as_slice())).collect();
     Ok(DataSet::new(
         format!("{}-feature-edges", dataset.id),
         dataset.positions.as_ref().to_vec(),
-        Cells::from_cells(&refs),
+        Cells::lines(&lines),
     ))
 }
 

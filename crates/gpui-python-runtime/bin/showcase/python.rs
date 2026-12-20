@@ -397,6 +397,9 @@ impl PythonOutboundWriter {
 
     fn close(&self) {
         self.shared.close_requested.store(true, Ordering::Release);
+        if let Ok(mut state) = self.shared.state.try_lock() {
+            state.close_requested = true;
+        }
         self.shared.ready.notify_one();
     }
 }
@@ -469,7 +472,17 @@ fn patch_event_identity(
     Ok(())
 }
 
+const OUTBOUND_IDLE_POLL_INITIAL: Duration = Duration::from_millis(10);
+const OUTBOUND_IDLE_POLL_MAX: Duration = Duration::from_millis(250);
+
+fn next_idle_poll_interval(current: Duration) -> Duration {
+    current
+        .saturating_mul(2)
+        .clamp(OUTBOUND_IDLE_POLL_INITIAL, OUTBOUND_IDLE_POLL_MAX)
+}
+
 fn run_outbound_writer(mut writer: impl Write, shared: Arc<OutboundWriterShared>) {
+    let mut idle_wait = OUTBOUND_IDLE_POLL_INITIAL;
     loop {
         let next = {
             let Ok(mut state) = shared.state.lock() else {
@@ -479,11 +492,13 @@ fn run_outbound_writer(mut writer: impl Write, shared: Arc<OutboundWriterShared>
                 apply_requested_close(&shared, &mut state);
                 apply_requested_overflow(&shared, &mut state);
                 if let Some(bytes) = state.queue.pop_front() {
+                    idle_wait = OUTBOUND_IDLE_POLL_INITIAL;
                     break Some(bytes);
                 }
                 if state.recovery_pending && !state.recovering {
                     state.recovery_pending = false;
                     state.recovering = true;
+                    idle_wait = OUTBOUND_IDLE_POLL_INITIAL;
                     break None;
                 }
                 if state.close_requested {
@@ -491,8 +506,15 @@ fn run_outbound_writer(mut writer: impl Write, shared: Arc<OutboundWriterShared>
                     shared.ready.notify_all();
                     return;
                 }
-                state = match shared.ready.wait_timeout(state, Duration::from_millis(10)) {
-                    Ok((state, _timeout)) => state,
+                state = match shared.ready.wait_timeout(state, idle_wait) {
+                    Ok((state, wait_result)) => {
+                        idle_wait = if wait_result.timed_out() {
+                            next_idle_poll_interval(idle_wait)
+                        } else {
+                            OUTBOUND_IDLE_POLL_INITIAL
+                        };
+                        state
+                    }
                     Err(_) => return,
                 };
             }
@@ -2318,5 +2340,19 @@ for line in sys.stdin:
             recv_message(&rx),
             Ok(PythonMessage::MappedDatasetFrame(frame)) if frame.payload.is_none()
         ));
+    }
+
+    #[test]
+    fn outbound_idle_poll_interval_backs_off_and_clamps() {
+        let mut interval = OUTBOUND_IDLE_POLL_INITIAL;
+        assert_eq!(interval, Duration::from_millis(10));
+        interval = next_idle_poll_interval(interval);
+        assert_eq!(interval, Duration::from_millis(20));
+        interval = next_idle_poll_interval(interval);
+        assert_eq!(interval, Duration::from_millis(40));
+        for _ in 0..8 {
+            interval = next_idle_poll_interval(interval);
+        }
+        assert_eq!(interval, OUTBOUND_IDLE_POLL_MAX);
     }
 }

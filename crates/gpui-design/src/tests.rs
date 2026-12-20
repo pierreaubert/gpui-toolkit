@@ -747,3 +747,42 @@ fn conformance_catches_fluid_and_state_layer_drift() {
     assert!(ids.contains(&"typography.fluid_scale"));
     assert!(ids.contains(&"interaction.state_hover_opacity"));
 }
+
+#[test]
+fn streaming_css_and_tailwind_exports_match_tokens_and_escape_strings() {
+    let mut ds = DesignSystem::material3();
+    ds.typography.font_family = r#"Custom "Mono" \ Sans"#.to_string();
+
+    let json = ds.to_tailwind_theme_json();
+    let value: serde_json::Value = serde_json::from_str(&json).unwrap();
+    let object = value.as_object().unwrap();
+    let tokens = ds.style_dictionary_tokens();
+    assert_eq!(object.len(), tokens.len());
+    assert_eq!(
+        object["typography.font_family"].as_str(),
+        Some(r#"Custom "Mono" \ Sans"#)
+    );
+
+    let css = ds.to_css_variables();
+    for token in tokens.iter() {
+        let var_name = token.name().replace(['.', '_'], "-");
+        let suffix = match token.token_type {
+            "dimension" => "px",
+            "duration" => "ms",
+            _ => "",
+        };
+        let expected = format!("  --{var_name}: {}{suffix};\n", token.value);
+        assert!(css.contains(&expected), "missing CSS line: {expected}");
+    }
+}
+
+#[test]
+fn shared_presets_reuse_arc_without_reallocation() {
+    let a = DesignSystem::shared_for_language(DesignLanguage::Macos);
+    let b = DesignSystem::shared_for_language(DesignLanguage::Macos);
+    assert!(std::sync::Arc::ptr_eq(&a, &b));
+
+    let p1 = DesignSystem::shared_platform_default();
+    let p2 = DesignSystem::shared_platform_default();
+    assert!(std::sync::Arc::ptr_eq(&p1, &p2));
+}

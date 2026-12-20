@@ -22,18 +22,30 @@ pub struct LayoutPreferences<'a> {
 }
 
 impl<'a> LayoutPreferences<'a> {
+    /// Construct empty preferences with preallocated lookup-map capacity.
+    pub fn with_capacity(ratios: usize, collapsed: usize) -> Self {
+        Self {
+            ratios: HashMap::with_capacity(ratios),
+            collapsed: HashMap::with_capacity(collapsed),
+        }
+    }
+
+    /// Clear all stored overrides while retaining the underlying map capacity.
+    pub fn clear(&mut self) {
+        self.ratios.clear();
+        self.collapsed.clear();
+    }
+
     /// Build preferences from override slices.
     pub fn new(ratios: &'a [(&'a str, Axis, f32)], collapsed: &'a [(&'a str, bool)]) -> Self {
-        Self {
-            ratios: ratios
-                .iter()
-                .map(|(slot_id, axis, ratio)| ((*slot_id, *axis), sanitize_ratio(*ratio)))
-                .collect(),
-            collapsed: collapsed
-                .iter()
-                .map(|(slot_id, collapsed)| (*slot_id, *collapsed))
-                .collect(),
+        let mut prefs = Self::with_capacity(ratios.len(), collapsed.len());
+        for &(slot_id, axis, ratio) in ratios {
+            prefs.ratios.insert((slot_id, axis), sanitize_ratio(ratio));
         }
+        for &(slot_id, collapsed) in collapsed {
+            prefs.collapsed.insert(slot_id, collapsed);
+        }
+        prefs
     }
 
     /// Per-slot ratio overrides, keyed by (`slot_id`, `parent_axis`).
@@ -62,11 +74,17 @@ impl<'a> LayoutPreferences<'a> {
 
     /// Look up the user's ratio override for a slot in a given axis.
     pub fn ratio_for(&self, id: &str, axis: Axis) -> Option<f32> {
+        if self.ratios.is_empty() {
+            return None;
+        }
         self.ratios.get(&(id, axis)).copied()
     }
 
     /// Check if a slot is user-collapsed.
     pub fn is_collapsed(&self, id: &str) -> bool {
+        if self.collapsed.is_empty() {
+            return false;
+        }
         self.collapsed.get(id).copied().unwrap_or(false)
     }
 }

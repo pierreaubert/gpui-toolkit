@@ -144,6 +144,61 @@ fn treemap_vello_render_path_invokes_on_click_callback(cx: &mut gpui::TestAppCon
     assert_eq!(events[0], ("West".to_string(), 60.0));
 }
 
+struct TitledTreemapClickView {
+    root: TreemapNode,
+    clicked: Rc<RefCell<Vec<(String, f64)>>>,
+}
+
+impl Render for TitledTreemapClickView {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        let clicked = Rc::clone(&self.clicked);
+        div().size(px(400.0)).child(
+            treemap(&self.root)
+                .title("Regional Split")
+                .size(400.0, 400.0)
+                .padding(0.0)
+                .renderer_2d(Renderer2D::Vello)
+                .vello_backend(VelloBackend::Cpu)
+                .on_click(move |name, val| {
+                    clicked.borrow_mut().push((name.to_string(), val));
+                })
+                .build()
+                .expect("titled treemap build should succeed"),
+        )
+    }
+}
+
+#[gpui::test]
+fn treemap_single_overlay_hit_testing_handles_title_offset_and_multiple_tiles(
+    cx: &mut gpui::TestAppContext,
+) {
+    let root = TreemapNode::new("Root", 0.0)
+        .add_child(TreemapNode::new("West", 60.0))
+        .add_child(TreemapNode::new("East", 40.0));
+    let clicked = Rc::new(RefCell::new(Vec::new()));
+    let clicked_read = Rc::clone(&clicked);
+
+    let window = cx.add_window(move |_window, _cx| TitledTreemapClickView { root, clicked });
+    let mut vcx = VisualTestContext::from_window(window.into(), cx);
+    vcx.update(|window, _app| {
+        window.refresh();
+    });
+    vcx.run_until_parked();
+
+    // Click in title area (y = 10) should NOT hit a tile.
+    vcx.simulate_click(point(px(80.0), px(10.0)), Modifiers::none());
+    // Click inside West (left 60%) and East (right 40%) below the title.
+    vcx.simulate_click(point(px(80.0), px(200.0)), Modifiers::none());
+    vcx.simulate_click(point(px(320.0), px(200.0)), Modifiers::none());
+    vcx.run_until_parked();
+
+    let events = clicked_read.borrow();
+    assert_eq!(
+        *events,
+        vec![("West".to_string(), 60.0), ("East".to_string(), 40.0)]
+    );
+}
+
 // ============================================================================
 // 2. Decimation: 2D scatter spatial preservation & viewport line decimation
 // ============================================================================

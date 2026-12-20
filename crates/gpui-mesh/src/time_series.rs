@@ -354,15 +354,17 @@ impl SamplingPlan {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 enum MaskPlan {
     None,
     A,
     B,
-    Intersection,
+    /// Precomputed `a.valid && b.valid` mask shared across all `sample(t)` calls
+    /// on this step pair (t-invariant).
+    Intersection(Arc<[bool]>),
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 struct FieldPlan {
     other: usize,
     data_shared: bool,
@@ -468,7 +470,9 @@ fn field_plans(
         if plan.other != usize::MAX {
             reverse[plan.other] = FieldPlan {
                 other: index,
-                ..*plan
+                data_shared: plan.data_shared,
+                mask: plan.mask.clone(),
+                fast: plan.fast,
             };
         }
     }
@@ -496,16 +500,28 @@ fn mask_plan(a: &Field, b: &Field) -> MaskPlan {
             }
             let mut a_subset = true;
             let mut b_subset = true;
-            for (&a, &b) in a.iter().zip(b.iter()) {
-                a_subset &= !a || b;
-                b_subset &= !b || a;
+            for (&va, &vb) in a.iter().zip(b.iter()) {
+                a_subset &= !va || vb;
+                b_subset &= !vb || va;
+                if !a_subset && !b_subset {
+                    break;
+                }
             }
             if a_subset {
                 MaskPlan::A
             } else if b_subset {
                 MaskPlan::B
             } else {
-                MaskPlan::Intersection
+                let len = a.len().min(b.len());
+                let mut arc = Arc::<[bool]>::new_uninit_slice(len);
+                let dst = Arc::get_mut(&mut arc).expect("freshly allocated Arc is uniquely owned");
+                for ((slot, &va), &vb) in dst.iter_mut().zip(a.iter()).zip(b.iter()) {
+                    slot.write(va && vb);
+                }
+                // SAFETY: `dst` has length `min(a.len(), b.len())`, so the zipped
+                // iterator writes every element in `0..len`.
+                let intersected = unsafe { arc.assume_init() };
+                MaskPlan::Intersection(intersected)
             }
         }
     }
@@ -549,13 +565,14 @@ fn sample_pair(a: &DataSet, b: &DataSet, plan: &PairPlan, t: f64) -> DataSet {
     let positions = if plan.positions_shared {
         a.positions.clone()
     } else {
-        blend_rows(&a.positions, &b.positions, t, None, plan.positions_fast).into()
+        blend_rows_arc(&a.positions, &b.positions, t, None, plan.positions_fast)
     };
     let mut result = DataSet::new(
         if near_b { b.id.clone() } else { a.id.clone() },
         positions,
         a.cells.clone(),
     );
+    result.inherit_cached_hex_grid_from(a);
     for association in [Association::Point, Association::Cell] {
         let (fa, fb, pa, pb) = match association {
             Association::Point => (&a.point_data, &b.point_data, &plan.points_a, &plan.points_b),
@@ -578,20 +595,11 @@ fn sample_pair(a: &DataSet, b: &DataSet, plan: &PairPlan, t: f64) -> DataSet {
             } else {
                 (field, other)
             };
-            let mask: Option<Arc<[bool]>> = match plan.mask {
+            let mask: Option<Arc<[bool]>> = match &plan.mask {
                 MaskPlan::None => None,
                 MaskPlan::A => a.valid.clone(),
                 MaskPlan::B => b.valid.clone(),
-                MaskPlan::Intersection => Some(
-                    a.valid
-                        .as_ref()
-                        .unwrap()
-                        .iter()
-                        .zip(b.valid.as_ref().unwrap().iter())
-                        .map(|(&a, &b)| a && b)
-                        .collect::<Vec<_>>()
-                        .into(),
-                ),
+                MaskPlan::Intersection(intersected) => Some(Arc::clone(intersected)),
             };
             let data = if plan.data_shared {
                 // Keep payload identity stable across the interval even when
@@ -602,25 +610,17 @@ fn sample_pair(a: &DataSet, b: &DataSet, plan: &PairPlan, t: f64) -> DataSet {
                 a.data.clone()
             } else {
                 match (&a.data, &b.data) {
-                    (FieldData::Scalar(a), FieldData::Scalar(b)) => FieldData::Scalar(
-                        blend_rows(
-                            a.as_chunks::<1>().0,
-                            b.as_chunks::<1>().0,
-                            t,
-                            mask.as_deref(),
-                            plan.fast,
-                        )
-                        .into_flattened()
-                        .into(),
-                    ),
+                    (FieldData::Scalar(a), FieldData::Scalar(b)) => {
+                        FieldData::Scalar(blend_scalars_arc(a, b, t, mask.as_deref(), plan.fast))
+                    }
                     (FieldData::Vector(a), FieldData::Vector(b)) => {
-                        FieldData::Vector(blend_rows(a, b, t, mask.as_deref(), plan.fast).into())
+                        FieldData::Vector(blend_rows_arc(a, b, t, mask.as_deref(), plan.fast))
                     }
                     (FieldData::Tensor(a), FieldData::Tensor(b)) => {
-                        FieldData::Tensor(blend_rows(a, b, t, mask.as_deref(), plan.fast).into())
+                        FieldData::Tensor(blend_rows_arc(a, b, t, mask.as_deref(), plan.fast))
                     }
                     (FieldData::Complex(a), FieldData::Complex(b)) => {
-                        FieldData::Complex(blend_rows(a, b, t, mask.as_deref(), plan.fast).into())
+                        FieldData::Complex(blend_rows_arc(a, b, t, mask.as_deref(), plan.fast))
                     }
                     _ => unreachable!("validated sampling plan preserves field shapes"),
                 }
@@ -638,48 +638,112 @@ fn sample_pair(a: &DataSet, b: &DataSet, plan: &PairPlan, t: f64) -> DataSet {
     result
 }
 
-fn blend_rows<const N: usize>(
+fn blend_scalars_arc(
+    a: &[f64],
+    b: &[f64],
+    t: f64,
+    mask: Option<&[bool]>,
+    fast: bool,
+) -> Arc<[f64]> {
+    if fast {
+        // Choose the nearer endpoint once per field, preserving tiny values
+        // near either endpoint without introducing a per-component branch.
+        if t <= 0.5 {
+            blend_scalars_into_arc(a, b, mask, |a, b| a + (b - a) * t)
+        } else {
+            let remaining = 1.0 - t;
+            blend_scalars_into_arc(a, b, mask, |a, b| b + (a - b) * remaining)
+        }
+    } else {
+        blend_scalars_into_arc(a, b, mask, |a, b| lerp(a, b, t))
+    }
+}
+
+fn blend_scalars_into_arc(
+    a: &[f64],
+    b: &[f64],
+    mask: Option<&[bool]>,
+    blend: impl Fn(f64, f64) -> f64,
+) -> Arc<[f64]> {
+    let len = a.len().min(b.len());
+    let len = match mask {
+        Some(mask) => len.min(mask.len()),
+        None => len,
+    };
+    let mut arc = Arc::<[f64]>::new_uninit_slice(len);
+    let dst = Arc::get_mut(&mut arc).expect("freshly allocated Arc is uniquely owned");
+    match mask {
+        None => {
+            for ((slot, &va), &vb) in dst.iter_mut().zip(a).zip(b) {
+                slot.write(blend(va, vb));
+            }
+        }
+        Some(mask) => {
+            for (((slot, &va), &vb), &valid) in dst.iter_mut().zip(a).zip(b).zip(mask) {
+                slot.write(if valid { blend(va, vb) } else { f64::NAN });
+            }
+        }
+    }
+    // SAFETY: `dst` has length `len = min(a.len(), b.len(), mask.len())`, so
+    // the zipped loop visits and writes every slot in `0..len`.
+    unsafe { arc.assume_init() }
+}
+
+fn blend_rows_arc<const N: usize>(
     a: &[[f64; N]],
     b: &[[f64; N]],
     t: f64,
     mask: Option<&[bool]>,
     fast: bool,
-) -> Vec<[f64; N]> {
+) -> Arc<[[f64; N]]> {
     if fast {
         // Choose the nearer endpoint once per field, preserving tiny values
         // near either endpoint without introducing a per-component branch.
         if t <= 0.5 {
-            blend_rows_with(a, b, mask, |a, b| {
+            blend_rows_into_arc(a, b, mask, |a, b| {
                 std::array::from_fn(|i| a[i] + (b[i] - a[i]) * t)
             })
         } else {
             let remaining = 1.0 - t;
-            blend_rows_with(a, b, mask, |a, b| {
+            blend_rows_into_arc(a, b, mask, |a, b| {
                 std::array::from_fn(|i| b[i] + (a[i] - b[i]) * remaining)
             })
         }
     } else {
-        blend_rows_with(a, b, mask, |a, b| {
+        blend_rows_into_arc(a, b, mask, |a, b| {
             std::array::from_fn(|i| lerp(a[i], b[i], t))
         })
     }
 }
 
-fn blend_rows_with<const N: usize>(
+fn blend_rows_into_arc<const N: usize>(
     a: &[[f64; N]],
     b: &[[f64; N]],
     mask: Option<&[bool]>,
     row: impl Fn(&[f64; N], &[f64; N]) -> [f64; N],
-) -> Vec<[f64; N]> {
+) -> Arc<[[f64; N]]> {
+    let len = a.len().min(b.len());
+    let len = match mask {
+        Some(mask) => len.min(mask.len()),
+        None => len,
+    };
+    let mut arc = Arc::<[[f64; N]]>::new_uninit_slice(len);
+    let dst = Arc::get_mut(&mut arc).expect("freshly allocated Arc is uniquely owned");
     match mask {
-        None => a.iter().zip(b).map(|(a, b)| row(a, b)).collect(),
-        Some(mask) => a
-            .iter()
-            .zip(b)
-            .zip(mask)
-            .map(|((a, b), &valid)| if valid { row(a, b) } else { [f64::NAN; N] })
-            .collect(),
+        None => {
+            for ((slot, va), vb) in dst.iter_mut().zip(a).zip(b) {
+                slot.write(row(va, vb));
+            }
+        }
+        Some(mask) => {
+            for (((slot, va), vb), &valid) in dst.iter_mut().zip(a).zip(b).zip(mask) {
+                slot.write(if valid { row(va, vb) } else { [f64::NAN; N] });
+            }
+        }
     }
+    // SAFETY: `dst` has length `len = min(a.len(), b.len(), mask.len())`, so
+    // the zipped loop visits and writes every slot in `0..len`.
+    unsafe { arc.assume_init() }
 }
 
 fn lerp(a: f64, b: f64, t: f64) -> f64 {

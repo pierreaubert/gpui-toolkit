@@ -38,6 +38,7 @@ use smallvec::SmallVec;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::{borrow::Borrow, borrow::Cow, char, sync::Arc};
 
 struct TwoGenCache<K, V> {
@@ -105,9 +106,17 @@ impl LayoutCache {
     }
 }
 
+static NEXT_TEXT_SYSTEM_INSTANCE_ID: AtomicU64 = AtomicU64::new(1);
+
+pub(super) fn next_text_system_instance_id() -> u64 {
+    NEXT_TEXT_SYSTEM_INSTANCE_ID.fetch_add(1, Ordering::Relaxed)
+}
+
 thread_local! {
-    /// Reusable CTFonts for glyph rendering at a given font size (2-gen bounded).
-    static GLYPH_FONT_CACHE: RefCell<TwoGenCache<(usize, u32), CTFont>> =
+    /// Reusable CTFonts for glyph rendering at a given `(instance_id, font_id, font_size)`
+    /// (2-gen bounded). Keying by `instance_id` prevents cross-instance `FontId` collisions
+    /// when multiple or recreated `AuTextSystem` instances share a thread.
+    static GLYPH_FONT_CACHE: RefCell<TwoGenCache<(u64, usize, u32), CTFont>> =
         RefCell::new(TwoGenCache::new());
     /// Reusable Core Graphics color spaces for glyph rasterization.
     static GLYPH_COLOR_SPACES: RefCell<Option<(CGColorSpace, CGColorSpace)>> = const { RefCell::new(None) };
@@ -182,6 +191,7 @@ impl<'a> Borrow<dyn AsLayoutCacheKeyRef + 'a> for LayoutCacheKey {
 }
 
 pub(super) struct AuTextSystemState {
+    pub(super) instance_id: u64,
     pub(super) memory_source: MemSource,
     pub(super) system_source: SystemSource,
     pub(super) fonts: Vec<FontKitFont>,
@@ -193,9 +203,20 @@ pub(super) struct AuTextSystemState {
     pub(super) layout_cache: LayoutCache,
 }
 
+impl Drop for AuTextSystemState {
+    fn drop(&mut self) {
+        let id = self.instance_id;
+        let _ = GLYPH_FONT_CACHE.try_with(|cache| {
+            let mut cache = cache.borrow_mut();
+            cache.current.retain(|&(inst, _, _), _| inst != id);
+            cache.previous.retain(|&(inst, _, _), _| inst != id);
+        });
+    }
+}
+
 impl AuTextSystemState {
-    fn glyph_font(&self, font_id: FontId, font_size: Pixels) -> CTFont {
-        let key = (font_id.0, f32::from(font_size).to_bits());
+    pub(super) fn glyph_font(&self, font_id: FontId, font_size: Pixels) -> CTFont {
+        let key = (self.instance_id, font_id.0, f32::from(font_size).to_bits());
         GLYPH_FONT_CACHE.with(|cache| {
             let mut cache = cache.borrow_mut();
             if let Some(found) = cache.current.get(&key) {
@@ -405,7 +426,6 @@ impl AuTextSystemState {
         // Draw directly into the caller-retained atlas upload buffer. The
         // CGContext is dropped before the Vec can move or resize, so Core
         // Graphics never retains a pointer into reusable Rust storage.
-        bitmap.resize(needed, 0);
         bitmap.fill(0);
         let color_space = GLYPH_COLOR_SPACES.with(|spaces| {
             let mut spaces = spaces.borrow_mut();

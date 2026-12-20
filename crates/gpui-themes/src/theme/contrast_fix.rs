@@ -155,13 +155,34 @@ impl EditorTheme {
         self
     }
 
+    /// Count failing WCAG AA pairings directly with three `contrast_ratio()`
+    /// checks (zero `Vec` allocations, zero `nearest_passing_color` search).
+    pub fn accessibility_issue_count(&self) -> usize {
+        let mut count = 0_usize;
+        if contrast_ratio(self.text_primary, self.background) < WCAG_AA_MIN_RATIO {
+            count += 1;
+        }
+        if contrast_ratio(self.text_primary, self.surface) < WCAG_AA_MIN_RATIO {
+            count += 1;
+        }
+        if contrast_ratio(self.text_on_accent, self.accent) < WCAG_AA_MIN_RATIO {
+            count += 1;
+        }
+        count
+    }
+
+    /// Zero-allocation static badge string for the three checked WCAG AA pairs.
+    pub fn accessibility_badge_static(&self) -> &'static str {
+        match self.accessibility_issue_count() {
+            0 => "WCAG AA: pass",
+            1 => "WCAG AA: 1 issue(s)",
+            2 => "WCAG AA: 2 issue(s)",
+            _ => "WCAG AA: 3 issue(s)",
+        }
+    }
+
     /// One-line editor badge: `"WCAG AA: pass"` or `"WCAG AA: N issue(s)"`.
     pub fn accessibility_badge(&self) -> String {
-        let count = self.accessibility_issues().len();
-        if count == 0 {
-            "WCAG AA: pass".to_string()
-        } else {
-            format!("WCAG AA: {count} issue(s)")
-        }
+        self.accessibility_badge_static().to_string()
     }
 }

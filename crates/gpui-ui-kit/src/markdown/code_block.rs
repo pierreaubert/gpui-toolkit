@@ -10,18 +10,76 @@ use gpui::{
     App, ClipboardItem, ElementId, FontWeight, HighlightStyle, MouseButton, Rgba, SharedString,
     Stateful, StyledText, Window, div, px,
 };
+use rustc_hash::{FxHashMap, FxHasher};
+use std::cell::RefCell;
+use std::collections::VecDeque;
+use std::fmt::Write as _;
+use std::hash::{Hash, Hasher};
 use std::ops::Range;
+use std::rc::Rc;
 
-/// Tokenize a multi-line code snippet via [`LineStateLexer`] into global UTF-8 byte
-/// `(Range<usize>, HighlightStyle)` runs suitable for [`StyledText::with_highlights`].
-pub fn highlight_code_spans(
+const MAX_CODE_HIGHLIGHT_CACHE_ENTRIES: usize = 128;
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct CodeHighlightCacheKey {
+    language: SyntaxLanguage,
+    code_hash: u64,
+    code_len: usize,
+    theme_hash: u64,
+}
+
+#[derive(Default)]
+struct CodeHighlightCache {
+    entries: FxHashMap<CodeHighlightCacheKey, Rc<[(Range<usize>, HighlightStyle)]>>,
+    order: VecDeque<CodeHighlightCacheKey>,
+    #[cfg(test)]
+    misses: usize,
+}
+
+impl CodeHighlightCache {
+    fn get_or_compute(
+        &mut self,
+        language: SyntaxLanguage,
+        code: &str,
+        syntax_theme: &SyntaxTheme,
+    ) -> Rc<[(Range<usize>, HighlightStyle)]> {
+        let mut hasher = FxHasher::default();
+        code.hash(&mut hasher);
+        let key = CodeHighlightCacheKey {
+            language,
+            code_hash: hasher.finish(),
+            code_len: code.len(),
+            theme_hash: syntax_theme.theme_hash(),
+        };
+        if let Some(cached) = self.entries.get(&key) {
+            return Rc::clone(cached);
+        }
+        #[cfg(test)]
+        let () = { self.misses += 1 };
+        let computed: Rc<[(Range<usize>, HighlightStyle)]> =
+            compute_highlight_code_spans(language, code, syntax_theme).into();
+        while self.entries.len() >= MAX_CODE_HIGHLIGHT_CACHE_ENTRIES {
+            let Some(evict) = self.order.pop_front() else {
+                break;
+            };
+            self.entries.remove(&evict);
+        }
+        self.order.push_back(key);
+        self.entries.insert(key, Rc::clone(&computed));
+        computed
+    }
+}
+
+thread_local! {
+    static CODE_HIGHLIGHT_CACHE: RefCell<CodeHighlightCache> =
+        RefCell::new(CodeHighlightCache::default());
+}
+
+fn compute_highlight_code_spans(
     language: SyntaxLanguage,
     code: &str,
     syntax_theme: &SyntaxTheme,
 ) -> Vec<(Range<usize>, HighlightStyle)> {
-    if code.is_empty() || language == SyntaxLanguage::PlainText {
-        return Vec::new();
-    }
     let mut highlights = Vec::new();
     let mut state = LineState::NORMAL;
     let mut byte_offset = 0usize;
@@ -42,6 +100,31 @@ pub fn highlight_code_spans(
     }
 
     highlights
+}
+
+fn highlight_code_spans_cached(
+    language: SyntaxLanguage,
+    code: &str,
+    syntax_theme: &SyntaxTheme,
+) -> Rc<[(Range<usize>, HighlightStyle)]> {
+    if code.is_empty() || language == SyntaxLanguage::PlainText {
+        return Rc::from([]);
+    }
+    CODE_HIGHLIGHT_CACHE.with(|cache| {
+        cache
+            .borrow_mut()
+            .get_or_compute(language, code, syntax_theme)
+    })
+}
+
+/// Tokenize a multi-line code snippet via [`LineStateLexer`] into global UTF-8 byte
+/// `(Range<usize>, HighlightStyle)` runs suitable for [`StyledText::with_highlights`].
+pub fn highlight_code_spans(
+    language: SyntaxLanguage,
+    code: &str,
+    syntax_theme: &SyntaxTheme,
+) -> Vec<(Range<usize>, HighlightStyle)> {
+    highlight_code_spans_cached(language, code, syntax_theme).to_vec()
 }
 
 /// Resolve the human-readable language badge label from `SyntaxLanguage` and raw fence info.
@@ -79,10 +162,11 @@ pub fn render_code_block(
     cx: &mut App,
 ) -> Stateful<gpui::Div> {
     let badge_label = resolve_fence_label(language, info.map(SharedString::as_ref));
+    let code_block_label: SharedString = format!("{badge_label} code block").into();
 
     cx.register_accessible(AccessibilityNode {
         element_id: id.clone(),
-        label: format!("{badge_label} code block").into(),
+        label: code_block_label.clone(),
         props: AriaProps::with_role(AriaRole::Code),
     });
 
@@ -90,8 +174,8 @@ pub fn render_code_block(
     let is_copied = *copied_state.read(cx);
 
     let copy_btn_id = ElementId::from((id.clone(), "copy-btn"));
-    let code_for_click = code.to_string();
-    let code_for_a11y = code.to_string();
+    let code_for_click = code.clone();
+    let code_for_a11y = code.clone();
     let copied_for_a11y = copied_state.clone();
 
     let copy_button = apply_native_accessibility(
@@ -104,12 +188,12 @@ pub fn render_code_block(
             .text_xs()
             .text_color(theme.body)
             .on_mouse_down(MouseButton::Left, move |_, window, cx| {
-                cx.write_to_clipboard(ClipboardItem::new_string(code_for_click.clone()));
+                cx.write_to_clipboard(ClipboardItem::new_string(code_for_click.to_string()));
                 copied_state.update(cx, |v, _| *v = true);
                 window.refresh();
             })
             .on_a11y_action(gpui::AccessibleAction::Click, move |_, window, cx| {
-                cx.write_to_clipboard(ClipboardItem::new_string(code_for_a11y.clone()));
+                cx.write_to_clipboard(ClipboardItem::new_string(code_for_a11y.to_string()));
                 copied_for_a11y.update(cx, |v, _| *v = true);
                 window.refresh();
             })
@@ -131,12 +215,12 @@ pub fn render_code_block(
         .child(
             div()
                 .font_weight(FontWeight::MEDIUM)
-                .child(badge_label.clone()),
+                .child(badge_label),
         )
         .child(copy_button);
 
-    let highlights = highlight_code_spans(language, code.as_ref(), syntax_theme);
-    let styled_code = StyledText::new(code.clone()).with_highlights(highlights);
+    let highlights = highlight_code_spans_cached(language, code.as_ref(), syntax_theme);
+    let styled_code = StyledText::new(code.clone()).with_highlights(highlights.iter().cloned());
 
     let scroll_id = ElementId::from((id.clone(), "code-scroll"));
     let mut body_row = div()
@@ -162,7 +246,7 @@ pub fn render_code_block(
             if line_no > 1 {
                 nums.push('\n');
             }
-            nums.push_str(&line_no.to_string());
+            let _ = write!(&mut nums, "{line_no}");
         }
         body_row = body_row.child(
             div()
@@ -189,7 +273,27 @@ pub fn render_code_block(
             .flex_col()
             .child(header)
             .child(body_row),
-        format!("{badge_label} code block"),
+        code_block_label,
         &AriaProps::with_role(AriaRole::Code),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn code_highlight_cache_reuses_lexed_spans() {
+        let theme = SyntaxTheme::default();
+        let code = "fn unique_cache_probe_fn(x: usize) -> usize { x + 42 }";
+        let before = CODE_HIGHLIGHT_CACHE.with(|c| c.borrow().misses);
+        let first = highlight_code_spans_cached(SyntaxLanguage::Rust, code, &theme);
+        let after_first = CODE_HIGHLIGHT_CACHE.with(|c| c.borrow().misses);
+        let second = highlight_code_spans_cached(SyntaxLanguage::Rust, code, &theme);
+        let after_second = CODE_HIGHLIGHT_CACHE.with(|c| c.borrow().misses);
+
+        assert_eq!(after_first, before + 1);
+        assert_eq!(after_second, after_first, "second call should hit cache");
+        assert!(Rc::ptr_eq(&first, &second));
+    }
 }

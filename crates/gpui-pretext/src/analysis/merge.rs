@@ -1,285 +1,244 @@
 use super::is::is_ascii_punctuation_chain_segment;
 use super::is::is_numeric_run_segment;
 use super::is::is_text_run_boundary;
-use super::is::is_url_like_run_start_raw;
+use super::is::is_url_like_run_start_range;
 use super::is::is_url_query_boundary_segment;
-use super::merged_segmentation::MergedSegmentation;
 use super::misc::has_trailing_punctuation_joiners;
 use super::segment::segment_contains_decimal_digit;
+use super::types::RangeSeg;
 use super::types::SegmentBreakKind;
 
-pub(super) fn merge_url_like_runs(mut seg: MergedSegmentation) -> MergedSegmentation {
-    let len = seg.len();
-    let mut texts = Vec::with_capacity(len);
-    let mut is_word_like = Vec::with_capacity(len);
-    let mut kinds = Vec::with_capacity(len);
-    let mut starts = Vec::with_capacity(len);
+pub(super) fn merge_url_like_runs_in_place(normalized: &str, segs: &mut Vec<RangeSeg>) {
+    let len = segs.len();
+    let mut read = 0usize;
+    let mut write = 0usize;
 
-    let mut i = 0;
-    while i < len {
-        if seg.kinds[i] != SegmentBreakKind::Text
-            || !is_url_like_run_start_raw(&seg.texts, &seg.kinds, i, len)
+    while read < len {
+        if segs[read].kind != SegmentBreakKind::Text
+            || !is_url_like_run_start_range(normalized, segs, read)
         {
-            texts.push(std::mem::take(&mut seg.texts[i]));
-            is_word_like.push(seg.is_word_like[i]);
-            kinds.push(seg.kinds[i]);
-            starts.push(seg.starts[i]);
-            i += 1;
+            segs[write] = segs[read];
+            write += 1;
+            read += 1;
             continue;
         }
 
-        let mut merged = std::mem::take(&mut seg.texts[i]);
-        let start = seg.starts[i];
-        let mut j = i + 1;
-        while j < len && !is_text_run_boundary(seg.kinds[j]) {
-            let ends_query = seg.texts[j].contains('?');
-            merged.push_str(&seg.texts[j]);
+        let start = segs[read].start;
+        let mut end = segs[read].end;
+        let mut j = read + 1;
+        while j < len && !is_text_run_boundary(segs[j].kind) {
+            let ends_query = segs[j].slice(normalized).contains('?');
+            end = segs[j].end;
             j += 1;
             if ends_query {
                 break;
             }
         }
 
-        texts.push(merged);
-        is_word_like.push(true);
-        kinds.push(SegmentBreakKind::Text);
-        starts.push(start);
-        i = j;
+        segs[write] = RangeSeg {
+            start,
+            end,
+            is_word_like: true,
+            kind: SegmentBreakKind::Text,
+        };
+        write += 1;
+        read = j;
     }
 
-    MergedSegmentation {
-        texts,
-        is_word_like,
-        kinds,
-        starts,
-    }
+    segs.truncate(write);
 }
 
-pub(super) fn merge_url_query_runs(mut seg: MergedSegmentation) -> MergedSegmentation {
-    let len = seg.len();
-    let mut texts = Vec::with_capacity(len);
-    let mut is_word_like = Vec::with_capacity(len);
-    let mut kinds = Vec::with_capacity(len);
-    let mut starts = Vec::with_capacity(len);
+pub(super) fn merge_url_query_runs_in_place(normalized: &str, segs: &mut Vec<RangeSeg>) {
+    let len = segs.len();
+    let mut read = 0usize;
+    let mut write = 0usize;
 
-    let mut i = 0;
-    while i < len {
-        let is_query_boundary = is_url_query_boundary_segment(&seg.texts[i]);
-        texts.push(std::mem::take(&mut seg.texts[i]));
-        is_word_like.push(seg.is_word_like[i]);
-        kinds.push(seg.kinds[i]);
-        starts.push(seg.starts[i]);
+    while read < len {
+        let cur = segs[read];
+        let is_query_boundary = is_url_query_boundary_segment(cur.slice(normalized));
+        segs[write] = cur;
+        write += 1;
 
         if !is_query_boundary {
-            i += 1;
+            read += 1;
             continue;
         }
 
-        let next = i + 1;
-        if next >= len || is_text_run_boundary(seg.kinds[next]) {
-            i += 1;
+        let next = read + 1;
+        if next >= len || is_text_run_boundary(segs[next].kind) {
+            read += 1;
             continue;
         }
 
-        let mut query_text = String::new();
-        let query_start = seg.starts[next];
+        let query_start = segs[next].start;
+        let mut query_end = query_start;
         let mut j = next;
-        while j < len && !is_text_run_boundary(seg.kinds[j]) {
-            query_text.push_str(&seg.texts[j]);
+        while j < len && !is_text_run_boundary(segs[j].kind) {
+            query_end = segs[j].end;
             j += 1;
         }
 
-        if query_text.is_empty() {
-            i += 1;
-        } else {
-            texts.push(query_text);
-            is_word_like.push(true);
-            kinds.push(SegmentBreakKind::Text);
-            starts.push(query_start);
-            i = j;
-        }
-    }
-
-    MergedSegmentation {
-        texts,
-        is_word_like,
-        kinds,
-        starts,
-    }
-}
-
-pub(super) fn merge_numeric_runs(mut seg: MergedSegmentation) -> MergedSegmentation {
-    let len = seg.len();
-    let mut texts = Vec::with_capacity(len);
-    let mut is_word_like = Vec::with_capacity(len);
-    let mut kinds = Vec::with_capacity(len);
-    let mut starts = Vec::with_capacity(len);
-
-    let mut i = 0;
-    while i < len {
-        let kind = seg.kinds[i];
-
-        if kind == SegmentBreakKind::Text
-            && is_numeric_run_segment(&seg.texts[i])
-            && segment_contains_decimal_digit(&seg.texts[i])
-        {
-            let mut merged = std::mem::take(&mut seg.texts[i]);
-            let start = seg.starts[i];
-            let mut j = i + 1;
-            while j < len
-                && seg.kinds[j] == SegmentBreakKind::Text
-                && is_numeric_run_segment(&seg.texts[j])
-            {
-                merged.push_str(&seg.texts[j]);
-                j += 1;
-            }
-            texts.push(merged);
-            is_word_like.push(true);
-            kinds.push(SegmentBreakKind::Text);
-            starts.push(start);
-            i = j;
-            continue;
-        }
-
-        texts.push(std::mem::take(&mut seg.texts[i]));
-        is_word_like.push(seg.is_word_like[i]);
-        kinds.push(kind);
-        starts.push(seg.starts[i]);
-        i += 1;
-    }
-
-    MergedSegmentation {
-        texts,
-        is_word_like,
-        kinds,
-        starts,
-    }
-}
-
-pub(super) fn merge_ascii_punctuation_chains(mut seg: MergedSegmentation) -> MergedSegmentation {
-    let len = seg.len();
-    let mut texts = Vec::with_capacity(len);
-    let mut is_word_like = Vec::with_capacity(len);
-    let mut kinds = Vec::with_capacity(len);
-    let mut starts = Vec::with_capacity(len);
-
-    let mut i = 0;
-    while i < len {
-        let kind = seg.kinds[i];
-        let wl = seg.is_word_like[i];
-
-        if kind == SegmentBreakKind::Text && wl && is_ascii_punctuation_chain_segment(&seg.texts[i])
-        {
-            let mut merged = std::mem::take(&mut seg.texts[i]);
-            let start = seg.starts[i];
-            let mut j = i + 1;
-            while has_trailing_punctuation_joiners(&merged)
-                && j < len
-                && seg.kinds[j] == SegmentBreakKind::Text
-                && seg.is_word_like[j]
-                && is_ascii_punctuation_chain_segment(&seg.texts[j])
-            {
-                merged.push_str(&seg.texts[j]);
-                j += 1;
-            }
-            texts.push(merged);
-            is_word_like.push(true);
-            kinds.push(SegmentBreakKind::Text);
-            starts.push(start);
-            i = j;
-            continue;
-        }
-
-        texts.push(std::mem::take(&mut seg.texts[i]));
-        is_word_like.push(wl);
-        kinds.push(kind);
-        starts.push(seg.starts[i]);
-        i += 1;
-    }
-
-    MergedSegmentation {
-        texts,
-        is_word_like,
-        kinds,
-        starts,
-    }
-}
-
-pub(super) fn merge_glue_connected_text_runs(mut seg: MergedSegmentation) -> MergedSegmentation {
-    let len = seg.len();
-    let mut texts = Vec::with_capacity(len);
-    let mut is_word_like = Vec::with_capacity(len);
-    let mut kinds = Vec::with_capacity(len);
-    let mut starts = Vec::with_capacity(len);
-
-    let mut read = 0;
-    while read < len {
-        let mut wl = seg.is_word_like[read];
-        let kind = seg.kinds[read];
-        let start = seg.starts[read];
-
-        if kind == SegmentBreakKind::Glue {
-            let mut glue_text = std::mem::take(&mut seg.texts[read]);
-            let glue_start = start;
+        if query_start == query_end {
             read += 1;
-            while read < len && seg.kinds[read] == SegmentBreakKind::Glue {
-                glue_text.push_str(&seg.texts[read]);
-                read += 1;
-            }
+        } else {
+            segs[write] = RangeSeg {
+                start: query_start,
+                end: query_end,
+                is_word_like: true,
+                kind: SegmentBreakKind::Text,
+            };
+            write += 1;
+            read = j;
+        }
+    }
 
-            if read < len && seg.kinds[read] == SegmentBreakKind::Text {
-                let mut text = glue_text;
-                let next_text = std::mem::take(&mut seg.texts[read]);
-                text.push_str(&next_text);
-                wl = seg.is_word_like[read];
-                // start is glue_start
-                read += 1;
+    segs.truncate(write);
+}
 
-                // Continue absorbing glue+text
-                while read < len && seg.kinds[read] == SegmentBreakKind::Glue {
-                    let mut gt = std::mem::take(&mut seg.texts[read]);
-                    read += 1;
-                    while read < len && seg.kinds[read] == SegmentBreakKind::Glue {
-                        gt.push_str(&seg.texts[read]);
-                        read += 1;
-                    }
-                    if read < len && seg.kinds[read] == SegmentBreakKind::Text {
-                        let next = std::mem::take(&mut seg.texts[read]);
-                        text.push_str(&gt);
-                        text.push_str(&next);
-                        wl = wl || seg.is_word_like[read];
-                        read += 1;
-                        continue;
-                    }
-                    text.push_str(&gt);
-                    break;
+pub(super) fn merge_numeric_runs_in_place(normalized: &str, segs: &mut Vec<RangeSeg>) {
+    let len = segs.len();
+    let mut read = 0usize;
+    let mut write = 0usize;
+
+    while read < len {
+        let cur = segs[read];
+        if cur.kind == SegmentBreakKind::Text {
+            let text = cur.slice(normalized);
+            if is_numeric_run_segment(text) && segment_contains_decimal_digit(text) {
+                let start = cur.start;
+                let mut end = cur.end;
+                let mut j = read + 1;
+                while j < len
+                    && segs[j].kind == SegmentBreakKind::Text
+                    && is_numeric_run_segment(segs[j].slice(normalized))
+                {
+                    end = segs[j].end;
+                    j += 1;
                 }
-
-                texts.push(text);
-                is_word_like.push(wl);
-                kinds.push(kind);
-                starts.push(glue_start);
+                segs[write] = RangeSeg {
+                    start,
+                    end,
+                    is_word_like: true,
+                    kind: SegmentBreakKind::Text,
+                };
+                write += 1;
+                read = j;
                 continue;
             }
-
-            texts.push(glue_text);
-            is_word_like.push(false);
-            kinds.push(SegmentBreakKind::Glue);
-            starts.push(glue_start);
-            continue;
         }
 
-        texts.push(std::mem::take(&mut seg.texts[read]));
-        is_word_like.push(wl);
-        kinds.push(kind);
-        starts.push(start);
+        segs[write] = cur;
+        write += 1;
         read += 1;
     }
 
-    MergedSegmentation {
-        texts,
-        is_word_like,
-        kinds,
-        starts,
+    segs.truncate(write);
+}
+
+pub(super) fn merge_ascii_punctuation_chains_in_place(normalized: &str, segs: &mut Vec<RangeSeg>) {
+    let len = segs.len();
+    let mut read = 0usize;
+    let mut write = 0usize;
+
+    while read < len {
+        let cur = segs[read];
+        if cur.kind == SegmentBreakKind::Text
+            && cur.is_word_like
+            && is_ascii_punctuation_chain_segment(cur.slice(normalized))
+        {
+            let start = cur.start;
+            let mut end = cur.end;
+            let mut j = read + 1;
+            while has_trailing_punctuation_joiners(&normalized[start..end])
+                && j < len
+                && segs[j].kind == SegmentBreakKind::Text
+                && segs[j].is_word_like
+                && is_ascii_punctuation_chain_segment(segs[j].slice(normalized))
+            {
+                end = segs[j].end;
+                j += 1;
+            }
+            segs[write] = RangeSeg {
+                start,
+                end,
+                is_word_like: true,
+                kind: SegmentBreakKind::Text,
+            };
+            write += 1;
+            read = j;
+            continue;
+        }
+
+        segs[write] = cur;
+        write += 1;
+        read += 1;
     }
+
+    segs.truncate(write);
+}
+
+pub(super) fn merge_glue_connected_text_runs_in_place(segs: &mut Vec<RangeSeg>) {
+    let len = segs.len();
+    let mut read = 0usize;
+    let mut write = 0usize;
+
+    while read < len {
+        let cur = segs[read];
+        if cur.kind == SegmentBreakKind::Glue {
+            let glue_start = cur.start;
+            let mut end = cur.end;
+            read += 1;
+            while read < len && segs[read].kind == SegmentBreakKind::Glue {
+                end = segs[read].end;
+                read += 1;
+            }
+
+            if read < len && segs[read].kind == SegmentBreakKind::Text {
+                end = segs[read].end;
+                let mut wl = segs[read].is_word_like;
+                read += 1;
+
+                // Continue absorbing glue+text
+                while read < len && segs[read].kind == SegmentBreakKind::Glue {
+                    end = segs[read].end;
+                    read += 1;
+                    while read < len && segs[read].kind == SegmentBreakKind::Glue {
+                        end = segs[read].end;
+                        read += 1;
+                    }
+                    if read < len && segs[read].kind == SegmentBreakKind::Text {
+                        end = segs[read].end;
+                        wl = wl || segs[read].is_word_like;
+                        read += 1;
+                        continue;
+                    }
+                    break;
+                }
+
+                segs[write] = RangeSeg {
+                    start: glue_start,
+                    end,
+                    is_word_like: wl,
+                    kind: SegmentBreakKind::Glue,
+                };
+                write += 1;
+                continue;
+            }
+
+            segs[write] = RangeSeg {
+                start: glue_start,
+                end,
+                is_word_like: false,
+                kind: SegmentBreakKind::Glue,
+            };
+            write += 1;
+            continue;
+        }
+
+        segs[write] = cur;
+        write += 1;
+        read += 1;
+    }
+
+    segs.truncate(write);
 }

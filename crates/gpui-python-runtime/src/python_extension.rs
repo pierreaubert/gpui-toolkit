@@ -122,7 +122,7 @@ use gpui_px::{
 use pyo3::{
     exceptions::{PyRuntimeError, PyValueError},
     prelude::*,
-    types::PyBytes,
+    types::{PyBytes, PyList, PyTuple},
 };
 use std::{
     cell::RefCell,
@@ -213,6 +213,82 @@ fn sorted_values(values: &[f64]) -> PyResult<()> {
     } else {
         Ok(())
     }
+}
+
+fn finite_sorted_values(values: &[f64]) -> PyResult<()> {
+    let mut previous: Option<f64> = None;
+    for (index, &value) in values.iter().enumerate() {
+        if !value.is_finite() {
+            return Err(PyValueError::new_err(format!(
+                "data[{index}] must be finite"
+            )));
+        }
+        if let Some(prev) = previous
+            && prev > value
+        {
+            return Err(PyValueError::new_err(format!(
+                "data must be sorted in ascending order at data[{index}]"
+            )));
+        }
+        previous = Some(value);
+    }
+    Ok(())
+}
+
+#[inline]
+fn scan_sorted_item(
+    index: usize,
+    value: f64,
+    previous: &mut Option<f64>,
+    on_value: &mut impl FnMut(usize, f64),
+) -> PyResult<()> {
+    if !value.is_finite() {
+        return Err(PyValueError::new_err(format!(
+            "data[{index}] must be finite"
+        )));
+    }
+    if let Some(prev) = *previous
+        && prev > value
+    {
+        return Err(PyValueError::new_err(format!(
+            "data must be sorted in ascending order at data[{index}]"
+        )));
+    }
+    *previous = Some(value);
+    on_value(index, value);
+    Ok(())
+}
+
+/// Validate that a Python numeric sequence or iterable contains only finite
+/// values in ascending order in a single pass, without copying into a `Vec`.
+fn scan_sorted_f64(
+    data: &Bound<'_, PyAny>,
+    mut on_value: impl FnMut(usize, f64),
+) -> PyResult<usize> {
+    let mut previous: Option<f64> = None;
+    let mut count = 0_usize;
+    if let Ok(list) = data.cast::<PyList>() {
+        for (index, item) in list.iter().enumerate() {
+            let value: f64 = item.extract()?;
+            scan_sorted_item(index, value, &mut previous, &mut on_value)?;
+            count = index + 1;
+        }
+        return Ok(count);
+    }
+    if let Ok(tuple) = data.cast::<PyTuple>() {
+        for (index, item) in tuple.iter().enumerate() {
+            let value: f64 = item.extract()?;
+            scan_sorted_item(index, value, &mut previous, &mut on_value)?;
+            count = index + 1;
+        }
+        return Ok(count);
+    }
+    for (index, item) in data.try_iter()?.enumerate() {
+        let value: f64 = item?.extract()?;
+        scan_sorted_item(index, value, &mut previous, &mut on_value)?;
+        count = index + 1;
+    }
+    Ok(count)
 }
 
 fn color(value: &str) -> PyResult<D3Color> {
@@ -1606,22 +1682,30 @@ fn px_color_range_resolve(
         .map_err(|error| PyValueError::new_err(error.to_string()))
 }
 
-/// Return the insertion point before equal values in a sorted numeric slice.
+/// Return the insertion point before equal values in a sorted numeric sequence.
 #[pyfunction]
-fn bisect_left(py: Python<'_>, data: Vec<f64>, value: f64) -> PyResult<usize> {
-    finite_values(&data)?;
-    sorted_values(&data)?;
+fn bisect_left(data: &Bound<'_, PyAny>, value: f64) -> PyResult<usize> {
+    let mut insert_at: Option<usize> = None;
+    let len = scan_sorted_f64(data, |index, item| {
+        if insert_at.is_none() && item >= value {
+            insert_at = Some(index);
+        }
+    })?;
     finite("value", value)?;
-    Ok(py.detach(|| d3rs::array::bisect_left_f64(&data, value)))
+    Ok(insert_at.unwrap_or(len))
 }
 
-/// Return the insertion point after equal values in a sorted numeric slice.
+/// Return the insertion point after equal values in a sorted numeric sequence.
 #[pyfunction]
-fn bisect_right(py: Python<'_>, data: Vec<f64>, value: f64) -> PyResult<usize> {
-    finite_values(&data)?;
-    sorted_values(&data)?;
+fn bisect_right(data: &Bound<'_, PyAny>, value: f64) -> PyResult<usize> {
+    let mut insert_at: Option<usize> = None;
+    let len = scan_sorted_f64(data, |index, item| {
+        if insert_at.is_none() && item > value {
+            insert_at = Some(index);
+        }
+    })?;
     finite("value", value)?;
-    Ok(py.detach(|| d3rs::array::bisect_right_f64(&data, value)))
+    Ok(insert_at.unwrap_or(len))
 }
 
 /// Compute a d3-array quantile, sorting a private copy of the input.
@@ -1638,21 +1722,83 @@ fn quantile(py: Python<'_>, data: Vec<f64>, percentile: f64) -> PyResult<Option<
 }
 
 #[pyfunction]
-fn quantile_sorted(py: Python<'_>, data: Vec<f64>, percentile: f64) -> PyResult<Option<f64>> {
-    finite_values(&data)?;
-    sorted_values(&data)?;
-    if !percentile.is_finite() || !(0.0..=1.0).contains(&percentile) {
+#[allow(
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss
+)]
+fn quantile_sorted(data: &Bound<'_, PyAny>, percentile: f64) -> PyResult<Option<f64>> {
+    let valid_percentile = percentile.is_finite() && (0.0..=1.0).contains(&percentile);
+    let exact_len = if let Ok(list) = data.cast::<PyList>() {
+        Some(list.len())
+    } else if let Ok(tuple) = data.cast::<PyTuple>() {
+        Some(tuple.len())
+    } else {
+        None
+    };
+    if let Some(known_len) = exact_len {
+        if !valid_percentile {
+            scan_sorted_f64(data, |_, _| {})?;
+            return Err(PyValueError::new_err("percentile must be in [0, 1]"));
+        }
+        if known_len == 0 {
+            return Ok(None);
+        }
+        let pos = (known_len - 1) as f64 * percentile;
+        let i0 = pos.floor() as usize;
+        let i1 = pos.ceil() as usize;
+        let mut v0 = 0.0_f64;
+        let mut v1 = 0.0_f64;
+        let len = scan_sorted_f64(data, |index, item| {
+            if index == i0 {
+                v0 = item;
+            }
+            if index == i1 {
+                v1 = item;
+            }
+        })?;
+        if len == 0 {
+            return Ok(None);
+        }
+        if len == 1 {
+            return Ok(Some(v0));
+        }
+        return Ok(Some(v0 + (v1 - v0) * (pos - i0 as f64)));
+    }
+    let mut values = Vec::new();
+    scan_sorted_f64(data, |_, item| values.push(item))?;
+    if !valid_percentile {
         return Err(PyValueError::new_err("percentile must be in [0, 1]"));
     }
-    Ok(py.detach(|| d3rs::array::quantile_sorted(&data, percentile)))
+    Ok(d3rs::array::quantile_sorted(&values, percentile))
 }
 
 #[pyfunction]
-fn least_index(py: Python<'_>, data: Vec<f64>, value: f64) -> PyResult<Option<usize>> {
-    finite_values(&data)?;
-    sorted_values(&data)?;
+fn least_index(data: &Bound<'_, PyAny>, value: f64) -> PyResult<Option<usize>> {
+    let mut insert: Option<(usize, Option<f64>, f64)> = None;
+    let mut prev_val: Option<f64> = None;
+    let len = scan_sorted_f64(data, |index, item| {
+        if insert.is_none() && item >= value {
+            insert = Some((index, prev_val, item));
+        }
+        prev_val = Some(item);
+    })?;
     finite("value", value)?;
-    Ok(py.detach(|| d3rs::array::least_index(&data, value)))
+    if len == 0 {
+        return Ok(None);
+    }
+    Ok(match insert {
+        None => Some(len - 1),
+        Some((0, _, _)) => Some(0),
+        Some((i, Some(left), right)) => {
+            if (left - value).abs() <= (right - value).abs() {
+                Some(i - 1)
+            } else {
+                Some(i)
+            }
+        }
+        Some((i, None, _)) => Some(i),
+    })
 }
 
 #[pyfunction(name = "min")]
@@ -1953,8 +2099,7 @@ fn sort_descending(py: Python<'_>, data: Vec<f64>) -> PyResult<Vec<f64>> {
 #[pyfunction]
 fn merge_sorted(py: Python<'_>, slices: Vec<Vec<f64>>) -> PyResult<Vec<f64>> {
     for values in &slices {
-        finite_values(values)?;
-        sorted_values(values)?;
+        finite_sorted_values(values)?;
     }
     let slices: Vec<Vec<FiniteF64>> = slices
         .into_iter()
@@ -1967,12 +2112,15 @@ fn merge_sorted(py: Python<'_>, slices: Vec<Vec<f64>>) -> PyResult<Vec<f64>> {
 }
 
 #[pyfunction]
-fn binary_search(py: Python<'_>, data: Vec<f64>, value: f64) -> PyResult<Option<usize>> {
-    let data = finite_keys(data)?;
+fn binary_search(data: &Bound<'_, PyAny>, value: f64) -> PyResult<Option<usize>> {
+    let mut found: Option<usize> = None;
+    scan_sorted_f64(data, |index, item| {
+        if found.is_none() && item == value {
+            found = Some(index);
+        }
+    })?;
     finite("value", value)?;
-    let raw: Vec<f64> = data.iter().map(|value| value.0).collect();
-    sorted_values(&raw)?;
-    Ok(py.detach(|| d3rs::array::binary_search(&data, &FiniteF64(value))))
+    Ok(found)
 }
 
 #[pyfunction]
@@ -9500,6 +9648,58 @@ mod tests {
         assert_err(sorted_values(&[2.0, 1.0]));
         assert_ok(sorted_values(&[]));
         assert_ok(sorted_values(&[7.0]));
+        assert_ok(finite_sorted_values(&[1.0, 1.0, 2.5]));
+        assert_err(finite_sorted_values(&[2.0, 1.0]));
+        assert_err(finite_sorted_values(&[1.0, f64::NAN]));
+        assert_ok(finite_sorted_values(&[]));
+    }
+
+    #[cfg(feature = "embedded")]
+    #[test]
+    fn zero_copy_sorted_searches_handle_lists_tuples_iterables_and_errors() {
+        Python::attach(|py| {
+            let list = PyList::new(py, [1.0_f64, 2.0, 2.0, 4.0]).unwrap();
+            let list_any = list.as_any();
+            assert_eq!(bisect_left(list_any, 2.0).unwrap(), 1);
+            assert_eq!(bisect_right(list_any, 2.0).unwrap(), 3);
+            assert_eq!(binary_search(list_any, 4.0).unwrap(), Some(3));
+            assert_eq!(binary_search(list_any, 3.0).unwrap(), None);
+            assert_eq!(least_index(list_any, 3.25).unwrap(), Some(3));
+            assert_eq!(quantile_sorted(list_any, 0.5).unwrap(), Some(2.0));
+
+            let tuple = PyTuple::new(py, [1.0_f64, 3.0, 5.0]).unwrap();
+            let tuple_any = tuple.as_any();
+            assert_eq!(bisect_left(tuple_any, 3.0).unwrap(), 1);
+            assert_eq!(bisect_right(tuple_any, 3.0).unwrap(), 2);
+            assert_eq!(binary_search(tuple_any, 3.0).unwrap(), Some(1));
+            assert_eq!(quantile_sorted(tuple_any, 0.5).unwrap(), Some(3.0));
+
+            // Generator / general iterable fallback.
+            let gen_obj = py
+                .eval(c"(float(x) for x in (1.0, 2.0, 4.0))", None, None)
+                .unwrap();
+            assert_eq!(quantile_sorted(&gen_obj, 0.5).unwrap(), Some(2.0));
+
+            // Negative zero equals zero.
+            let neg_zero = PyList::new(py, [-0.0_f64]).unwrap();
+            assert_eq!(binary_search(neg_zero.as_any(), 0.0).unwrap(), Some(0));
+
+            // Unsorted and NaN rejections preserve error messages.
+            let unsorted = PyList::new(py, [2.0_f64, 1.0]).unwrap();
+            assert!(
+                bisect_left(unsorted.as_any(), 1.0)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("sorted in ascending order")
+            );
+            let non_finite = PyList::new(py, [1.0_f64, f64::NAN]).unwrap();
+            assert!(
+                binary_search(non_finite.as_any(), 1.0)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("data[1] must be finite")
+            );
+        });
     }
 
     #[test]

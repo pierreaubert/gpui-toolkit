@@ -70,7 +70,7 @@ pub fn ftle(
         }
         Some(p)
     };
-    let values = crate::parallel::parallel_map(base.point_count(), |index| {
+    let values = crate::parallel::parallel_map_with_min(base.point_count(), 64, |index| {
         let point = base.positions[index];
         let mut seed_cell = None;
         if !source.is_valid(index)

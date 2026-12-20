@@ -54,7 +54,8 @@ pub fn lic(
             "dataset holds no volume cells".into(),
         ));
     }
-    let values: Vec<f64> = crate::parallel::parallel_map(dataset.point_count(), |index| {
+    let values: Vec<f64> =
+        crate::parallel::parallel_map_with_min(dataset.point_count(), 256, |index| {
         let origin = dataset.positions[index];
         let mut origin_cell = None;
         let Some(v_origin) = tracer.velocity_with_hint(origin, &mut origin_cell) else {

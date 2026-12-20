@@ -61,6 +61,10 @@ fn prepaint_reuses_sorted_triangles_when_camera_unchanged() {
     let data = SurfaceData::from_z_function((0.0, 1.0), (0.0, 1.0), 5, |x, y| x + y);
     let config = SurfaceConfig::new().isometric().rotation(30.0, 45.0);
     let mut element = SurfaceElement::new(&data, config, 400.0, 400.0);
+    assert!(
+        element.mesh.is_none(),
+        "mesh construction must be deferred until a geometry cache miss"
+    );
     let bounds = Bounds::new(point(px(0.0), px(0.0)), size(px(400.0), px(400.0)));
 
     element.prepare_geometry(bounds);
@@ -68,6 +72,8 @@ fn prepaint_reuses_sorted_triangles_when_camera_unchanged() {
     let projected1 = element.projected_triangles().to_vec();
     let triangle_order1: Vec<_> = element
         .mesh
+        .as_ref()
+        .expect("mesh built on cache miss")
         .triangles
         .iter()
         .map(|t| t.centroid())
@@ -79,6 +85,8 @@ fn prepaint_reuses_sorted_triangles_when_camera_unchanged() {
     let projected2 = element.projected_triangles().to_vec();
     let triangle_order2: Vec<_> = element
         .mesh
+        .as_ref()
+        .expect("mesh retained")
         .triangles
         .iter()
         .map(|t| t.centroid())

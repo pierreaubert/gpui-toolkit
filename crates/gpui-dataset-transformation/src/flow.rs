@@ -12,26 +12,22 @@ use gpui_mesh::{Association, DataSet, Field};
 
 use gpui_mesh::tetrahedra as tetrahedralize;
 
-/// Per-point velocity Jacobian `J[component][axis]`, volume-weighted.
-///
-/// Returns `(jacobian, volume)` per point; volume is the accumulated
-/// element weight and is zero for points outside every volume cell.
-fn point_jacobian(
+fn accumulate_cell_range(
     dataset: &DataSet,
     field: &Field,
     vectors: &[[f64; 3]],
-) -> Vec<([[f64; 3]; 3], f64)> {
-    // Stream stencils in cell order. Scratch depends only on point count:
-    // neither tetrahedra nor per-element gradients are materialized.
-    let mut acc = vec![([[0.0; 3]; 3], 0.0f64); dataset.point_count()];
-    for cell in 0..dataset.cell_count() {
+    range: std::ops::Range<usize>,
+    acc: &mut [([[f64; 3]; 3], f64)],
+) {
+    let has_mask = field.valid.is_some();
+    for cell in range {
         let kind = dataset.cells.types[cell];
         if !kind.is_volume() {
             continue;
         }
         let nodes = dataset.cells.cell(cell).unwrap_or(&[]);
         for tet in tetrahedralize(kind, nodes) {
-            if field.valid.is_some() && !tet.iter().all(|&node| field.is_valid(node as usize)) {
+            if has_mask && !tet.iter().all(|&node| field.is_valid(node as usize)) {
                 continue;
             }
             let Some((jac, volume)) = tet_jacobian(dataset, vectors, tet) else {
@@ -49,19 +45,74 @@ fn point_jacobian(
             }
         }
     }
-    for (jac, volume) in &mut acc {
-        if *volume > 0.0 {
-            let inverse = 1.0 / *volume;
-            for row in jac.iter_mut() {
-                for value in row.iter_mut() {
-                    *value = if inverse.is_normal() {
-                        *value * inverse
-                    } else {
-                        *value / *volume
-                    };
-                }
+}
+
+fn normalize_jacobian(mut jac: [[f64; 3]; 3], volume: f64) -> ([[f64; 3]; 3], f64) {
+    if volume > 0.0 {
+        let inverse = 1.0 / volume;
+        for row in &mut jac {
+            for value in row.iter_mut() {
+                *value = if inverse.is_normal() {
+                    *value * inverse
+                } else {
+                    *value / volume
+                };
             }
         }
+    }
+    (jac, volume)
+}
+
+/// Per-point velocity Jacobian `J[component][axis]`, volume-weighted.
+///
+/// Returns `(jacobian, volume)` per point; volume is the accumulated
+/// element weight and is zero for points outside every volume cell.
+fn point_jacobian(
+    dataset: &DataSet,
+    field: &Field,
+    vectors: &[[f64; 3]],
+) -> Vec<([[f64; 3]; 3], f64)> {
+    // Stream stencils in cell order. Scratch depends only on point count:
+    // neither tetrahedra nor per-element gradients are materialized.
+    let point_count = dataset.point_count();
+    let cell_count = dataset.cell_count();
+    if cell_count >= 4096 && point_count >= 256 {
+        let mut partials = crate::parallel::parallel_reduce_ranges(
+            cell_count,
+            4096,
+            || vec![([[0.0; 3]; 3], 0.0f64); point_count],
+            |acc, range| accumulate_cell_range(dataset, field, vectors, range, acc),
+        );
+        if partials.len() == 1 {
+            let mut acc = partials.pop().unwrap_or_default();
+            for entry in &mut acc {
+                *entry = normalize_jacobian(entry.0, entry.1);
+            }
+            return acc;
+        }
+        return crate::parallel::parallel_map(point_count, |point| {
+            let mut jac = [[0.0; 3]; 3];
+            let mut volume = 0.0f64;
+            for partial in &partials {
+                let (p_jac, p_vol) = &partial[point];
+                if *p_vol == 0.0 {
+                    continue;
+                }
+                for (dst_row, src_row) in jac.iter_mut().zip(p_jac.iter()) {
+                    for (dst, &src) in dst_row.iter_mut().zip(src_row.iter()) {
+                        *dst += src;
+                    }
+                }
+                volume += *p_vol;
+            }
+            normalize_jacobian(jac, volume)
+        });
+    }
+
+    let mut acc = vec![([[0.0; 3]; 3], 0.0f64); point_count];
+    accumulate_cell_range(dataset, field, vectors, 0..cell_count, &mut acc);
+    for entry in &mut acc {
+        *entry = normalize_jacobian(entry.0, entry.1);
     }
     acc
 }
@@ -190,7 +241,7 @@ pub fn flow_diagnostics(dataset: &DataSet, field_name: &str) -> Result<DataSet, 
         (
             Field::vector(
                 "vorticity",
-                jacobian.iter().map(|(j, _)| curl(j)).collect::<Vec<_>>(),
+                crate::parallel::parallel_map(jacobian.len(), |i| curl(&jacobian[i].0)),
             ),
             "Vorticity",
             "1/s",
@@ -198,7 +249,7 @@ pub fn flow_diagnostics(dataset: &DataSet, field_name: &str) -> Result<DataSet, 
         (
             Field::scalar(
                 "q_criterion",
-                jacobian.iter().map(|(j, _)| q_value(j)).collect::<Vec<_>>(),
+                crate::parallel::parallel_map(jacobian.len(), |i| q_value(&jacobian[i].0)),
             ),
             "Q-criterion",
             "1/s^2",
@@ -206,10 +257,10 @@ pub fn flow_diagnostics(dataset: &DataSet, field_name: &str) -> Result<DataSet, 
         (
             Field::scalar(
                 "divergence",
-                jacobian
-                    .iter()
-                    .map(|(j, _)| j[0][0] + j[1][1] + j[2][2])
-                    .collect::<Vec<_>>(),
+                crate::parallel::parallel_map(jacobian.len(), |i| {
+                    let j = &jacobian[i].0;
+                    j[0][0] + j[1][1] + j[2][2]
+                }),
             ),
             "Divergence",
             "1/s",
@@ -247,7 +298,8 @@ pub fn vorticity(
 ) -> Result<DataSet, TransformError> {
     let (source, vectors) = velocity_field(dataset, field_name)?;
     let jacobian = point_jacobian(dataset, source, vectors);
-    let values: Vec<[f64; 3]> = jacobian.iter().map(|(j, _)| curl(j)).collect();
+    let values: Vec<[f64; 3]> =
+        crate::parallel::parallel_map(jacobian.len(), |i| curl(&jacobian[i].0));
     let mut field = Field::vector(out_name.to_string(), values);
     field.label = "Vorticity".into();
     field.unit = Some("1/s".into());
@@ -266,10 +318,10 @@ pub fn divergence(
 ) -> Result<DataSet, TransformError> {
     let (source, vectors) = velocity_field(dataset, field_name)?;
     let jacobian = point_jacobian(dataset, source, vectors);
-    let values: Vec<f64> = jacobian
-        .iter()
-        .map(|(j, _)| j[0][0] + j[1][1] + j[2][2])
-        .collect();
+    let values: Vec<f64> = crate::parallel::parallel_map(jacobian.len(), |i| {
+        let j = &jacobian[i].0;
+        j[0][0] + j[1][1] + j[2][2]
+    });
     let mut field = Field::scalar(out_name.to_string(), values);
     field.label = "Divergence".into();
     field.unit = Some("1/s".into());
@@ -291,7 +343,8 @@ pub fn q_criterion(
 ) -> Result<DataSet, TransformError> {
     let (source, vectors) = velocity_field(dataset, field_name)?;
     let jacobian = point_jacobian(dataset, source, vectors);
-    let values: Vec<f64> = jacobian.iter().map(|(j, _)| q_value(j)).collect();
+    let values: Vec<f64> =
+        crate::parallel::parallel_map(jacobian.len(), |i| q_value(&jacobian[i].0));
     let mut field = Field::scalar(out_name.to_string(), values);
     field.label = "Q-criterion".into();
     field.unit = Some("1/s^2".into());
@@ -315,43 +368,41 @@ pub fn lambda2(
 ) -> Result<DataSet, TransformError> {
     let (source, vectors) = velocity_field(dataset, field_name)?;
     let jacobian = point_jacobian(dataset, source, vectors);
-    let values: Vec<f64> = jacobian
-        .iter()
-        .map(|(j, _)| {
-            // M = S^2 + Omega^2 is symmetric: build it directly.
-            let s = [
-                [
-                    j[0][0],
-                    f64::midpoint(j[0][1], j[1][0]),
-                    f64::midpoint(j[0][2], j[2][0]),
-                ],
-                [
-                    f64::midpoint(j[1][0], j[0][1]),
-                    j[1][1],
-                    f64::midpoint(j[1][2], j[2][1]),
-                ],
-                [
-                    f64::midpoint(j[2][0], j[0][2]),
-                    f64::midpoint(j[2][1], j[1][2]),
-                    j[2][2],
-                ],
-            ];
-            let o = [
-                [0.0, 0.5 * (j[0][1] - j[1][0]), 0.5 * (j[0][2] - j[2][0])],
-                [0.5 * (j[1][0] - j[0][1]), 0.0, 0.5 * (j[1][2] - j[2][1])],
-                [0.5 * (j[2][0] - j[0][2]), 0.5 * (j[2][1] - j[1][2]), 0.0],
-            ];
-            let mut m = [[0.0; 3]; 3];
-            for (a, row) in m.iter_mut().enumerate() {
-                for (b, value) in row.iter_mut().enumerate() {
-                    *value = (0..3).map(|k| s[a][k] * s[k][b] + o[a][k] * o[k][b]).sum();
-                }
+    let values: Vec<f64> = crate::parallel::parallel_map_with_min(jacobian.len(), 1024, |i| {
+        let j = &jacobian[i].0;
+        // M = S^2 + Omega^2 is symmetric: build it directly.
+        let s = [
+            [
+                j[0][0],
+                f64::midpoint(j[0][1], j[1][0]),
+                f64::midpoint(j[0][2], j[2][0]),
+            ],
+            [
+                f64::midpoint(j[1][0], j[0][1]),
+                j[1][1],
+                f64::midpoint(j[1][2], j[2][1]),
+            ],
+            [
+                f64::midpoint(j[2][0], j[0][2]),
+                f64::midpoint(j[2][1], j[1][2]),
+                j[2][2],
+            ],
+        ];
+        let o = [
+            [0.0, 0.5 * (j[0][1] - j[1][0]), 0.5 * (j[0][2] - j[2][0])],
+            [0.5 * (j[1][0] - j[0][1]), 0.0, 0.5 * (j[1][2] - j[2][1])],
+            [0.5 * (j[2][0] - j[0][2]), 0.5 * (j[2][1] - j[1][2]), 0.0],
+        ];
+        let mut m = [[0.0; 3]; 3];
+        for (a, row) in m.iter_mut().enumerate() {
+            for (b, value) in row.iter_mut().enumerate() {
+                *value = (0..3).map(|k| s[a][k] * s[k][b] + o[a][k] * o[k][b]).sum();
             }
-            let (mut eigenvalues, _) = crate::eigen::symmetric_eigen(m);
-            eigenvalues.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-            eigenvalues[1]
-        })
-        .collect();
+        }
+        let (mut eigenvalues, _) = crate::eigen::symmetric_eigen(m);
+        eigenvalues.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        eigenvalues[1]
+    });
     let mut field = Field::scalar(out_name.to_string(), values);
     field.label = "Lambda-2".into();
     field.unit = Some("1/s^2".into());
@@ -374,10 +425,9 @@ pub fn swirling_strength(
 ) -> Result<DataSet, TransformError> {
     let (source, vectors) = velocity_field(dataset, field_name)?;
     let jacobian = point_jacobian(dataset, source, vectors);
-    let values: Vec<f64> = jacobian
-        .iter()
-        .map(|(j, _)| crate::eigen::swirling_strength(*j))
-        .collect();
+    let values: Vec<f64> = crate::parallel::parallel_map_with_min(jacobian.len(), 1024, |i| {
+        crate::eigen::swirling_strength(jacobian[i].0)
+    });
     let mut field = Field::scalar(out_name.to_string(), values);
     field.label = "Swirling strength".into();
     field.unit = Some("1/s".into());
@@ -396,10 +446,9 @@ pub fn vorticity_magnitude(
 ) -> Result<DataSet, TransformError> {
     let (source, vectors) = velocity_field(dataset, field_name)?;
     let jacobian = point_jacobian(dataset, source, vectors);
-    let values: Vec<f64> = jacobian
-        .iter()
-        .map(|(j, _)| crate::calculator::magnitude(curl(j)))
-        .collect();
+    let values: Vec<f64> = crate::parallel::parallel_map(jacobian.len(), |i| {
+        crate::calculator::magnitude(curl(&jacobian[i].0))
+    });
     let mut field = Field::scalar(out_name.to_string(), values);
     field.label = "Vorticity magnitude".into();
     field.unit = Some("1/s".into());
@@ -540,5 +589,54 @@ mod tests {
             .position(|p| *p == [0.0, 0.0, 0.0])
             .unwrap();
         assert!((qv[centre] + 4.0).abs() < 1e-9, "got {}", qv[centre]);
+    }
+
+    #[test]
+    fn parallel_flow_diagnostics_match_analytic_values_above_threshold() {
+        // 18x18x18 = 5,832 points and 4,913 hex cells (> 4096 parallel threshold).
+        let mut ds = DataSet::structured_grid("large", [18, 18, 18], [-1.0; 3], [0.125; 3]).unwrap();
+        let velocity: Vec<[f64; 3]> = ds
+            .positions
+            .iter()
+            .map(|p| [-2.0 * p[1], 2.0 * p[0], 0.0])
+            .collect();
+        ds.point_data.push(Field::vector("velocity", velocity));
+        let diag = flow_diagnostics(&ds, "velocity").unwrap();
+        let vort = diag
+            .field(Association::Point, "vorticity")
+            .unwrap()
+            .as_vector()
+            .unwrap();
+        let q = diag
+            .field(Association::Point, "q_criterion")
+            .unwrap()
+            .as_scalar()
+            .unwrap();
+        let div = diag
+            .field(Association::Point, "divergence")
+            .unwrap()
+            .as_scalar()
+            .unwrap();
+        let l2 = lambda2(&ds, "velocity", "l2").unwrap();
+        let l2v = l2
+            .field(Association::Point, "l2")
+            .unwrap()
+            .as_scalar()
+            .unwrap();
+        let sw = swirling_strength(&ds, "velocity", "sw").unwrap();
+        let swv = sw
+            .field(Association::Point, "sw")
+            .unwrap()
+            .as_scalar()
+            .unwrap();
+        for i in 0..ds.point_count() {
+            assert!((vort[i][0]).abs() < 1e-9, "point {i}: {:?}", vort[i]);
+            assert!((vort[i][1]).abs() < 1e-9, "point {i}: {:?}", vort[i]);
+            assert!((vort[i][2] - 4.0).abs() < 1e-9, "point {i}: {:?}", vort[i]);
+            assert!((q[i] - 4.0).abs() < 1e-9, "point {i}: {}", q[i]);
+            assert!(div[i].abs() < 1e-9, "point {i}: {}", div[i]);
+            assert!((l2v[i] + 4.0).abs() < 1e-9, "point {i}: {}", l2v[i]);
+            assert!((swv[i] - 2.0).abs() < 1e-9, "point {i}: {}", swv[i]);
+        }
     }
 }

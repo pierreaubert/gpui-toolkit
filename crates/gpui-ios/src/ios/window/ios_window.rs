@@ -544,6 +544,12 @@ impl IosWindow {
                 let input_mode_name = super::super::ns_string_from_str(
                     "UITextInputCurrentInputModeDidChangeNotification",
                 );
+                let voiceover_name = super::super::ns_string_from_str(
+                    "UIAccessibilityVoiceOverStatusDidChangeNotification",
+                );
+                let switch_control_name = super::super::ns_string_from_str(
+                    "UIAccessibilitySwitchControlStatusDidChangeNotification",
+                );
 
                 // Block that fires when the keyboard appears. It extracts the
                 // end-frame height and stores it in the global atomic.
@@ -577,6 +583,12 @@ impl IosWindow {
                     crate::dispatch_keyboard_layout_change();
                 });
 
+                let assistive_tech_block =
+                    block2::RcBlock::new(move |_notification: *mut c_void| {
+                        crate::accessibility::sync_assistive_technology_state();
+                        crate::ios::ffi::gpui_ios_refresh_accessibility();
+                    });
+
                 let show_observer: *mut Object = msg_send![notification_center,
                     addObserverForName: show_name
                     object: std::ptr::null::<Object>()
@@ -601,6 +613,18 @@ impl IosWindow {
                     queue: std::ptr::null::<Object>()
                     usingBlock: &*input_mode_block
                 ];
+                let voiceover_observer: *mut Object = msg_send![notification_center,
+                    addObserverForName: voiceover_name
+                    object: std::ptr::null::<Object>()
+                    queue: std::ptr::null::<Object>()
+                    usingBlock: &*assistive_tech_block
+                ];
+                let switch_control_observer: *mut Object = msg_send![notification_center,
+                    addObserverForName: switch_control_name
+                    object: std::ptr::null::<Object>()
+                    queue: std::ptr::null::<Object>()
+                    usingBlock: &*assistive_tech_block
+                ];
 
                 let mut observers = self.keyboard_observers.borrow_mut();
                 for observer in [
@@ -608,6 +632,8 @@ impl IosWindow {
                     hide_observer,
                     frame_observer,
                     input_mode_observer,
+                    voiceover_observer,
+                    switch_control_observer,
                 ] {
                     if !observer.is_null() {
                         let _: *mut Object = msg_send![observer, retain];
@@ -653,7 +679,8 @@ impl IosWindow {
             || self.forced_frame_pending.get()
             || self.momentum_scroller.borrow().is_active()
             || crate::TEXT_INPUT_DIRTY.load(std::sync::atomic::Ordering::Acquire)
-            || crate::accessibility::is_accessibility_snapshot_dirty()
+            || (crate::accessibility::is_assistive_technology_active()
+                && crate::accessibility::is_accessibility_snapshot_dirty())
     }
 
     pub(super) fn dispatch_input(&self, input: PlatformInput) -> DispatchEventResult {

@@ -139,23 +139,18 @@ pub fn make_proj(yaw: f64, tilt: f64, cx: f64, cy: f64, scale: f64) -> Proj {
 /// This runs in the GEOMETRY step, not the painter, so a frame is a complete
 /// set of draw instructions: every value is final and the array order is the
 /// order to draw in.
-pub fn finalize_frame(dots: Vec<Dot>, lines: Vec<Line>, r_min: f64) -> OrbFrame {
-    let mut visible: Vec<Dot> = dots
-        .into_iter()
-        .filter(|d| d.a.unwrap_or(1.0) >= 0.02)
-        .map(|mut d| {
+pub fn finalize_frame(mut dots: Vec<Dot>, mut lines: Vec<Line>, r_min: f64) -> OrbFrame {
+    dots.retain_mut(|d| {
+        if d.a.unwrap_or(1.0) >= 0.02 {
             d.r = d.r.max(r_min);
-            d
-        })
-        .collect();
-    visible.sort_by(|a, b| a.z.partial_cmp(&b.z).unwrap_or(Ordering::Equal));
-    OrbFrame {
-        dots: visible,
-        lines: lines
-            .into_iter()
-            .filter(|l| l.a.unwrap_or(1.0) >= 0.02)
-            .collect(),
-    }
+            true
+        } else {
+            false
+        }
+    });
+    dots.sort_by(|a, b| a.z.partial_cmp(&b.z).unwrap_or(Ordering::Equal));
+    lines.retain(|l| l.a.unwrap_or(1.0) >= 0.02);
+    OrbFrame { dots, lines }
 }
 
 /// Dot radii were tuned for a 300pt frame; sub-linear scaling keeps small

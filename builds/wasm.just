@@ -82,7 +82,10 @@ wasm-visual name="showcase" port="8081" dir="gpui-showcase" record="" click_x=""
 	uv run --with pillow --with playwright python3 scripts/qa_wasm_screenshot.py --url "http://127.0.0.1:{{port}}" --name {{name}} $record_flag ${click_flags[@]+"${click_flags[@]}"}
 
 # Build the browser demos beneath target/demo-site so the generated
-# gallery can publish both snapshots and live WASM routes.
+# gallery can publish both snapshots and live WASM routes. Uses the
+# size-optimised `wasm-release` Cargo profile (`opt-level = "s"`, fat LTO,
+# single CGU, `panic = "abort"`) with `--release` so Trunk still runs
+# `wasm-opt` over each emitted `.wasm`.
 [group('wasm')]
 wasm-build-site:
 	#!/usr/bin/env bash
@@ -102,22 +105,22 @@ wasm-build-site:
 	# (https://gpui-toolkit.spinorama.org/), so each app owns a root-relative
 	# route; Trunk otherwise emits different prefixes per serve/build context.
 	cd crates/gpui-hello-web
-	env -u NO_COLOR RUSTUP_TOOLCHAIN=nightly CARGO_UNSTABLE_BUILD_STD=std,panic_abort trunk build --release --public-url /hello/ --dist ../../target/demo-site/hello
+	env -u NO_COLOR RUSTUP_TOOLCHAIN=nightly CARGO_UNSTABLE_BUILD_STD=std,panic_abort trunk build --release --cargo-profile wasm-release --public-url /hello/ --dist ../../target/demo-site/hello
 	assert_wasm_public_url ../../target/demo-site/hello /hello/
 	cd ../gpui-showcase
-	env -u NO_COLOR RUSTUP_TOOLCHAIN=nightly CARGO_UNSTABLE_BUILD_STD=std,panic_abort trunk build --release --public-url /showcase/ --dist ../../target/demo-site/showcase
+	env -u NO_COLOR RUSTUP_TOOLCHAIN=nightly CARGO_UNSTABLE_BUILD_STD=std,panic_abort trunk build --release --cargo-profile wasm-release --public-url /showcase/ --dist ../../target/demo-site/showcase
 	assert_wasm_public_url ../../target/demo-site/showcase /showcase/
 	cd ../gpui-px
-	env -u NO_COLOR RUSTUP_TOOLCHAIN=nightly CARGO_UNSTABLE_BUILD_STD=std,panic_abort trunk build --release --public-url /px/ --dist ../../target/demo-site/px
+	env -u NO_COLOR RUSTUP_TOOLCHAIN=nightly CARGO_UNSTABLE_BUILD_STD=std,panic_abort trunk build --release --cargo-profile wasm-release --public-url /px/ --dist ../../target/demo-site/px
 	assert_wasm_public_url ../../target/demo-site/px /px/
 	cd ../gpui-d3rs
-	env -u NO_COLOR RUSTUP_TOOLCHAIN=nightly CARGO_UNSTABLE_BUILD_STD=std,panic_abort trunk build --release --public-url /d3rs/ --dist ../../target/demo-site/d3rs
+	env -u NO_COLOR RUSTUP_TOOLCHAIN=nightly CARGO_UNSTABLE_BUILD_STD=std,panic_abort trunk build --release --cargo-profile wasm-release --public-url /d3rs/ --dist ../../target/demo-site/d3rs
 	assert_wasm_public_url ../../target/demo-site/d3rs /d3rs/
 	cd ../gpui-spinorama
-	env -u NO_COLOR RUSTUP_TOOLCHAIN=nightly CARGO_UNSTABLE_BUILD_STD=std,panic_abort trunk build --release --public-url /spinorama/ --dist ../../target/demo-site/spinorama
+	env -u NO_COLOR RUSTUP_TOOLCHAIN=nightly CARGO_UNSTABLE_BUILD_STD=std,panic_abort trunk build --release --cargo-profile wasm-release --public-url /spinorama/ --dist ../../target/demo-site/spinorama
 	assert_wasm_public_url ../../target/demo-site/spinorama /spinorama/
 	cd ../gpui-scene3d
-	env -u NO_COLOR RUSTUP_TOOLCHAIN=nightly CARGO_UNSTABLE_BUILD_STD=std,panic_abort trunk build --release --public-url /mesh/ --dist ../../target/demo-site/mesh
+	env -u NO_COLOR RUSTUP_TOOLCHAIN=nightly CARGO_UNSTABLE_BUILD_STD=std,panic_abort trunk build --release --cargo-profile wasm-release --public-url /mesh/ --dist ../../target/demo-site/mesh
 	assert_wasm_public_url ../../target/demo-site/mesh /mesh/
 
 # Capture every query-addressable showcase section, then generate thumbnails,

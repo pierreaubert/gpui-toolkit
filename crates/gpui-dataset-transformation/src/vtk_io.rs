@@ -135,33 +135,25 @@ fn write_fields(out: &mut String, header: &str, count: usize, fields: &[Field]) 
 ///
 /// Returns a description of the first structural problem encountered.
 pub fn read_vtk(text: &str) -> Result<DataSet, String> {
-    let mut lines = text.lines().map(str::trim).filter(|l| !l.is_empty());
-    let header = lines.next().ok_or("empty file")?;
+    let mut rest = text;
+    let header = next_nonempty_line(&mut rest).ok_or("empty file")?;
     if !header.starts_with("# vtk DataFile") {
         return Err(format!("missing VTK header, found '{header}'"));
     }
-    let title = lines.next().unwrap_or("dataset").to_string();
-    let mut tokens: Vec<String> = Vec::new();
-    let mut section_lines: Vec<String> = Vec::new();
-    for line in lines {
-        if line == "ASCII" || line.starts_with("DATASET") {
-            continue;
-        }
-        section_lines.push(line.to_string());
-    }
-    for line in &section_lines {
-        tokens.extend(line.split_whitespace().map(str::to_string));
-    }
+    let title = next_nonempty_line(&mut rest)
+        .unwrap_or("dataset")
+        .to_string();
     let mut cursor = TokenCursor {
-        tokens: &tokens,
-        pos: 0,
+        rest,
+        line: "",
+        peeked: None,
     };
     let mut positions: Vec<[f64; 3]> = Vec::new();
     let mut cells = Cells::from_cells(&[]);
     let mut point_data: Vec<Field> = Vec::new();
     let mut cell_data: Vec<Field> = Vec::new();
     while let Some(keyword) = cursor.next() {
-        match keyword.as_str() {
+        match keyword {
             "POINTS" => {
                 let count: usize = cursor.parse()?;
                 cursor.next(); // dtype
@@ -177,21 +169,27 @@ pub fn read_vtk(text: &str) -> Result<DataSet, String> {
                 // `total` counts every connectivity token incl. the
                 // per-cell sizes, so it bounds the whole block.
                 cursor.require_tokens(total, 1, "CELLS")?;
-                let mut raw: Vec<Vec<u32>> = Vec::with_capacity(count);
+                if count > total {
+                    return Err(format!(
+                        "CELLS declares {count} entries but only {total} connectivity tokens"
+                    ));
+                }
+                let mut offsets = Vec::with_capacity(count + 1);
+                offsets.push(0u64);
+                let mut connectivity = Vec::with_capacity(total - count);
                 for _ in 0..count {
                     let n: usize = cursor.parse()?;
                     cursor.require_tokens(n, 1, "CELLS entry")?;
-                    let mut nodes = Vec::with_capacity(n);
                     for _ in 0..n {
-                        nodes.push(cursor.parse()?);
+                        connectivity.push(cursor.parse()?);
                     }
-                    raw.push(nodes);
+                    offsets.push(connectivity.len() as u64);
                 }
                 // Types are patched in when CELL_TYPES is parsed below.
                 cells = Cells {
                     types: vec![CellType::Triangle; count].into(),
-                    offsets: offsets_of(&raw),
-                    connectivity: raw.iter().flatten().copied().collect::<Vec<_>>().into(),
+                    offsets: offsets.into(),
+                    connectivity: connectivity.into(),
                 };
             }
             "CELL_TYPES" => {
@@ -209,13 +207,13 @@ pub fn read_vtk(text: &str) -> Result<DataSet, String> {
             }
             "POINT_DATA" | "CELL_DATA" => {
                 let is_point = keyword == "POINT_DATA";
-                let _count: usize = cursor.parse()?;
+                let expected_count: usize = cursor.parse()?;
                 let target = if is_point {
                     &mut point_data
                 } else {
                     &mut cell_data
                 };
-                parse_attributes(&mut cursor, target, is_point)?;
+                parse_attributes(&mut cursor, target, is_point, expected_count)?;
             }
             other => {
                 return Err(format!("unsupported VTK keyword '{other}'"));
@@ -233,19 +231,29 @@ pub fn read_vtk(text: &str) -> Result<DataSet, String> {
     Ok(dataset)
 }
 
-fn offsets_of(raw: &[Vec<u32>]) -> std::sync::Arc<[u64]> {
-    let mut offsets = Vec::with_capacity(raw.len() + 1);
-    offsets.push(0u64);
-    for cell in raw {
-        offsets.push(offsets.last().copied().unwrap_or(0) + cell.len() as u64);
+fn next_nonempty_line<'a>(rest: &mut &'a str) -> Option<&'a str> {
+    while !rest.is_empty() {
+        let line = if let Some((head, tail)) = rest.split_once('\n') {
+            *rest = tail;
+            head
+        } else {
+            let head = *rest;
+            *rest = "";
+            head
+        };
+        let trimmed = line.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed);
+        }
     }
-    offsets.into()
+    None
 }
 
 fn parse_attributes(
     cursor: &mut TokenCursor<'_>,
     target: &mut Vec<Field>,
     is_point: bool,
+    expected_count: usize,
 ) -> Result<(), String> {
     // Attribute blocks run until the next top-level keyword, which the
     // token stream cannot delimit; scalar/vector blocks have known
@@ -253,25 +261,23 @@ fn parse_attributes(
     // recorded in the field headers themselves. The caller guarantees the
     // file orders POINT_DATA/CELL_DATA last, as writers emit them.
     while let Some(keyword) = cursor.peek() {
-        match keyword.as_str() {
+        match keyword {
             "SCALARS" => {
                 cursor.next();
-                let name = cursor.next().ok_or("SCALARS without a name")?;
+                let name = cursor.next().ok_or("SCALARS without a name")?.to_string();
                 cursor.next(); // dtype
-                let _components: usize = cursor.parse().unwrap_or(1);
-                if cursor.peek().as_deref() == Some("LOOKUP_TABLE") {
+                if cursor.peek().is_some_and(|t| t.parse::<usize>().is_ok()) {
+                    let _components: usize = cursor.parse().unwrap_or(1);
+                }
+                if cursor.peek() == Some("LOOKUP_TABLE") {
                     cursor.next();
                     cursor.next();
                 }
-                // The value count is the remaining scalar run; it is
-                // bounded by the next non-numeric token, handled by the
-                // caller through dataset validation. Here we need the
-                // count: it equals the association length, which the
-                // reader validates after parsing, so consume numbers
-                // until a known keyword appears.
-                let mut values = Vec::new();
+                // Bound initial capacity by what the remaining text can hold.
+                let cap = expected_count.min(cursor.max_remaining_tokens());
+                let mut values = Vec::with_capacity(cap);
                 while let Some(token) = cursor.peek() {
-                    if is_keyword(&token) {
+                    if is_keyword(token) {
                         break;
                     }
                     values.push(cursor.parse::<f64>()?);
@@ -284,11 +290,12 @@ fn parse_attributes(
             }
             "VECTORS" => {
                 cursor.next();
-                let name = cursor.next().ok_or("VECTORS without a name")?;
+                let name = cursor.next().ok_or("VECTORS without a name")?.to_string();
                 cursor.next(); // dtype
-                let mut values = Vec::new();
+                let cap = expected_count.min(cursor.max_remaining_tokens() / 3);
+                let mut values = Vec::with_capacity(cap);
                 while let Some(token) = cursor.peek() {
-                    if is_keyword(&token) {
+                    if is_keyword(token) {
                         break;
                     }
                     values.push([
@@ -323,41 +330,80 @@ fn is_keyword(token: &str) -> bool {
     )
 }
 
+#[derive(Clone)]
 struct TokenCursor<'a> {
-    tokens: &'a [String],
-    pos: usize,
+    rest: &'a str,
+    line: &'a str,
+    peeked: Option<&'a str>,
 }
 
-impl TokenCursor<'_> {
-    fn remaining(&self) -> usize {
-        self.tokens.len() - self.pos
+impl<'a> TokenCursor<'a> {
+    /// Conservative upper bound on remaining whitespace-separated tokens,
+    /// computable in O(1) without scanning or allocating.
+    fn max_remaining_tokens(&self) -> usize {
+        usize::from(self.peeked.is_some())
+            + self.line.len().div_ceil(2)
+            + self.rest.len().div_ceil(2)
     }
 
-    /// Fails unless at least `count * per_item` tokens remain, so
-    /// header-declared counts are validated against the actual input
-    /// before any `with_capacity` trusts them (a truncated or hostile
+    fn count_remaining_tokens(&self) -> usize {
+        let mut clone = self.clone();
+        let mut count = 0usize;
+        while clone.next().is_some() {
+            count += 1;
+        }
+        count
+    }
+
+    /// Fails unless the remaining text can hold at least `count * per_item`
+    /// tokens, so header-declared counts are validated against the actual
+    /// input before any `with_capacity` trusts them (a truncated or hostile
     /// header otherwise aborts on a giant allocation).
     fn require_tokens(&self, count: usize, per_item: usize, what: &str) -> Result<(), String> {
         let needed = count
             .checked_mul(per_item)
             .ok_or_else(|| format!("{what} count {count} overflows"))?;
-        if needed > self.remaining() {
+        if needed > self.max_remaining_tokens() {
+            let remaining = self.count_remaining_tokens();
             return Err(format!(
-                "{what} declares {count} entries ({needed} tokens) but only {} tokens remain",
-                self.remaining()
+                "{what} declares {count} entries ({needed} tokens) but only {remaining} tokens remain"
             ));
         }
         Ok(())
     }
 
-    fn next(&mut self) -> Option<String> {
-        let token = self.tokens.get(self.pos)?.clone();
-        self.pos += 1;
-        Some(token)
+    fn next_raw(&mut self) -> Option<&'a str> {
+        loop {
+            self.line = self.line.trim_start();
+            if !self.line.is_empty() {
+                let end = self
+                    .line
+                    .find(char::is_whitespace)
+                    .unwrap_or(self.line.len());
+                let token = &self.line[..end];
+                self.line = &self.line[end..];
+                return Some(token);
+            }
+            let next_line = next_nonempty_line(&mut self.rest)?;
+            if next_line == "ASCII" || next_line.starts_with("DATASET") {
+                continue;
+            }
+            self.line = next_line;
+        }
     }
 
-    fn peek(&self) -> Option<String> {
-        self.tokens.get(self.pos).cloned()
+    fn next(&mut self) -> Option<&'a str> {
+        if let Some(token) = self.peeked.take() {
+            return Some(token);
+        }
+        self.next_raw()
+    }
+
+    fn peek(&mut self) -> Option<&'a str> {
+        if self.peeked.is_none() {
+            self.peeked = self.next_raw();
+        }
+        self.peeked
     }
 
     fn parse<T: std::str::FromStr>(&mut self) -> Result<T, String> {
@@ -415,5 +461,47 @@ mod tests {
             let error = read_vtk(&hostile).unwrap_err();
             assert!(error.contains("tokens remain"), "{error}");
         }
+    }
+
+    #[test]
+    fn streaming_parser_handles_crlf_tabs_and_cell_data() {
+        let vtk = "# vtk DataFile Version 3.0\r\n\
+            mixed_ws\r\n\
+            ASCII\r\n\
+            DATASET UNSTRUCTURED_GRID\r\n\
+            POINTS\t4\tdouble\r\n\
+            0 0 0\t1 0 0\r\n\
+            0 1 0  0 0 1\r\n\
+            CELLS 1 5\r\n\
+            4\t0 1 2 3\r\n\
+            CELL_TYPES 1\r\n\
+            10\r\n\
+            POINT_DATA 4\r\n\
+            SCALARS p double\r\n\
+            LOOKUP_TABLE default\r\n\
+            1.0 2.0\t3.0 4.0\r\n\
+            CELL_DATA 1\r\n\
+            SCALARS c double 1\r\n\
+            LOOKUP_TABLE default\r\n\
+            42.0\r\n";
+        let ds = read_vtk(vtk).unwrap();
+        assert_eq!(ds.point_count(), 4);
+        assert_eq!(ds.cell_count(), 1);
+        assert_eq!(ds.cells.types[0], CellType::Tetra);
+        assert_eq!(
+            ds.field(Association::Point, "p")
+                .unwrap()
+                .as_scalar()
+                .unwrap(),
+            &[1.0, 2.0, 3.0, 4.0]
+        );
+        assert_eq!(
+            ds.field(Association::Cell, "c")
+                .unwrap()
+                .as_scalar()
+                .unwrap(),
+            &[42.0]
+        );
+        assert_eq!(ds.validate(), Ok(()));
     }
 }

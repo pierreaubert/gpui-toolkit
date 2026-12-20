@@ -67,13 +67,17 @@ fn main() {
 - language state and menu-driven language switching
 - the initial theme variant and language
 
-The default shell uses `gpui-builder` through the default `builder` feature to
-size the single content slot. Disable default features if a demo wants the
-plain fill behavior without the layout-solver dependency:
+By default, `gpui-miniapp` enables the `bundled-fonts` feature, embedding the
+full 9-TTF UI/code/symbol font set (~2.3 MB) for deterministic cross-platform
+glyph rendering. Minimal browser apps can opt out and use `minimal-font`
+instead (embedding only IBM Plex Sans Regular, ~196 KB):
 
 ```toml
-gpui-miniapp = { workspace = true, default-features = false }
+gpui-miniapp = { path = "../gpui-miniapp", default-features = false, features = ["minimal-font"] }
 ```
+
+The optional `builder` feature enables `gpui-builder` layout solver helpers if
+needed.
 
 ## Packaging Boundary
 

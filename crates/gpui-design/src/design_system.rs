@@ -4,8 +4,7 @@ use super::corner_radii::CornerRadii;
 use super::design_conformance_report::DesignConformanceReport;
 use super::design_language::DesignLanguage;
 use super::design_platform::DesignPlatform;
-use super::design_token::DesignToken;
-use super::design_token::token;
+use super::design_token::{DesignToken, token, write_css_token, write_tailwind_token};
 use super::elevation_rules::ElevationRules;
 use super::finite::finite_non_negative;
 use super::finite::finite_positive;
@@ -22,7 +21,7 @@ use super::types::ToggleVariant;
 use super::typography_rules::TypographyRules;
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 /// Every public design rule currently represented in the Style Dictionary export.
 /// Keep this exact count so an accidental omission becomes a CI-visible finding.
@@ -740,6 +739,45 @@ impl DesignSystem {
     pub fn platform_default() -> Self {
         Self::for_platform(DesignPlatform::current())
     }
+
+    /// Returns a process-wide cached [`Arc<DesignSystem>`] for `language`,
+    /// avoiding repeated preset construction and `font_family` `String` clones.
+    pub fn shared_for_language(language: DesignLanguage) -> Arc<Self> {
+        static CACHE: [OnceLock<Arc<DesignSystem>>; 8] = [
+            OnceLock::new(),
+            OnceLock::new(),
+            OnceLock::new(),
+            OnceLock::new(),
+            OnceLock::new(),
+            OnceLock::new(),
+            OnceLock::new(),
+            OnceLock::new(),
+        ];
+        let index = match language {
+            DesignLanguage::Neutral => 0,
+            DesignLanguage::Macos => 1,
+            DesignLanguage::AppleHig => 2,
+            DesignLanguage::Material3 => 3,
+            DesignLanguage::Fluent => 4,
+            DesignLanguage::Adwaita => 5,
+            DesignLanguage::Breeze => 6,
+            DesignLanguage::Carbon => 7,
+        };
+        Arc::clone(CACHE[index].get_or_init(|| Arc::new(Self::for_language(language))))
+    }
+
+    /// Returns a process-wide cached [`Arc<DesignSystem>`] for the current platform.
+    pub fn shared_platform_default() -> Arc<Self> {
+        let language = match DesignPlatform::current() {
+            DesignPlatform::Macos => DesignLanguage::Macos,
+            DesignPlatform::Ios => DesignLanguage::AppleHig,
+            DesignPlatform::Windows => DesignLanguage::Fluent,
+            DesignPlatform::Android => DesignLanguage::Material3,
+            DesignPlatform::Linux => DesignLanguage::Adwaita,
+            DesignPlatform::Other => DesignLanguage::Neutral,
+        };
+        Self::shared_for_language(language)
+    }
 }
 
 impl DesignSystem {
@@ -1024,13 +1062,13 @@ impl DesignSystem {
         emit("group.separator", &group_separator, "string");
     }
 
-    fn style_dictionary_token_count(&self) -> usize {
+    pub(super) fn style_dictionary_token_count(&self) -> usize {
         let mut count = 0usize;
         self.visit_style_dictionary_tokens(|_, _, _| count += 1);
         count
     }
 
-    fn build_style_dictionary_tokens(&self) -> Vec<DesignToken> {
+    pub(super) fn build_style_dictionary_tokens(&self) -> Vec<DesignToken> {
         let mut out = Vec::with_capacity(STYLE_DICTIONARY_TOKEN_COUNT);
         self.visit_style_dictionary_tokens(|name, value, token_type| {
             out.push(token(name, value, token_type));
@@ -1043,14 +1081,11 @@ impl DesignSystem {
     /// Dimensions render as `px`, durations as `ms`; every other token keeps
     /// its raw export value.
     pub fn to_css_variables(&self) -> String {
-        let mut out = String::from(":root {\n");
-        for token in self.style_dictionary_tokens().iter() {
-            out.push_str(&format!(
-                "  --{}: {};\n",
-                token.name().replace(['.', '_'], "-"),
-                css_value(token)
-            ));
-        }
+        let mut out = String::with_capacity(STYLE_DICTIONARY_TOKEN_COUNT * 40 + 16);
+        out.push_str(":root {\n");
+        self.visit_style_dictionary_tokens(|name, value, token_type| {
+            write_css_token(&mut out, name, value, token_type);
+        });
         out.push_str("}\n");
         out
     }
@@ -1060,26 +1095,17 @@ impl DesignSystem {
     /// Numeric tokens (`number`/`dimension`/`duration`/`boolean`) stay raw so
     /// downstream configs can do arithmetic; strings stay quoted.
     pub fn to_tailwind_theme_json(&self) -> String {
-        let tokens = self.style_dictionary_tokens();
-        let mut out = String::from("{");
-        for (index, token) in tokens.iter().enumerate() {
-            if index > 0 {
+        let mut out = String::with_capacity(STYLE_DICTIONARY_TOKEN_COUNT * 36 + 2);
+        out.push('{');
+        let mut first = true;
+        self.visit_style_dictionary_tokens(|name, value, token_type| {
+            if first {
+                first = false;
+            } else {
                 out.push_str(", ");
             }
-            out.push('"');
-            out.push_str(token.name());
-            out.push_str("\": ");
-            match token.token_type {
-                "number" | "dimension" | "duration" | "boolean" => {
-                    out.push_str(&token.value);
-                }
-                _ => {
-                    out.push('"');
-                    out.push_str(&token.value.replace('\\', "\\\\").replace('"', "\\\""));
-                    out.push('"');
-                }
-            }
-        }
+            write_tailwind_token(&mut out, name, value, token_type);
+        });
         out.push('}');
         out
     }
@@ -1328,23 +1354,23 @@ impl DesignSystem {
     }
 }
 
-fn css_value(token: &DesignToken) -> String {
-    match token.token_type {
-        "dimension" => format!("{}px", token.value),
-        "duration" => format!("{}ms", token.value),
-        _ => token.value.clone(),
-    }
+pub(super) fn all_design_presets_ref() -> &'static [(&'static str, DesignSystem); 8] {
+    static PRESETS: OnceLock<[(&'static str, DesignSystem); 8]> = OnceLock::new();
+    PRESETS.get_or_init(|| {
+        [
+            ("neutral", DesignSystem::neutral()),
+            ("macos", DesignSystem::macos()),
+            ("apple_hig", DesignSystem::apple_hig()),
+            ("material3", DesignSystem::material3()),
+            ("fluent", DesignSystem::fluent()),
+            ("adwaita", DesignSystem::adwaita()),
+            ("breeze", DesignSystem::breeze()),
+            ("carbon", DesignSystem::carbon()),
+        ]
+    })
 }
 
+#[cfg(test)]
 pub(super) fn all_design_presets() -> Vec<(&'static str, DesignSystem)> {
-    vec![
-        ("neutral", DesignSystem::neutral()),
-        ("macos", DesignSystem::macos()),
-        ("apple_hig", DesignSystem::apple_hig()),
-        ("material3", DesignSystem::material3()),
-        ("fluent", DesignSystem::fluent()),
-        ("adwaita", DesignSystem::adwaita()),
-        ("breeze", DesignSystem::breeze()),
-        ("carbon", DesignSystem::carbon()),
-    ]
+    all_design_presets_ref().to_vec()
 }

@@ -37,8 +37,8 @@ use gpui::{
     Stateful, Window, div, px,
 };
 use gpui_design::DesignSystem;
+use rustc_hash::FxHashMap;
 use std::cell::RefCell;
-use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -93,10 +93,10 @@ struct ResizableDragState {
 }
 
 thread_local! {
-    static RESIZABLE_DRAG_STATES: RefCell<HashMap<ElementId, ResizableDragState>> =
-        RefCell::new(HashMap::new());
-    static RESIZABLE_SIZES: RefCell<HashMap<ElementId, (Option<f32>, Option<f32>)>> =
-        RefCell::new(HashMap::new());
+    static RESIZABLE_DRAG_STATES: RefCell<FxHashMap<ElementId, ResizableDragState>> =
+        RefCell::new(FxHashMap::default());
+    static RESIZABLE_SIZES: RefCell<FxHashMap<ElementId, (Option<f32>, Option<f32>)>> =
+        RefCell::new(FxHashMap::default());
 }
 
 /// Cap for retained sizes; guards against unbounded per-id growth.

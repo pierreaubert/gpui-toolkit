@@ -14,6 +14,59 @@ fn fractional_bounds(min: f32, max: f32) -> (f32, f32) {
     (min, max.max(min))
 }
 
+/// Pre-resolved metadata for one visible fractional child in the freeze loop.
+///
+/// Resolving `prefs.ratio_for` and `fractional_bounds` once up front turns
+/// O(F^2) per-round `HashMap` lookups into O(F) and keeps freeze flags in a
+/// contiguous flat slice.
+#[derive(Clone, Copy, Default)]
+struct FractionalParticipant {
+    child_idx: usize,
+    ratio: f32,
+    min_b: f32,
+    max_b: f32,
+    frozen: bool,
+}
+
+/// Inline storage for fractional participants (zero heap allocation for
+/// typical containers with <= 64 fractional children), spilling to a Vec only
+/// for wide containers.
+struct FractionalList {
+    inline: [FractionalParticipant; 64],
+    len: usize,
+    spill: Vec<FractionalParticipant>,
+}
+
+impl FractionalList {
+    fn new() -> Self {
+        Self {
+            inline: [FractionalParticipant::default(); 64],
+            len: 0,
+            spill: Vec::new(),
+        }
+    }
+
+    fn push(&mut self, item: FractionalParticipant) {
+        if self.spill.is_empty() && self.len < 64 {
+            self.inline[self.len] = item;
+        } else {
+            if self.spill.is_empty() {
+                self.spill.extend_from_slice(&self.inline[..self.len]);
+            }
+            self.spill.push(item);
+        }
+        self.len += 1;
+    }
+
+    fn as_mut_slice(&mut self) -> &mut [FractionalParticipant] {
+        if self.spill.is_empty() {
+            &mut self.inline[..self.len]
+        } else {
+            &mut self.spill
+        }
+    }
+}
+
 /// Candidate-index storage with the same contract as `FreezeMask`:
 /// inline for typical containers (<= 64 entries, zero heap allocation
 /// in the steady-state resize path), spilling to a Vec only for wide
@@ -273,33 +326,42 @@ pub(super) fn distribute_remaining(
                 }
             }
         } else {
-            // Rounds below touch only fractional participants; collecting
-            // their indices once (in child order, so every sum and scan
-            // keeps its exact float behaviour) keeps wide containers
-            // from rescanning every sibling per round.
-            let mut participants = IndexList::new();
+            // Collect fractional participants once up front (in child order so
+            // every sum and scan keeps its exact float behaviour). Resolving
+            // `prefs.ratio_for` and bounds here eliminates O(F^2) HashMap
+            // lookups across freeze rounds, and storing `frozen` inline avoids
+            // separate mask indexing.
+            let mut participants = FractionalList::new();
+            let has_ratio_prefs = !prefs.ratios().is_empty();
             for (idx, child) in children.iter().enumerate() {
-                if !child.user_collapsed
-                    && !child.solver_collapsed
-                    && matches!(nodes[child.node_index].sizing(), Sizing::Fractional { .. })
-                {
-                    participants.push(idx);
+                if child.user_collapsed || child.solver_collapsed {
+                    continue;
+                }
+                let node = &nodes[child.node_index];
+                if let Sizing::Fractional { initial, min, max } = node.sizing() {
+                    let raw_ratio = if has_ratio_prefs {
+                        prefs.ratio_for(node.id(), axis).unwrap_or(initial)
+                    } else {
+                        initial
+                    };
+                    let (min_b, max_b) = fractional_bounds(min, max);
+                    participants.push(FractionalParticipant {
+                        child_idx: idx,
+                        ratio: sanitize_ratio(raw_ratio),
+                        min_b,
+                        max_b,
+                        frozen: false,
+                    });
                 }
             }
-            let mut frozen = FreezeMask::new(children.len());
+            let participants = participants.as_mut_slice();
             let mut frac_pool = distributable;
             loop {
                 let mut unfrozen_ratio = 0.0_f32;
                 let mut unfrozen_count = 0usize;
-                for &idx in participants.as_slice() {
-                    if frozen.is_frozen(idx) {
-                        continue;
-                    }
-                    let node = &nodes[children[idx].node_index];
-                    if let Sizing::Fractional { initial, .. } = node.sizing() {
-                        let ratio =
-                            sanitize_ratio(prefs.ratio_for(node.id(), axis).unwrap_or(initial));
-                        unfrozen_ratio += ratio;
+                for p in participants.iter() {
+                    if !p.frozen {
+                        unfrozen_ratio += p.ratio;
                         unfrozen_count += 1;
                     }
                 }
@@ -307,53 +369,43 @@ pub(super) fn distribute_remaining(
                     break;
                 }
                 let unfrozen_desired = unfrozen_ratio * distributable;
+                let scale_to_pool = unfrozen_desired > frac_pool && unfrozen_ratio > 0.0;
                 let mut any_clamped = false;
-                for &idx in participants.as_slice() {
-                    if frozen.is_frozen(idx) {
+                for p in participants.iter_mut() {
+                    if p.frozen {
                         continue;
                     }
-                    let node = &nodes[children[idx].node_index];
-                    if let Sizing::Fractional { initial, min, max } = node.sizing() {
-                        let ratio =
-                            sanitize_ratio(prefs.ratio_for(node.id(), axis).unwrap_or(initial));
-                        let (min_b, max_b) = fractional_bounds(min, max);
-                        let raw = if unfrozen_desired > frac_pool && unfrozen_ratio > 0.0 {
-                            frac_pool * (ratio / unfrozen_ratio)
-                        } else {
-                            ratio * distributable
-                        };
-                        if raw < min_b {
-                            children[idx].allocated_size = min_b;
-                            frozen.freeze(idx);
-                            frac_pool = (frac_pool - min_b).max(0.0);
-                            used_by_fractional += min_b;
-                            any_clamped = true;
-                        } else if raw > max_b {
-                            children[idx].allocated_size = max_b;
-                            frozen.freeze(idx);
-                            frac_pool = (frac_pool - max_b).max(0.0);
-                            used_by_fractional += max_b;
-                            any_clamped = true;
-                        }
+                    let raw = if scale_to_pool {
+                        frac_pool * (p.ratio / unfrozen_ratio)
+                    } else {
+                        p.ratio * distributable
+                    };
+                    if raw < p.min_b {
+                        children[p.child_idx].allocated_size = p.min_b;
+                        p.frozen = true;
+                        frac_pool = (frac_pool - p.min_b).max(0.0);
+                        used_by_fractional += p.min_b;
+                        any_clamped = true;
+                    } else if raw > p.max_b {
+                        children[p.child_idx].allocated_size = p.max_b;
+                        p.frozen = true;
+                        frac_pool = (frac_pool - p.max_b).max(0.0);
+                        used_by_fractional += p.max_b;
+                        any_clamped = true;
                     }
                 }
                 if !any_clamped {
-                    for &idx in participants.as_slice() {
-                        if frozen.is_frozen(idx) {
+                    for p in participants.iter() {
+                        if p.frozen {
                             continue;
                         }
-                        let node = &nodes[children[idx].node_index];
-                        if let Sizing::Fractional { initial, .. } = node.sizing() {
-                            let ratio =
-                                sanitize_ratio(prefs.ratio_for(node.id(), axis).unwrap_or(initial));
-                            let alloc = if unfrozen_desired > frac_pool && unfrozen_ratio > 0.0 {
-                                frac_pool * (ratio / unfrozen_ratio)
-                            } else {
-                                ratio * distributable
-                            };
-                            children[idx].allocated_size = alloc;
-                            used_by_fractional += alloc;
-                        }
+                        let alloc = if scale_to_pool {
+                            frac_pool * (p.ratio / unfrozen_ratio)
+                        } else {
+                            p.ratio * distributable
+                        };
+                        children[p.child_idx].allocated_size = alloc;
+                        used_by_fractional += alloc;
                     }
                     break;
                 }

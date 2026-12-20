@@ -8,7 +8,7 @@ use crate::analysis::{
     is_kinsoku_start, is_left_sticky_punctuation,
 };
 use crate::line_break::{KpItemCacheStore, PreparedLineChunk};
-use crate::measurement::{EngineProfile, MeasureCache, TextMeasure};
+use crate::measurement::{EngineProfile, MeasureCache, TextMeasure, with_prepare_measure_cache};
 /// Main public API for text measurement and layout, ported from chenglou/pretext.
 ///
 /// Two-phase approach:
@@ -18,8 +18,9 @@ use unicode_segmentation::UnicodeSegmentation;
 
 /// Opaque handle to prepared text data. Returned by [`crate::prepare()`].
 ///
-/// This type is not [`Sync`] because it keeps an internal Knuth-Plass cache.
-/// Keep one prepared value per thread instead of sharing it concurrently.
+/// This type is not [`Sync`] because it keeps an internal Knuth-Plass cache
+/// and optional lazy per-grapheme measurement state. Keep one prepared value
+/// per thread instead of sharing it concurrently.
 #[derive(Debug, Clone)]
 pub struct PreparedText {
     pub(super) core: PreparedCore,
@@ -28,11 +29,53 @@ pub struct PreparedText {
 /// Prepared text with segment strings exposed for custom rendering.
 ///
 /// Like [`PreparedText`], this type is not [`Sync`] because it shares the
-/// same internal Knuth-Plass cache.
+/// same internal caches.
 #[derive(Debug, Clone)]
 pub struct PreparedTextWithSegments {
     pub(super) core: PreparedCore,
     pub segments: Vec<String>,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct LazyBreakableCandidate {
+    /// Byte range `(start, end)` in `LazyBreakable::normalized`.
+    pub(super) start: usize,
+    pub(super) end: usize,
+    /// Whether this segment follows a `SoftHyphen` before any break boundary.
+    pub(super) after_soft_hyphen: bool,
+}
+
+#[derive(Clone)]
+pub(super) struct LazyBreakable {
+    pub(super) normalized: Arc<str>,
+    pub(super) measure: Arc<dyn TextMeasure>,
+    pub(super) candidates: Vec<Option<LazyBreakableCandidate>>,
+    pub(super) max_unresolved_width: f64,
+    pub(super) unresolved_soft_hyphen_count: usize,
+    pub(super) prefix_widths_populated: bool,
+}
+
+impl std::fmt::Debug for LazyBreakable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LazyBreakable")
+            .field("max_unresolved_width", &self.max_unresolved_width)
+            .field(
+                "unresolved_soft_hyphen_count",
+                &self.unresolved_soft_hyphen_count,
+            )
+            .field("prefix_widths_populated", &self.prefix_widths_populated)
+            .finish_non_exhaustive()
+    }
+}
+
+pub(super) enum BreakableMode {
+    /// Measure per-grapheme widths eagerly for word-like segments wider than
+    /// `min_width` (or reachable after a soft hyphen). Use `f64::NEG_INFINITY`
+    /// for full eager measurement.
+    EagerAbove { min_width: f64 },
+    /// Defer per-grapheme measurement until a word actually overflows `max_width`
+    /// (or participates in soft-hyphen/optimal breaking) during layout.
+    Lazy(Arc<dyn TextMeasure>),
 }
 
 #[derive(Debug, Clone)]
@@ -42,8 +85,10 @@ pub(super) struct PreparedCore {
     pub(super) line_end_paint_advances: Vec<f64>,
     pub(super) kinds: Vec<SegmentBreakKind>,
     pub(super) simple_line_walk_fast_path: bool,
-    pub(super) breakable_widths: Vec<Option<Arc<[f64]>>>,
-    pub(super) breakable_prefix_widths: Vec<Option<Arc<[f64]>>>,
+    pub(super) breakable_widths: RefCell<Vec<Option<Arc<[f64]>>>>,
+    pub(super) breakable_prefix_widths: RefCell<Vec<Option<Arc<[f64]>>>>,
+    pub(super) lazy_breakable: RefCell<Option<LazyBreakable>>,
+    pub(super) total_width: f64,
     pub(super) discretionary_hyphen_width: f64,
     pub(super) tab_stop_advance: f64,
     pub(super) chunks: Vec<PreparedLineChunk>,
@@ -52,6 +97,138 @@ pub(super) struct PreparedCore {
     /// construction, so repeated optimal layouts of the same prepared text with
     /// the same parameters avoid rebuilding the item vector.
     pub(super) kp_item_cache: RefCell<KpItemCacheStore>,
+}
+
+fn prefix_sum_arc(widths: &[f64]) -> Arc<[f64]> {
+    let mut prefix = Vec::with_capacity(widths.len());
+    let mut running = 0.0;
+    for &w in widths {
+        running += w;
+        prefix.push(running);
+    }
+    Arc::from(prefix.into_boxed_slice())
+}
+
+impl PreparedCore {
+    /// Lazily resolves per-grapheme widths for segments that can overflow
+    /// `max_width` (or follow a soft hyphen), or all remaining candidates when
+    /// `max_width` is `None` (Knuth-Plass optimal layout).
+    pub(super) fn ensure_breakable(&self, max_width: Option<f64>, prefer_prefix: bool) {
+        let mut lazy_guard = self.lazy_breakable.borrow_mut();
+        let Some(lazy) = lazy_guard.as_mut() else {
+            return;
+        };
+
+        let needs_width_resolution = match max_width {
+            Some(w) => lazy.max_unresolved_width > w || lazy.unresolved_soft_hyphen_count > 0,
+            None => {
+                lazy.max_unresolved_width > 0.0
+                    || lazy.unresolved_soft_hyphen_count > 0
+                    || lazy.candidates.iter().any(Option::is_some)
+            }
+        };
+        let needs_prefix_backfill = prefer_prefix && !lazy.prefix_widths_populated;
+
+        if !needs_width_resolution && !needs_prefix_backfill {
+            return;
+        }
+
+        let mut bw_vec = self.breakable_widths.borrow_mut();
+        let mut bpw_vec = self.breakable_prefix_widths.borrow_mut();
+
+        if needs_width_resolution {
+            let measure = lazy.measure.as_ref();
+            let mut remaining_max = 0.0_f64;
+            with_prepare_measure_cache(measure, |cache_storage| {
+                let mut session = cache_storage.scope(measure);
+                for (i, slot) in lazy.candidates.iter_mut().enumerate() {
+                    let Some(cand) = *slot else {
+                        continue;
+                    };
+                    let should_resolve = match max_width {
+                        Some(w) => self.widths[i] > w || cand.after_soft_hyphen,
+                        None => true,
+                    };
+                    if should_resolve {
+                        let seg_text = &lazy.normalized[cand.start..cand.end];
+                        let bw = session.get_grapheme_widths(seg_text);
+                        if prefer_prefix {
+                            bpw_vec[i] = bw.as_deref().map(prefix_sum_arc);
+                        } else if bw.is_some() {
+                            lazy.prefix_widths_populated = false;
+                        }
+                        bw_vec[i] = bw;
+                        if cand.after_soft_hyphen {
+                            lazy.unresolved_soft_hyphen_count =
+                                lazy.unresolved_soft_hyphen_count.saturating_sub(1);
+                        }
+                        *slot = None;
+                    } else {
+                        remaining_max = remaining_max.max(self.widths[i]);
+                    }
+                }
+            });
+            lazy.max_unresolved_width = remaining_max;
+        }
+
+        if prefer_prefix && !lazy.prefix_widths_populated {
+            for (bw, bpw) in bw_vec.iter().zip(bpw_vec.iter_mut()) {
+                if bpw.is_none()
+                    && let Some(widths) = bw.as_deref()
+                {
+                    *bpw = Some(prefix_sum_arc(widths));
+                }
+            }
+            lazy.prefix_widths_populated = true;
+        }
+    }
+
+    /// Ensures a single segment has its breakable grapheme widths resolved
+    /// (used when resuming incremental `layout_next_line` mid-segment).
+    pub(super) fn ensure_breakable_segment(&self, seg_idx: usize, prefer_prefix: bool) {
+        let mut lazy_guard = self.lazy_breakable.borrow_mut();
+        let Some(lazy) = lazy_guard.as_mut() else {
+            return;
+        };
+        if seg_idx >= lazy.candidates.len() {
+            return;
+        }
+        let mut bw_vec = self.breakable_widths.borrow_mut();
+        let mut bpw_vec = self.breakable_prefix_widths.borrow_mut();
+
+        if let Some(cand) = lazy.candidates[seg_idx].take() {
+            let measure = lazy.measure.as_ref();
+            let seg_text = &lazy.normalized[cand.start..cand.end];
+            let bw = with_prepare_measure_cache(measure, |cache_storage| {
+                let mut session = cache_storage.scope(measure);
+                session.get_grapheme_widths(seg_text)
+            });
+            if prefer_prefix {
+                bpw_vec[seg_idx] = bw.as_deref().map(prefix_sum_arc);
+            } else if bw.is_some() {
+                lazy.prefix_widths_populated = false;
+            }
+            bw_vec[seg_idx] = bw;
+            if cand.after_soft_hyphen {
+                lazy.unresolved_soft_hyphen_count =
+                    lazy.unresolved_soft_hyphen_count.saturating_sub(1);
+            }
+            // Recompute max_unresolved_width only if this segment could have held the max.
+            if self.widths[seg_idx] >= lazy.max_unresolved_width {
+                lazy.max_unresolved_width = lazy
+                    .candidates
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, c)| c.is_some().then_some(self.widths[i]))
+                    .fold(0.0_f64, f64::max);
+            }
+        } else if prefer_prefix
+            && bpw_vec[seg_idx].is_none()
+            && let Some(widths) = bw_vec[seg_idx].as_deref()
+        {
+            bpw_vec[seg_idx] = Some(prefix_sum_arc(widths));
+        }
+    }
 }
 
 /// Key for caching Knuth-Plass item lists inside the prepared-text core.
@@ -110,14 +287,28 @@ pub(super) fn measure_analysis(
     measure: &dyn TextMeasure,
     profile: &EngineProfile,
     include_segments: bool,
+    breakable_mode: BreakableMode,
 ) -> (PreparedCore, Option<Vec<String>>) {
-    let mut cache_storage = MeasureCache::new();
-    let mut cache = cache_storage.scope(measure);
+    with_prepare_measure_cache(measure, |cache| {
+        measure_analysis_with_cache(
+            analysis,
+            measure,
+            profile,
+            include_segments,
+            cache,
+            breakable_mode,
+        )
+    })
+}
 
-    let discretionary_hyphen_width = cache.get_width("-");
-    let space_width = cache.get_width(" ");
-    let tab_stop_advance = space_width * 8.0;
-
+pub(super) fn measure_analysis_with_cache(
+    analysis: &TextAnalysis,
+    measure: &dyn TextMeasure,
+    profile: &EngineProfile,
+    include_segments: bool,
+    cache_storage: &mut MeasureCache,
+    breakable_mode: BreakableMode,
+) -> (PreparedCore, Option<Vec<String>>) {
     if analysis.is_empty() {
         return (
             PreparedCore {
@@ -126,8 +317,10 @@ pub(super) fn measure_analysis(
                 line_end_paint_advances: Vec::new(),
                 kinds: Vec::new(),
                 simple_line_walk_fast_path: true,
-                breakable_widths: Vec::new(),
-                breakable_prefix_widths: Vec::new(),
+                breakable_widths: RefCell::new(Vec::new()),
+                breakable_prefix_widths: RefCell::new(Vec::new()),
+                lazy_breakable: RefCell::new(None),
+                total_width: 0.0,
                 discretionary_hyphen_width: 0.0,
                 tab_stop_advance: 0.0,
                 chunks: Vec::new(),
@@ -137,50 +330,64 @@ pub(super) fn measure_analysis(
         );
     }
 
-    let mut widths = Vec::new();
-    let mut line_end_fit_advances = Vec::new();
-    let mut line_end_paint_advances = Vec::new();
-    let mut kinds = Vec::new();
-    let mut simple_fast_path = analysis.chunks.len() <= 1;
-    let mut breakable_widths_out: Vec<Option<Arc<[f64]>>> = Vec::new();
-    let mut breakable_prefix_widths_out: Vec<Option<Arc<[f64]>>> = Vec::new();
-    let mut segments: Vec<String> = Vec::new();
-    let mut prepared_start_by_analysis = vec![0usize; analysis.len()];
-    let mut prepared_end_by_analysis = vec![0usize; analysis.len()];
+    let mut cache = cache_storage.scope(measure);
 
-    let push_segment = |text: &str,
-                        width: f64,
-                        fit_adv: f64,
-                        paint_adv: f64,
-                        kind: SegmentBreakKind,
-                        _start: usize,
-                        breakable: Option<Arc<[f64]>>,
-                        breakable_prefix: Option<Arc<[f64]>>,
-                        widths_v: &mut Vec<f64>,
-                        fit_v: &mut Vec<f64>,
-                        paint_v: &mut Vec<f64>,
-                        kinds_v: &mut Vec<SegmentBreakKind>,
-                        bw_v: &mut Vec<Option<Arc<[f64]>>>,
-                        bpw_v: &mut Vec<Option<Arc<[f64]>>>,
-                        segs_v: &mut Vec<String>,
-                        simple: &mut bool,
-                        include_segs: bool| {
-        if kind != SegmentBreakKind::Text
-            && kind != SegmentBreakKind::Space
-            && kind != SegmentBreakKind::ZeroWidthBreak
-        {
-            *simple = false;
-        }
-        widths_v.push(width);
-        fit_v.push(fit_adv);
-        paint_v.push(paint_adv);
-        kinds_v.push(kind);
-        bw_v.push(breakable);
-        bpw_v.push(breakable_prefix);
-        if include_segs {
-            segs_v.push(text.to_string());
-        }
+    let discretionary_hyphen_width = cache.get_width("-");
+    let space_width = cache.get_width(" ");
+    let tab_stop_advance = space_width * 8.0;
+
+    let initial_cap = analysis.len();
+    let mut widths = Vec::with_capacity(initial_cap);
+    let mut line_end_fit_advances = Vec::with_capacity(initial_cap);
+    let mut line_end_paint_advances = Vec::with_capacity(initial_cap);
+    let mut kinds = Vec::with_capacity(initial_cap);
+    let mut simple_fast_path = analysis.chunks.len() <= 1;
+    let mut breakable_widths_out: Vec<Option<Arc<[f64]>>> = Vec::with_capacity(initial_cap);
+    let mut breakable_prefix_widths_out: Vec<Option<Arc<[f64]>>> = Vec::with_capacity(initial_cap);
+    let mut segments: Vec<String> = if include_segments {
+        Vec::with_capacity(initial_cap)
+    } else {
+        Vec::new()
     };
+    let mut prepared_start_by_analysis = vec![0usize; initial_cap];
+    let mut prepared_end_by_analysis = vec![0usize; initial_cap];
+
+    let is_lazy = matches!(breakable_mode, BreakableMode::Lazy(_));
+    let mut lazy_candidates: Vec<Option<LazyBreakableCandidate>> = if is_lazy {
+        Vec::with_capacity(initial_cap)
+    } else {
+        Vec::new()
+    };
+    let mut max_unresolved_width = 0.0_f64;
+    let mut unresolved_soft_hyphen_count = 0usize;
+    let mut total_width = 0.0_f64;
+    let mut after_soft_hyphen = false;
+
+    macro_rules! push_segment {
+        ($text:expr, $width:expr, $fit_adv:expr, $paint_adv:expr, $kind:expr, $breakable:expr, $breakable_prefix:expr, $lazy_cand:expr) => {{
+            let kind = $kind;
+            if kind != SegmentBreakKind::Text
+                && kind != SegmentBreakKind::Space
+                && kind != SegmentBreakKind::ZeroWidthBreak
+            {
+                simple_fast_path = false;
+            }
+            let width = $width;
+            total_width += width;
+            widths.push(width);
+            line_end_fit_advances.push($fit_adv);
+            line_end_paint_advances.push($paint_adv);
+            kinds.push(kind);
+            breakable_widths_out.push($breakable);
+            breakable_prefix_widths_out.push($breakable_prefix);
+            if is_lazy {
+                lazy_candidates.push($lazy_cand);
+            }
+            if include_segments {
+                segments.push($text.to_string());
+            }
+        }};
+    }
 
     for mi in 0..analysis.len() {
         prepared_start_by_analysis[mi] = widths.len();
@@ -191,52 +398,40 @@ pub(super) fn measure_analysis(
 
         match seg_kind {
             SegmentBreakKind::SoftHyphen => {
-                push_segment(
+                after_soft_hyphen = true;
+                push_segment!(
                     seg_text,
                     0.0,
                     discretionary_hyphen_width,
                     discretionary_hyphen_width,
                     seg_kind,
-                    seg_start,
                     None,
                     None,
-                    &mut widths,
-                    &mut line_end_fit_advances,
-                    &mut line_end_paint_advances,
-                    &mut kinds,
-                    &mut breakable_widths_out,
-                    &mut breakable_prefix_widths_out,
-                    &mut segments,
-                    &mut simple_fast_path,
-                    include_segments,
+                    None
                 );
                 prepared_end_by_analysis[mi] = widths.len();
                 continue;
             }
             SegmentBreakKind::HardBreak | SegmentBreakKind::Tab => {
-                push_segment(
-                    seg_text,
-                    0.0,
-                    0.0,
-                    0.0,
-                    seg_kind,
-                    seg_start,
-                    None,
-                    None,
-                    &mut widths,
-                    &mut line_end_fit_advances,
-                    &mut line_end_paint_advances,
-                    &mut kinds,
-                    &mut breakable_widths_out,
-                    &mut breakable_prefix_widths_out,
-                    &mut segments,
-                    &mut simple_fast_path,
-                    include_segments,
-                );
+                after_soft_hyphen = false;
+                push_segment!(seg_text, 0.0, 0.0, 0.0, seg_kind, None, None, None);
                 prepared_end_by_analysis[mi] = widths.len();
                 continue;
             }
-            _ => {}
+            SegmentBreakKind::Space
+            | SegmentBreakKind::PreservedSpace
+            | SegmentBreakKind::ZeroWidthBreak => {
+                after_soft_hyphen = false;
+                let w = cache.get_width(seg_text);
+                let line_end_paint = match seg_kind {
+                    SegmentBreakKind::PreservedSpace => w,
+                    _ => 0.0,
+                };
+                push_segment!(seg_text, w, 0.0, line_end_paint, seg_kind, None, None, None);
+                prepared_end_by_analysis[mi] = widths.len();
+                continue;
+            }
+            SegmentBreakKind::Text | SegmentBreakKind::Glue => {}
         }
 
         // Check CJK — split into per-grapheme units, using byte-offset slices
@@ -269,24 +464,15 @@ pub(super) fn measure_analysis(
                 }
 
                 let w = cache.get_width(unit_text);
-                push_segment(
+                push_segment!(
                     unit_text,
                     w,
                     w,
                     w,
                     SegmentBreakKind::Text,
-                    seg_start + unit_start,
                     None,
                     None,
-                    &mut widths,
-                    &mut line_end_fit_advances,
-                    &mut line_end_paint_advances,
-                    &mut kinds,
-                    &mut breakable_widths_out,
-                    &mut breakable_prefix_widths_out,
-                    &mut segments,
-                    &mut simple_fast_path,
-                    include_segments,
+                    None
                 );
 
                 unit_start = gi;
@@ -296,72 +482,70 @@ pub(super) fn measure_analysis(
             if unit_start < unit_end {
                 let unit_text = &seg_text[unit_start..unit_end];
                 let w = cache.get_width(unit_text);
-                push_segment(
+                push_segment!(
                     unit_text,
                     w,
                     w,
                     w,
                     SegmentBreakKind::Text,
-                    seg_start + unit_start,
                     None,
                     None,
-                    &mut widths,
-                    &mut line_end_fit_advances,
-                    &mut line_end_paint_advances,
-                    &mut kinds,
-                    &mut breakable_widths_out,
-                    &mut breakable_prefix_widths_out,
-                    &mut segments,
-                    &mut simple_fast_path,
-                    include_segments,
+                    None
                 );
             }
             prepared_end_by_analysis[mi] = widths.len();
             continue;
         }
 
-        let w = cache.get_width(seg_text);
-        let line_end_fit = match seg_kind {
-            SegmentBreakKind::Space
-            | SegmentBreakKind::PreservedSpace
-            | SegmentBreakKind::ZeroWidthBreak => 0.0,
-            _ => w,
-        };
-        let line_end_paint = match seg_kind {
-            SegmentBreakKind::Space | SegmentBreakKind::ZeroWidthBreak => 0.0,
-            _ => w,
-        };
-
+        let w = seg_metrics.width;
+        let mut lazy_cand = None;
         let (breakable, breakable_prefix) = if seg_word_like && seg_text.len() > 1 {
-            let bw = cache.get_grapheme_widths(seg_text);
-            let bpw = if profile.prefer_prefix_widths_for_breakable_runs {
-                cache.get_grapheme_prefix_widths(seg_text)
-            } else {
-                None
-            };
-            (bw, bpw)
+            match &breakable_mode {
+                BreakableMode::EagerAbove { min_width } => {
+                    if w > *min_width || after_soft_hyphen {
+                        let bw = match seg_metrics.grapheme_widths {
+                            Some(cached) => (!cached.is_empty()).then_some(cached),
+                            None => cache.get_grapheme_widths(seg_text),
+                        };
+                        let bpw = if profile.prefer_prefix_widths_for_breakable_runs {
+                            match seg_metrics.grapheme_prefix_widths {
+                                Some(cached) => (!cached.is_empty()).then_some(cached),
+                                None => cache.get_grapheme_prefix_widths(seg_text),
+                            }
+                        } else {
+                            None
+                        };
+                        (bw, bpw)
+                    } else {
+                        (None, None)
+                    }
+                }
+                BreakableMode::Lazy(_) => {
+                    max_unresolved_width = max_unresolved_width.max(w);
+                    if after_soft_hyphen {
+                        unresolved_soft_hyphen_count += 1;
+                    }
+                    lazy_cand = Some(LazyBreakableCandidate {
+                        start: seg_start,
+                        end: seg_start + seg_text.len(),
+                        after_soft_hyphen,
+                    });
+                    (None, None)
+                }
+            }
         } else {
             (None, None)
         };
 
-        push_segment(
+        push_segment!(
             seg_text,
             w,
-            line_end_fit,
-            line_end_paint,
+            w,
+            w,
             seg_kind,
-            seg_start,
             breakable,
             breakable_prefix,
-            &mut widths,
-            &mut line_end_fit_advances,
-            &mut line_end_paint_advances,
-            &mut kinds,
-            &mut breakable_widths_out,
-            &mut breakable_prefix_widths_out,
-            &mut segments,
-            &mut simple_fast_path,
-            include_segments,
+            lazy_cand
         );
         prepared_end_by_analysis[mi] = widths.len();
     }
@@ -372,14 +556,28 @@ pub(super) fn measure_analysis(
         &prepared_end_by_analysis,
     );
 
+    let lazy_breakable = match breakable_mode {
+        BreakableMode::Lazy(shared_measure) => Some(LazyBreakable {
+            normalized: Arc::clone(&analysis.normalized),
+            measure: shared_measure,
+            candidates: lazy_candidates,
+            max_unresolved_width,
+            unresolved_soft_hyphen_count,
+            prefix_widths_populated: false,
+        }),
+        BreakableMode::EagerAbove { .. } => None,
+    };
+
     let core = PreparedCore {
         widths,
         line_end_fit_advances,
         line_end_paint_advances,
         kinds,
         simple_line_walk_fast_path: simple_fast_path,
-        breakable_widths: breakable_widths_out,
-        breakable_prefix_widths: breakable_prefix_widths_out,
+        breakable_widths: RefCell::new(breakable_widths_out),
+        breakable_prefix_widths: RefCell::new(breakable_prefix_widths_out),
+        lazy_breakable: RefCell::new(lazy_breakable),
+        total_width,
         discretionary_hyphen_width,
         tab_stop_advance,
         chunks: prepared_chunks,

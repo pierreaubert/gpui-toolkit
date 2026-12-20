@@ -4,9 +4,10 @@
 //! `docs/foreign-parent-editor-embedding.md` (§10, VST3 row). A host (DAW)
 //! hands a parent `HWND` to [`gpui_win_create`], pumps frames from a
 //! timer/DWM callback through [`gpui_win_request_frame`], and forwards
-//! resizes and focus. Each editor gets its own `Application` (own
-//! `AppCell`), keyed in a shared [`OwnedEditorRegistry`] by editor id so
-//! multi-editor hosts work.
+//! resizes and focus. Concurrent editors on the host UI thread share one
+//! `Weak`-held `WindowsPlatform`/DirectX/DirectWrite/`AppCell` context and
+//! are keyed in a shared [`OwnedEditorRegistry`] by editor id so
+//! multi-editor hosts work without duplicating GPU devices or text systems.
 //!
 //! The host owns the message loop: mouse, keyboard, wheel, and IME traffic
 //! arrives at the `WS_CHILD` window as ordinary Win32 messages dispatched
@@ -39,8 +40,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Once, OnceLock};
 
 use gpui::{
-    App, AppCell, AppContext, Context, Entity, IntoElement, Render, Styled, Window, WindowOptions,
-    div,
+    AnyWindowHandle, App, AppCell, AppContext, Context, Entity, IntoElement, QuitMode, Render,
+    Styled, Window, WindowOptions, div,
 };
 use gpui_foreign_parent::{
     EditorHandle, FrameDecision, FrameScheduler, OwnedEditorRegistry, TransitionCell, ffi_boundary,
@@ -51,7 +52,9 @@ use gpui_windows::{
     stash_pending_foreign, take_opened_foreign,
 };
 
-use crate::policy::{CreationGuard, ForeignGeometry, should_apply_resize, validate_geometry};
+use crate::policy::{
+    CreationGuard, ForeignGeometry, SharedContextSlot, should_apply_resize, validate_geometry,
+};
 
 static INIT_LOGGER: Once = Once::new();
 
@@ -75,8 +78,46 @@ fn is_ui_thread() -> bool {
         .is_some_and(|expected| *expected == std::thread::current().id())
 }
 
+/// Shared platform/DirectX/DirectWrite/`AppCell` context reused across
+/// concurrent Windows foreign editors on the host UI thread.
+///
+/// Held weakly in [`SHARED_WIN_CONTEXT`] so the first live editor initializes
+/// the GPU device and text system once, subsequent editors reuse them, and
+/// dropping the last editor tears them down automatically.
+struct SharedWinContext {
+    app_cell: Rc<AppCell>,
+}
+
 thread_local! {
     static WIN_EDITORS: OwnedEditorRegistry<WinState> = OwnedEditorRegistry::new();
+    static SHARED_WIN_CONTEXT: SharedContextSlot<SharedWinContext> =
+        const { SharedContextSlot::new() };
+}
+
+fn shared_win_context() -> Option<Rc<SharedWinContext>> {
+    let Ok(result) = SHARED_WIN_CONTEXT.try_with(|slot| {
+        slot.get_or_try_init(|| {
+            WindowsPlatform::new_foreign().map(|platform| {
+                let platform = Rc::new(platform);
+                let app =
+                    gpui::Application::with_platform(platform).with_quit_mode(QuitMode::Explicit);
+                // The foreign `run()` invokes the launch callback synchronously,
+                // syncing displays once without starting a message loop.
+                let app_cell = app.clone_app_cell();
+                app.run(|_| {});
+                SharedWinContext { app_cell }
+            })
+        })
+    }) else {
+        return None;
+    };
+    match result {
+        Ok(shared) => Some(shared),
+        Err(e) => {
+            log::error!("GPUI Windows foreign: platform init failed: {e:#}");
+            None
+        }
+    }
 }
 
 fn with_editor<R>(handle: EditorHandle, callback: impl FnOnce(&WinEditor) -> R) -> Option<R> {
@@ -183,9 +224,10 @@ pub struct WinContext {
 
 struct WinState {
     editor: WinEditor,
+    window: AnyWindowHandle,
     _label: String,
     // Dropped after editor policy/native resources, including deferred close.
-    _app_cell: Rc<AppCell>,
+    shared: Rc<SharedWinContext>,
 }
 
 impl Drop for WinState {
@@ -193,12 +235,21 @@ impl Drop for WinState {
         if let Some(foreign) = self.editor.foreign.take() {
             foreign.destroy();
         }
+        // Ensure the GPUI window slot is removed from the shared `App` even
+        // while sibling editors keep `shared` alive (or if the host tore down
+        // the parent HWND before `gpui_win_destroy`).
+        if let Ok(mut cx) = self.shared.app_cell.try_borrow_mut() {
+            let _ = cx.update_window(self.window, |_, window, _| {
+                window.remove_window();
+            });
+        }
     }
 }
 
-/// Keeps the app alive while a failed or panicking attach releases its child.
+/// Keeps the shared app alive while a failed or panicking attach releases its child.
 struct PendingForeign {
-    pin: Option<Rc<AppCell>>,
+    pin: Option<Rc<SharedWinContext>>,
+    window: Option<AnyWindowHandle>,
 }
 
 impl Drop for PendingForeign {
@@ -206,6 +257,13 @@ impl Drop for PendingForeign {
         clear_pending_foreign();
         if let Some(foreign) = take_opened_foreign() {
             foreign.destroy();
+        }
+        if let (Some(window), Some(shared)) = (self.window.take(), self.pin.as_ref())
+            && let Ok(mut cx) = shared.app_cell.try_borrow_mut()
+        {
+            let _ = cx.update_window(window, |_, window, _| {
+                window.remove_window();
+            });
         }
     }
 }
@@ -282,6 +340,10 @@ pub unsafe fn gpui_win_create_with<V: Render + 'static>(
             geometry.scale,
         );
 
+        let Some(shared) = shared_win_context() else {
+            return std::ptr::null_mut();
+        };
+
         stash_pending_foreign(ForeignParentInfo {
             parent: parent as isize,
             width: geometry.width,
@@ -289,26 +351,15 @@ pub unsafe fn gpui_win_create_with<V: Render + 'static>(
             scale: geometry.scale,
         });
 
-        let mut pending = PendingForeign { pin: None };
-        let platform = match WindowsPlatform::new_foreign() {
-            Ok(platform) => Rc::new(platform),
-            Err(e) => {
-                clear_pending_foreign();
-                log::error!("GPUI Windows foreign: platform init failed: {e:#}");
-                return std::ptr::null_mut();
-            }
+        let mut pending = PendingForeign {
+            pin: Some(Rc::clone(&shared)),
+            window: None,
         };
-        let app = gpui::Application::with_platform(platform);
-        // The foreign `run()` invokes the launch callback synchronously, so
-        // pin the app cell for the lifetime of the editor.
-        let app_cell = app.clone_app_cell();
-        pending.pin = Some(app_cell.clone());
 
-        let window_opened = Rc::new(Cell::new(false));
-        let window_opened_clone = Rc::clone(&window_opened);
         let guest_dirty = Rc::new(Cell::new(true));
         let guest_dirty_capture = Rc::clone(&guest_dirty);
-        app.run(move |cx: &mut App| {
+        let opened_window = {
+            let mut cx = shared.app_cell.borrow_mut();
             match cx.open_window(
                 WindowOptions {
                     window_bounds: None,
@@ -330,20 +381,21 @@ pub unsafe fn gpui_win_create_with<V: Render + 'static>(
                     root
                 },
             ) {
-                Ok(_handle) => {
-                    window_opened_clone.set(true);
-                }
+                Ok(handle) => Some(*handle),
                 Err(e) => {
                     log::error!("GPUI Windows foreign: open_window failed: {e:#}");
+                    None
                 }
             }
-        });
+        };
 
-        if !window_opened.get() {
+        let Some(window) = opened_window else {
             clear_pending_foreign();
             log::error!("GPUI Windows foreign: returning null because open_window failed");
             return std::ptr::null_mut();
-        }
+        };
+        pending.window = Some(window);
+
         let Some(foreign) = take_opened_foreign() else {
             clear_pending_foreign();
             log::error!("GPUI Windows foreign: open_window did not yield a foreign window");
@@ -352,9 +404,11 @@ pub unsafe fn gpui_win_create_with<V: Render + 'static>(
 
         let state = WinState {
             editor: WinEditor::new(foreign, geometry, guest_dirty),
+            window,
             _label: label.to_owned(),
-            _app_cell: app_cell,
+            shared,
         };
+        pending.window = None;
         match WIN_EDITORS.try_with(|editors| editors.insert(state)) {
             Ok(Ok(handle)) => std::ptr::without_provenance_mut(handle.as_usize()),
             _ => std::ptr::null_mut(),

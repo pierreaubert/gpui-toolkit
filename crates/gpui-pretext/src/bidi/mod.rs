@@ -84,8 +84,6 @@ fn trim_bidi_vec<T>(vec: &mut Vec<T>) {
 }
 
 thread_local! {
-    /// Reusable scratch buffer for per-character bidi types.
-    static BIDI_TYPES_SCRATCH: RefCell<Vec<BidiType>> = const { RefCell::new(Vec::new()) };
     /// Reusable scratch buffer for byte offsets of each character start.
     static BIDI_CHAR_STARTS_SCRATCH: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
     /// Single-entry cache for bidi levels keyed by normalized text.
@@ -124,32 +122,23 @@ fn classify_char(code: u32) -> BidiType {
 /// Returns `None` if the text contains no strongly directional characters,
 /// indicating uniform LTR.
 fn compute_bidi_levels(s: &str) -> Option<Vec<i8>> {
-    BIDI_TYPES_SCRATCH.with(|types_scratch| {
-        let mut types = types_scratch.borrow_mut();
-        types.clear();
-        let mut has_rtl = false;
+    if s.is_ascii() {
+        return None;
+    }
 
-        for ch in s.chars() {
-            let t = classify_char(ch as u32);
-            if t == R || t == AL || t == AN {
-                has_rtl = true;
-            }
-            types.push(t);
-        }
+    let has_rtl = s
+        .chars()
+        .any(|ch| matches!(classify_char(ch as u32), R | AL | AN));
+    if !has_rtl {
+        return None;
+    }
 
-        let empty_or_ltr = types.is_empty() || !has_rtl;
-        trim_bidi_vec(&mut types);
-        if empty_or_ltr {
-            return None;
-        }
-
-        let bidi = unicode_bidi::BidiInfo::new(s, None);
-        Some(
-            s.char_indices()
-                .map(|(byte_index, _)| bidi.levels[byte_index].number() as i8)
-                .collect(),
-        )
-    })
+    let bidi = unicode_bidi::BidiInfo::new(s, None);
+    Some(
+        s.char_indices()
+            .map(|(byte_index, _)| bidi.levels[byte_index].number() as i8)
+            .collect(),
+    )
 }
 
 /// Compute per-segment bidi levels from the full text and segment start offsets.
@@ -157,6 +146,10 @@ fn compute_bidi_levels(s: &str) -> Option<Vec<i8>> {
 /// Returns `None` if the text contains no strongly directional characters,
 /// in which case all segments are implicitly LTR (level 0).
 pub fn compute_segment_levels(normalized: &str, seg_starts: &[usize]) -> Option<Vec<i8>> {
+    if normalized.is_ascii() {
+        return None;
+    }
+
     let bidi_levels = BIDI_LEVELS_CACHE.with(|cache| {
         let mut cache = cache.borrow_mut();
         if let Some((ref cached_text, ref levels)) = *cache
@@ -203,11 +196,6 @@ fn byte_offset_to_char_index(byte_offset: usize, char_starts: &[usize]) -> usize
         Err(0) => 0,
         Err(idx) => idx - 1,
     }
-}
-
-#[cfg(test)]
-fn bidi_types_scratch_capacity() -> usize {
-    BIDI_TYPES_SCRATCH.with(|s| s.borrow().capacity())
 }
 
 #[cfg(test)]

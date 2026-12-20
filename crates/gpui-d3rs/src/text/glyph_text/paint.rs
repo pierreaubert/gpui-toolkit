@@ -199,7 +199,7 @@ pub fn paint_chart_text_at(
     );
 }
 
-fn cached_chart_text_layout(
+pub(super) fn cached_chart_text_layout(
     text: &str,
     config: &GlyphTextConfig,
     horizontal_anchor: HorizontalTextAnchor,

@@ -14,14 +14,18 @@ use d3rs::render2d::{Renderer2D, VelloBackend};
 use d3rs::scale::Scale;
 use d3rs::text::{GlyphTextConfig, render_glyph_text};
 use gpui::prelude::*;
-use gpui::{AnyElement, IntoElement, PathBuilder, canvas, div, hsla, point, px, rgb};
+use gpui::{AnyElement, ElementId, IntoElement, PathBuilder, canvas, div, hsla, point, px, rgb};
 use gpui_design::DesignSystem;
+use std::panic::Location;
 use std::rc::Rc;
 use std::sync::Arc;
 
 /// Box plot builder.
 #[derive(Debug, Clone)]
 pub struct BoxPlotChart {
+    pub(super) id: Option<ElementId>,
+    #[cfg_attr(not(feature = "vello"), allow(dead_code))]
+    pub(super) caller: &'static Location<'static>,
     pub(super) x: Arc<[f64]>,
     pub(super) y: Arc<[f64]>,
     pub(super) title: Option<String>,
@@ -66,6 +70,23 @@ fn boxplot_canvas_draw_data_handle(draw_data: &Rc<Vec<BoxDrawData>>) -> Rc<Vec<B
 }
 
 impl BoxPlotChart {
+    /// Set an explicit GPUI element ID for stable retained rendering across sibling charts.
+    pub fn id(mut self, id: impl Into<ElementId>) -> Self {
+        self.id = Some(id.into());
+        self
+    }
+
+    #[cfg(any(feature = "vello", test))]
+    pub(crate) fn resolved_vello_id(&self) -> ElementId {
+        crate::resolved_chart_element_id(
+            self.id.as_ref(),
+            self.caller,
+            self.title.as_deref(),
+            "px-boxplot",
+            0,
+        )
+    }
+
     /// Select the high-level 2D renderer. Vello is the default when enabled.
     pub fn renderer_2d(mut self, renderer: Renderer2D) -> Self {
         self.renderer_2d = renderer;
@@ -565,129 +586,147 @@ impl BoxPlotChart {
         let outlier_radius = self.outlier_radius;
         let renderer_2d = self.renderer_2d;
         let vello_backend = self.vello_backend;
-        #[cfg(feature = "vello")]
-        let vello_draw_data = (renderer_2d == Renderer2D::Vello).then(|| Rc::clone(&draw_data));
 
-        let legacy_plot = canvas(
-            move |_bounds, _window, _cx| boxplot_canvas_draw_data_handle(&draw_data),
-            move |bounds, draw_data, window, _cx| {
-                let origin_x: f32 = bounds.origin.x.into();
-                let origin_y: f32 = bounds.origin.y.into();
+        let build_legacy_plot = |draw_data: Rc<Vec<BoxDrawData>>| {
+            canvas(
+                move |_bounds, _window, _cx| boxplot_canvas_draw_data_handle(&draw_data),
+                move |bounds, draw_data, window, _cx| {
+                    let origin_x: f32 = bounds.origin.x.into();
+                    let origin_y: f32 = bounds.origin.y.into();
 
-                let mut whisker_builder = PathBuilder::stroke(px(stroke_width));
-                let mut box_builder = PathBuilder::fill();
-                let mut median_builder = PathBuilder::stroke(px(stroke_width * 2.0));
-                let mut outlier_builder = PathBuilder::fill();
+                    let mut whisker_builder = PathBuilder::stroke(px(stroke_width));
+                    let mut box_builder = PathBuilder::fill();
+                    let mut median_builder = PathBuilder::stroke(px(stroke_width * 2.0));
+                    let mut outlier_builder = PathBuilder::fill();
 
-                for box_data in draw_data.iter() {
-                    if is_horizontal {
-                        let y = origin_y + box_data.x_px;
-                        let whisker_left =
-                            origin_x + box_data.whisker_high_px.min(box_data.whisker_low_px);
-                        let whisker_right =
-                            origin_x + box_data.whisker_high_px.max(box_data.whisker_low_px);
-                        whisker_builder.move_to(point(px(whisker_left), px(y)));
-                        whisker_builder.line_to(point(px(whisker_right), px(y)));
+                    for box_data in draw_data.iter() {
+                        if is_horizontal {
+                            let y = origin_y + box_data.x_px;
+                            let whisker_left =
+                                origin_x + box_data.whisker_high_px.min(box_data.whisker_low_px);
+                            let whisker_right =
+                                origin_x + box_data.whisker_high_px.max(box_data.whisker_low_px);
+                            whisker_builder.move_to(point(px(whisker_left), px(y)));
+                            whisker_builder.line_to(point(px(whisker_right), px(y)));
 
-                        let cap_x_low = origin_x + box_data.whisker_low_px;
-                        whisker_builder
-                            .move_to(point(px(cap_x_low), px(y - box_data.half_width * 0.5)));
-                        whisker_builder
-                            .line_to(point(px(cap_x_low), px(y + box_data.half_width * 0.5)));
+                            let cap_x_low = origin_x + box_data.whisker_low_px;
+                            whisker_builder
+                                .move_to(point(px(cap_x_low), px(y - box_data.half_width * 0.5)));
+                            whisker_builder
+                                .line_to(point(px(cap_x_low), px(y + box_data.half_width * 0.5)));
 
-                        let cap_x_high = origin_x + box_data.whisker_high_px;
-                        whisker_builder
-                            .move_to(point(px(cap_x_high), px(y - box_data.half_width * 0.5)));
-                        whisker_builder
-                            .line_to(point(px(cap_x_high), px(y + box_data.half_width * 0.5)));
+                            let cap_x_high = origin_x + box_data.whisker_high_px;
+                            whisker_builder
+                                .move_to(point(px(cap_x_high), px(y - box_data.half_width * 0.5)));
+                            whisker_builder
+                                .line_to(point(px(cap_x_high), px(y + box_data.half_width * 0.5)));
 
-                        add_rect_to_path(
-                            &mut box_builder,
-                            origin_x + box_data.box_top,
-                            y - box_data.half_width,
-                            box_data.box_height,
-                            box_width,
-                        );
+                            add_rect_to_path(
+                                &mut box_builder,
+                                origin_x + box_data.box_top,
+                                y - box_data.half_width,
+                                box_data.box_height,
+                                box_width,
+                            );
 
-                        let median_x = origin_x + box_data.q2_px;
-                        median_builder.move_to(point(px(median_x), px(y - box_data.half_width)));
-                        median_builder.line_to(point(px(median_x), px(y + box_data.half_width)));
+                            let median_x = origin_x + box_data.q2_px;
+                            median_builder
+                                .move_to(point(px(median_x), px(y - box_data.half_width)));
+                            median_builder
+                                .line_to(point(px(median_x), px(y + box_data.half_width)));
 
-                        let r = outlier_radius;
-                        let diameter = r * 2.0;
-                        for &x_px in box_data.outliers_low.iter().chain(&box_data.outliers_high) {
-                            let cx = origin_x + x_px;
-                            add_rect_to_path(&mut outlier_builder, cx - r, y - r, diameter, diameter);
-                        }
-                    } else {
-                        let x = origin_x + box_data.x_px;
-                        let whisker_top =
-                            origin_y + box_data.whisker_high_px.min(box_data.whisker_low_px);
-                        let whisker_bottom =
-                            origin_y + box_data.whisker_high_px.max(box_data.whisker_low_px);
-                        whisker_builder.move_to(point(px(x), px(whisker_top)));
-                        whisker_builder.line_to(point(px(x), px(whisker_bottom)));
+                            let r = outlier_radius;
+                            let diameter = r * 2.0;
+                            for &x_px in box_data.outliers_low.iter().chain(&box_data.outliers_high)
+                            {
+                                let cx = origin_x + x_px;
+                                add_rect_to_path(
+                                    &mut outlier_builder,
+                                    cx - r,
+                                    y - r,
+                                    diameter,
+                                    diameter,
+                                );
+                            }
+                        } else {
+                            let x = origin_x + box_data.x_px;
+                            let whisker_top =
+                                origin_y + box_data.whisker_high_px.min(box_data.whisker_low_px);
+                            let whisker_bottom =
+                                origin_y + box_data.whisker_high_px.max(box_data.whisker_low_px);
+                            whisker_builder.move_to(point(px(x), px(whisker_top)));
+                            whisker_builder.line_to(point(px(x), px(whisker_bottom)));
 
-                        let cap_y_low = origin_y + box_data.whisker_low_px;
-                        whisker_builder
-                            .move_to(point(px(x - box_data.half_width * 0.5), px(cap_y_low)));
-                        whisker_builder
-                            .line_to(point(px(x + box_data.half_width * 0.5), px(cap_y_low)));
+                            let cap_y_low = origin_y + box_data.whisker_low_px;
+                            whisker_builder
+                                .move_to(point(px(x - box_data.half_width * 0.5), px(cap_y_low)));
+                            whisker_builder
+                                .line_to(point(px(x + box_data.half_width * 0.5), px(cap_y_low)));
 
-                        let cap_y_high = origin_y + box_data.whisker_high_px;
-                        whisker_builder
-                            .move_to(point(px(x - box_data.half_width * 0.5), px(cap_y_high)));
-                        whisker_builder
-                            .line_to(point(px(x + box_data.half_width * 0.5), px(cap_y_high)));
+                            let cap_y_high = origin_y + box_data.whisker_high_px;
+                            whisker_builder
+                                .move_to(point(px(x - box_data.half_width * 0.5), px(cap_y_high)));
+                            whisker_builder
+                                .line_to(point(px(x + box_data.half_width * 0.5), px(cap_y_high)));
 
-                        add_rect_to_path(
-                            &mut box_builder,
-                            x - box_data.half_width,
-                            origin_y + box_data.box_top,
-                            box_width,
-                            box_data.box_height,
-                        );
+                            add_rect_to_path(
+                                &mut box_builder,
+                                x - box_data.half_width,
+                                origin_y + box_data.box_top,
+                                box_width,
+                                box_data.box_height,
+                            );
 
-                        let median_y = origin_y + box_data.q2_px;
-                        median_builder.move_to(point(px(x - box_data.half_width), px(median_y)));
-                        median_builder.line_to(point(px(x + box_data.half_width), px(median_y)));
+                            let median_y = origin_y + box_data.q2_px;
+                            median_builder
+                                .move_to(point(px(x - box_data.half_width), px(median_y)));
+                            median_builder
+                                .line_to(point(px(x + box_data.half_width), px(median_y)));
 
-                        let r = outlier_radius;
-                        let diameter = r * 2.0;
-                        for &y_px in box_data.outliers_low.iter().chain(&box_data.outliers_high) {
-                            let cy = origin_y + y_px;
-                            add_rect_to_path(&mut outlier_builder, x - r, cy - r, diameter, diameter);
+                            let r = outlier_radius;
+                            let diameter = r * 2.0;
+                            for &y_px in box_data.outliers_low.iter().chain(&box_data.outliers_high)
+                            {
+                                let cy = origin_y + y_px;
+                                add_rect_to_path(
+                                    &mut outlier_builder,
+                                    x - r,
+                                    cy - r,
+                                    diameter,
+                                    diameter,
+                                );
+                            }
                         }
                     }
-                }
 
-                if let Ok(path) = whisker_builder.build() {
-                    window.paint_path(path, whisker_color);
-                }
-                if let Ok(path) = box_builder.build() {
-                    let mut fill = box_color;
-                    fill.a *= box_opacity;
-                    window.paint_path(path, fill);
-                }
-                if let Ok(path) = median_builder.build() {
-                    window.paint_path(path, median_color);
-                }
-                if let Ok(path) = outlier_builder.build() {
-                    let mut fill = outlier_color;
-                    fill.a *= 0.7;
-                    window.paint_path(path, fill);
-                }
-            },
-        )
-        .size_full()
-        .absolute()
-        .inset_0();
+                    if let Ok(path) = whisker_builder.build() {
+                        window.paint_path(path, whisker_color);
+                    }
+                    if let Ok(path) = box_builder.build() {
+                        let mut fill = box_color;
+                        fill.a *= box_opacity;
+                        window.paint_path(path, fill);
+                    }
+                    if let Ok(path) = median_builder.build() {
+                        window.paint_path(path, median_color);
+                    }
+                    if let Ok(path) = outlier_builder.build() {
+                        let mut fill = outlier_color;
+                        fill.a *= 0.7;
+                        window.paint_path(path, fill);
+                    }
+                },
+            )
+            .size_full()
+            .absolute()
+            .inset_0()
+            .into_any_element()
+        };
 
         let plot: AnyElement = {
             #[cfg(feature = "vello")]
             if renderer_2d == Renderer2D::Vello {
-                let draw_data = vello_draw_data
-                    .expect("Vello draw data is retained when the Vello renderer is selected");
+                let elem_id = self.resolved_vello_id();
                 return_vello_boxplot(
                     draw_data,
                     plot_width as f32,
@@ -701,14 +740,15 @@ impl BoxPlotChart {
                     stroke_width,
                     is_horizontal,
                     vello_backend,
+                    elem_id,
                 )
             } else {
-                legacy_plot.into_any_element()
+                build_legacy_plot(draw_data)
             }
             #[cfg(not(feature = "vello"))]
             {
                 let _ = (renderer_2d, vello_backend);
-                legacy_plot.into_any_element()
+                build_legacy_plot(draw_data)
             }
         };
 
@@ -782,8 +822,11 @@ impl BoxPlotChart {
 ///     .build()?;
 /// # Ok::<(), gpui_px::ChartError>(())
 /// ```
+#[track_caller]
 pub fn boxplot(x: &[f64], y: &[f64]) -> BoxPlotChart {
     BoxPlotChart {
+        id: None,
+        caller: Location::caller(),
         x: Arc::from(x),
         y: Arc::from(y),
         title: None,
@@ -826,6 +869,7 @@ fn return_vello_boxplot(
     stroke_width: f32,
     is_horizontal: bool,
     backend: VelloBackend,
+    elem_id: ElementId,
 ) -> AnyElement {
     let mut cache_key = d3rs::vello2d::SceneCacheKey::new();
     cache_key
@@ -873,6 +917,7 @@ fn return_vello_boxplot(
             is_horizontal,
         )
     })
+    .id(elem_id)
     .cache_key(cache_key)
     .backend(backend)
     .absolute()
@@ -1006,15 +1051,13 @@ fn box_plot_chart_scene(
         );
     }
     if !outliers.is_empty() {
-        let radius = outlier_radius * sx.min(sy);
-        let outlier_brush = brush(outlier_color, 0.7);
+        let radius = f64::from(outlier_radius * sx.min(sy));
+        let mut outlier_path = BezPath::new();
         for (x, y) in outliers {
-            scene.fill_circle(
-                f64::from(x),
-                f64::from(y),
-                f64::from(radius),
-                outlier_brush.clone(),
-            );
+            crate::push_circle_path(&mut outlier_path, f64::from(x), f64::from(y), radius);
+        }
+        if !outlier_path.is_empty() {
+            scene.fill_path(outlier_path, brush(outlier_color, 0.7));
         }
     }
     scene
@@ -1243,5 +1286,46 @@ mod tests {
             220.0,
             Some(1.2),
         );
+    }
+
+    #[test]
+    fn boxplot_sibling_element_ids_do_not_collide_and_explicit_id_overrides() {
+        let x = [1.0, 2.0, 3.0];
+        let y = [1.0, 2.0, 3.0];
+        let a = boxplot(&x, &y);
+        let b = boxplot(&x, &y);
+        assert_ne!(a.resolved_vello_id(), b.resolved_vello_id());
+
+        let make = |title: &str| boxplot(&x, &y).title(title);
+        assert_ne!(make("A").resolved_vello_id(), make("B").resolved_vello_id());
+        assert_eq!(make("A").resolved_vello_id(), make("A").resolved_vello_id());
+
+        let explicit = boxplot(&x, &y).id("custom-boxplot");
+        assert_eq!(
+            explicit.resolved_vello_id(),
+            ElementId::Name("custom-boxplot".into())
+        );
+    }
+
+    #[cfg(feature = "vello")]
+    #[test]
+    fn boxplot_vello_scene_batches_all_outliers_into_one_fill_command() {
+        let draw_data = vec![BoxDrawData {
+            x_px: 50.0,
+            half_width: 10.0,
+            box_top: 40.0,
+            box_height: 30.0,
+            whisker_low_px: 20.0,
+            whisker_high_px: 90.0,
+            q2_px: 55.0,
+            outliers_low: vec![5.0, 10.0, 15.0],
+            outliers_high: vec![95.0, 100.0, 105.0],
+        }];
+        let c = D3Color::from_hex(0x1f77b4).to_rgba();
+        let scene = box_plot_chart_scene(
+            &draw_data, 100.0, 120.0, 100.0, 120.0, c, c, c, c, 0.8, 3.0, 2.0, false,
+        );
+        // 1 whiskers stroke + 1 boxes fill + 1 medians stroke + 1 batched outliers fill = 4 cmds
+        assert_eq!(scene.commands().len(), 4);
     }
 }

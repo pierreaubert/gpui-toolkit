@@ -10,7 +10,7 @@ use crate::accessibility::{
 };
 use crate::input::{Input, InputSize};
 use crate::scroll_area::{offset_for_drag, scrollbar_geometry};
-use crate::syntax::{LineStateLexer, SyntaxLanguage, SyntaxTheme};
+use crate::syntax::{SyntaxLanguage, SyntaxTheme};
 use crate::theme::ThemeExt;
 use gpui::prelude::{
     FluentBuilder, InteractiveElement, IntoElement, ParentElement, RenderOnce,
@@ -211,35 +211,6 @@ impl Element for TextEditorSurface {
         let mut fold_chevrons = Vec::new();
         let mut max_seen_w = 0.0f32;
 
-        let (lang, rev, marked, diags, active_buf_row, bracket_pair) = {
-            let state_ref = self.state.read(cx);
-            let rope = state_ref.rope();
-            let primary_caret = state_ref.selections().primary().head;
-            let active_row = rope.byte_to_point(primary_caret).row;
-            let b_pair = if state_ref.mode() == EditorMode::Code {
-                state_ref.matching_bracket_offsets(primary_caret)
-            } else {
-                None
-            };
-            for disp_row in first_disp..last_disp {
-                let (buf_row, sub_row) = state_ref.wrap_map().display_row_to_buffer_row(disp_row);
-                let line_byte_range = rope.line_byte_range(buf_row);
-                let line_len = line_byte_range.len();
-                let seg_range = state_ref
-                    .wrap_map()
-                    .line_segment_range(buf_row, sub_row, line_len);
-                raw_rows.push((disp_row, buf_row, sub_row, line_byte_range, seg_range));
-            }
-            (
-                state_ref.language(),
-                state_ref.revision(),
-                state_ref.marked_byte_range(),
-                state_ref.diagnostics().to_vec(),
-                active_row,
-                b_pair,
-            )
-        };
-
         let base_font = Font {
             family: font_family,
             features: base_style.font_features.clone(),
@@ -247,29 +218,62 @@ impl Element for TextEditorSurface {
             weight: FontWeight::NORMAL,
             style: FontStyle::Normal,
         };
+        let font_hash = {
+            let mut hasher = FxHasher::default();
+            base_font.family.hash(&mut hasher);
+            base_font.weight.hash(&mut hasher);
+            base_font.style.hash(&mut hasher);
+            hasher.finish()
+        };
+        let scale_bits = window.scale_factor().to_bits();
+        let syntax_theme_hash = self.syntax_theme.theme_hash();
+        let gutter_font_size = px((f32::from(self.font_size) - 1.0).max(10.0));
+
+        let state_ref = self.state.read(cx);
+        let rope = state_ref.rope();
+        let primary_caret = state_ref.selections().primary().head;
+        let active_buf_row = rope.byte_to_point(primary_caret).row;
+        let bracket_pair = if state_ref.mode() == EditorMode::Code {
+            state_ref.matching_bracket_offsets(primary_caret)
+        } else {
+            None
+        };
+        for disp_row in first_disp..last_disp {
+            let (buf_row, sub_row) = state_ref.wrap_map().display_row_to_buffer_row(disp_row);
+            let line_byte_range = rope.line_byte_range(buf_row);
+            let line_len = line_byte_range.len();
+            let seg_range = state_ref
+                .wrap_map()
+                .line_segment_range(buf_row, sub_row, line_len);
+            raw_rows.push((disp_row, buf_row, sub_row, line_byte_range, seg_range));
+        }
+        let lang = state_ref.language();
+        let rev = state_ref.revision();
+        let marked = state_ref.marked_byte_range();
 
         let mut shaped_rows = Vec::with_capacity(raw_rows.len());
-        let mut last_lexed_row: Option<(usize, Vec<(Range<usize>, gpui::HighlightStyle)>)> = None;
+        let mut last_lexed_row: Option<(usize, Rc<[(Range<usize>, gpui::HighlightStyle)]>)> = None;
 
         for (disp_row, buf_row, sub_row, line_byte_range, seg_range) in raw_rows {
-            let in_state = self.state.update(cx, |s, _| s.incoming_syntax_state(buf_row));
-            let state_ref = self.state.read(cx);
-            let rope = state_ref.rope();
+            let in_state = state_ref.incoming_syntax_state_cached(buf_row);
             let line_cow = rope.line_text(buf_row);
             let seg_str = &line_cow[seg_range.clone()];
 
             if last_lexed_row.as_ref().map(|(r, _)| *r) != Some(buf_row) {
-                let (_, hl) = if lang == SyntaxLanguage::PlainText || line_cow.is_empty() {
-                    (in_state, Vec::new())
-                } else {
-                    LineStateLexer::highlights_for_line(lang, in_state, &line_cow, &self.syntax_theme)
-                };
+                let hl = state_ref.cached_line_highlights(
+                    lang,
+                    in_state,
+                    &line_cow,
+                    &self.syntax_theme,
+                    syntax_theme_hash,
+                );
                 last_lexed_row = Some((buf_row, hl));
             }
-            let line_highlights = &last_lexed_row.as_ref().expect("populated").1;
+            let line_highlights = last_lexed_row.as_ref().expect("populated").1.as_ref();
 
             let seg_abs_start = line_byte_range.start + seg_range.start;
             let seg_abs_end = line_byte_range.start + seg_range.end;
+            let seg_diags = state_ref.diagnostics_overlapping_strict(seg_abs_start..seg_abs_end);
 
             let runs = build_segment_text_runs(
                 seg_str.len(),
@@ -278,7 +282,7 @@ impl Element for TextEditorSurface {
                 &base_font,
                 self.theme.text.into(),
                 line_highlights,
-                &diags,
+                seg_diags,
                 marked.as_ref(),
                 &self.theme,
             );
@@ -305,7 +309,8 @@ impl Element for TextEditorSurface {
             let is_fold_start = self.folding && state_ref.fold_map().is_fold_start(buf_row);
             let is_folded = is_fold_start && state_ref.fold_map().is_folded(buf_row);
 
-            let worst_diag = diags
+            let worst_diag = state_ref
+                .diagnostics_for_line(line_byte_range.clone())
                 .iter()
                 .filter(|d| {
                     let ds = d.range.start;
@@ -318,47 +323,31 @@ impl Element for TextEditorSurface {
             if sub_row == 0 && show_gutter {
                 let is_active = buf_row == active_buf_row;
                 if self.line_numbers {
-                    let num_str = SharedString::from((buf_row + 1).to_string());
                     let num_color: Hsla = if is_active {
                         self.theme.active_line_number.into()
                     } else {
                         self.theme.line_number.into()
                     };
-                    let num_run = TextRun {
-                        len: num_str.len(),
-                        font: base_font.clone(),
-                        color: num_color,
-                        background_color: None,
-                        underline: None,
-                        strikethrough: None,
-                    };
-                    let num_shaped = window.text_system().shape_line(
-                        num_str,
-                        px((f32::from(self.font_size) - 1.0).max(10.0)),
-                        &[num_run],
-                        None,
+                    let num_shaped = state_ref.cached_gutter_number(
+                        buf_row + 1,
+                        gutter_font_size,
+                        num_color,
+                        &base_font,
+                        font_hash,
+                        scale_bits,
+                        window,
                     );
                     gutter_numbers.push((disp_row, num_shaped, is_active));
                 }
                 if is_fold_start {
-                    let chev = if is_folded {
-                        SharedString::new_static("▸")
-                    } else {
-                        SharedString::new_static("▾")
-                    };
-                    let chev_run = TextRun {
-                        len: chev.len(),
-                        font: base_font.clone(),
-                        color: self.theme.line_number.into(),
-                        background_color: None,
-                        underline: None,
-                        strikethrough: None,
-                    };
-                    let chev_shaped = window.text_system().shape_line(
-                        chev,
-                        px((f32::from(self.font_size) - 1.0).max(10.0)),
-                        &[chev_run],
-                        None,
+                    let chev_shaped = state_ref.cached_fold_chevron(
+                        is_folded,
+                        gutter_font_size,
+                        self.theme.line_number.into(),
+                        &base_font,
+                        font_hash,
+                        scale_bits,
+                        window,
                     );
                     let row_y = bounds.origin.y + px(disp_row as f32 * line_h_f32 - scroll_y);
                     let chev_bounds = Bounds::new(

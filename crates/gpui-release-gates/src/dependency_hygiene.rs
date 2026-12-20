@@ -1,5 +1,7 @@
 //! Dependency hygiene policy metadata for release QA.
 
+use std::fmt::Write as _;
+
 /// Schema version for [`DependencyHygieneReport`].
 pub const DEPENDENCY_HYGIENE_SCHEMA_VERSION: u32 = 1;
 
@@ -146,7 +148,11 @@ impl DependencyHygieneReport {
 
     /// Render the report as Markdown for release notes.
     pub fn to_markdown_table(self) -> String {
-        let mut markdown = format!(
+        let mut markdown = String::with_capacity(
+            384 + (self.checks.len() + self.advisory_triage.len()).saturating_mul(256),
+        );
+        let _ = write!(
+            markdown,
             "# GPUI Toolkit Dependency Hygiene\n\n\
              - schema_version: {}\n\
              - report_type: `{}`\n\
@@ -158,15 +164,16 @@ impl DependencyHygieneReport {
         );
 
         for check in self.checks {
-            markdown.push_str(&format!(
-                "| {} | {} | `{}` | {} | {} | {} |\n",
+            let _ = writeln!(
+                markdown,
+                "| {} | {} | `{}` | {} | {} | {} |",
                 check.id,
                 check.status.as_str(),
                 check.command,
                 check.purpose,
                 check.evidence,
                 check.release_requirement
-            ));
+            );
         }
 
         markdown.push_str(
@@ -174,8 +181,9 @@ impl DependencyHygieneReport {
              | --- | --- | --- | --- | --- | --- | --- |\n",
         );
         for advisory in self.advisory_triage {
-            markdown.push_str(&format!(
-                "| {} | {} | {} | {} | {} | {} | {} |\n",
+            let _ = writeln!(
+                markdown,
+                "| {} | {} | {} | {} | {} | {} | {} |",
                 advisory.advisory_id,
                 advisory.status.as_str(),
                 advisory.crate_name,
@@ -183,7 +191,7 @@ impl DependencyHygieneReport {
                 advisory.affected_path,
                 advisory.current_decision,
                 advisory.required_action
-            ));
+            );
         }
 
         markdown

@@ -1,4 +1,22 @@
-use super::merged_segmentation::MergedSegmentation;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct RangeSeg {
+    pub(super) start: usize,
+    pub(super) end: usize,
+    pub(super) is_word_like: bool,
+    pub(super) kind: SegmentBreakKind,
+}
+
+impl RangeSeg {
+    #[inline]
+    pub(super) fn slice(self, normalized: &str) -> &str {
+        &normalized[self.start..self.end]
+    }
+
+    #[inline]
+    pub(super) fn is_empty(self) -> bool {
+        self.start >= self.end
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WhiteSpaceMode {
@@ -90,24 +108,24 @@ pub(super) fn classify_segment_break_char(
 }
 
 pub(super) fn compile_analysis_chunks(
-    seg: &MergedSegmentation,
+    kinds: &[SegmentBreakKind],
     ws_profile: &WhiteSpaceProfile,
 ) -> Vec<AnalysisChunk> {
-    if seg.is_empty() {
+    if kinds.is_empty() {
         return Vec::new();
     }
     if !ws_profile.preserve_hard_breaks {
         return vec![AnalysisChunk {
             start_segment_index: 0,
-            end_segment_index: seg.len(),
-            consumed_end_segment_index: seg.len(),
+            end_segment_index: kinds.len(),
+            consumed_end_segment_index: kinds.len(),
         }];
     }
 
     let mut chunks = Vec::new();
     let mut start = 0;
 
-    for (i, kind) in seg.kinds.iter().enumerate() {
+    for (i, kind) in kinds.iter().enumerate() {
         if *kind != SegmentBreakKind::HardBreak {
             continue;
         }
@@ -119,11 +137,11 @@ pub(super) fn compile_analysis_chunks(
         start = i + 1;
     }
 
-    if start < seg.len() {
+    if start < kinds.len() {
         chunks.push(AnalysisChunk {
             start_segment_index: start,
-            end_segment_index: seg.len(),
-            consumed_end_segment_index: seg.len(),
+            end_segment_index: kinds.len(),
+            consumed_end_segment_index: kinds.len(),
         });
     }
 

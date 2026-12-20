@@ -37,6 +37,13 @@ gpui = { workspace = true, features = ["test-support"] }
 gpui-miniapp = { path = "../gpui-miniapp", version = "0.12" }
 gpui-profiler = { path = "../gpui-profiler", version = "0.12", features = ["global-allocator"] }
 
+[target.'cfg(not(target_family = "wasm"))'.dev-dependencies]
+criterion = { workspace = true }
+
 [lib]
 name = "gpui_audio_kit"
 path = "src/lib.rs"
+
+[[bench]]
+name = "audio_hot_paths"
+harness = false

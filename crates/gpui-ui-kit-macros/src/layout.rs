@@ -248,7 +248,6 @@ impl ForestBuilder {
 #[derive(Default)]
 struct MacroEmitter {
     next_id: usize,
-    next_stack_id: usize,
     uses_div: bool,
     reserved_ids: std::collections::HashSet<String>,
 }
@@ -265,23 +264,6 @@ impl MacroEmitter {
             if !self.reserved_ids.contains(&id) {
                 return id;
             }
-        }
-    }
-
-    /// Resolves an explicit stack id or emits a zero-allocation compile-time
-    /// `concat!("layout-stack-", line!(), "-", column!(), ...)` `&'static str`.
-    fn resolve_stack_id(&mut self, id: Option<&String>) -> TokenStream2 {
-        if let Some(id) = id {
-            let lit = LitStr::new(id, Span::call_site());
-            return quote! { #lit };
-        }
-        let seq = self.next_stack_id;
-        self.next_stack_id += 1;
-        if seq == 0 {
-            quote! { ::core::concat!("layout-stack-", ::core::line!(), "-", ::core::column!()) }
-        } else {
-            let suffix = LitStr::new(&format!("-{seq}"), Span::call_site());
-            quote! { ::core::concat!("layout-stack-", ::core::line!(), "-", ::core::column!(), #suffix) }
         }
     }
 }
@@ -302,8 +284,11 @@ fn emit_single(node: &LayoutNode, emitter: &mut MacroEmitter) -> TokenStream2 {
     }
     let mut expr = match kind {
         gpui_layout_expr::ComponentKind::VStack => {
-            let stack_id = emitter.resolve_stack_id(node.id.as_ref());
-            let mut expr = quote! { ::gpui_ui_kit::VStack::new().id(#stack_id) };
+            let mut expr = quote! { ::gpui_ui_kit::VStack::new() };
+            if let Some(id) = node.id.as_ref() {
+                let lit = LitStr::new(id, Span::call_site());
+                expr.extend(quote! { .id(#lit) });
+            }
             if let Some(spacing) = stack_spacing_of(node) {
                 let spacing = Ident::new(spacing, Span::call_site());
                 expr.extend(quote! { .spacing(::gpui_ui_kit::StackSpacing::#spacing) });
@@ -311,8 +296,11 @@ fn emit_single(node: &LayoutNode, emitter: &mut MacroEmitter) -> TokenStream2 {
             expr
         }
         gpui_layout_expr::ComponentKind::HStack => {
-            let stack_id = emitter.resolve_stack_id(node.id.as_ref());
-            let mut expr = quote! { ::gpui_ui_kit::HStack::new().id(#stack_id) };
+            let mut expr = quote! { ::gpui_ui_kit::HStack::new() };
+            if let Some(id) = node.id.as_ref() {
+                let lit = LitStr::new(id, Span::call_site());
+                expr.extend(quote! { .id(#lit) });
+            }
             if let Some(spacing) = stack_spacing_of(node) {
                 let spacing = Ident::new(spacing, Span::call_site());
                 expr.extend(quote! { .spacing(::gpui_ui_kit::StackSpacing::#spacing) });
@@ -339,7 +327,9 @@ fn emit_single(node: &LayoutNode, emitter: &mut MacroEmitter) -> TokenStream2 {
                     .map(|weight| text_weight_ident(weight).expect("validated attr"))
             });
             let muted = node.attrs.iter().any(|attr| attr.key == "muted");
-            if size.is_none() && weight.is_none() && !muted {
+            if size.is_none() && weight.is_none() && !muted && children.is_empty() {
+                quote! { #text }
+            } else if size.is_none() && weight.is_none() && !muted {
                 emitter.uses_div = true;
                 quote! { ::gpui::div().child(#text) }
             } else {
@@ -396,7 +386,10 @@ fn emit_single(node: &LayoutNode, emitter: &mut MacroEmitter) -> TokenStream2 {
             expr
         }
     };
-    if !children.is_empty() {
+    if children.len() == 1 {
+        let only = &children[0];
+        expr.extend(quote! { .child(#only) });
+    } else if !children.is_empty() {
         expr.extend(quote! {
             .children([#( ::gpui::prelude::IntoElement::into_any_element(#children) ),*])
         });
@@ -432,7 +425,27 @@ mod identity_tests {
         assert!(output.contains("\"layout-0\""));
         assert!(output.contains("\"layout-1\""));
         assert!(output.contains("\"named\""));
-        assert!(output.contains("layout-stack-"));
+        assert!(
+            !output.contains(". id ("),
+            "anonymous VStack should not force Stateful<Div> via .id(): {output}"
+        );
         assert!(output.contains(". children ("));
+    }
+
+    #[test]
+    fn anonymous_stacks_omit_ids_and_plain_text_skips_div_wrapper() {
+        let output = run_layout("V { H { Tx \"Plain\" }, Tx.lg \"Styled\" }".parse().unwrap())
+            .unwrap()
+            .to_string();
+        assert!(
+            !output.contains(". id ("),
+            "anonymous VStack/HStack should not force Stateful<Div> via .id(): {output}"
+        );
+        assert!(
+            !output.contains(":: gpui :: div ()"),
+            "plain Text should not wrap in a redundant div(): {output}"
+        );
+        assert!(output.contains(". child (\"Plain\")"), "{output}");
+        assert!(output.contains("Text :: new (\"Styled\")"), "{output}");
     }
 }

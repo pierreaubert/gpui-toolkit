@@ -25,7 +25,21 @@ use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-type IsolineContoursCache = Arc<Mutex<Option<(u64, Arc<[Contour]>)>>>;
+pub(super) struct CachedIsolineContours {
+    key: u64,
+    z: Arc<[f64]>,
+    grid_width: usize,
+    grid_height: usize,
+    contour_upsample_factor: usize,
+    x_scale_type: ScaleType,
+    y_scale_type: ScaleType,
+    x_extent: (f64, f64),
+    y_extent: (f64, f64),
+    z_extent: (f64, f64),
+    contours: Arc<[Contour]>,
+}
+
+pub(super) type IsolineContoursCache = Arc<Mutex<Option<CachedIsolineContours>>>;
 
 /// Isoline chart builder (unfilled contour lines).
 #[derive(Clone)]
@@ -159,12 +173,36 @@ impl IsolineChart {
 
     /// Compute or retrieve memoized Marching Squares `Contour`s for this chart.
     pub fn contours(&self) -> Result<Arc<[Contour]>, ChartError> {
-        let (_, _, contours) = self.resolved_axes_and_contours()?;
+        let (_, _, _, contours) = self.resolved_extents_and_contours()?;
         Ok(contours)
     }
 
     #[allow(clippy::type_complexity)]
-    fn resolved_axes_and_contours(&self) -> Result<(Vec<f64>, Vec<f64>, Arc<[Contour]>), ChartError> {
+    fn resolved_extents_and_contours(
+        &self,
+    ) -> Result<((f64, f64), (f64, f64), (f64, f64), Arc<[Contour]>), ChartError> {
+        // Consult the cache BEFORE O(W*H) Z validation/scans and axis copies.
+        // Cache entries are only populated after all validations succeed and hold
+        // a strong `Arc` reference to `z` so pointer identity cannot suffer ABA.
+        let key = self.contours_cache_key();
+        if let Ok(guard) = self.contours_cache.lock()
+            && let Some(ref cached) = *guard
+            && cached.key == key
+            && Arc::ptr_eq(&cached.z, &self.z)
+            && cached.grid_width == self.grid_width
+            && cached.grid_height == self.grid_height
+            && cached.contour_upsample_factor == self.contour_upsample_factor
+            && cached.x_scale_type == self.x_scale_type
+            && cached.y_scale_type == self.y_scale_type
+        {
+            return Ok((
+                cached.x_extent,
+                cached.y_extent,
+                cached.z_extent,
+                Arc::clone(&cached.contours),
+            ));
+        }
+
         validate_data_array(&self.z, "z")?;
         validate_grid_dimensions(&self.z, self.grid_width, self.grid_height)?;
 
@@ -185,15 +223,9 @@ impl IsolineChart {
             "log scale requires explicit positive y values",
         )?;
 
-        let key = self.contours_cache_key();
-        if let Ok(guard) = self.contours_cache.lock()
-            && let Some((cached_key, ref contours)) = *guard
-            && cached_key == key
-        {
-            return Ok((x_values, y_values, Arc::clone(contours)));
-        }
-
-        let (z_min, z_max) = extent_padded(&self.z, 0.0);
+        let x_extent = extent_padded(&x_values, 0.0);
+        let y_extent = extent_padded(&y_values, 0.0);
+        let z_extent @ (z_min, z_max) = extent_padded(&self.z, 0.0);
         let levels = self.levels.clone().unwrap_or_else(|| {
             let n = 10;
             (0..=n)
@@ -202,8 +234,8 @@ impl IsolineChart {
         });
 
         let generator = ContourGenerator::new(self.grid_width, self.grid_height)
-            .x_values(x_values.clone())
-            .y_values(y_values.clone())
+            .x_values(x_values)
+            .y_values(y_values)
             .upsample_factor(self.contour_upsample_factor)
             .x_log_interpolation(self.x_scale_type.requires_positive())
             .y_log_interpolation(self.y_scale_type.requires_positive());
@@ -211,9 +243,21 @@ impl IsolineChart {
         self.compute_count.fetch_add(1, Ordering::Relaxed);
 
         if let Ok(mut guard) = self.contours_cache.lock() {
-            *guard = Some((key, Arc::clone(&contours)));
+            *guard = Some(CachedIsolineContours {
+                key,
+                z: Arc::clone(&self.z),
+                grid_width: self.grid_width,
+                grid_height: self.grid_height,
+                contour_upsample_factor: self.contour_upsample_factor,
+                x_scale_type: self.x_scale_type,
+                y_scale_type: self.y_scale_type,
+                x_extent,
+                y_extent,
+                z_extent,
+                contours: Arc::clone(&contours),
+            });
         }
-        Ok((x_values, y_values, contours))
+        Ok((x_extent, y_extent, z_extent, contours))
     }
 
     /// Export this isoline chart as deterministic SVG.
@@ -226,18 +270,14 @@ impl IsolineChart {
         &self,
         mut options: crate::StaticSvgOptions,
     ) -> Result<String, ChartError> {
-        validate_data_array(&self.z, "z")?;
-        validate_grid_dimensions(&self.z, self.grid_width, self.grid_height)?;
+        let (x_extent, y_extent, z_domain, contours) = self.resolved_extents_and_contours()?;
         validate_dimensions(options.width, options.height)?;
         if self.show_colorbar {
             // A2: reserve room for the actual tick labels — domain = z
             // extent, the same domain draw time uses (z_domain below).
-            options.margin_right +=
-                crate::static_export::colorbar_margin_right(extent_padded(&self.z, 0.0));
+            options.margin_right += crate::static_export::colorbar_margin_right(z_domain);
         }
         crate::static_export::validate_plot_area(options)?;
-
-        let (x_values, y_values, contours) = self.resolved_axes_and_contours()?;
 
         if let Some([min, max]) = self.x_range {
             validate_scale_range(min, max, self.x_scale_type, "x_range")?;
@@ -246,12 +286,8 @@ impl IsolineChart {
             validate_scale_range(min, max, self.y_scale_type, "y_range")?;
         }
 
-        let x_domain = self
-            .x_range
-            .map_or_else(|| extent_padded(&x_values, 0.0), |[min, max]| (min, max));
-        let y_domain = self
-            .y_range
-            .map_or_else(|| extent_padded(&y_values, 0.0), |[min, max]| (min, max));
+        let x_domain = self.x_range.map_or(x_extent, |[min, max]| (min, max));
+        let y_domain = self.y_range.map_or(y_extent, |[min, max]| (min, max));
         let x_domain = if self.x_scale_type.requires_positive() {
             (x_domain.0.max(1e-10), x_domain.1)
         } else {
@@ -262,7 +298,6 @@ impl IsolineChart {
         } else {
             y_domain
         };
-        let z_domain = extent_padded(&self.z, 0.0);
 
         let layout = crate::static_export::StaticLayout::new(options)?;
         let plot_left = layout.left;
@@ -576,7 +611,8 @@ impl IsolineChart {
         let (layout_width, layout_height) = resolved_chart_dimensions(self.chart_size);
 
         validate_dimensions(layout_width, layout_height)?;
-        let (x_values, y_values, contours) = self.resolved_axes_and_contours()?;
+        let (x_extent, y_extent, (z_min, z_max), contours) =
+            self.resolved_extents_and_contours()?;
 
         // Calculate plot area (reserve space for title and axes)
         let title_height = if self.title.is_some() {
@@ -614,17 +650,8 @@ impl IsolineChart {
         }
 
         // Calculate domains with padding, or use explicit ranges if set
-        let (x_min, x_max) = if let Some([min, max]) = self.x_range {
-            (min, max)
-        } else {
-            extent_padded(&x_values, 0.0)
-        };
-        let (y_min, y_max) = if let Some([min, max]) = self.y_range {
-            (min, max)
-        } else {
-            extent_padded(&y_values, 0.0)
-        };
-        let (z_min, z_max) = extent_padded(&self.z, 0.0);
+        let (x_min, x_max) = self.x_range.map_or(x_extent, |[min, max]| (min, max));
+        let (y_min, y_max) = self.y_range.map_or(y_extent, |[min, max]| (min, max));
 
         // Build config with fixed color (no fill for isolines)
         let config = ContourConfig::from_design(&design)
@@ -1240,5 +1267,33 @@ mod tests {
                     .y_scale(y_scale),
             );
         }
+    }
+
+    #[test]
+    fn isoline_cache_hits_on_steady_state_and_revalidates_on_z_replacement() {
+        let z: Arc<[f64]> = Arc::from([1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0]);
+        let chart = isoline(&[], 3, 3).with_shared_z(Arc::clone(&z));
+        assert_eq!(chart.marching_squares_runs(), 0);
+
+        let first = chart.contours().expect("initial compute succeeds");
+        assert_eq!(chart.marching_squares_runs(), 1);
+
+        // Steady-state re-render and SVG export hit the cache without re-running Marching Squares.
+        let second = chart.contours().expect("cached compute succeeds");
+        assert!(Arc::ptr_eq(&first, &second));
+        assert_eq!(chart.marching_squares_runs(), 1);
+        chart.clone().build().expect("cached build succeeds");
+        assert_eq!(chart.marching_squares_runs(), 1);
+        chart.to_svg().expect("cached svg export succeeds");
+        assert_eq!(chart.marching_squares_runs(), 1);
+
+        // Replacing `z` with an invalid buffer misses the cache and reports the validation error.
+        let bad_z: Arc<[f64]> = Arc::from([1.0, f64::NAN, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0]);
+        let invalid = chart.clone().with_shared_z(bad_z);
+        assert!(matches!(
+            invalid.build(),
+            Err(ChartError::InvalidData { field: "z", .. })
+        ));
+        assert_eq!(chart.marching_squares_runs(), 1);
     }
 }

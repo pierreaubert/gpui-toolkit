@@ -3,16 +3,16 @@ use super::ends::ends_with_arabic_no_space_punctuation;
 use super::ends::ends_with_closing_quote;
 use super::ends::ends_with_myanmar_medial_glue;
 use super::is::is_cjk;
-use super::merge::merge_ascii_punctuation_chains;
-use super::merge::merge_glue_connected_text_runs;
-use super::merge::merge_numeric_runs;
-use super::merge::merge_url_like_runs;
-use super::merge::merge_url_query_runs;
-use super::merged_segmentation::MergedSegmentation;
+use super::merge::merge_ascii_punctuation_chains_in_place;
+use super::merge::merge_glue_connected_text_runs_in_place;
+use super::merge::merge_numeric_runs_in_place;
+use super::merge::merge_url_like_runs_in_place;
+use super::merge::merge_url_query_runs_in_place;
 use super::normalize::normalize_whitespace_normal;
 use super::normalize::normalize_whitespace_pre_wrap;
 use super::split::split_segment_by_break_kind;
 use super::types::AnalysisProfile;
+use super::types::RangeSeg;
 use super::types::SegmentBreakKind;
 use super::types::WhiteSpaceMode;
 use super::types::get_white_space_profile;
@@ -126,89 +126,86 @@ fn test_ends_with_myanmar_medial_glue() {
     assert!(!ends_with_myanmar_medial_glue(""));
 }
 
-fn seg(texts: Vec<&str>, kinds: Vec<SegmentBreakKind>) -> MergedSegmentation {
-    let len = texts.len();
-    MergedSegmentation {
-        texts: texts
-            .into_iter()
-            .map(std::string::ToString::to_string)
-            .collect(),
-        is_word_like: vec![true; len],
-        kinds,
-        starts: (0..len).collect(),
+fn range_segs(
+    texts: &[&str],
+    kinds: &[SegmentBreakKind],
+    word_like: &[bool],
+) -> (String, Vec<RangeSeg>) {
+    let mut normalized = String::new();
+    let mut segs = Vec::with_capacity(texts.len());
+    for ((&text, &kind), &is_word_like) in texts.iter().zip(kinds).zip(word_like) {
+        let start = normalized.len();
+        normalized.push_str(text);
+        let end = normalized.len();
+        segs.push(RangeSeg {
+            start,
+            end,
+            is_word_like,
+            kind,
+        });
     }
+    (normalized, segs)
 }
 
 #[test]
 fn test_merge_url_like_runs() {
-    let input = seg(
-        vec!["https:", "//", "example", ".", "com"],
-        vec![
-            SegmentBreakKind::Text,
-            SegmentBreakKind::Text,
-            SegmentBreakKind::Text,
-            SegmentBreakKind::Text,
-            SegmentBreakKind::Text,
-        ],
+    let (normalized, mut segs) = range_segs(
+        &["https:", "//", "example", ".", "com"],
+        &[SegmentBreakKind::Text; 5],
+        &[true; 5],
     );
-    let merged = merge_url_like_runs(input);
-    assert_eq!(merged.len(), 1);
-    assert_eq!(merged.texts[0], "https://example.com");
+    merge_url_like_runs_in_place(&normalized, &mut segs);
+    assert_eq!(segs.len(), 1);
+    assert_eq!(segs[0].slice(&normalized), "https://example.com");
 }
 
 #[test]
 fn test_merge_url_query_runs() {
-    let input = seg(
-        vec!["http://x?", "a=1"],
-        vec![SegmentBreakKind::Text, SegmentBreakKind::Text],
+    let (normalized, mut segs) = range_segs(
+        &["http://x?", "a=1"],
+        &[SegmentBreakKind::Text; 2],
+        &[true; 2],
     );
-    let merged = merge_url_query_runs(input);
-    assert_eq!(merged.len(), 2);
-    assert_eq!(merged.texts[0], "http://x?");
-    assert_eq!(merged.texts[1], "a=1");
+    merge_url_query_runs_in_place(&normalized, &mut segs);
+    assert_eq!(segs.len(), 2);
+    assert_eq!(segs[0].slice(&normalized), "http://x?");
+    assert_eq!(segs[1].slice(&normalized), "a=1");
 }
 
 #[test]
 fn test_merge_numeric_runs() {
-    let input = seg(
-        vec!["1", ",", "234", ".", "56"],
-        vec![
-            SegmentBreakKind::Text,
-            SegmentBreakKind::Text,
-            SegmentBreakKind::Text,
-            SegmentBreakKind::Text,
-            SegmentBreakKind::Text,
-        ],
+    let (normalized, mut segs) = range_segs(
+        &["1", ",", "234", ".", "56"],
+        &[SegmentBreakKind::Text; 5],
+        &[true; 5],
     );
-    let merged = merge_numeric_runs(input);
-    assert_eq!(merged.len(), 1);
-    assert_eq!(merged.texts[0], "1,234.56");
+    merge_numeric_runs_in_place(&normalized, &mut segs);
+    assert_eq!(segs.len(), 1);
+    assert_eq!(segs[0].slice(&normalized), "1,234.56");
 }
 
 #[test]
 fn test_merge_ascii_punctuation_chains() {
-    let input = seg(
-        vec!["a,", "b;"],
-        vec![SegmentBreakKind::Text, SegmentBreakKind::Text],
+    let (normalized, mut segs) = range_segs(
+        &["a,", "b;"],
+        &[SegmentBreakKind::Text; 2],
+        &[true; 2],
     );
-    let mut input = input;
-    input.is_word_like = vec![true; 2];
-    let merged = merge_ascii_punctuation_chains(input);
-    assert_eq!(merged.len(), 1);
-    assert_eq!(merged.texts[0], "a,b;");
+    merge_ascii_punctuation_chains_in_place(&normalized, &mut segs);
+    assert_eq!(segs.len(), 1);
+    assert_eq!(segs[0].slice(&normalized), "a,b;");
 }
 
 #[test]
 fn test_merge_glue_connected_text_runs() {
-    let input = MergedSegmentation {
-        texts: vec!["\u{00A0}".to_string(), "word".to_string()],
-        is_word_like: vec![false, true],
-        kinds: vec![SegmentBreakKind::Glue, SegmentBreakKind::Text],
-        starts: vec![0, 1],
-    };
-    let merged = merge_glue_connected_text_runs(input);
-    assert_eq!(merged.len(), 1);
-    assert_eq!(merged.texts[0], "\u{00A0}word");
+    let (normalized, mut segs) = range_segs(
+        &["\u{00A0}", "word"],
+        &[SegmentBreakKind::Glue, SegmentBreakKind::Text],
+        &[false, true],
+    );
+    merge_glue_connected_text_runs_in_place(&mut segs);
+    assert_eq!(segs.len(), 1);
+    assert_eq!(segs[0].slice(&normalized), "\u{00A0}word");
 }
 
 #[test]

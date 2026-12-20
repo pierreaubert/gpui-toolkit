@@ -16,8 +16,8 @@ use gpui::{
     Pixels, Rems, Rgba, SharedString, Stateful, Window, div, px, rems,
 };
 use gpui_design::DesignSystem;
+use rustc_hash::FxHashMap;
 use std::cell::RefCell;
-use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -28,8 +28,8 @@ use std::sync::Arc;
 const MAX_ICON_BUTTON_FOCUS_HANDLES: usize = 1024;
 
 thread_local! {
-    static ICON_BUTTON_FOCUS_HANDLES: RefCell<HashMap<ElementId, FocusHandle>> =
-        RefCell::new(HashMap::new());
+    static ICON_BUTTON_FOCUS_HANDLES: RefCell<FxHashMap<ElementId, FocusHandle>> =
+        RefCell::new(FxHashMap::default());
 }
 
 fn icon_button_focus_handle(id: &ElementId, cx: &mut App) -> FocusHandle {

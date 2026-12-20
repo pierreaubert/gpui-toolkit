@@ -1,4 +1,4 @@
-use super::merged_segmentation::MergedSegmentation;
+use super::types::RangeSeg;
 use super::types::SegmentBreakKind;
 
 pub fn is_cjk(s: &str) -> bool {
@@ -294,36 +294,23 @@ pub(super) fn is_url_scheme_segment(text: &str) -> bool {
     chars.all(|c| c.is_ascii_alphanumeric() || c == '+' || c == '.' || c == '-')
 }
 
-#[allow(dead_code)]
-fn is_url_like_run_start(seg: &MergedSegmentation, index: usize) -> bool {
-    let text = &seg.texts[index];
-    if text.starts_with("www.") {
-        return true;
-    }
-    is_url_scheme_segment(text)
-        && index + 1 < seg.len()
-        && seg.kinds[index + 1] == SegmentBreakKind::Text
-        && seg.texts[index + 1] == "//"
-}
-
 pub(super) fn is_url_query_boundary_segment(text: &str) -> bool {
     text.contains('?') && (text.contains("://") || text.starts_with("www."))
 }
 
-pub(super) fn is_url_like_run_start_raw(
-    texts: &[String],
-    kinds: &[SegmentBreakKind],
+pub(super) fn is_url_like_run_start_range(
+    normalized: &str,
+    segs: &[RangeSeg],
     index: usize,
-    len: usize,
 ) -> bool {
-    let text = &texts[index];
+    let text = segs[index].slice(normalized);
     if text.starts_with("www.") {
         return true;
     }
     is_url_scheme_segment(text)
-        && index + 1 < len
-        && kinds[index + 1] == SegmentBreakKind::Text
-        && texts[index + 1] == "//"
+        && index + 1 < segs.len()
+        && segs[index + 1].kind == SegmentBreakKind::Text
+        && segs[index + 1].slice(normalized) == "//"
 }
 
 pub(super) fn is_numeric_joiner(ch: char) -> bool {

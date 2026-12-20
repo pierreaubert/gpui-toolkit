@@ -60,6 +60,16 @@ fn f64_bytes(values: &[f64]) -> Vec<u8> {
     out
 }
 
+fn positions_bytes(positions: &[[f64; 3]]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(positions.len() * 24);
+    for p in positions {
+        out.extend_from_slice(&p[0].to_le_bytes());
+        out.extend_from_slice(&p[1].to_le_bytes());
+        out.extend_from_slice(&p[2].to_le_bytes());
+    }
+    out
+}
+
 fn u32_bytes(values: &[u32]) -> Vec<u8> {
     let mut out = Vec::with_capacity(values.len() * 4);
     for v in values {
@@ -100,12 +110,29 @@ fn escape_xml_text(value: &str) -> String {
 
 /// Reverses the named XML entities the writer emits.
 fn unescape_xml(value: &str) -> String {
+    if !value.contains('&') {
+        return value.to_string();
+    }
     value
         .replace("&quot;", "\"")
         .replace("&apos;", "'")
         .replace("&lt;", "<")
         .replace("&gt;", ">")
         .replace("&amp;", "&")
+}
+
+/// Extracts `key="..."` from an XML start tag without allocating a search pattern.
+fn xml_attr<'a>(tag: &'a str, key: &str) -> &'a str {
+    let mut rest = tag;
+    while let Some(pos) = rest.find(key) {
+        let after = &rest[pos + key.len()..];
+        if let Some(quoted) = after.strip_prefix("=\"") {
+            let end = quoted.find('"').unwrap_or(quoted.len());
+            return &quoted[..end];
+        }
+        rest = after;
+    }
+    ""
 }
 
 /// Sidecar file stem: only safe filename characters survive, so a
@@ -155,8 +182,7 @@ pub fn write_xdmf(dataset: &DataSet) -> XdmfBundle {
     let base = sanitize_file_stem(&dataset.id);
     let mut binaries: Vec<(String, Vec<u8>)> = Vec::new();
     let points_file = format!("{base}_points.bin");
-    let points: Vec<f64> = dataset.positions.iter().flatten().copied().collect();
-    binaries.push((points_file.clone(), f64_bytes(&points)));
+    binaries.push((points_file.clone(), positions_bytes(&dataset.positions)));
 
     // Mixed topology stream: [type, nodes...] per cell.
     let mut stream: Vec<u32> = Vec::new();
@@ -332,7 +358,9 @@ pub fn read_xdmf(xml: &str, resolve: impl Fn(&str) -> Option<Vec<u8>>) -> Result
         .collect();
 
     let stream = load_u32("topology")?;
-    let mut raw_cells: Vec<(CellType, Vec<u32>)> = Vec::new();
+    let mut types: Vec<CellType> = Vec::new();
+    let mut offsets: Vec<u64> = vec![0];
+    let mut connectivity: Vec<u32> = Vec::with_capacity(stream.len());
     let mut cursor = 0usize;
     while cursor < stream.len() {
         let kind = from_xdmf_code(stream[cursor])
@@ -351,11 +379,17 @@ pub fn read_xdmf(xml: &str, resolve: impl Fn(&str) -> Option<Vec<u8>>) -> Result
         if cursor + n > stream.len() {
             return Err("topology stream is truncated".into());
         }
-        raw_cells.push((kind, stream[cursor..cursor + n].to_vec()));
+        types.push(kind);
+        connectivity.extend_from_slice(&stream[cursor..cursor + n]);
+        offsets.push(connectivity.len() as u64);
         cursor += n;
     }
-    let refs: Vec<(CellType, &[u32])> = raw_cells.iter().map(|(t, n)| (*t, n.as_slice())).collect();
-    let mut dataset = DataSet::new("xdmf", positions, Cells::from_cells(&refs));
+    let cells = Cells {
+        types: types.into(),
+        offsets: offsets.into(),
+        connectivity: connectivity.into(),
+    };
+    let mut dataset = DataSet::new("xdmf", positions, cells);
 
     // Attributes appear as <Attribute Name=.. Center=..><DataItem Name=../>.
     for (name, center, attribute_type) in parse_attributes(xml) {
@@ -365,9 +399,9 @@ pub fn read_xdmf(xml: &str, resolve: impl Fn(&str) -> Option<Vec<u8>>) -> Result
         } else {
             Association::Point
         };
-        let mut field = match (attribute_type.as_str(), values.len()) {
+        let mut field = match (attribute_type, values.len()) {
             ("Vector", n) if n % 3 == 0 => Field::vector(
-                name.clone(),
+                name,
                 values
                     .as_chunks::<3>()
                     .0
@@ -376,7 +410,7 @@ pub fn read_xdmf(xml: &str, resolve: impl Fn(&str) -> Option<Vec<u8>>) -> Result
                     .collect::<Vec<_>>(),
             ),
             ("Tensor6", n) if n % 6 == 0 => {
-                let mut f = Field::scalar(name.clone(), Vec::<f64>::new());
+                let mut f = Field::scalar(name, Vec::<f64>::new());
                 f.data = FieldData::Tensor(
                     values
                         .as_chunks::<6>()
@@ -388,7 +422,7 @@ pub fn read_xdmf(xml: &str, resolve: impl Fn(&str) -> Option<Vec<u8>>) -> Result
                 );
                 f
             }
-            _ => Field::scalar(name.clone(), values),
+            _ => Field::scalar(name, values),
         };
         field.association = association;
         match association {
@@ -405,7 +439,7 @@ pub fn read_xdmf(xml: &str, resolve: impl Fn(&str) -> Option<Vec<u8>>) -> Result
 }
 
 /// `(name, dimensions, file)` per `DataItem` element.
-fn parse_data_items(xml: &str) -> Vec<(String, String, String)> {
+fn parse_data_items(xml: &str) -> Vec<(String, &str, String)> {
     let mut items = Vec::new();
     let mut rest = xml;
     while let Some(start) = rest.find("<DataItem") {
@@ -414,26 +448,22 @@ fn parse_data_items(xml: &str) -> Vec<(String, String, String)> {
             break;
         };
         let tag = &after[..tag_end];
-        let attr = |key: &str| -> String {
-            let pattern = format!("{key}=\"");
-            tag.find(&pattern).map_or_default(|i| {
-                let from = i + pattern.len();
-                let to = tag[from..].find('"').map_or(tag.len(), |e| from + e);
-                tag[from..to].to_string()
-            })
-        };
         let close = after[tag_end..]
             .find("</DataItem>")
             .map_or(after.len(), |c| tag_end + c);
-        let file = after[tag_end + 1..close].trim().to_string();
-        items.push((unescape_xml(&attr("Name")), attr("Dimensions"), unescape_xml(&file)));
+        let file = after[tag_end + 1..close].trim();
+        items.push((
+            unescape_xml(xml_attr(tag, "Name")),
+            xml_attr(tag, "Dimensions"),
+            unescape_xml(file),
+        ));
         rest = &after[(close + 11).min(after.len())..];
     }
     items
 }
 
 /// `(name, center, attribute_type)` per `Attribute` element.
-fn parse_attributes(xml: &str) -> Vec<(String, String, String)> {
+fn parse_attributes(xml: &str) -> Vec<(String, &str, &str)> {
     let mut out = Vec::new();
     let mut rest = xml;
     while let Some(start) = rest.find("<Attribute") {
@@ -442,15 +472,11 @@ fn parse_attributes(xml: &str) -> Vec<(String, String, String)> {
             break;
         };
         let tag = &after[..tag_end];
-        let attr = |key: &str| -> String {
-            let pattern = format!("{key}=\"");
-            tag.find(&pattern).map_or_default(|i| {
-                let from = i + pattern.len();
-                let to = tag[from..].find('"').map_or(tag.len(), |e| from + e);
-                tag[from..to].to_string()
-            })
-        };
-        out.push((unescape_xml(&attr("Name")), attr("Center"), attr("AttributeType")));
+        out.push((
+            unescape_xml(xml_attr(tag, "Name")),
+            xml_attr(tag, "Center"),
+            xml_attr(tag, "AttributeType"),
+        ));
         rest = &after[tag_end..];
     }
     out

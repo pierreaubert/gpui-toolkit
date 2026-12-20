@@ -170,3 +170,23 @@ fn selected_typed_row_changes_after_a_patch() {
     assert!(!updated.row(0).unwrap().2);
     assert!(updated.row(1).unwrap().2);
 }
+
+#[::core::prelude::v1::test]
+fn table_cell_cache_bounds_entries_and_updates_in_place() {
+    let mut cache = super::TableCellCache::new(3);
+    let first = cache.get_or_insert((0, 0), "alpha");
+    assert_eq!(first.as_ref(), "alpha");
+    let hit = cache.get_or_insert((0, 0), "alpha");
+    assert_eq!(hit.as_ref(), "alpha");
+    assert_eq!(cache.len(), 1);
+
+    let updated = cache.get_or_insert((0, 0), "beta");
+    assert_eq!(updated.as_ref(), "beta");
+    assert_eq!(cache.len(), 1);
+
+    cache.get_or_insert((0, 1), "c1");
+    cache.get_or_insert((0, 2), "c2");
+    cache.get_or_insert((0, 3), "c3");
+    cache.get_or_insert((0, 4), "c4");
+    assert_eq!(cache.len(), 3);
+}

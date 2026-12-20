@@ -23,16 +23,16 @@ fn bench_momentum(c: &mut Criterion) {
     group.bench_function("velocity_tracker_record_20_then_velocity", |b| {
         b.iter(|| {
             let mut tracker = VelocityTracker::new();
-            for index in 0..20_u32 {
+            for index in 0..20_u16 {
                 tracker.record_at(
-                    index as f32 * 8.0,
+                    f32::from(index) * 8.0,
                     0.0,
-                    base + sample_dt * index,
+                    base + sample_dt * u32::from(index),
                 );
             }
             let v = tracker.velocity_at(base + sample_dt * 19 + Duration::from_millis(4));
             debug_assert!(v.0 > 0.0);
-            v
+            black_box(v)
         });
     });
     group.bench_function("momentum_scroller_fling_step", |b| {
@@ -41,7 +41,25 @@ fn bench_momentum(c: &mut Criterion) {
             scroller.fling_at(black_box(2_000.0), 0.0, 0.0, 0.0, base);
             let delta = scroller.step_at(base + frame_dt);
             debug_assert!(delta.is_some());
-            delta
+            black_box(delta)
+        });
+    });
+    group.bench_function("momentum_scroller_decay_60_frames", |b| {
+        let mut scroller = MomentumScroller::new();
+        b.iter(|| {
+            scroller.fling_at(black_box(2_500.0), black_box(-1_200.0), 0.0, 0.0, base);
+            let mut now = base;
+            let mut total_dx = 0.0_f32;
+            let mut steps = 0_u32;
+            for _ in 0..60_u32 {
+                now += frame_dt;
+                if let Some(delta) = scroller.step_at(now) {
+                    total_dx += delta.dx;
+                    steps += 1;
+                }
+            }
+            debug_assert_eq!(steps, 60);
+            black_box((total_dx, steps))
         });
     });
     group.finish();

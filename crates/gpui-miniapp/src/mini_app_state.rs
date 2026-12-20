@@ -88,11 +88,11 @@ pub fn theme_from_name(name: &str) -> Option<ThemeVariant> {
 /// values like `"EN"`, `" fr "`, and `"ja"` all resolve.
 #[must_use]
 pub fn language_from_code(code: &str) -> Option<Language> {
-    let code = code.trim().to_ascii_lowercase();
+    let code = code.trim();
     Language::all()
         .iter()
         .copied()
-        .find(|language| language.code() == code)
+        .find(|language| language.code().eq_ignore_ascii_case(code))
 }
 
 fn parse_positive_size(value: &str) -> Option<f32> {
@@ -103,10 +103,21 @@ fn parse_positive_size(value: &str) -> Option<f32> {
 }
 
 fn parse_bool(value: &str) -> Option<bool> {
-    match value.trim().to_ascii_lowercase().as_str() {
-        "true" | "1" | "yes" | "on" => Some(true),
-        "false" | "0" | "no" | "off" => Some(false),
-        _ => None,
+    let value = value.trim();
+    if value.eq_ignore_ascii_case("true")
+        || value == "1"
+        || value.eq_ignore_ascii_case("yes")
+        || value.eq_ignore_ascii_case("on")
+    {
+        Some(true)
+    } else if value.eq_ignore_ascii_case("false")
+        || value == "0"
+        || value.eq_ignore_ascii_case("no")
+        || value.eq_ignore_ascii_case("off")
+    {
+        Some(false)
+    } else {
+        None
     }
 }
 

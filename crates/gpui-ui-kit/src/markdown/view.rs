@@ -11,7 +11,7 @@ use super::parser::{
 };
 use super::stream::MarkdownStreamBuffer;
 use super::table::{estimate_text_block_height, render_gfm_table};
-use super::{MarkdownSize, MarkdownTheme};
+use super::{MarkdownSize, MarkdownTheme, indexed_md_id};
 use crate::accessibility::{
     AccessibilityExt, AccessibilityNode, AriaProps, AriaRole, AriaState, apply_native_accessibility,
 };
@@ -28,7 +28,7 @@ use gpui::{
     MouseButton, ScrollHandle, SharedString, Stateful, Window, div, list, px,
 };
 use gpui_design::DesignSystem;
-use std::collections::HashMap;
+use rustc_hash::FxHashMap;
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -128,7 +128,7 @@ struct RenderEnv {
     image_policy: MarkdownImagePolicy,
     on_toggle_task: Option<TaskToggleCallback>,
     link_handlers: InlineLinkHandlers,
-    custom_fences: Rc<HashMap<String, CustomFenceRenderer>>,
+    custom_fences: Rc<FxHashMap<String, CustomFenceRenderer>>,
     lightbox_state: gpui::Entity<Option<ActiveLightboxImage>>,
     selection_state: Option<gpui::Entity<SelectionState>>,
 }
@@ -234,7 +234,7 @@ pub struct MarkdownView {
     image_policy: MarkdownImagePolicy,
     on_toggle_task: Option<TaskToggleCallback>,
     on_link_click: Option<LinkClickCallback>,
-    custom_fences: HashMap<String, CustomFenceRenderer>,
+    custom_fences: FxHashMap<String, CustomFenceRenderer>,
     aria_label: Option<SharedString>,
     aria_role: Option<AriaRole>,
 }
@@ -258,7 +258,7 @@ impl MarkdownView {
             image_policy: MarkdownImagePolicy::default(),
             on_toggle_task: None,
             on_link_click: None,
-            custom_fences: HashMap::new(),
+            custom_fences: FxHashMap::default(),
             aria_label: None,
             aria_role: None,
         }
@@ -506,10 +506,10 @@ impl RenderOnce for MarkdownView {
             state_entity
         });
 
-        let toc_lookup: Rc<HashMap<String, usize>> = Rc::new(
+        let toc_lookup: Rc<FxHashMap<SharedString, usize>> = Rc::new(
             doc.toc
                 .iter()
-                .map(|e| (e.slug.to_string(), e.block_index))
+                .map(|e| (e.slug.clone(), e.block_index))
                 .collect(),
         );
         let jump_virt = virt_state_opt.clone();
@@ -769,9 +769,9 @@ fn render_toc_panel(
 
     for (idx, entry) in toc.iter().enumerate() {
         let indent_px = f32::from(entry.level.saturating_sub(1)) * 12.0;
-        let slug = entry.slug.to_string();
+        let slug = entry.slug.clone();
         let jump = on_anchor_jump.clone();
-        let item_id = ElementId::from((root_id.clone(), format!("toc-item-{idx}")));
+        let item_id = indexed_md_id(root_id, "md-toc-item", idx);
         nav = nav.child(
             apply_native_accessibility(
                 div()
@@ -781,7 +781,7 @@ fn render_toc_panel(
                     .text_color(global_theme.accent)
                     .cursor_pointer()
                     .on_mouse_down(MouseButton::Left, move |_, window, cx| {
-                        jump(&slug, window, cx);
+                        jump(slug.as_ref(), window, cx);
                     })
                     .child(entry.title.clone()),
                 entry.title.clone(),
@@ -804,7 +804,7 @@ fn render_top_level_block(
     window: &mut Window,
     cx: &mut App,
 ) -> Stateful<Div> {
-    let block_id = ElementId::from((env.root_id.clone(), format!("blk-{block_idx}")));
+    let block_id = indexed_md_id(&env.root_id, "md-blk", block_idx);
     let inner = render_md_block(block_id.clone(), block, env, window, cx);
 
     let Some(sel_entity) = &env.selection_state else {
@@ -817,7 +817,7 @@ fn render_top_level_block(
         .is_some_and(|r| r.contains(&block_idx));
 
     let sel_for_click = sel_entity.clone();
-    let wrapper_id = ElementId::from((env.root_id.clone(), format!("sel-wrap-{block_idx}")));
+    let wrapper_id = indexed_md_id(&env.root_id, "md-sel-wrap", block_idx);
     let mut wrapper = div()
         .id(wrapper_id)
         .w_full()
@@ -857,11 +857,7 @@ fn render_md_block(
     cx: &mut App,
 ) -> Stateful<Div> {
     match block {
-        MdBlock::Heading {
-            level,
-            slug,
-            inline,
-        } => {
+        MdBlock::Heading { level, inline, .. } => {
             let props = AriaProps::with_role(AriaRole::Heading).level(*level);
             cx.register_accessible(AccessibilityNode {
                 element_id: id.clone(),
@@ -869,7 +865,7 @@ fn render_md_block(
                 props: props.clone(),
             });
 
-            let inline_id = ElementId::from((id.clone(), format!("h-in-{slug}")));
+            let inline_id = ElementId::from((id.clone(), "md-h-in"));
             let mut heading = div()
                 .id(id)
                 .w_full()
@@ -993,7 +989,7 @@ fn render_md_block(
                 .gap(px(env.design.spacing.control_gap * 0.75))
                 .text_color(env.theme.quote);
             for (idx, child) in blocks.iter().enumerate() {
-                let child_id = ElementId::from((id.clone(), format!("bq-{idx}")));
+                let child_id = indexed_md_id(&id, "md-bq", idx);
                 col = col.child(render_md_block(child_id, child, env, window, cx));
             }
             div()
@@ -1064,7 +1060,7 @@ fn render_list_block(
         .gap_1();
 
     for (idx, item) in items.iter().enumerate() {
-        let item_id = ElementId::from((id.clone(), format!("li-{idx}")));
+        let item_id = indexed_md_id(&id, "md-li", idx);
         let marker = if let Some(checked) = item.checked {
             let cb_id = ElementId::from((item_id.clone(), "task-cb"));
             let cb_size = match env.size {
@@ -1108,7 +1104,7 @@ fn render_list_block(
             .gap_1()
             .text_color(env.theme.body);
         for (b_idx, child) in item.blocks.iter().enumerate() {
-            let child_id = ElementId::from((item_id.clone(), format!("b-{b_idx}")));
+            let child_id = indexed_md_id(&item_id, "md-li-b", b_idx);
             content_col = content_col.child(render_md_block(child_id, child, env, window, cx));
         }
 
@@ -1171,7 +1167,7 @@ fn render_alert_block(
         );
 
     for (idx, child) in blocks.iter().enumerate() {
-        let child_id = ElementId::from((id.clone(), format!("al-{idx}")));
+        let child_id = indexed_md_id(&id, "md-al", idx);
         content = content.child(render_md_block(child_id, child, env, window, cx));
     }
 
@@ -1344,7 +1340,7 @@ fn render_details_block(
             .flex_col()
             .gap_2();
         for (idx, child) in blocks.iter().enumerate() {
-            let child_id = ElementId::from((id.clone(), format!("det-{idx}")));
+            let child_id = indexed_md_id(&id, "md-det", idx);
             body = body.child(render_md_block(child_id, child, env, window, cx));
         }
         card = card.child(body);
@@ -1375,10 +1371,10 @@ fn render_footnotes_section(
         .text_color(env.theme.quote);
 
     for (idx, fn_def) in footnotes.iter().enumerate() {
-        let row_id = ElementId::from((root_id.clone(), format!("fn-row-{idx}")));
+        let row_id = indexed_md_id(root_id, "md-fn-row", idx);
         let mut content = div().flex_1().min_w_0().flex().flex_col().gap_1();
         for (b_idx, block) in fn_def.blocks.iter().enumerate() {
-            let b_id = ElementId::from((row_id.clone(), format!("b-{b_idx}")));
+            let b_id = indexed_md_id(&row_id, "md-fn-b", b_idx);
             content = content.child(render_md_block(b_id, block, env, window, cx));
         }
         section = section.child(

@@ -6,7 +6,6 @@
 use crate::TransformError;
 use crate::threshold::ThresholdMode;
 use gpui_mesh::{CellType, DataSet};
-use std::collections::BTreeSet;
 
 /// Canonical 1-skeleton edge tables for VTK volume cells, as local node-index
 /// pairs. Node rings are complete edge sets only for ring-ordered surface
@@ -72,7 +71,11 @@ pub fn smooth(
     iterations: usize,
 ) -> Result<DataSet, TransformError> {
     dataset.validate()?;
-    let mut adjacency: Vec<BTreeSet<u32>> = vec![BTreeSet::new(); dataset.point_count()];
+    if iterations == 0 {
+        return Ok(dataset.clone());
+    }
+    let point_count = dataset.point_count();
+    let mut directed: Vec<(u32, u32)> = Vec::with_capacity(dataset.cells.connectivity.len() * 3);
     for cell in 0..dataset.cell_count() {
         let nodes = dataset.cells.cell(cell).unwrap_or(&[]);
         match dataset.cells.types[cell] {
@@ -85,8 +88,8 @@ pub fn smooth(
                 };
                 for &(a, b) in edges {
                     if let (Some(&x), Some(&y)) = (nodes.get(a), nodes.get(b)) {
-                        adjacency[x as usize].insert(y);
-                        adjacency[y as usize].insert(x);
+                        directed.push((x, y));
+                        directed.push((y, x));
                     }
                 }
             }
@@ -94,44 +97,83 @@ pub fn smooth(
             // plus the first-last wrap form their complete edge set.
             _ => {
                 for w in nodes.windows(2) {
-                    adjacency[w[0] as usize].insert(w[1]);
-                    adjacency[w[1] as usize].insert(w[0]);
+                    directed.push((w[0], w[1]));
+                    directed.push((w[1], w[0]));
                 }
                 if nodes.len() > 2
                     && let (Some(&first), Some(&last)) = (nodes.first(), nodes.last())
                 {
-                    adjacency[first as usize].insert(last);
-                    adjacency[last as usize].insert(first);
+                    directed.push((first, last));
+                    directed.push((last, first));
                 }
             }
         }
     }
+    // Flat CSR adjacency: sort + dedup yields identical ascending neighbour
+    // order to per-vertex `BTreeSet<u32>` with O(1) allocations.
+    directed.sort_unstable();
+    directed.dedup();
+    let mut offsets = vec![0usize; point_count + 1];
+    let mut neighbors = Vec::with_capacity(directed.len());
+    for &(u, v) in &directed {
+        offsets[u as usize + 1] += 1;
+        neighbors.push(v);
+    }
+    for i in 1..=point_count {
+        offsets[i] += offsets[i - 1];
+    }
+    drop(directed);
+
     let mut positions: Vec<[f64; 3]> = dataset.positions.as_ref().to_vec();
-    for _ in 0..iterations {
-        let next: Vec<[f64; 3]> = positions
-            .iter()
-            .enumerate()
-            .map(|(i, p)| {
-                let neighbours = &adjacency[i];
-                if neighbours.is_empty() {
-                    return *p;
+    if point_count >= 4096 {
+        for _ in 0..iterations {
+            positions = crate::parallel::parallel_map(point_count, |i| {
+                let p = positions[i];
+                let adj = &neighbors[offsets[i]..offsets[i + 1]];
+                if adj.is_empty() {
+                    return p;
                 }
                 let mut avg = [0.0; 3];
-                for &n in neighbours {
+                for &n in adj {
                     let q = positions[n as usize];
                     avg[0] += q[0];
                     avg[1] += q[1];
                     avg[2] += q[2];
                 }
-                let inv = 1.0 / neighbours.len() as f64;
+                let inv = 1.0 / adj.len() as f64;
                 [
                     p[0] + lambda * (avg[0] * inv - p[0]),
                     p[1] + lambda * (avg[1] * inv - p[1]),
                     p[2] + lambda * (avg[2] * inv - p[2]),
                 ]
-            })
-            .collect();
-        positions = next;
+            });
+        }
+    } else {
+        let mut next: Vec<[f64; 3]> = vec![[0.0; 3]; point_count];
+        for _ in 0..iterations {
+            for i in 0..point_count {
+                let p = positions[i];
+                let adj = &neighbors[offsets[i]..offsets[i + 1]];
+                if adj.is_empty() {
+                    next[i] = p;
+                    continue;
+                }
+                let mut avg = [0.0; 3];
+                for &n in adj {
+                    let q = positions[n as usize];
+                    avg[0] += q[0];
+                    avg[1] += q[1];
+                    avg[2] += q[2];
+                }
+                let inv = 1.0 / adj.len() as f64;
+                next[i] = [
+                    p[0] + lambda * (avg[0] * inv - p[0]),
+                    p[1] + lambda * (avg[1] * inv - p[1]),
+                    p[2] + lambda * (avg[2] * inv - p[2]),
+                ];
+            }
+            std::mem::swap(&mut positions, &mut next);
+        }
     }
     let mut out = dataset.clone();
     out.positions = positions.into();

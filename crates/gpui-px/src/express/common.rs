@@ -898,29 +898,30 @@ impl PreparedExpressChart {
         let plot_h = self.plot_height;
         let prims = Arc::clone(&self.primitives);
 
-        // Legacy GPUI PathBuilder canvas fallback
-        let legacy_prims = Arc::clone(&prims);
-        let legacy_canvas = canvas(
-            move |bounds, _, _| (Arc::clone(&legacy_prims), bounds),
-            move |_, (prims, bounds), window, _| {
-                let ox = f64::from(f32::from(bounds.origin.x));
-                let oy = f64::from(f32::from(bounds.origin.y));
-                let bw = f64::from(f32::from(bounds.size.width)).max(1.0);
-                let bh = f64::from(f32::from(bounds.size.height)).max(1.0);
-                let sx = if plot_w > 0.0 {
-                    bw / f64::from(plot_w)
-                } else {
-                    1.0
-                };
-                let sy = if plot_h > 0.0 {
-                    bh / f64::from(plot_h)
-                } else {
-                    1.0
-                };
-                paint_primitives_gpui_canvas(&prims, ox, oy, sx, sy, window);
-            },
-        )
-        .size_full();
+        let build_legacy_canvas = |legacy_prims: Arc<[DrawPrimitive]>| {
+            canvas(
+                move |bounds, _, _| (Arc::clone(&legacy_prims), bounds),
+                move |_, (prims, bounds), window, _| {
+                    let ox = f64::from(f32::from(bounds.origin.x));
+                    let oy = f64::from(f32::from(bounds.origin.y));
+                    let bw = f64::from(f32::from(bounds.size.width)).max(1.0);
+                    let bh = f64::from(f32::from(bounds.size.height)).max(1.0);
+                    let sx = if plot_w > 0.0 {
+                        bw / f64::from(plot_w)
+                    } else {
+                        1.0
+                    };
+                    let sy = if plot_h > 0.0 {
+                        bh / f64::from(plot_h)
+                    } else {
+                        1.0
+                    };
+                    paint_primitives_gpui_canvas(&prims, ox, oy, sx, sy, window);
+                },
+            )
+            .size_full()
+            .into_any_element()
+        };
 
         let vector_layer: gpui::AnyElement = {
             #[cfg(feature = "vello")]
@@ -937,11 +938,11 @@ impl PreparedExpressChart {
                 .absolute()
                 .into_any_element()
             } else {
-                legacy_canvas.into_any_element()
+                build_legacy_canvas(Arc::clone(&prims))
             }
             #[cfg(not(feature = "vello"))]
             {
-                legacy_canvas.into_any_element()
+                build_legacy_canvas(Arc::clone(&prims))
             }
         };
 
@@ -1666,7 +1667,7 @@ fn build_vello_scene(
     width: f32,
     height: f32,
 ) -> d3rs::vello2d::ChartScene {
-    use d3rs::vello2d::kurbo::{Affine, BezPath, PathEl, Rect, Stroke};
+    use d3rs::vello2d::kurbo::{Affine, BezPath, PathEl, Stroke};
 
     let sx = if source_w > 0.0 {
         f64::from(width) / f64::from(source_w)
@@ -1693,17 +1694,35 @@ fn build_vello_scene(
                 stroke,
                 ..
             } => {
-                let rect = Rect::new(x * sx, y * sy, (x + w) * sx, (y + h) * sy);
-                if let Some((c, a)) = fill {
-                    scene.fill_rounded_rect(rect, rx * s, vello_brush(*c, *a));
+                if fill.is_none() && stroke.is_none() {
+                    continue;
                 }
-                if let Some((c, sw, a)) = stroke {
-                    use d3rs::vello2d::kurbo::Shape as _;
-                    scene.stroke_path(
-                        rect.to_path(0.1),
-                        Stroke::new((f64::from(*sw) * s).max(0.5)),
-                        vello_brush(*c, *a),
-                    );
+                let x0 = x * sx;
+                let y0 = y * sy;
+                let x1 = (x + w) * sx;
+                let y1 = (y + h) * sy;
+                let mut bp = BezPath::new();
+                crate::push_rounded_rect_path(&mut bp, x0, y0, x1, y1, rx * s);
+                match (fill, stroke) {
+                    (Some((fc, fa)), Some((sc, sw, sa))) => {
+                        scene.fill_path(bp.clone(), vello_brush(*fc, *fa));
+                        scene.stroke_path(
+                            bp,
+                            Stroke::new((f64::from(*sw) * s).max(0.5)),
+                            vello_brush(*sc, *sa),
+                        );
+                    }
+                    (Some((fc, fa)), None) => {
+                        scene.fill_path(bp, vello_brush(*fc, *fa));
+                    }
+                    (None, Some((sc, sw, sa))) => {
+                        scene.stroke_path(
+                            bp,
+                            Stroke::new((f64::from(*sw) * s).max(0.5)),
+                            vello_brush(*sc, *sa),
+                        );
+                    }
+                    (None, None) => {}
                 }
             }
             DrawPrimitive::Circle {
@@ -1714,17 +1733,32 @@ fn build_vello_scene(
                 stroke,
                 ..
             } => {
-                let rad = (r * s).max(0.5);
-                if let Some((c, a)) = fill {
-                    scene.fill_circle(cx * sx, cy * sy, rad, vello_brush(*c, *a));
+                if fill.is_none() && stroke.is_none() {
+                    continue;
                 }
-                if let Some((c, sw, a)) = stroke {
-                    use d3rs::vello2d::kurbo::{Circle, Shape as _};
-                    scene.stroke_path(
-                        Circle::new((cx * sx, cy * sy), rad).to_path(0.1),
-                        Stroke::new((f64::from(*sw) * s).max(0.5)),
-                        vello_brush(*c, *a),
-                    );
+                let rad = (r * s).max(0.5);
+                let mut bp = BezPath::new();
+                crate::push_circle_path(&mut bp, cx * sx, cy * sy, rad);
+                match (fill, stroke) {
+                    (Some((fc, fa)), Some((sc, sw, sa))) => {
+                        scene.fill_path(bp.clone(), vello_brush(*fc, *fa));
+                        scene.stroke_path(
+                            bp,
+                            Stroke::new((f64::from(*sw) * s).max(0.5)),
+                            vello_brush(*sc, *sa),
+                        );
+                    }
+                    (Some((fc, fa)), None) => {
+                        scene.fill_path(bp, vello_brush(*fc, *fa));
+                    }
+                    (None, Some((sc, sw, sa))) => {
+                        scene.stroke_path(
+                            bp,
+                            Stroke::new((f64::from(*sw) * s).max(0.5)),
+                            vello_brush(*sc, *sa),
+                        );
+                    }
+                    (None, None) => {}
                 }
             }
             DrawPrimitive::Line {
@@ -1752,7 +1786,7 @@ fn build_vello_scene(
                 stroke,
                 ..
             } => {
-                if points.len() < 2 {
+                if points.len() < 2 || (fill.is_none() && stroke.is_none()) {
                     continue;
                 }
                 let mut bp = BezPath::new();
@@ -1763,15 +1797,26 @@ fn build_vello_scene(
                 if *closed || fill.is_some() {
                     bp.push(PathEl::ClosePath);
                 }
-                if let Some((c, a)) = fill {
-                    scene.fill_path(bp.clone(), vello_brush(*c, *a));
-                }
-                if let Some((c, sw, a)) = stroke {
-                    scene.stroke_path(
-                        bp,
-                        Stroke::new((f64::from(*sw) * s).max(0.5)),
-                        vello_brush(*c, *a),
-                    );
+                match (fill, stroke) {
+                    (Some((fc, fa)), Some((sc, sw, sa))) => {
+                        scene.fill_path(bp.clone(), vello_brush(*fc, *fa));
+                        scene.stroke_path(
+                            bp,
+                            Stroke::new((f64::from(*sw) * s).max(0.5)),
+                            vello_brush(*sc, *sa),
+                        );
+                    }
+                    (Some((fc, fa)), None) => {
+                        scene.fill_path(bp, vello_brush(*fc, *fa));
+                    }
+                    (None, Some((sc, sw, sa))) => {
+                        scene.stroke_path(
+                            bp,
+                            Stroke::new((f64::from(*sw) * s).max(0.5)),
+                            vello_brush(*sc, *sa),
+                        );
+                    }
+                    (None, None) => {}
                 }
             }
             DrawPrimitive::PolygonRings {
@@ -1781,6 +1826,9 @@ fn build_vello_scene(
                 stroke,
                 ..
             } => {
+                if fill.is_none() && stroke.is_none() {
+                    continue;
+                }
                 let mut bp = BezPath::new();
                 for ring in rings {
                     if ring.len() < 2 {
@@ -1795,19 +1843,34 @@ fn build_vello_scene(
                 if bp.is_empty() {
                     continue;
                 }
-                if let Some((c, a)) = fill {
-                    if *even_odd {
-                        scene.fill_path_even_odd(bp.clone(), vello_brush(*c, *a));
-                    } else {
-                        scene.fill_path(bp.clone(), vello_brush(*c, *a));
+                match (fill, stroke) {
+                    (Some((fc, fa)), Some((sc, sw, sa))) => {
+                        if *even_odd {
+                            scene.fill_path_even_odd(bp.clone(), vello_brush(*fc, *fa));
+                        } else {
+                            scene.fill_path(bp.clone(), vello_brush(*fc, *fa));
+                        }
+                        scene.stroke_path(
+                            bp,
+                            Stroke::new((f64::from(*sw) * s).max(0.5)),
+                            vello_brush(*sc, *sa),
+                        );
                     }
-                }
-                if let Some((c, sw, a)) = stroke {
-                    scene.stroke_path(
-                        bp,
-                        Stroke::new((f64::from(*sw) * s).max(0.5)),
-                        vello_brush(*c, *a),
-                    );
+                    (Some((fc, fa)), None) => {
+                        if *even_odd {
+                            scene.fill_path_even_odd(bp, vello_brush(*fc, *fa));
+                        } else {
+                            scene.fill_path(bp, vello_brush(*fc, *fa));
+                        }
+                    }
+                    (None, Some((sc, sw, sa))) => {
+                        scene.stroke_path(
+                            bp,
+                            Stroke::new((f64::from(*sw) * s).max(0.5)),
+                            vello_brush(*sc, *sa),
+                        );
+                    }
+                    (None, None) => {}
                 }
             }
             DrawPrimitive::SvgPath {
@@ -1817,6 +1880,9 @@ fn build_vello_scene(
                 stroke,
                 ..
             } => {
+                if fill.is_none() && stroke.is_none() {
+                    continue;
+                }
                 let bp = if !d.is_empty()
                     && let Ok(mut parsed) = BezPath::from_svg(d)
                 {
@@ -1843,15 +1909,26 @@ fn build_vello_scene(
                 if bp.is_empty() {
                     continue;
                 }
-                if let Some((c, a)) = fill {
-                    scene.fill_path(bp.clone(), vello_brush(*c, *a));
-                }
-                if let Some((c, sw, a)) = stroke {
-                    scene.stroke_path(
-                        bp,
-                        Stroke::new((f64::from(*sw) * s).max(0.5)),
-                        vello_brush(*c, *a),
-                    );
+                match (fill, stroke) {
+                    (Some((fc, fa)), Some((sc, sw, sa))) => {
+                        scene.fill_path(bp.clone(), vello_brush(*fc, *fa));
+                        scene.stroke_path(
+                            bp,
+                            Stroke::new((f64::from(*sw) * s).max(0.5)),
+                            vello_brush(*sc, *sa),
+                        );
+                    }
+                    (Some((fc, fa)), None) => {
+                        scene.fill_path(bp, vello_brush(*fc, *fa));
+                    }
+                    (None, Some((sc, sw, sa))) => {
+                        scene.stroke_path(
+                            bp,
+                            Stroke::new((f64::from(*sw) * s).max(0.5)),
+                            vello_brush(*sc, *sa),
+                        );
+                    }
+                    (None, None) => {}
                 }
             }
             DrawPrimitive::Text { .. } => {}
@@ -2138,5 +2215,56 @@ mod tests {
         assert_ne!(key_a, key_b);
         assert_eq!(id_a, ElementId::Name("my-live-histogram".into()));
         assert_eq!(id_b, ElementId::Name("my-live-histogram".into()));
+    }
+
+    #[test]
+    fn express_vello_scene_handles_fill_only_stroke_only_and_both_primitives() {
+        let prims = vec![
+            DrawPrimitive::Rect {
+                x: 0.0,
+                y: 0.0,
+                w: 20.0,
+                h: 10.0,
+                rx: 2.0,
+                fill: Some((0x1f77b4, 0.8)),
+                stroke: None,
+                title: None,
+            },
+            DrawPrimitive::Rect {
+                x: 30.0,
+                y: 0.0,
+                w: 20.0,
+                h: 10.0,
+                rx: 0.0,
+                fill: Some((0xff7f0e, 0.8)),
+                stroke: Some((0x333333, 1.0, 1.0)),
+                title: None,
+            },
+            DrawPrimitive::Circle {
+                cx: 50.0,
+                cy: 50.0,
+                r: 8.0,
+                fill: None,
+                stroke: Some((0x2ca02c, 1.5, 1.0)),
+                title: None,
+            },
+            DrawPrimitive::Polyline {
+                points: vec![(0.0, 0.0), (10.0, 20.0), (20.0, 5.0)],
+                closed: false,
+                fill: None,
+                stroke: None,
+                title: None,
+            },
+            DrawPrimitive::PolygonRings {
+                rings: vec![vec![(0.0, 0.0), (10.0, 0.0), (10.0, 10.0)]],
+                even_odd: true,
+                fill: Some((0xd62728, 0.5)),
+                stroke: None,
+                title: None,
+            },
+        ];
+        let scene = build_vello_scene(&prims, 100.0, 100.0, 100.0, 100.0);
+        // 1 (fill-only rect) + 2 (fill+stroke rect) + 1 (stroke-only circle) + 0 (no-op polyline) + 1 (fill-only polygon) = 5 cmds
+        assert_eq!(scene.commands().len(), 5);
     }
 }

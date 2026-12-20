@@ -1,4 +1,4 @@
-use super::design_system::all_design_presets;
+use super::design_system::all_design_presets_ref;
 use super::types::DesignTokenPresetExport;
 use serde::Serialize;
 
@@ -11,11 +11,11 @@ pub struct DesignTokenExport {
 impl DesignTokenExport {
     pub fn for_all_presets() -> Self {
         Self {
-            presets: all_design_presets()
-                .into_iter()
+            presets: all_design_presets_ref()
+                .iter()
                 .map(|(preset_id, system)| DesignTokenPresetExport {
                     preset_id,
-                    tokens: system.style_dictionary_tokens().to_vec(),
+                    tokens: system.build_style_dictionary_tokens(),
                 })
                 .collect(),
         }

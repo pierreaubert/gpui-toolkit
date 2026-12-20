@@ -24,30 +24,83 @@ use gpui::{
     App, Div, ElementId, FocusHandle, FontWeight, MouseButton, ScrollHandle, SharedString,
     Subscription, Window, WindowId, deferred, div, px,
 };
+use rustc_hash::FxHashMap;
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::VecDeque;
+use std::hash::Hash;
 use std::rc::Rc;
 
 type SelectToggleHandler = Rc<Box<dyn Fn(bool, &mut Window, &mut App) + 'static>>;
 type SelectFocusSubEntry = (WindowId, Rc<RefCell<Option<SelectToggleHandler>>>, Subscription);
 
+const MAX_SELECT_FOCUS_ENTRIES: usize = 1024;
+
+/// Bounded `FxHashMap` with FIFO eviction so reaching capacity evicts only the
+/// oldest entry instead of triggering a cache-cliff full `.clear()`.
+struct BoundedSelectCache<K, V> {
+    map: FxHashMap<K, V>,
+    order: VecDeque<K>,
+    capacity: usize,
+}
+
+impl<K: Eq + Hash + Clone, V> BoundedSelectCache<K, V> {
+    fn new(capacity: usize) -> Self {
+        Self {
+            map: FxHashMap::default(),
+            order: VecDeque::new(),
+            capacity,
+        }
+    }
+
+    fn get(&self, key: &K) -> Option<&V> {
+        self.map.get(key)
+    }
+
+    fn evict_one_if_full(&mut self) {
+        while self.map.len() >= self.capacity {
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            if self.map.remove(&oldest).is_some() {
+                break;
+            }
+        }
+    }
+
+    fn get_or_insert_with(&mut self, key: K, f: impl FnOnce() -> V) -> &V {
+        if !self.map.contains_key(&key) {
+            self.evict_one_if_full();
+            self.order.push_back(key.clone());
+            self.map.insert(key.clone(), f());
+        }
+        self.map.get(&key).expect("entry just ensured")
+    }
+
+    fn insert(&mut self, key: K, value: V) -> Option<V> {
+        if let Some(existing) = self.map.get_mut(&key) {
+            return Some(std::mem::replace(existing, value));
+        }
+        self.evict_one_if_full();
+        self.order.push_back(key.clone());
+        self.map.insert(key, value)
+    }
+}
+
 thread_local! {
-    static SELECT_FOCUS_HANDLES: RefCell<HashMap<ElementId, FocusHandle>> =
-        RefCell::new(HashMap::new());
-    static SELECT_FOCUS_SUBS: RefCell<HashMap<ElementId, SelectFocusSubEntry>> =
-        RefCell::new(HashMap::new());
-    static SELECT_SCROLL_HANDLES: RefCell<HashMap<ElementId, ScrollHandle>> =
-        RefCell::new(HashMap::new());
-    static SELECT_OPEN_STATES: RefCell<HashMap<ElementId, bool>> =
-        RefCell::new(HashMap::new());
+    static SELECT_FOCUS_HANDLES: RefCell<BoundedSelectCache<ElementId, FocusHandle>> =
+        RefCell::new(BoundedSelectCache::new(MAX_SELECT_FOCUS_ENTRIES));
+    static SELECT_FOCUS_SUBS: RefCell<BoundedSelectCache<ElementId, SelectFocusSubEntry>> =
+        RefCell::new(BoundedSelectCache::new(MAX_SELECT_FOCUS_ENTRIES));
+    static SELECT_SCROLL_HANDLES: RefCell<BoundedSelectCache<ElementId, ScrollHandle>> =
+        RefCell::new(BoundedSelectCache::new(MAX_SELECT_FOCUS_ENTRIES));
+    static SELECT_OPEN_STATES: RefCell<BoundedSelectCache<ElementId, bool>> =
+        RefCell::new(BoundedSelectCache::new(MAX_SELECT_FOCUS_ENTRIES));
     /// Last measured dropdown placement per select id:
     /// (open upward, height cap px), refreshed by the trigger canvas
     /// every frame so the menu flips before it would clip.
-    static SELECT_PLACEMENTS: RefCell<HashMap<ElementId, (bool, f32)>> =
-        RefCell::new(HashMap::new());
+    static SELECT_PLACEMENTS: RefCell<BoundedSelectCache<ElementId, (bool, f32)>> =
+        RefCell::new(BoundedSelectCache::new(MAX_SELECT_FOCUS_ENTRIES));
 }
-
-const MAX_SELECT_FOCUS_ENTRIES: usize = 1024;
 
 /// Decide dropdown direction and height cap from the trigger's
 /// position in the window. Opens downward unless the space below is
@@ -323,22 +376,17 @@ impl Select {
         // never reach the trigger after a mouse click.
         let focus_handle = self.focus_handle.unwrap_or_else(|| {
             SELECT_FOCUS_HANDLES.with(|handles| {
-                let mut handles = handles.borrow_mut();
-                if !handles.contains_key(&self.id) && handles.len() >= MAX_SELECT_FOCUS_ENTRIES {
-                    handles.clear();
-                }
                 handles
-                    .entry(self.id.clone())
-                    .or_insert_with(|| cx.focus_handle())
+                    .borrow_mut()
+                    .get_or_insert_with(self.id.clone(), || cx.focus_handle())
                     .clone()
             })
         });
         let scroll_handle = SELECT_SCROLL_HANDLES.with(|handles| {
-            let mut handles = handles.borrow_mut();
-            if !handles.contains_key(&dropdown_id) && handles.len() >= MAX_SELECT_FOCUS_ENTRIES {
-                handles.clear();
-            }
-            handles.entry(dropdown_id.clone()).or_default().clone()
+            handles
+                .borrow_mut()
+                .get_or_insert_with(dropdown_id.clone(), ScrollHandle::default)
+                .clone()
         });
 
         // Borrow the global theme's font family in a scoped block so the
@@ -404,12 +452,6 @@ impl Select {
                     *slot.borrow_mut() = Some(toggle_handler.clone());
                     return;
                 }
-                if !subs.contains_key(&dropdown_id)
-                    && subs.len() >= MAX_SELECT_FOCUS_ENTRIES
-                    && let Some(evict) = subs.keys().next().cloned()
-                {
-                    subs.remove(&evict);
-                }
                 let slot: Rc<RefCell<Option<SelectToggleHandler>>> =
                     Rc::new(RefCell::new(Some(toggle_handler.clone())));
                 let slot_for_blur = Rc::clone(&slot);
@@ -438,11 +480,8 @@ impl Select {
             .or_else(|| self.options.iter().position(|option| !option.disabled));
         let current_highlight = self.highlighted_index;
         let just_opened = SELECT_OPEN_STATES.with(|states| {
-            let mut states = states.borrow_mut();
-            if !states.contains_key(&dropdown_id) && states.len() >= MAX_SELECT_FOCUS_ENTRIES {
-                states.clear();
-            }
             let was_open = states
+                .borrow_mut()
                 .insert(dropdown_id.clone(), self.is_open)
                 .unwrap_or(false);
             self.is_open && !was_open
@@ -597,13 +636,9 @@ impl Select {
                         max_height,
                     );
                     SELECT_PLACEMENTS.with(|placements| {
-                        let mut placements = placements.borrow_mut();
-                        if !placements.contains_key(&placement_id)
-                            && placements.len() >= MAX_SELECT_FOCUS_ENTRIES
-                        {
-                            placements.clear();
-                        }
-                        placements.insert(placement_id.clone(), placement);
+                        placements
+                            .borrow_mut()
+                            .insert(placement_id.clone(), placement);
                     });
                 },
                 |_, (), _, _| {},

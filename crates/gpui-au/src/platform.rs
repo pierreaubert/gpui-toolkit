@@ -30,6 +30,7 @@ use std::{
 use super::AuWindow;
 use crate::params::AuParameterTree;
 use gpui_foreign_parent::EditorHandle;
+use gpui_wgpu::GpuContext;
 
 pub struct AuPlatform {
     // Executors and the text system are cloneable handles kept outside the
@@ -38,6 +39,9 @@ pub struct AuPlatform {
     background_executor: BackgroundExecutor,
     foreground_executor: ForegroundExecutor,
     text_system: Arc<dyn PlatformTextSystem>,
+    /// Shared main-thread `GpuContext` held across all live AU instances via
+    /// a `Weak` singleton so multiple plugin instances share one GPU device.
+    gpu_context: GpuContext,
     parameters: Arc<AuParameterTree>,
     opened_handle: Mutex<Option<EditorHandle>>,
     state: Mutex<AuPlatformState>,
@@ -58,12 +62,14 @@ impl Default for AuPlatform {
 impl AuPlatform {
     pub fn new() -> Self {
         let dispatcher = Arc::new(AuDispatcher);
-        let text_system: Arc<dyn PlatformTextSystem> = Arc::new(AuTextSystem::new());
+        let text_system: Arc<dyn PlatformTextSystem> = AuTextSystem::shared();
+        let gpu_context = super::window::shared_au_gpu_context();
 
         Self {
             background_executor: BackgroundExecutor::new(dispatcher.clone()),
             foreground_executor: ForegroundExecutor::new(dispatcher),
             text_system,
+            gpu_context,
             parameters: Arc::new(AuParameterTree::with_default_plugin_params()),
             opened_handle: Mutex::new(None),
             state: Mutex::new(AuPlatformState {
@@ -149,10 +155,11 @@ impl Platform for AuPlatform {
     ) -> anyhow::Result<Box<dyn PlatformWindow>> {
         use crate::helpers::nslog_verbose;
         nslog_verbose(b"SOTF AuPlatform::open_window: entry");
-        let window = Box::new(AuWindow::with_parameters(
+        let window = Box::new(AuWindow::with_parameters_and_gpu_context(
             handle,
             options,
             Arc::clone(&self.parameters),
+            Rc::clone(&self.gpu_context),
         ));
         let editor_handle = super::window::register_au_window_instance(&window)
             .map_err(|e| anyhow::anyhow!("{e}"))?;
@@ -503,5 +510,23 @@ mod tests {
         for (style, expected) in cases {
             assert_eq!(au_cursor_action(style), expected);
         }
+    }
+
+    #[test]
+    fn multiple_au_platforms_share_text_system_and_gpu_context() {
+        let first = super::AuPlatform::new();
+        let second = super::AuPlatform::new();
+        assert!(
+            std::sync::Arc::ptr_eq(&first.text_system, &second.text_system),
+            "multiple AU instances must share one AuTextSystem"
+        );
+        assert!(
+            std::rc::Rc::ptr_eq(&first.gpu_context, &second.gpu_context),
+            "multiple AU instances must share one GpuContext"
+        );
+        assert!(
+            !std::sync::Arc::ptr_eq(&first.parameters, &second.parameters),
+            "each AU instance must keep an isolated parameter tree"
+        );
     }
 }

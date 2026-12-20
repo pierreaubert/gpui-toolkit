@@ -7,13 +7,71 @@ use super::fallback_atlas::FallbackAtlas;
 use super::ios_raw_handles::IosRawHandles;
 use super::ios_window::IosWindow;
 use gpui::{AnyWindowHandle, GpuSpecs, PlatformAtlas, Scene, Size};
-use gpui_wgpu::{WgpuContext, WgpuRenderer, WgpuSurfaceConfig, wgpu};
+use gpui_wgpu::{GpuContext, WgpuContext, WgpuRenderer, WgpuSurfaceConfig, wgpu};
+use objc::{msg_send, runtime::{BOOL, Object, YES}, sel, sel_impl};
 use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
-use std::{cell::RefCell, rc::Rc, sync::Arc};
+use std::{
+    cell::RefCell,
+    rc::{Rc, Weak},
+    sync::Arc,
+};
 
 /// Set once the unsupported-surfaces warning has been logged, so a
 /// surface-heavy app warns a single time instead of per frame.
 static SURFACES_WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+thread_local! {
+    /// Process-wide (main-thread) shared Metal `GpuContext` held via `Weak`.
+    ///
+    /// Multiple `IosWindow` instances (multi-window iPadOS scenes, embedded
+    /// AUv3 views) reuse one `wgpu::Instance`, `MTLDevice`, and
+    /// `MTLCommandQueue` instead of allocating a separate GPU device per
+    /// window. Because each `WgpuRenderer` owns an `Rc` clone of the
+    /// `GpuContext`, dropping the last window cleanly drops the GPU context
+    /// and expires this `Weak`.
+    static SHARED_METAL_GPU_CONTEXT: RefCell<Weak<RefCell<Option<WgpuContext>>>> =
+        const { RefCell::new(Weak::new()) };
+}
+
+/// Configure the window's `CAMetalLayer` for smooth triple-buffered presentation
+/// (`maximumDrawableCount = 3`) where supported by the OS.
+///
+/// # Safety
+///
+/// `view` must be null or a live Metal-backed `UIView` on the main thread.
+unsafe fn configure_metal_layer(view: *mut Object) {
+    if view.is_null() {
+        return;
+    }
+    // SAFETY: `view` is null-checked above and live on the main thread;
+    // `layer` and `respondsToSelector:` are standard UIKit/NSObject selectors,
+    // and `setMaximumDrawableCount:` takes an `NSUInteger` (`usize`).
+    unsafe {
+        let layer: *mut Object = msg_send![view, layer];
+        if layer.is_null() {
+            return;
+        }
+        let supports_max_drawables: BOOL =
+            msg_send![layer, respondsToSelector: sel!(setMaximumDrawableCount:)];
+        if supports_max_drawables == YES {
+            let _: () = msg_send![layer, setMaximumDrawableCount: 3_usize];
+        }
+    }
+}
+
+fn try_shared_metal_context() -> Option<(GpuContext, wgpu::Instance)> {
+    SHARED_METAL_GPU_CONTEXT.with(|slot| {
+        let shared = slot.borrow().upgrade()?;
+        let borrow = shared.borrow();
+        let ctx = borrow.as_ref()?;
+        if ctx.device_lost() {
+            return None;
+        }
+        let instance = ctx.instance.clone();
+        drop(borrow);
+        Some((shared, instance))
+    })
+}
 
 impl IosWindow {
     pub(super) fn draw_scene(&self, scene: &Scene) {
@@ -110,7 +168,7 @@ pub(super) fn init_metal_renderer(
     // shared GpuContext so WgpuRenderer::new() reuses it.
     // GPUI calls `set_background_appearance` right after window creation,
     // which reconfigures the surface alpha mode via `update_transparency`.
-    let config = WgpuSurfaceConfig {
+    let make_config = || WgpuSurfaceConfig {
         size: pixel_size,
         transparent: false,
         preferred_present_mode: None,
@@ -130,6 +188,52 @@ pub(super) fn init_metal_renderer(
         display: display_handle.as_raw(),
     };
 
+    // SAFETY: `window.view` is this window's live Metal-backed `UIView` on the
+    // main thread; `configure_metal_layer` null-checks and probes selectors.
+    unsafe {
+        configure_metal_layer(window.view);
+    }
+
+    // Reuse the process-wide shared Metal `WgpuContext` and `wgpu::Instance`
+    // when another window is already active and the device has not been lost.
+    if let Some((shared_gpu_context, shared_instance)) = try_shared_metal_context() {
+        let target = wgpu::SurfaceTargetUnsafe::RawHandle {
+            raw_display_handle: None,
+            raw_window_handle: raw_handles.window,
+        };
+        // SAFETY: `target` borrows the live UIView's raw handles owned by this
+        // window; the surface is consumed by the renderer below before the view
+        // can be destroyed.
+        match unsafe { shared_instance.create_surface_unsafe(target) } {
+            Ok(surface) => {
+                match WgpuRenderer::new_from_existing_surface(
+                    Rc::clone(&shared_gpu_context),
+                    surface,
+                    make_config(),
+                    None,
+                ) {
+                    Ok(renderer) => {
+                        log::info!("iOS wgpu renderer created (reusing shared Metal context)");
+                        *window.renderer.lock() = Some(renderer);
+                        return Ok(());
+                    }
+                    Err(e) => {
+                        log::warn!(
+                            "iOS shared Metal WgpuContext incompatible with new surface ({e:#}); \
+                             falling back to a fresh context"
+                        );
+                    }
+                }
+            }
+            Err(e) => {
+                log::warn!(
+                    "iOS shared Metal instance surface creation failed ({e:#}); \
+                     falling back to a fresh instance"
+                );
+            }
+        }
+    }
+
     let metal_instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
         backends: wgpu::Backends::METAL,
         flags: wgpu::InstanceFlags::default(),
@@ -147,8 +251,8 @@ pub(super) fn init_metal_renderer(
 
     // Build a Metal-backed WgpuContext, pre-populate the shared
     // GpuContext (Rc<RefCell<Option<WgpuContext>>>), then call
-    // WgpuRenderer::new which will reuse our context instead of
-    // falling back to the Vulkan+GL default.
+    // WgpuRenderer::new_from_existing_surface which reuses our context
+    // instead of falling back to the Vulkan+GL default.
     // SAFETY: `target` borrows the live UIView's raw handles owned by this
     // window; the surface is consumed by the renderer below before the view
     // can be destroyed (same guarantee as the pre-extraction inline code).
@@ -156,10 +260,17 @@ pub(super) fn init_metal_renderer(
     match surface_result {
         Ok(surface) => match WgpuContext::new(metal_instance, &surface, None) {
             Ok(context) => {
-                let gpu_context: Rc<RefCell<Option<WgpuContext>>> =
-                    Rc::new(RefCell::new(Some(context)));
-                match WgpuRenderer::new_from_existing_surface(gpu_context, surface, config, None) {
+                let gpu_context: GpuContext = Rc::new(RefCell::new(Some(context)));
+                match WgpuRenderer::new_from_existing_surface(
+                    Rc::clone(&gpu_context),
+                    surface,
+                    make_config(),
+                    None,
+                ) {
                     Ok(renderer) => {
+                        SHARED_METAL_GPU_CONTEXT.with(|slot| {
+                            *slot.borrow_mut() = Rc::downgrade(&gpu_context);
+                        });
                         log::info!("iOS wgpu renderer created (Metal)");
                         *window.renderer.lock() = Some(renderer);
                     }

@@ -1,8 +1,9 @@
 use super::design_documentation_report::{
     DESIGN_DOCUMENTATION_REPORT_TYPE, DesignDocumentationReport,
 };
-use super::design_system::all_design_presets;
+use super::design_system::all_design_presets_ref;
 use serde::Serialize;
+use std::fmt::Write as _;
 
 pub const DESIGN_RELEASE_PRESENTATION_SCHEMA_VERSION: u32 = 1;
 pub const DESIGN_RELEASE_PRESENTATION_REPORT_TYPE: &str = "gpui-design-release-presentation";
@@ -95,7 +96,7 @@ impl DesignReleasePresentation {
             },
         ];
 
-        for (preset_id, system) in all_design_presets() {
+        for (preset_id, system) in all_design_presets_ref() {
             assets.push(DesignReleaseAsset {
                 id: format!("{preset_id}-screenshot"),
                 title: format!("{} preset screenshot", system.language.label()),
@@ -140,9 +141,10 @@ fn render_release_notes_markdown(
     documentation_report: &DesignDocumentationReport,
     assets: &[DesignReleaseAsset],
 ) -> String {
-    let mut output = String::from("# gpui-design Release Presentation\n\n");
-    output.push_str("## Summary\n\n");
-    output.push_str(&format!(
+    let mut output = String::with_capacity(256 + assets.len() * 128);
+    output.push_str("# gpui-design Release Presentation\n\n## Summary\n\n");
+    let _ = write!(
+        output,
         "- Built-in presets documented: {}\n- Conformance: {}\n- Documentation report: `{}`\n\n",
         documentation_report.presets.len(),
         if documentation_report.passed() {
@@ -151,18 +153,19 @@ fn render_release_notes_markdown(
             "failed"
         },
         DESIGN_DOCUMENTATION_REPORT_TYPE,
-    ));
+    );
     output.push_str("## Attachments\n\n");
     output.push_str("| asset | status | path | release-note use |\n");
     output.push_str("| --- | --- | --- | --- |\n");
     for asset in assets {
-        output.push_str(&format!(
-            "| {} | `{}` | `{}` | {} |\n",
+        let _ = writeln!(
+            output,
+            "| {} | `{}` | `{}` | {} |",
             asset.title,
             asset.status.label(),
             asset.path,
             asset.release_note_use
-        ));
+        );
     }
     output
 }

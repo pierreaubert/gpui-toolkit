@@ -31,6 +31,14 @@ pub struct SymlogScale {
     range_max: f64,
     constant: f64,
     clamped: bool,
+    // Precomputed endpoint transcendentals and reciprocal spans to avoid
+    // repeating 2x `ln_1p` + divisions on every `scale()` / `invert()` call.
+    inv_constant: f64,
+    log_min: f64,
+    log_span: f64,
+    inv_log_span: f64,
+    range_span: f64,
+    inv_range_span: f64,
 }
 
 impl Default for SymlogScale {
@@ -42,20 +50,52 @@ impl Default for SymlogScale {
 impl SymlogScale {
     /// Create a new symlog scale with default domain [0, 1], range [0, 1], constant 1
     pub fn new() -> Self {
-        Self {
+        let mut scale = Self {
             domain_min: 0.0,
             domain_max: 1.0,
             range_min: 0.0,
             range_max: 1.0,
             constant: 1.0,
             clamped: false,
-        }
+            inv_constant: 1.0,
+            log_min: 0.0,
+            log_span: 1.0,
+            inv_log_span: 1.0,
+            range_span: 1.0,
+            inv_range_span: 1.0,
+        };
+        scale.recompute_cache();
+        scale
+    }
+
+    #[inline]
+    fn symlog_with_inv_c(x: f64, inv_constant: f64) -> f64 {
+        x.signum() * (x.abs() * inv_constant).ln_1p()
+    }
+
+    fn recompute_cache(&mut self) {
+        self.inv_constant = 1.0 / self.constant;
+        self.log_min = Self::symlog_with_inv_c(self.domain_min, self.inv_constant);
+        let log_max = Self::symlog_with_inv_c(self.domain_max, self.inv_constant);
+        self.log_span = log_max - self.log_min;
+        self.inv_log_span = if self.log_span == 0.0 {
+            0.0
+        } else {
+            1.0 / self.log_span
+        };
+        self.range_span = self.range_max - self.range_min;
+        self.inv_range_span = if self.range_span == 0.0 {
+            0.0
+        } else {
+            1.0 / self.range_span
+        };
     }
 
     /// Set the domain (input extent)
     pub fn domain(mut self, min: f64, max: f64) -> Self {
         self.domain_min = min;
         self.domain_max = max;
+        self.recompute_cache();
         self
     }
 
@@ -63,6 +103,7 @@ impl SymlogScale {
     pub fn range(mut self, min: f64, max: f64) -> Self {
         self.range_min = min;
         self.range_max = max;
+        self.recompute_cache();
         self
     }
 
@@ -72,6 +113,7 @@ impl SymlogScale {
     /// zero. Larger values create a larger linear region.
     pub fn constant(mut self, c: f64) -> Self {
         self.constant = c;
+        self.recompute_cache();
         self
     }
 
@@ -92,6 +134,7 @@ impl SymlogScale {
         let step = nice_number(range / (count as f64), true);
         self.domain_min = (self.domain_min / step).floor() * step;
         self.domain_max = (self.domain_max / step).ceil() * step;
+        self.recompute_cache();
         self
     }
 
@@ -120,14 +163,16 @@ impl SymlogScale {
         self.clamped
     }
 
-    /// Apply symlog transform: sign(x) * log(1 + |x|/c)
+    /// Apply symlog transform: sign(x) * ln(1 + |x|/c)
+    #[inline]
     fn symlog(&self, x: f64) -> f64 {
-        x.signum() * (1.0 + (x.abs() / self.constant)).ln()
+        Self::symlog_with_inv_c(x, self.inv_constant)
     }
 
     /// Apply inverse symlog transform
+    #[inline]
     fn symlog_inv(&self, x: f64) -> f64 {
-        x.signum() * self.constant * (x.abs().exp() - 1.0)
+        x.signum() * self.constant * x.abs().exp_m1()
     }
 }
 
@@ -142,16 +187,13 @@ impl Scale<f64, f64> for SymlogScale {
             value
         };
 
-        let log_min = self.symlog(self.domain_min);
-        let log_max = self.symlog(self.domain_max);
-        let log_span = log_max - log_min;
-        if log_span == 0.0 {
+        if self.log_span == 0.0 {
             return f64::midpoint(self.range_min, self.range_max);
         }
         let log_value = self.symlog(value);
 
-        let t = (log_value - log_min) / log_span;
-        self.range_min + t * (self.range_max - self.range_min)
+        let t = (log_value - self.log_min) * self.inv_log_span;
+        self.range_min + t * self.range_span
     }
 
     fn invert(&self, value: f64) -> Option<f64> {
@@ -164,15 +206,12 @@ impl Scale<f64, f64> for SymlogScale {
             value
         };
 
-        let range_span = self.range_max - self.range_min;
-        if range_span == 0.0 {
+        if self.range_span == 0.0 {
             return Some(f64::midpoint(self.domain_min, self.domain_max));
         }
 
-        let t = (value - self.range_min) / range_span;
-        let log_min = self.symlog(self.domain_min);
-        let log_max = self.symlog(self.domain_max);
-        let log_value = log_min + t * (log_max - log_min);
+        let t = (value - self.range_min) * self.inv_range_span;
+        let log_value = self.log_min + t * self.log_span;
 
         Some(self.symlog_inv(log_value))
     }

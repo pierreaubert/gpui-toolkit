@@ -1,7 +1,7 @@
 use crate::types::Axis;
 use gpui_pretext::{
-    EngineProfile, PrepareOptions, PreparedText, PreparedTextWithSegments, TextMeasure, layout,
-    prepare, prepare_with_segments, walk_line_ranges,
+    EngineProfile, PrepareOptions, PreparedText, TextMeasure, layout, prepare,
+    prepare_with_segments, walk_line_ranges,
 };
 use std::borrow::Borrow;
 use std::cell::RefCell;
@@ -177,12 +177,48 @@ impl<K, V> ClockMap<K, V> {
                 } else {
                     let evicted = self.slots[idx].take().expect("occupied slot");
                     self.index.remove(&evicted.key);
-                    self.free.push(idx);
+                    if self.index.is_empty() {
+                        self.slots.clear();
+                        self.free.clear();
+                        self.hand = 0;
+                    } else {
+                        self.free.push(idx);
+                    }
                     return Some((evicted.key, evicted.value));
                 }
             }
         }
         None
+    }
+
+    /// Retain only entries for which `keep` returns `true`, invoking `on_remove`
+    /// for each removed `(key, value)` pair.
+    fn retain(
+        &mut self,
+        mut keep: impl FnMut(&K, &V) -> bool,
+        mut on_remove: impl FnMut(K, V),
+    ) where
+        K: Eq + Hash,
+    {
+        if self.index.is_empty() {
+            return;
+        }
+        for idx in 0..self.slots.len() {
+            let remove = self.slots[idx]
+                .as_ref()
+                .is_some_and(|slot| !keep(&slot.key, &slot.value));
+            if remove {
+                let evicted = self.slots[idx].take().expect("occupied slot");
+                self.index.remove(&evicted.key);
+                self.free.push(idx);
+                on_remove(evicted.key, evicted.value);
+            }
+        }
+        if self.index.is_empty() {
+            self.slots.clear();
+            self.free.clear();
+            self.hand = 0;
+        }
     }
 
     fn keys(&self) -> impl Iterator<Item = &K> {
@@ -253,15 +289,73 @@ pub struct TextMeasureCacheStats {
     pub evictions: u64,
 }
 
+/// Prepared vertical text paired with lightweight line-count memoization so
+/// resizing across widths that do not change wrapping avoids both cache-key
+/// thrashing and redundant line-breaking passes.
+#[derive(Debug)]
+struct CachedVerticalText {
+    prepared: PreparedText,
+    /// Minimum possible line count for this text (at `max_width = f64::MAX`).
+    min_lines: usize,
+    /// Smallest finite `cross_size` observed that achieved `min_lines`, or
+    /// `f64::INFINITY` if not yet observed. Any finite `cross_size >= min_lines_width`
+    /// is guaranteed to fit in `min_lines` lines without re-running `layout`.
+    min_lines_width: f64,
+    /// Most recently queried `cross_size` bits (for fast exact-width repeats).
+    last_cross_bits: u32,
+    /// Line count at `last_cross_bits`.
+    last_line_count: usize,
+    /// Whether `last_cross_bits` has been populated.
+    has_last: bool,
+}
+
+impl CachedVerticalText {
+    fn new(prepared: PreparedText, profile: &EngineProfile) -> Self {
+        let min_lines = layout(&prepared, f64::MAX, 1.0, profile).line_count;
+        Self {
+            prepared,
+            min_lines,
+            min_lines_width: if min_lines == 0 { 0.0 } else { f64::INFINITY },
+            last_cross_bits: 0,
+            last_line_count: min_lines,
+            has_last: false,
+        }
+    }
+
+    fn height(&mut self, cross_size: f32, line_height: f32, profile: &EngineProfile) -> f32 {
+        let cross_bits = cross_size.to_bits();
+        if self.has_last && !cross_size.is_nan() && cross_bits == self.last_cross_bits {
+            return (self.last_line_count as f64 * f64::from(line_height)) as f32;
+        }
+        let cross = f64::from(cross_size);
+        let line_count = if cross.is_finite() && cross >= self.min_lines_width {
+            self.min_lines
+        } else {
+            let line_count = layout(&self.prepared, cross, 1.0, profile).line_count;
+            if cross.is_finite() && line_count == self.min_lines && cross < self.min_lines_width {
+                self.min_lines_width = cross;
+            }
+            line_count
+        };
+        if !cross_size.is_nan() {
+            self.last_cross_bits = cross_bits;
+            self.last_line_count = line_count;
+            self.has_last = true;
+        }
+        (line_count as f64 * f64::from(line_height)) as f32
+    }
+}
+
 #[derive(Debug)]
 pub struct TextMeasureCache {
-    /// `measure_key` → `text` → prepared text without segment strings.
-    prepared_vertical: ClockMap<MeasureCacheKey, ClockMap<Arc<str>, PreparedText>>,
-    /// `measure_key` → `text` → prepared text with segment strings.
-    prepared_horizontal: ClockMap<MeasureCacheKey, ClockMap<Arc<str>, PreparedTextWithSegments>>,
-    /// `(measure_key, cross_size, line_height, axis)` → `text` → computed size.
-    sizes: ClockMap<TextSizeKey, TextSizeMap>,
+    /// `measure_key` → `text` → prepared vertical text + line-count memo.
+    prepared_vertical: ClockMap<MeasureCacheKey, ClockMap<Arc<str>, CachedVerticalText>>,
+    /// `measure_key` → `text` → unwrapped maximum line width for horizontal
+    /// containers (independent of `cross_size` and `line_height`; drops
+    /// `PreparedTextWithSegments` immediately after computing the scalar width).
+    horizontal_widths: ClockMap<MeasureCacheKey, ClockMap<Arc<str>, f32>>,
     solve_epoch: u64,
+    has_ephemeral_entries: bool,
     retained_bytes: usize,
     high_water_bytes: usize,
     evictions: u64,
@@ -273,37 +367,37 @@ pub(crate) struct MeasureCacheKey {
     epoch: u64,
 }
 
-pub(crate) type TextSizeKey = (MeasureCacheKey, u32, u32, Axis);
-pub(crate) type TextSizeMap = ClockMap<Arc<str>, f32>;
-
 const TEXT_MEASURE_CACHE_MEASURE_CAPACITY: usize = 64;
 const TEXT_MEASURE_CACHE_TEXT_CAPACITY: usize = 128;
-const TEXT_MEASURE_CACHE_SIZE_KEY_CAPACITY: usize = 128;
-/// Byte budget across all retained prepared texts and sizes. The count
-/// caps alone left one huge `PreparedText` (or 64 measures x 128 of
+/// Byte budget across all retained prepared texts and cached horizontal widths.
+/// The count caps alone left one huge `PreparedText` (or 64 measures x 128 of
 /// them) unbounded in bytes.
 const TEXT_MEASURE_CACHE_MAX_BYTES: usize = 4 * 1024 * 1024;
 
-/// Charged bytes for one prepared entry: key text plus pretext's
+/// Charged bytes for one prepared vertical entry: key text plus pretext's
 /// per-segment storage, estimated at 8 bytes per source byte
-/// (segment strings + f64 widths scale with grapheme count) plus a
-/// fixed entry overhead. Conservative by design.
+/// (segment widths scale with grapheme count) plus a fixed entry overhead.
+/// Conservative by design.
 fn prepared_charge(text: &str) -> usize {
     text.len().saturating_mul(8).saturating_add(256)
 }
 
-/// Charged bytes for one computed-size entry (the `Arc<str>` key is
-/// shared with the prepared maps, so only entry overhead is charged).
+/// Charged bytes for one cached horizontal width entry: owned `Arc<str>` key
+/// bytes plus entry overhead (no `PreparedTextWithSegments` is retained).
 const SIZE_ENTRY_CHARGE: usize = 64;
+
+fn horizontal_charge(text: &str) -> usize {
+    text.len().saturating_add(SIZE_ENTRY_CHARGE)
+}
 
 impl TextMeasureCache {
     /// Create a new, empty text-measurement cache.
     pub fn new() -> Self {
         Self {
             prepared_vertical: ClockMap::new(),
-            prepared_horizontal: ClockMap::new(),
-            sizes: ClockMap::new(),
+            horizontal_widths: ClockMap::new(),
             solve_epoch: 0,
+            has_ephemeral_entries: false,
             retained_bytes: 0,
             high_water_bytes: 0,
             evictions: 0,
@@ -313,8 +407,8 @@ impl TextMeasureCache {
     /// Drop all cached prepared text and measured sizes.
     pub fn clear(&mut self) {
         self.prepared_vertical.clear();
-        self.prepared_horizontal.clear();
-        self.sizes.clear();
+        self.horizontal_widths.clear();
+        self.has_ephemeral_entries = false;
         self.retained_bytes = 0;
     }
 
@@ -322,8 +416,7 @@ impl TextMeasureCache {
     pub fn trim(&mut self) {
         self.clear();
         self.prepared_vertical.shrink_to_fit();
-        self.prepared_horizontal.shrink_to_fit();
-        self.sizes.shrink_to_fit();
+        self.horizontal_widths.shrink_to_fit();
     }
 
     /// Current retained-byte/activity counters.
@@ -350,20 +443,16 @@ impl TextMeasureCache {
         self.evictions = self.evictions.saturating_add(entries);
     }
 
-    /// Evict prepared entries and then size entries in deterministic Clock order
-    /// until the byte budget holds.
+    /// Evict prepared vertical entries and then horizontal width entries in
+    /// deterministic Clock order until the byte budget holds.
     fn enforce_byte_budget(&mut self) {
         while self.retained_bytes > TEXT_MEASURE_CACHE_MAX_BYTES {
             if let Some((text, _)) = evict_nested_one(&mut self.prepared_vertical) {
                 self.uncharge(prepared_charge(&text));
                 continue;
             }
-            if let Some((text, _)) = evict_nested_one(&mut self.prepared_horizontal) {
-                self.uncharge(prepared_charge(&text));
-                continue;
-            }
-            if evict_nested_one(&mut self.sizes).is_some() {
-                self.uncharge(SIZE_ENTRY_CHARGE);
+            if let Some((text, _)) = evict_nested_one(&mut self.horizontal_widths) {
+                self.uncharge(horizontal_charge(&text));
                 continue;
             }
             break;
@@ -371,7 +460,31 @@ impl TextMeasureCache {
     }
 
     pub(super) fn begin_solve(&mut self) {
+        if self.has_ephemeral_entries {
+            let mut purged_bytes = 0usize;
+            self.prepared_vertical.retain(
+                |key, _| key.epoch == 0,
+                |_, texts| {
+                    for text in texts.keys() {
+                        purged_bytes = purged_bytes.saturating_add(prepared_charge(text));
+                    }
+                },
+            );
+            self.horizontal_widths.retain(
+                |key, _| key.epoch == 0,
+                |_, texts| {
+                    for text in texts.keys() {
+                        purged_bytes = purged_bytes.saturating_add(horizontal_charge(text));
+                    }
+                },
+            );
+            self.retained_bytes = self.retained_bytes.saturating_sub(purged_bytes);
+            self.has_ephemeral_entries = false;
+        }
         self.solve_epoch = self.solve_epoch.wrapping_add(1);
+        if self.solve_epoch == 0 {
+            self.solve_epoch = 1;
+        }
     }
 
     fn measure_key(&self, measure: &dyn TextMeasure) -> MeasureCacheKey {
@@ -440,29 +553,20 @@ pub(super) fn compute_text_size(
 ) -> f32 {
     let mut cache = cache.borrow_mut();
     let measure_key = cache.measure_key(input.measure);
-    let cross_bits = input.cross_size.to_bits();
-    let line_bits = input.line_height.to_bits();
-    let params_key = (measure_key, cross_bits, line_bits, input.axis);
 
-    // Fast-path: probe the size cache using the borrowed `&str` key so cache
-    // hits do not allocate an `Arc<str>` while marking the Clock slot referenced.
-    if let Some(by_text) = cache.sizes.get_mut_touch(&params_key)
-        && let Some(&size) = by_text.get_touch(input.text)
-    {
-        return size.max(input.min);
-    }
-
-    // Size is not cached; prepare the text (reusing any cached `PreparedText`).
-    let text_arc: Arc<str> = Arc::from(input.text);
-    // Charges for entries inserted below; applied after the prepared
-    // borrows end (the counter lives on the same cache struct).
-    let mut inserted_charge = 0usize;
-    // Evictions that happen while a map entry borrow is live are
-    // accumulated here and applied with `inserted_charge` below.
-    let mut evicted_charge = 0usize;
-    let mut evicted_entries = 0u64;
-    let size = match input.axis {
+    match input.axis {
         Axis::Vertical => {
+            // Fast-path: probe prepared vertical text by `&str` so steady-state
+            // frames and resizes perform zero allocations and never thrash
+            // width-keyed maps when text does not wrap.
+            if let Some(by_text) = cache.prepared_vertical.get_mut_touch(&measure_key)
+                && let Some(entry) = by_text.get_mut_touch(input.text)
+            {
+                return entry
+                    .height(input.cross_size, input.line_height, input.profile)
+                    .max(input.min);
+            }
+
             if !cache.prepared_vertical.contains_key(&measure_key)
                 && cache.prepared_vertical.len() >= TEXT_MEASURE_CACHE_MEASURE_CAPACITY
                 && let Some((_, evicted)) = cache.prepared_vertical.evict_one()
@@ -471,90 +575,87 @@ pub(super) fn compute_text_size(
                     cache.uncharge(prepared_charge(text));
                 }
             }
-            let prepared = cache
+
+            let mut evicted_charge = 0usize;
+            let mut evicted_entries = 0u64;
+            let prepared_map = cache
                 .prepared_vertical
                 .entry_or_insert_with(measure_key, ClockMap::new);
-            let is_new = !prepared.contains_key(input.text);
-            if is_new
-                && prepared.len() >= TEXT_MEASURE_CACHE_TEXT_CAPACITY
-                && let Some((evicted_text, _)) = prepared.evict_one()
+            if prepared_map.len() >= TEXT_MEASURE_CACHE_TEXT_CAPACITY
+                && let Some((evicted_text, _)) = prepared_map.evict_one()
             {
                 evicted_charge = evicted_charge.saturating_add(prepared_charge(&evicted_text));
                 evicted_entries = evicted_entries.saturating_add(1);
             }
-            let prepared = prepared.entry_or_insert_with(Arc::clone(&text_arc), || {
-                prepare(input.text, input.measure, input.profile, input.options)
-            });
-            if is_new {
-                inserted_charge = inserted_charge.saturating_add(prepared_charge(input.text));
-            }
-            layout(
-                prepared,
-                f64::from(input.cross_size),
-                f64::from(input.line_height),
+
+            let text_arc: Arc<str> = Arc::from(input.text);
+            let mut entry = CachedVerticalText::new(
+                prepare(input.text, input.measure, input.profile, input.options),
                 input.profile,
-            )
-            .height as f32
+            );
+            let size = entry.height(input.cross_size, input.line_height, input.profile);
+            prepared_map.insert(text_arc, entry);
+
+            if measure_key.epoch != 0 {
+                cache.has_ephemeral_entries = true;
+            }
+            cache.uncharge_many(evicted_charge, evicted_entries);
+            cache.charge(prepared_charge(input.text));
+            cache.enforce_byte_budget();
+            size.max(input.min)
         }
         Axis::Horizontal => {
-            if !cache.prepared_horizontal.contains_key(&measure_key)
-                && cache.prepared_horizontal.len() >= TEXT_MEASURE_CACHE_MEASURE_CAPACITY
-                && let Some((_, evicted)) = cache.prepared_horizontal.evict_one()
+            // Fast-path: horizontal max line width depends on neither
+            // `cross_size` nor `line_height`, so probe directly by `(measure_key, &str)`.
+            if let Some(by_text) = cache.horizontal_widths.get_mut_touch(&measure_key)
+                && let Some(&size) = by_text.get_touch(input.text)
             {
-                for text in evicted.keys() {
-                    cache.uncharge(prepared_charge(text));
-                }
+                return size.max(input.min);
             }
-            let prepared = cache
-                .prepared_horizontal
-                .entry_or_insert_with(measure_key, ClockMap::new);
-            let is_new = !prepared.contains_key(input.text);
-            if is_new
-                && prepared.len() >= TEXT_MEASURE_CACHE_TEXT_CAPACITY
-                && let Some((evicted_text, _)) = prepared.evict_one()
-            {
-                evicted_charge = evicted_charge.saturating_add(prepared_charge(&evicted_text));
-                evicted_entries = evicted_entries.saturating_add(1);
-            }
-            let prepared = prepared.entry_or_insert_with(Arc::clone(&text_arc), || {
-                prepare_with_segments(input.text, input.measure, input.profile, input.options)
-            });
-            if is_new {
-                inserted_charge = inserted_charge.saturating_add(prepared_charge(input.text));
-            }
+
+            // Compute unwrapped max width and drop `PreparedTextWithSegments`
+            // immediately instead of retaining per-segment `String` buffers.
+            let prepared =
+                prepare_with_segments(input.text, input.measure, input.profile, input.options);
             let mut max_width = 0.0_f64;
-            walk_line_ranges(prepared, f64::MAX, input.profile, |line| {
+            walk_line_ranges(&prepared, f64::MAX, input.profile, |line| {
                 max_width = max_width.max(line.width);
             });
-            max_width as f32
-        }
-    };
+            drop(prepared);
+            let size = max_width as f32;
 
-    if !cache.sizes.contains_key(&params_key)
-        && cache.sizes.len() >= TEXT_MEASURE_CACHE_SIZE_KEY_CAPACITY
-        && let Some((_, evicted)) = cache.sizes.evict_one()
-    {
-        for _ in evicted.keys() {
-            cache.uncharge(SIZE_ENTRY_CHARGE);
+            if !cache.horizontal_widths.contains_key(&measure_key)
+                && cache.horizontal_widths.len() >= TEXT_MEASURE_CACHE_MEASURE_CAPACITY
+                && let Some((_, evicted)) = cache.horizontal_widths.evict_one()
+            {
+                for text in evicted.keys() {
+                    cache.uncharge(horizontal_charge(text));
+                }
+            }
+
+            let mut evicted_charge = 0usize;
+            let mut evicted_entries = 0u64;
+            let width_map = cache
+                .horizontal_widths
+                .entry_or_insert_with(measure_key, ClockMap::new);
+            if width_map.len() >= TEXT_MEASURE_CACHE_TEXT_CAPACITY
+                && let Some((evicted_text, _)) = width_map.evict_one()
+            {
+                evicted_charge = evicted_charge.saturating_add(horizontal_charge(&evicted_text));
+                evicted_entries = evicted_entries.saturating_add(1);
+            }
+
+            width_map.insert(Arc::from(input.text), size);
+
+            if measure_key.epoch != 0 {
+                cache.has_ephemeral_entries = true;
+            }
+            cache.uncharge_many(evicted_charge, evicted_entries);
+            cache.charge(horizontal_charge(input.text));
+            cache.enforce_byte_budget();
+            size.max(input.min)
         }
     }
-    let sizes = cache.sizes.entry_or_insert_with(params_key, ClockMap::new);
-    let is_new_size = !sizes.contains_key(input.text);
-    if is_new_size
-        && sizes.len() >= TEXT_MEASURE_CACHE_TEXT_CAPACITY
-        && sizes.evict_one().is_some()
-    {
-        evicted_charge = evicted_charge.saturating_add(SIZE_ENTRY_CHARGE);
-        evicted_entries = evicted_entries.saturating_add(1);
-    }
-    sizes.insert(text_arc, size);
-    if is_new_size {
-        inserted_charge = inserted_charge.saturating_add(SIZE_ENTRY_CHARGE);
-    }
-    cache.uncharge_many(evicted_charge, evicted_entries);
-    cache.charge(inserted_charge);
-    cache.enforce_byte_budget();
-    size.max(input.min)
 }
 
 #[cfg(test)]
@@ -674,15 +775,16 @@ mod tests {
             );
         }
 
-        for index in 0..=(TEXT_MEASURE_CACHE_SIZE_KEY_CAPACITY + 1) {
+        for index in 0..=(TEXT_MEASURE_CACHE_TEXT_CAPACITY + 1) {
             let measure = FixedMeasure(1_000);
+            let text = format!("horiz-{index}");
             compute_text_size(
                 TextSizeInput {
-                    text: "cross-size",
+                    text: &text,
                     measure: &measure,
                     line_height: 16.0,
                     min: 0.0,
-                    axis: Axis::Vertical,
+                    axis: Axis::Horizontal,
                     cross_size: index as f32 + 1.0,
                     profile: &profile,
                     options: &options,
@@ -699,13 +801,187 @@ mod tests {
                 .values()
                 .all(|texts| { texts.len() <= TEXT_MEASURE_CACHE_TEXT_CAPACITY })
         );
-        assert!(cache.sizes.len() <= TEXT_MEASURE_CACHE_SIZE_KEY_CAPACITY);
+        assert!(cache.horizontal_widths.len() <= TEXT_MEASURE_CACHE_MEASURE_CAPACITY);
         assert!(
             cache
-                .sizes
+                .horizontal_widths
                 .values()
                 .all(|texts| texts.len() <= TEXT_MEASURE_CACHE_TEXT_CAPACITY)
         );
+    }
+
+    #[test]
+    fn vertical_resize_does_not_thrash_cache_and_matches_uncached_layout() {
+        let cache = RefCell::new(TextMeasureCache::new());
+        let profile = EngineProfile::default();
+        let options = PrepareOptions::default();
+        let measure = FixedMeasure(77);
+        let text = "The quick brown fox jumps over the lazy dog";
+        let reference = prepare(text, &measure, &profile, &options);
+
+        // Sweep widths downward (wrapping) and upward (unwrapping).
+        for width in (5..=250).chain((5..=250).rev()) {
+            let cross_size = width as f32;
+            let got = compute_text_size(
+                TextSizeInput {
+                    text,
+                    measure: &measure,
+                    line_height: 18.0,
+                    min: 0.0,
+                    axis: Axis::Vertical,
+                    cross_size,
+                    profile: &profile,
+                    options: &options,
+                },
+                &cache,
+            );
+            let expected = layout(&reference, f64::from(cross_size), 18.0, &profile).height as f32;
+            assert_eq!(got, expected, "mismatch at width={cross_size}");
+        }
+
+        let stats = cache.borrow().stats();
+        assert_eq!(stats.evictions, 0, "resize sweep must not thrash cache");
+        assert_eq!(cache.borrow().prepared_vertical.len(), 1);
+    }
+
+    #[test]
+    fn horizontal_cache_ignores_cross_size_and_line_height() {
+        use std::cell::Cell;
+
+        struct CountingStableMeasure(Cell<usize>);
+        impl gpui_pretext::TextMeasure for CountingStableMeasure {
+            fn measure_width(&self, text: &str) -> f64 {
+                self.0.set(self.0.get() + 1);
+                text.chars().count() as f64 * 8.0
+            }
+            fn cache_key(&self) -> u64 {
+                9001
+            }
+            fn cache_key_is_stable(&self) -> bool {
+                true
+            }
+        }
+
+        let cache = RefCell::new(TextMeasureCache::new());
+        let profile = EngineProfile::default();
+        let options = PrepareOptions::default();
+        let measure = CountingStableMeasure(Cell::new(0));
+
+        let first = compute_text_size(
+            TextSizeInput {
+                text: "Horizontal label",
+                measure: &measure,
+                line_height: 16.0,
+                min: 0.0,
+                axis: Axis::Horizontal,
+                cross_size: 100.0,
+                profile: &profile,
+                options: &options,
+            },
+            &cache,
+        );
+        assert!(measure.0.get() > 0);
+        measure.0.set(0);
+
+        for step in 1..=50 {
+            let next = compute_text_size(
+                TextSizeInput {
+                    text: "Horizontal label",
+                    measure: &measure,
+                    line_height: 12.0 + step as f32,
+                    min: 0.0,
+                    axis: Axis::Horizontal,
+                    cross_size: 50.0 + step as f32 * 5.0,
+                    profile: &profile,
+                    options: &options,
+                },
+                &cache,
+            );
+            assert_eq!(next, first);
+        }
+        assert_eq!(
+            measure.0.get(),
+            0,
+            "horizontal cache must hit across cross_size and line_height changes"
+        );
+    }
+
+    #[test]
+    fn ephemeral_epochs_are_purged_on_begin_solve() {
+        struct UnstableMeasure(u64);
+        impl gpui_pretext::TextMeasure for UnstableMeasure {
+            fn measure_width(&self, text: &str) -> f64 {
+                text.chars().count() as f64 * 6.0
+            }
+            fn cache_key(&self) -> u64 {
+                self.0
+            }
+            fn cache_key_is_stable(&self) -> bool {
+                false
+            }
+        }
+
+        let cache = RefCell::new(TextMeasureCache::new());
+        let profile = EngineProfile::default();
+        let options = PrepareOptions::default();
+        let stable = FixedMeasure(123);
+        let unstable = UnstableMeasure(456);
+
+        cache.borrow_mut().begin_solve();
+        compute_text_size(
+            TextSizeInput {
+                text: "stable-entry",
+                measure: &stable,
+                line_height: 16.0,
+                min: 0.0,
+                axis: Axis::Vertical,
+                cross_size: 200.0,
+                profile: &profile,
+                options: &options,
+            },
+            &cache,
+        );
+        let stable_bytes = cache.borrow().stats().retained_bytes;
+
+        for idx in 0..20 {
+            cache.borrow_mut().begin_solve();
+            let text = format!("ephemeral-entry-{idx}");
+            compute_text_size(
+                TextSizeInput {
+                    text: &text,
+                    measure: &unstable,
+                    line_height: 16.0,
+                    min: 0.0,
+                    axis: Axis::Vertical,
+                    cross_size: 200.0,
+                    profile: &profile,
+                    options: &options,
+                },
+                &cache,
+            );
+            compute_text_size(
+                TextSizeInput {
+                    text: &text,
+                    measure: &unstable,
+                    line_height: 16.0,
+                    min: 0.0,
+                    axis: Axis::Horizontal,
+                    cross_size: 200.0,
+                    profile: &profile,
+                    options: &options,
+                },
+                &cache,
+            );
+            // Only the current epoch's unstable entry plus the stable entry should exist.
+            assert_eq!(cache.borrow().prepared_vertical.len(), 2);
+            assert_eq!(cache.borrow().horizontal_widths.len(), 1);
+        }
+
+        // Next begin_solve purges all ephemeral entries, leaving only the stable entry.
+        cache.borrow_mut().begin_solve();
+        assert_eq!(cache.borrow().prepared_vertical.len(), 1);
+        assert_eq!(cache.borrow().horizontal_widths.len(), 0);
+        assert_eq!(cache.borrow().stats().retained_bytes, stable_bytes);
     }
 
     #[test]

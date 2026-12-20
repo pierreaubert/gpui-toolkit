@@ -70,7 +70,8 @@ fn decomposition_and_sampling_respect_allocation_contracts() {
             .unwrap();
         probe.reset();
         let output = black_box(prepared.sample(0.5).unwrap());
-        AllocationBudget::new("one-changing-field", 6, 16 * points + 4096)
+        // Single Arc<[f64]> allocation per changing scalar field (no Vec -> Arc double copy).
+        AllocationBudget::new("one-changing-field", 5, 8 * points + 4096)
             .assert_contains(probe.sample("one-changing-field"));
         output.validate().unwrap();
         assert_eq!(output.point_data[0].as_scalar().unwrap(), vec![2.0; points]);
@@ -93,8 +94,28 @@ fn decomposition_and_sampling_respect_allocation_contracts() {
             .unwrap();
         probe.reset();
         let output = black_box(prepared.sample(0.5).unwrap());
-        AllocationBudget::new("intersected-changing-field", 8, 18 * points + 4096)
+        // Mask intersection is cached on the plan, and blended values write directly into Arc.
+        AllocationBudget::new("intersected-changing-field", 5, 8 * points + 4096)
             .assert_contains(probe.sample("intersected-changing-field"));
         output.validate().unwrap();
     }
+
+    // Structured and rectilinear grid builders write directly into Arc slices without
+    // intermediate Vec -> Arc double allocation/memcpy.
+    let dims = [16usize, 16, 16];
+    let n_points = 16 * 16 * 16;
+    let n_cells = 15 * 15 * 15;
+    let exact_bytes = n_points * 24 + n_cells + (n_cells + 1) * 8 + n_cells * 8 * 4;
+    probe.reset();
+    let grid = black_box(DataSet::structured_grid("grid", dims, [0.0; 3], [1.0; 3]).unwrap());
+    AllocationBudget::new("structured-grid-direct-arc", 6, exact_bytes + 4096)
+        .assert_contains(probe.sample("structured-grid-direct-arc"));
+    grid.validate().unwrap();
+
+    let axis: Vec<f64> = (0..16).map(f64::from).collect();
+    probe.reset();
+    let rect = black_box(DataSet::rectilinear_grid("rect", &axis, &axis, &axis).unwrap());
+    AllocationBudget::new("rectilinear-grid-direct-arc", 6, exact_bytes + 4096)
+        .assert_contains(probe.sample("rectilinear-grid-direct-arc"));
+    rect.validate().unwrap();
 }

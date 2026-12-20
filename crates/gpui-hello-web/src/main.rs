@@ -2,10 +2,11 @@
 //! Build/serve via `just wasm-serve-hello` (Trunk, COOP/COEP headers included).
 //!
 //! Two copy-paste examples live here alongside the boot path: `?view=`
-//! query-param selection (read with `gpui_miniapp::web_query_param`) and a
-//! page-lifetime `ResizeObserver` on `document.body` that logs CSS-pixel size
-//! changes to the devtools console. Both follow the boot-error fallback style:
-//! every DOM step is optional, so a missing handle degrades gracefully.
+//! query-param selection (read with `gpui_miniapp::web_query_param`) and an
+//! opt-in (`?debug=1`) page-lifetime `ResizeObserver` on `document.body` that
+//! logs CSS-pixel size changes to the devtools console. Both follow the
+//! boot-error fallback style: every DOM step is optional, so a missing handle
+//! degrades gracefully.
 #![cfg_attr(target_family = "wasm", no_main)]
 
 //! Boot-failure text shared by the wasm entry point and native unit tests.
@@ -37,19 +38,17 @@ enum DemoView {
 
 #[cfg(any(test, target_family = "wasm"))]
 fn demo_view_from_param(param: Option<&str>) -> DemoView {
-    match param
-        .unwrap_or_default()
-        .trim()
-        .to_ascii_lowercase()
-        .as_str()
-    {
-        "quad" => DemoView::Quad,
-        "text" => DemoView::Text,
-        _ => DemoView::Both,
+    let param = param.unwrap_or_default().trim();
+    if param.eq_ignore_ascii_case("quad") {
+        DemoView::Quad
+    } else if param.eq_ignore_ascii_case("text") {
+        DemoView::Text
+    } else {
+        DemoView::Both
     }
 }
 
-#[cfg(any(test, target_family = "wasm"))]
+#[cfg(all(test, not(target_family = "wasm")))]
 fn demo_view_label(view: DemoView) -> &'static str {
     match view {
         DemoView::Both => "both",
@@ -58,9 +57,25 @@ fn demo_view_label(view: DemoView) -> &'static str {
     }
 }
 
+#[cfg(any(test, target_family = "wasm"))]
+fn demo_view_greeting(view: DemoView) -> &'static str {
+    match view {
+        DemoView::Both => "Hello from GPUI on wasm (?view=both)",
+        DemoView::Quad => "Hello from GPUI on wasm (?view=quad)",
+        DemoView::Text => "Hello from GPUI on wasm (?view=text)",
+    }
+}
+
+#[cfg(any(test, target_family = "wasm"))]
+fn debug_logging_enabled(param: Option<&str>) -> bool {
+    param.is_some_and(|value| value.trim() == "1")
+}
+
 #[cfg(target_family = "wasm")]
 mod imp {
-    use super::{DemoView, boot_error_text, demo_view_from_param, demo_view_label};
+    use super::{
+        DemoView, boot_error_text, debug_logging_enabled, demo_view_from_param, demo_view_greeting,
+    };
     use gpui::*;
     use gpui_design::{DesignSystem, DesignSystemState};
     use gpui_ui_kit::theme::{ThemeExt, ThemeState};
@@ -92,10 +107,7 @@ mod imp {
                 );
             }
             if self.view != DemoView::Quad {
-                root = root.child(format!(
-                    "Hello from GPUI on wasm (?view={})",
-                    demo_view_label(self.view)
-                ));
+                root = root.child(SharedString::new_static(demo_view_greeting(self.view)));
             }
             root
         }
@@ -175,7 +187,9 @@ mod imp {
     #[wasm_bindgen::prelude::wasm_bindgen(start)]
     pub fn start() {
         gpui_miniapp::web_init();
-        observe_body_resize();
+        if debug_logging_enabled(gpui_miniapp::web_query_param("debug").as_deref()) {
+            observe_body_resize();
+        }
         let view = demo_view_from_param(gpui_miniapp::web_query_param("view").as_deref());
         let platform = match gpui_miniapp::current_platform() {
             Ok(platform) => platform,
@@ -226,7 +240,10 @@ fn main() -> std::process::ExitCode {
 
 #[cfg(all(test, not(target_family = "wasm")))]
 mod tests {
-    use super::{DemoView, boot_error_text, demo_view_from_param, demo_view_label};
+    use super::{
+        DemoView, boot_error_text, debug_logging_enabled, demo_view_from_param, demo_view_greeting,
+        demo_view_label,
+    };
 
     #[test]
     fn native_binary_reports_failure() {
@@ -266,6 +283,20 @@ mod tests {
     fn view_labels_round_trip_through_param() {
         for view in [DemoView::Both, DemoView::Quad, DemoView::Text] {
             assert_eq!(demo_view_from_param(Some(demo_view_label(view))), view);
+            assert_eq!(
+                demo_view_greeting(view),
+                format!("Hello from GPUI on wasm (?view={})", demo_view_label(view))
+            );
         }
+    }
+
+    #[test]
+    fn debug_logging_requires_debug_eq_1() {
+        assert!(!debug_logging_enabled(None));
+        assert!(!debug_logging_enabled(Some("")));
+        assert!(!debug_logging_enabled(Some("0")));
+        assert!(!debug_logging_enabled(Some("true")));
+        assert!(debug_logging_enabled(Some("1")));
+        assert!(debug_logging_enabled(Some(" 1 ")));
     }
 }

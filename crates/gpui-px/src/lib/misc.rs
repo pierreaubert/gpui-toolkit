@@ -367,3 +367,159 @@ pub(crate) fn render_error_bars_gpui(
         .into_any_element(),
     )
 }
+
+/// Resolve a stable, non-colliding GPUI [`gpui::ElementId`] for a chart's Vello
+/// surface.
+///
+/// Uses `explicit_id` directly for primary slot `0` (and derives a deterministic
+/// `NamedInteger` for secondary slots `> 0`), or hashes `(tag, caller, title, slot)`
+/// so sibling charts at different call sites or with different titles never
+/// overwrite each other's retained Vello backend state.
+#[cfg(feature = "gpui")]
+pub(crate) fn resolved_chart_element_id(
+    explicit_id: Option<&gpui::ElementId>,
+    caller: &'static std::panic::Location<'static>,
+    title: Option<&str>,
+    tag: &'static str,
+    slot: u64,
+) -> gpui::ElementId {
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
+
+    if let Some(id) = explicit_id {
+        if slot == 0 {
+            return id.clone();
+        }
+        let mut hasher = DefaultHasher::new();
+        tag.hash(&mut hasher);
+        id.hash(&mut hasher);
+        slot.hash(&mut hasher);
+        return gpui::ElementId::NamedInteger(
+            gpui::SharedString::new_static(tag),
+            hasher.finish(),
+        );
+    }
+
+    let mut hasher = DefaultHasher::new();
+    tag.hash(&mut hasher);
+    caller.file().hash(&mut hasher);
+    caller.line().hash(&mut hasher);
+    caller.column().hash(&mut hasher);
+    title.hash(&mut hasher);
+    slot.hash(&mut hasher);
+    gpui::ElementId::NamedInteger(gpui::SharedString::new_static(tag), hasher.finish())
+}
+
+/// Append an axis-aligned rectangle directly into a kurbo `BezPath` without
+/// allocating an intermediate `Shape::to_path` buffer.
+#[cfg(feature = "vello")]
+pub(crate) fn push_rect_path(
+    path: &mut d3rs::vello2d::kurbo::BezPath,
+    x0: f64,
+    y0: f64,
+    x1: f64,
+    y1: f64,
+) {
+    use d3rs::vello2d::kurbo::PathEl;
+    path.push(PathEl::MoveTo((x0, y0).into()));
+    path.push(PathEl::LineTo((x1, y0).into()));
+    path.push(PathEl::LineTo((x1, y1).into()));
+    path.push(PathEl::LineTo((x0, y1).into()));
+    path.push(PathEl::ClosePath);
+}
+
+/// Append a rounded rectangle directly into a kurbo `BezPath` using four cubic
+/// corner arcs without allocating an intermediate `RoundedRect::to_path` buffer.
+#[cfg(feature = "vello")]
+pub(crate) fn push_rounded_rect_path(
+    path: &mut d3rs::vello2d::kurbo::BezPath,
+    x0: f64,
+    y0: f64,
+    x1: f64,
+    y1: f64,
+    radius: f64,
+) {
+    use d3rs::vello2d::kurbo::PathEl;
+    const KAPPA: f64 = 0.552_284_749_830_793_6;
+
+    let (left, right) = if x0 <= x1 { (x0, x1) } else { (x1, x0) };
+    let (top, bottom) = if y0 <= y1 { (y0, y1) } else { (y1, y0) };
+    if !radius.is_finite() || radius <= 0.0 {
+        push_rect_path(path, left, top, right, bottom);
+        return;
+    }
+    let r = radius
+        .min((right - left) * 0.5)
+        .min((bottom - top) * 0.5);
+    if r <= 0.0 {
+        push_rect_path(path, left, top, right, bottom);
+        return;
+    }
+    let rk = r * (1.0 - KAPPA);
+    path.push(PathEl::MoveTo((left + r, top).into()));
+    path.push(PathEl::LineTo((right - r, top).into()));
+    path.push(PathEl::CurveTo(
+        (right - rk, top).into(),
+        (right, top + rk).into(),
+        (right, top + r).into(),
+    ));
+    path.push(PathEl::LineTo((right, bottom - r).into()));
+    path.push(PathEl::CurveTo(
+        (right, bottom - rk).into(),
+        (right - rk, bottom).into(),
+        (right - r, bottom).into(),
+    ));
+    path.push(PathEl::LineTo((left + r, bottom).into()));
+    path.push(PathEl::CurveTo(
+        (left + rk, bottom).into(),
+        (left, bottom - rk).into(),
+        (left, bottom - r).into(),
+    ));
+    path.push(PathEl::LineTo((left, top + r).into()));
+    path.push(PathEl::CurveTo(
+        (left, top + rk).into(),
+        (left + rk, top).into(),
+        (left + r, top).into(),
+    ));
+    path.push(PathEl::ClosePath);
+}
+
+/// Append a circle directly into a kurbo `BezPath` using four cubic Bezier
+/// quarter-arcs without calling `Circle::to_path`.
+#[cfg(feature = "vello")]
+pub(crate) fn push_circle_path(
+    path: &mut d3rs::vello2d::kurbo::BezPath,
+    cx: f64,
+    cy: f64,
+    r: f64,
+) {
+    use d3rs::vello2d::kurbo::PathEl;
+    const KAPPA: f64 = 0.552_284_749_830_793_6;
+
+    if !r.is_finite() || r <= 0.0 {
+        return;
+    }
+    let k = r * KAPPA;
+    path.push(PathEl::MoveTo((cx + r, cy).into()));
+    path.push(PathEl::CurveTo(
+        (cx + r, cy + k).into(),
+        (cx + k, cy + r).into(),
+        (cx, cy + r).into(),
+    ));
+    path.push(PathEl::CurveTo(
+        (cx - k, cy + r).into(),
+        (cx - r, cy + k).into(),
+        (cx - r, cy).into(),
+    ));
+    path.push(PathEl::CurveTo(
+        (cx - r, cy - k).into(),
+        (cx - k, cy - r).into(),
+        (cx, cy - r).into(),
+    ));
+    path.push(PathEl::CurveTo(
+        (cx + k, cy - r).into(),
+        (cx + r, cy - k).into(),
+        (cx + r, cy).into(),
+    ));
+    path.push(PathEl::ClosePath);
+}

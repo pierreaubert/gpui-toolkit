@@ -22,8 +22,8 @@ use gpui::{
     AnyElement, App, Div, ElementId, MouseButton, Pixels, Rgba, Stateful, Window, div, px, relative,
 };
 use gpui_design::DesignSystem;
+use rustc_hash::FxHashMap;
 use std::cell::RefCell;
-use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -68,7 +68,7 @@ struct SplitPaneDragState {
 }
 
 thread_local! {
-    static SPLIT_PANE_DRAG_STATES: RefCell<HashMap<ElementId, SplitPaneDragState>> = RefCell::new(HashMap::new());
+    static SPLIT_PANE_DRAG_STATES: RefCell<FxHashMap<ElementId, SplitPaneDragState>> = RefCell::new(FxHashMap::default());
 }
 
 /// A split pane component with a draggable divider

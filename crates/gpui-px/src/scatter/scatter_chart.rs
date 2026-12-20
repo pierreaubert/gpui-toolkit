@@ -25,6 +25,7 @@ use d3rs::text::{GlyphTextConfig, render_glyph_text};
 use gpui::prelude::*;
 use gpui::{AnyElement, ElementId, IntoElement, PathBuilder, Rgba, canvas, div, point, px, rgb};
 use gpui_design::DesignSystem;
+use std::panic::Location;
 use std::sync::Arc;
 
 /// Build or reuse a cached `Arc<[ScatterPoint]>` slice keyed by the source `x` and `y`
@@ -200,6 +201,8 @@ impl AxisTheme for ScatterAxisTheme {
 /// Scatter chart builder.
 #[derive(Debug, Clone)]
 pub struct ScatterChart {
+    pub(super) id: Option<ElementId>,
+    pub(super) caller: &'static Location<'static>,
     // Primary series
     pub(super) x: Arc<[f64]>,
     pub(super) y: Arc<[f64]>,
@@ -245,6 +248,32 @@ pub struct ScatterChart {
 }
 
 impl ScatterChart {
+    /// Set an explicit GPUI element ID for stable retained rendering across sibling charts.
+    pub fn id(mut self, id: impl Into<ElementId>) -> Self {
+        self.id = Some(id.into());
+        self
+    }
+
+    pub(crate) fn resolved_vello_id_for(&self, tag: &'static str, slot: u64) -> ElementId {
+        crate::resolved_chart_element_id(
+            self.id.as_ref(),
+            self.caller,
+            self.title.as_deref(),
+            tag,
+            slot,
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn resolved_vello_id(&self) -> ElementId {
+        let tag = if self.sizes.is_some() || self.point_colors.is_some() {
+            "px-scatter-bubbles"
+        } else {
+            "px-scatter-series"
+        };
+        self.resolved_vello_id_for(tag, 0)
+    }
+
     /// Replace primary data using shared slices without copying the inputs.
     ///
     /// Same-length streaming updates reuse the mapped point allocation after
@@ -965,6 +994,9 @@ impl ScatterChart {
         // Prepare additional series data and configs with distinct ElementIds so
         // 2+ Vello scatter series never collide on `"vello-scatter"` state.
         let primary_symbol = self.symbol;
+        let explicit_id = self.id.clone();
+        let caller = self.caller;
+        let title_for_id = self.title.clone();
         let series_data_configs: Vec<(Arc<[ScatterPoint]>, ScatterConfig, ElementId)> = self
             .series
             .iter_mut()
@@ -977,7 +1009,13 @@ impl ScatterChart {
                     y_range,
                     crate::decimation::DECIMATION_BUDGET,
                 );
-                let elem_id = ElementId::NamedInteger("px-scatter-series".into(), (idx + 1) as u64);
+                let elem_id = crate::resolved_chart_element_id(
+                    explicit_id.as_ref(),
+                    caller,
+                    title_for_id.as_deref(),
+                    "px-scatter-series",
+                    (idx + 1) as u64,
+                );
                 let config = ScatterConfig::new()
                     .fill_color(D3Color::from_hex(s.color))
                     .point_radius(s.point_radius)
@@ -1093,6 +1131,7 @@ impl ScatterChart {
             .as_deref()
             .map_or((0.0, 1.0), |vals| extent_padded(vals, 0.0));
         if self.sizes.is_some() || self.point_colors.is_some() {
+            let bubbles_id = self.resolved_vello_id_for("px-scatter-bubbles", 0);
             let styled_child = render_styled_scatter_points(
                 &x_scale,
                 &y_scale,
@@ -1112,6 +1151,7 @@ impl ScatterChart {
                 plot_height as f32,
                 self.renderer_2d,
                 self.raster_backend,
+                bubbles_id,
             );
             plot_area = plot_area.child(styled_child);
         } else {
@@ -1121,7 +1161,7 @@ impl ScatterChart {
                 self.y_range,
                 crate::decimation::DECIMATION_BUDGET,
             );
-            let primary_id = ElementId::NamedInteger("px-scatter-series".into(), 0);
+            let primary_id = self.resolved_vello_id_for("px-scatter-series", 0);
             let primary_config = ScatterConfig::new()
                 .fill_color(D3Color::from_hex(self.color))
                 .point_radius(self.point_radius)
@@ -1366,6 +1406,7 @@ fn render_styled_scatter_points<XS, YS>(
     plot_height: f32,
     renderer: d3rs::render2d::Renderer2D,
     backend: d3rs::render2d::VelloBackend,
+    elem_id: ElementId,
 ) -> AnyElement
 where
     XS: Scale<f64, f64>,
@@ -1417,7 +1458,7 @@ where
 
     #[cfg(feature = "vello")]
     if renderer == d3rs::render2d::Renderer2D::Vello {
-        use d3rs::vello2d::kurbo::{BezPath, Circle, Shape};
+        use d3rs::vello2d::kurbo::BezPath;
         use d3rs::vello2d::peniko::{Brush, Color};
 
         let mut cache_key = d3rs::vello2d::SceneCacheKey::new();
@@ -1436,7 +1477,6 @@ where
                 .add_f32(m.fill.a);
         }
         let key = cache_key.finish();
-        let vello_markers = Arc::clone(&markers);
         return d3rs::vello2d::VelloChartElement::with_builder(move |width, height| {
             let sx = if plot_width > 0.0 {
                 width / plot_width
@@ -1448,41 +1488,72 @@ where
             } else {
                 1.0
             };
+            let scale_min = sx.min(sy);
+            let color_bits =
+                |c: Rgba| (c.r.to_bits(), c.g.to_bits(), c.b.to_bits(), c.a.to_bits());
             let mut scene = d3rs::vello2d::ChartScene::new();
-            for m in vello_markers.iter() {
+            let mut batch_path = BezPath::new();
+            let mut batch_color: Option<(Rgba, (u32, u32, u32, u32))> = None;
+
+            for m in markers.iter() {
                 if m.radius <= 0.0 {
                     continue;
                 }
+                let bits = color_bits(m.fill);
+                if let Some((prev_fill, prev_bits)) = batch_color
+                    && prev_bits != bits
+                {
+                    if !batch_path.is_empty() {
+                        scene.fill_path(
+                            std::mem::take(&mut batch_path),
+                            Brush::Solid(Color::new([
+                                prev_fill.r,
+                                prev_fill.g,
+                                prev_fill.b,
+                                prev_fill.a,
+                            ])),
+                        );
+                    }
+                    batch_color = Some((m.fill, bits));
+                } else if batch_color.is_none() {
+                    batch_color = Some((m.fill, bits));
+                }
+
                 let cx = f64::from(m.x_px * sx);
                 let cy = f64::from(m.y_px * sy);
-                let r = f64::from(m.radius * sx.min(sy));
-                let brush = Brush::Solid(Color::new([m.fill.r, m.fill.g, m.fill.b, m.fill.a]));
+                let r = f64::from(m.radius * scale_min);
                 if symbol_type == SymbolType::Circle {
-                    scene.fill_path(Circle::new((cx, cy), r).to_path(0.1), brush);
+                    crate::push_circle_path(&mut batch_path, cx, cy, r);
                 } else {
                     let size = r * 2.0;
                     let sym = Symbol::new(symbol_type, size * size);
-                    let mut path = BezPath::new();
                     for cmd in sym.generate_at(cx, cy).commands() {
                         match *cmd {
-                            d3rs::shape::PathCommand::MoveTo { x, y } => path.move_to((x, y)),
-                            d3rs::shape::PathCommand::LineTo { x, y } => path.line_to((x, y)),
-                            d3rs::shape::PathCommand::ClosePath => path.close_path(),
+                            d3rs::shape::PathCommand::MoveTo { x, y } => batch_path.move_to((x, y)),
+                            d3rs::shape::PathCommand::LineTo { x, y } => batch_path.line_to((x, y)),
+                            d3rs::shape::PathCommand::ClosePath => batch_path.close_path(),
                             _ => {}
                         }
                     }
-                    scene.fill_path(path, brush);
                 }
+            }
+            if let Some((fill, _)) = batch_color
+                && !batch_path.is_empty()
+            {
+                scene.fill_path(
+                    batch_path,
+                    Brush::Solid(Color::new([fill.r, fill.g, fill.b, fill.a])),
+                );
             }
             scene
         })
-        .id(ElementId::NamedInteger("px-scatter-bubbles".into(), 0))
+        .id(elem_id)
         .cache_key(key)
         .backend(backend)
         .absolute()
         .into_any_element();
     }
-    let _ = (renderer, backend);
+    let _ = (renderer, backend, elem_id);
 
     canvas(
         move |_bounds, _window, _cx| Arc::clone(&markers),
@@ -1566,8 +1637,11 @@ where
 ///     .build()?;
 /// # Ok::<(), gpui_px::ChartError>(())
 /// ```
+#[track_caller]
 pub fn scatter(x: &[f64], y: &[f64]) -> ScatterChart {
     ScatterChart {
+        id: None,
+        caller: Location::caller(),
         x: Arc::from(x),
         y: Arc::from(y),
         label: None,
@@ -1930,5 +2004,29 @@ mod tests {
         let y = vec![1.0, 2.0, 3.0];
         let chart = scatter(&x, &y).graph_ratio(1.0);
         assert_eq!(chart.graph_ratio, 1.0);
+    }
+
+    #[test]
+    fn scatter_sibling_and_multi_series_element_ids_do_not_collide() {
+        let x = [1.0, 2.0, 3.0];
+        let y = [1.0, 2.0, 3.0];
+        let a = scatter(&x, &y);
+        let b = scatter(&x, &y);
+        assert_ne!(a.resolved_vello_id(), b.resolved_vello_id());
+
+        let bubble_a = scatter(&x, &y).sizes(&[3.0, 5.0, 7.0]);
+        let bubble_b = scatter(&x, &y).sizes(&[3.0, 5.0, 7.0]);
+        assert_ne!(bubble_a.resolved_vello_id(), bubble_b.resolved_vello_id());
+
+        // Primary and secondary series slots within the same chart must not collide.
+        let explicit = scatter(&x, &y).id("my-scatter");
+        assert_eq!(
+            explicit.resolved_vello_id(),
+            ElementId::Name("my-scatter".into())
+        );
+        assert_ne!(
+            explicit.resolved_vello_id_for("px-scatter-series", 0),
+            explicit.resolved_vello_id_for("px-scatter-series", 1),
+        );
     }
 }

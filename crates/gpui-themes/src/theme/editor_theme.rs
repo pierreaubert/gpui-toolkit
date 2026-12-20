@@ -1124,27 +1124,36 @@ impl EditorTheme {
 
     /// Generate Rust code for this theme
     pub fn to_rust_code(&self) -> String {
-        fn color_to_rust(c: &Color) -> String {
-            if c.a == 255 {
-                format!("Color::from_hex(0x{:02x}{:02x}{:02x})", c.r, c.g, c.b)
-            } else {
-                format!("Color::new({}, {}, {}, {})", c.r, c.g, c.b, c.a)
+        struct RustColor(Color);
+        impl std::fmt::Display for RustColor {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                let c = self.0;
+                if c.a == 255 {
+                    write!(f, "Color::from_hex(0x{:02x}{:02x}{:02x})", c.r, c.g, c.b)
+                } else {
+                    write!(f, "Color::new({}, {}, {}, {})", c.r, c.g, c.b, c.a)
+                }
             }
         }
 
-        fn f32_to_rust(value: f32) -> String {
-            if value.is_nan() {
-                "f32::NAN".into()
-            } else if value == f32::INFINITY {
-                "f32::INFINITY".into()
-            } else if value == f32::NEG_INFINITY {
-                "f32::NEG_INFINITY".into()
-            } else {
-                format!("{value:?}")
+        struct RustF32(f32);
+        impl std::fmt::Display for RustF32 {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                if self.0.is_nan() {
+                    f.write_str("f32::NAN")
+                } else if self.0 == f32::INFINITY {
+                    f.write_str("f32::INFINITY")
+                } else if self.0 == f32::NEG_INFINITY {
+                    f.write_str("f32::NEG_INFINITY")
+                } else {
+                    write!(f, "{:?}", self.0)
+                }
             }
         }
 
-        let code = format!(
+        let mut code = String::with_capacity(4096 + self.band_colors.len() * 44);
+        let _ = write!(
+            &mut code,
             r"/// Generated theme.
 pub fn {}() -> EditorTheme {{
     EditorTheme {{
@@ -1244,7 +1253,87 @@ pub fn {}() -> EditorTheme {{
             directivity_sp: {},
         }},
         band_colors: vec![
-{}
+",
+            rust_identifier(&self.name),
+            self.name,
+            RustColor(self.background),
+            RustColor(self.background_secondary),
+            RustColor(self.background_tertiary),
+            RustColor(self.surface),
+            RustColor(self.surface_hover),
+            RustColor(self.surface_selected),
+            RustColor(self.text_primary),
+            RustColor(self.text_secondary),
+            RustColor(self.text_muted),
+            RustColor(self.text_disabled),
+            RustColor(self.border),
+            RustColor(self.border_focused),
+            RustColor(self.accent),
+            RustColor(self.accent_hover),
+            RustColor(self.accent_muted),
+            RustColor(self.text_on_accent),
+            RustColor(self.text_on_accent_muted),
+            RustColor(self.success),
+            RustColor(self.warning),
+            RustColor(self.error),
+            RustColor(self.info),
+            RustColor(self.meter_normal),
+            RustColor(self.meter_warning),
+            RustColor(self.meter_clip),
+            RustColor(self.button_mute_active),
+            RustColor(self.button_solo_active),
+            RustColor(self.button_dim_active),
+            RustColor(self.progress_bar_bg),
+            RustColor(self.progress_bar_fill),
+            RustColor(self.toast_success_bg),
+            RustColor(self.toast_error_bg),
+            RustColor(self.toast_info_bg),
+            RustColor(self.toast_warning_bg),
+            RustColor(self.peak_indicator),
+            RustColor(self.drag_over_highlight),
+            RustColor(self.drag_over_border),
+            RustColor(self.neutral_indicator),
+            RustColor(self.warning_background),
+            RustColor(self.knob_color),
+            RustColor(self.optimization_color),
+            RustColor(self.grid_color),
+            RustF32(self.separator_size),
+            self.font_family,
+            self.design_language,
+            RustColor(self.plugin_colors.eq),
+            RustColor(self.plugin_colors.gain),
+            RustColor(self.plugin_colors.upmixer),
+            RustColor(self.plugin_colors.compressor),
+            RustColor(self.plugin_colors.limiter),
+            RustColor(self.plugin_colors.gate),
+            RustColor(self.plugin_colors.loudness),
+            RustColor(self.plugin_colors.binaural),
+            RustColor(self.plugin_colors.convolution),
+            RustColor(self.plugin_colors.monitor),
+            RustColor(self.plugin_colors.spectrum),
+            RustColor(self.plugin_colors.mute_solo),
+            RustColor(self.graph_colors.input),
+            RustColor(self.graph_colors.target),
+            RustColor(self.graph_colors.filter_response),
+            RustColor(self.graph_colors.corrected),
+            RustColor(self.graph_colors.error),
+            RustColor(self.graph_colors.deviation),
+            RustColor(self.graph_colors.grid),
+            RustColor(self.graph_colors.secondary_line),
+            RustColor(self.graph_colors.directivity_er),
+            RustColor(self.graph_colors.directivity_sp),
+        );
+
+        for (i, &c) in self.band_colors.iter().enumerate() {
+            if i > 0 {
+                code.push('\n');
+            }
+            let _ = write!(&mut code, "            {},", RustColor(c));
+        }
+
+        let _ = write!(
+            &mut code,
+            r"
         ],
         eq_curve_colors: EQCurveColors {{
             background: {},
@@ -1272,101 +1361,23 @@ pub fn {}() -> EditorTheme {{
     }}
 }}
 ",
-            rust_identifier(&self.name),
-            self.name,
-            color_to_rust(&self.background),
-            color_to_rust(&self.background_secondary),
-            color_to_rust(&self.background_tertiary),
-            color_to_rust(&self.surface),
-            color_to_rust(&self.surface_hover),
-            color_to_rust(&self.surface_selected),
-            color_to_rust(&self.text_primary),
-            color_to_rust(&self.text_secondary),
-            color_to_rust(&self.text_muted),
-            color_to_rust(&self.text_disabled),
-            color_to_rust(&self.border),
-            color_to_rust(&self.border_focused),
-            color_to_rust(&self.accent),
-            color_to_rust(&self.accent_hover),
-            color_to_rust(&self.accent_muted),
-            color_to_rust(&self.text_on_accent),
-            color_to_rust(&self.text_on_accent_muted),
-            color_to_rust(&self.success),
-            color_to_rust(&self.warning),
-            color_to_rust(&self.error),
-            color_to_rust(&self.info),
-            color_to_rust(&self.meter_normal),
-            color_to_rust(&self.meter_warning),
-            color_to_rust(&self.meter_clip),
-            color_to_rust(&self.button_mute_active),
-            color_to_rust(&self.button_solo_active),
-            color_to_rust(&self.button_dim_active),
-            color_to_rust(&self.progress_bar_bg),
-            color_to_rust(&self.progress_bar_fill),
-            color_to_rust(&self.toast_success_bg),
-            color_to_rust(&self.toast_error_bg),
-            color_to_rust(&self.toast_info_bg),
-            color_to_rust(&self.toast_warning_bg),
-            color_to_rust(&self.peak_indicator),
-            color_to_rust(&self.drag_over_highlight),
-            color_to_rust(&self.drag_over_border),
-            color_to_rust(&self.neutral_indicator),
-            color_to_rust(&self.warning_background),
-            color_to_rust(&self.knob_color),
-            color_to_rust(&self.optimization_color),
-            color_to_rust(&self.grid_color),
-            f32_to_rust(self.separator_size),
-            self.font_family,
-            self.design_language,
-            color_to_rust(&self.plugin_colors.eq),
-            color_to_rust(&self.plugin_colors.gain),
-            color_to_rust(&self.plugin_colors.upmixer),
-            color_to_rust(&self.plugin_colors.compressor),
-            color_to_rust(&self.plugin_colors.limiter),
-            color_to_rust(&self.plugin_colors.gate),
-            color_to_rust(&self.plugin_colors.loudness),
-            color_to_rust(&self.plugin_colors.binaural),
-            color_to_rust(&self.plugin_colors.convolution),
-            color_to_rust(&self.plugin_colors.monitor),
-            color_to_rust(&self.plugin_colors.spectrum),
-            color_to_rust(&self.plugin_colors.mute_solo),
-            color_to_rust(&self.graph_colors.input),
-            color_to_rust(&self.graph_colors.target),
-            color_to_rust(&self.graph_colors.filter_response),
-            color_to_rust(&self.graph_colors.corrected),
-            color_to_rust(&self.graph_colors.error),
-            color_to_rust(&self.graph_colors.deviation),
-            color_to_rust(&self.graph_colors.grid),
-            color_to_rust(&self.graph_colors.secondary_line),
-            color_to_rust(&self.graph_colors.directivity_er),
-            color_to_rust(&self.graph_colors.directivity_sp),
-            {
-                let mut band_colors = String::with_capacity(self.band_colors.len() * 32);
-                for (i, c) in self.band_colors.iter().enumerate() {
-                    if i > 0 {
-                        band_colors.push('\n');
-                    }
-                    write!(&mut band_colors, "            {},", color_to_rust(c)).unwrap();
-                }
-                band_colors
-            },
-            color_to_rust(&self.eq_curve_colors.background),
-            color_to_rust(&self.eq_curve_colors.grid),
-            color_to_rust(&self.eq_curve_colors.curve_boost),
-            color_to_rust(&self.eq_curve_colors.curve_cut),
-            color_to_rust(&self.eq_curve_colors.fill_boost),
-            color_to_rust(&self.eq_curve_colors.fill_cut),
-            color_to_rust(&self.eq_curve_colors.zero_line),
-            color_to_rust(&self.spectrum_colors.background),
-            color_to_rust(&self.spectrum_colors.bass),
-            color_to_rust(&self.spectrum_colors.mids),
-            color_to_rust(&self.spectrum_colors.treble),
-            color_to_rust(&self.meter_colors.background),
-            color_to_rust(&self.meter_colors.normal),
-            color_to_rust(&self.meter_colors.warning),
-            color_to_rust(&self.meter_colors.clip),
-            color_to_rust(&self.meter_colors.peak),
-            color_to_rust(&self.meter_colors.text),
+            RustColor(self.eq_curve_colors.background),
+            RustColor(self.eq_curve_colors.grid),
+            RustColor(self.eq_curve_colors.curve_boost),
+            RustColor(self.eq_curve_colors.curve_cut),
+            RustColor(self.eq_curve_colors.fill_boost),
+            RustColor(self.eq_curve_colors.fill_cut),
+            RustColor(self.eq_curve_colors.zero_line),
+            RustColor(self.spectrum_colors.background),
+            RustColor(self.spectrum_colors.bass),
+            RustColor(self.spectrum_colors.mids),
+            RustColor(self.spectrum_colors.treble),
+            RustColor(self.meter_colors.background),
+            RustColor(self.meter_colors.normal),
+            RustColor(self.meter_colors.warning),
+            RustColor(self.meter_colors.clip),
+            RustColor(self.meter_colors.peak),
+            RustColor(self.meter_colors.text),
         );
 
         code

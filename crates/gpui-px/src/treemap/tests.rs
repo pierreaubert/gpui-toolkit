@@ -511,3 +511,100 @@ fn public_layout_rejects_invalid_viewport_padding_and_values() {
         Err(ChartError::InvalidData { .. })
     ));
 }
+
+#[test]
+fn treemap_sibling_element_ids_do_not_collide_and_explicit_id_overrides() {
+    let root = TreemapNode::new("Root", 100.0);
+    let a = treemap(&root);
+    let b = treemap(&root);
+    assert_ne!(a.resolved_vello_id(), b.resolved_vello_id());
+
+    let make = |title: &str| treemap(&root).title(title);
+    assert_ne!(make("T1").resolved_vello_id(), make("T2").resolved_vello_id());
+
+    let explicit = treemap(&root).id("custom-treemap");
+    assert_eq!(
+        explicit.resolved_vello_id(),
+        gpui::ElementId::Name("custom-treemap".into())
+    );
+}
+
+#[test]
+fn treemap_single_overlay_hit_test_finds_matching_tile_and_ignores_misses() {
+    let rgba = gpui::Rgba {
+        r: 0.2,
+        g: 0.4,
+        b: 0.6,
+        a: 0.8,
+    };
+    let rects = vec![
+        RectDrawData {
+            x0: 0.0,
+            y0: 0.0,
+            x1: 60.0,
+            y1: 100.0,
+            name: "West".to_string(),
+            value: 60.0,
+            fill: rgba,
+            border: rgba,
+        },
+        RectDrawData {
+            x0: 60.0,
+            y0: 0.0,
+            x1: 100.0,
+            y1: 100.0,
+            name: "East".to_string(),
+            value: 40.0,
+            fill: rgba,
+            border: rgba,
+        },
+    ];
+    let hit_west = super::hit_test_treemap_rect(&rects, 30.0, 50.0).expect("hits West");
+    assert_eq!((hit_west.name.as_str(), hit_west.value), ("West", 60.0));
+    let hit_east = super::hit_test_treemap_rect(&rects, 80.0, 50.0).expect("hits East");
+    assert_eq!((hit_east.name.as_str(), hit_east.value), ("East", 40.0));
+    assert!(super::hit_test_treemap_rect(&rects, -1.0, 50.0).is_none());
+    assert!(super::hit_test_treemap_rect(&rects, 120.0, 50.0).is_none());
+}
+
+#[cfg(feature = "vello")]
+#[test]
+fn treemap_vello_scene_batches_rectangles_by_color_without_per_tile_commands() {
+    let fill_a = gpui::Rgba {
+        r: 0.1,
+        g: 0.2,
+        b: 0.3,
+        a: 0.8,
+    };
+    let border_a = gpui::Rgba {
+        r: 0.07,
+        g: 0.14,
+        b: 0.21,
+        a: 1.0,
+    };
+    let fill_b = gpui::Rgba {
+        r: 0.8,
+        g: 0.3,
+        b: 0.1,
+        a: 0.8,
+    };
+    let border_b = gpui::Rgba {
+        r: 0.56,
+        g: 0.21,
+        b: 0.07,
+        a: 1.0,
+    };
+    let mut rectangles = Vec::new();
+    for i in 0..20 {
+        let x0 = f64::from(i) * 10.0;
+        let (fill, border) = if i % 2 == 0 {
+            (fill_a, border_a)
+        } else {
+            (fill_b, border_b)
+        };
+        rectangles.push((x0, 0.0, x0 + 9.0, 50.0, fill, border));
+    }
+    let scene = super::treemap_chart_scene(&rectangles, 200.0, 50.0, 200.0, 50.0);
+    // 20 tiles across 2 colors => 2 fill cmds + 2 border cmds = 4 cmds (not 40!).
+    assert_eq!(scene.commands().len(), 4);
+}

@@ -13,7 +13,7 @@ mod theme;
 // Re-export ColorPickerView from gpui-ui-kit
 pub use gpui_ui_kit::{ColorPickerMode, ColorPickerView};
 
-pub use editor::ThemeEditor;
+pub use editor::{EditorTab, ExportFormat, ThemeEditor};
 pub use showcase::ComponentShowcase;
 pub use theme::{
     AccentPalette, AccentSource, AccessibilityPalette, BuiltInThemePreset,

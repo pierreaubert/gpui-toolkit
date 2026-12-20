@@ -8,6 +8,7 @@
 // Rust guideline compliant 2026-02-21
 
 use super::LayoutNode;
+use std::fmt::Write as _;
 
 /// Renders the canonical form of a node forest.
 ///
@@ -28,8 +29,8 @@ pub fn canonical_layout(nodes: &[LayoutNode]) -> String {
         Node(&'a LayoutNode),
         Text(&'static str),
     }
-    let mut out = String::new();
-    let mut stack: Vec<Work<'_>> = Vec::new();
+    let mut out = String::with_capacity(nodes.len().saturating_mul(16));
+    let mut stack: Vec<Work<'_>> = Vec::with_capacity(nodes.len().saturating_mul(2));
     if let Some((first, rest)) = nodes.split_first() {
         for node in rest.iter().rev() {
             stack.push(Work::Node(node));
@@ -79,50 +80,55 @@ fn write_node_head(out: &mut String, node: &LayoutNode) {
     }
     if let Some(payload) = &node.payload {
         out.push('"');
-        out.push_str(&escape_quoted(payload));
+        write_escaped_quoted(out, payload);
         out.push('"');
     }
     if !node.attrs.is_empty() {
-        let attrs = node
-            .attrs
-            .iter()
-            .map(|attr| match &attr.value {
-                Some(value) => format!("{}={}", attr.key, quote_attr_value(value)),
-                None => attr.key.clone(),
-            })
-            .collect::<Vec<_>>()
-            .join(" ");
         out.push('[');
-        out.push_str(&attrs);
+        for (idx, attr) in node.attrs.iter().enumerate() {
+            if idx > 0 {
+                out.push(' ');
+            }
+            out.push_str(&attr.key);
+            if let Some(value) = &attr.value {
+                out.push('=');
+                write_attr_value(out, value);
+            }
+        }
         out.push(']');
     }
     if node.repeat > 1 {
-        out.push('*');
-        out.push_str(&node.repeat.to_string());
+        let _ = write!(out, "*{}", node.repeat);
     }
 }
 
-/// Escapes backslashes and quotes for canonical payloads.
-fn escape_quoted(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    for ch in text.chars() {
-        if ch == '\\' || ch == '"' {
+/// Writes `text` directly into `out`, escaping backslashes and quotes without
+/// allocating an intermediate `String`.
+fn write_escaped_quoted(out: &mut String, text: &str) {
+    let bytes = text.as_bytes();
+    let mut chunk_start = 0usize;
+    for (idx, &byte) in bytes.iter().enumerate() {
+        if byte == b'\\' || byte == b'"' {
+            out.push_str(&text[chunk_start..idx]);
             out.push('\\');
+            out.push(char::from(byte));
+            chunk_start = idx + 1;
         }
-        out.push(ch);
     }
-    out
+    out.push_str(&text[chunk_start..]);
 }
 
-/// Quotes attr values that need it for reparsing.
-fn quote_attr_value(value: &str) -> String {
+/// Writes an attr value directly into `out`, quoting it only when needed for reparsing.
+fn write_attr_value(out: &mut String, value: &str) {
     if value
-        .chars()
-        .any(|ch| ch == ' ' || ch == '\t' || ch == ']' || ch == '"')
+        .bytes()
+        .any(|b| matches!(b, b' ' | b'\t' | b']' | b'"'))
     {
-        format!("\"{}\"", escape_quoted(value))
+        out.push('"');
+        write_escaped_quoted(out, value);
+        out.push('"');
     } else {
-        value.to_owned()
+        out.push_str(value);
     }
 }
 

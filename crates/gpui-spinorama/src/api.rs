@@ -505,22 +505,219 @@ fn directivity(plot: &Value) -> Result<Vec<DirectivityCurve>, String> {
     Ok(curves)
 }
 
+/// Poll two futures concurrently to completion without extra crate dependencies.
+pub(crate) async fn join2<F1, F2>(f1: F1, f2: F2) -> (F1::Output, F2::Output)
+where
+    F1: std::future::Future,
+    F2: std::future::Future,
+{
+    let mut f1 = std::pin::pin!(f1);
+    let mut f2 = std::pin::pin!(f2);
+    let mut out1 = None;
+    let mut out2 = None;
+    std::future::poll_fn(|cx| {
+        if out1.is_none()
+            && let std::task::Poll::Ready(val) = f1.as_mut().poll(cx)
+        {
+            out1 = Some(val);
+        }
+        if out2.is_none()
+            && let std::task::Poll::Ready(val) = f2.as_mut().poll(cx)
+        {
+            out2 = Some(val);
+        }
+        if out1.is_some() && out2.is_some() {
+            std::task::Poll::Ready((
+                out1.take().expect("out1 verified Some"),
+                out2.take().expect("out2 verified Some"),
+            ))
+        } else {
+            std::task::Poll::Pending
+        }
+    })
+    .await
+}
+
+/// Poll three futures concurrently to completion without extra crate dependencies.
+#[cfg_attr(
+    not(any(test, target_family = "wasm")),
+    allow(dead_code, reason = "used on wasm and in native unit tests")
+)]
+pub(crate) async fn join3<F1, F2, F3>(
+    f1: F1,
+    f2: F2,
+    f3: F3,
+) -> (F1::Output, F2::Output, F3::Output)
+where
+    F1: std::future::Future,
+    F2: std::future::Future,
+    F3: std::future::Future,
+{
+    let ((a, b), c) = join2(join2(f1, f2), f3).await;
+    (a, b, c)
+}
+
 pub async fn fetch_directivity_data(
     speaker: &str,
     version: &str,
     api_key: Option<&str>,
     use_demo: bool,
 ) -> Result<DirectivityData, String> {
-    let horizontal = directivity(
-        &fetch_measurement_plot_data(speaker, version, "SPL Horizontal", api_key, use_demo).await?,
-    )?;
-    let vertical = directivity(
-        &fetch_measurement_plot_data(speaker, version, "SPL Vertical", api_key, use_demo).await?,
-    )?;
+    let (horiz_res, vert_res) = join2(
+        fetch_measurement_plot_data(speaker, version, "SPL Horizontal", api_key, use_demo),
+        fetch_measurement_plot_data(speaker, version, "SPL Vertical", api_key, use_demo),
+    )
+    .await;
+    let horizontal = directivity(&horiz_res?)?;
+    let vertical = directivity(&vert_res?)?;
     Ok(DirectivityData {
         horizontal,
         vertical,
     })
+}
+
+/// Bundled result of the 4 independent API fetches launched when loading a speaker.
+pub(crate) struct SpeakerDataBundle {
+    pub cea2034: Result<HashMap<String, Curve>, String>,
+    pub directivity: Option<DirectivityData>,
+    pub contour: Option<ContourPlotData>,
+}
+
+/// Fetch CEA2034, SPL Horizontal, SPL Vertical, and SPL Horizontal Contour
+/// concurrently (all 4 HTTP requests + JSON parses run in parallel).
+pub(crate) async fn fetch_speaker_data_bundle(
+    speaker: String,
+    version: String,
+    measurement: String,
+    api_key: Option<String>,
+    use_demo: bool,
+) -> SpeakerDataBundle {
+    #[cfg(not(target_family = "wasm"))]
+    {
+        let cea_task = tokio::spawn({
+            let speaker = speaker.clone();
+            let version = version.clone();
+            let measurement = measurement.clone();
+            let api_key = api_key.clone();
+            async move {
+                let plot_data = fetch_measurement_plot_data(
+                    &speaker,
+                    &version,
+                    &measurement,
+                    api_key.as_deref(),
+                    use_demo,
+                )
+                .await?;
+                extract_cea2034_curves_original(&plot_data, &measurement)
+            }
+        });
+
+        let horiz_task = tokio::spawn({
+            let speaker = speaker.clone();
+            let version = version.clone();
+            let api_key = api_key.clone();
+            async move {
+                let raw = fetch_measurement_plot_data(
+                    &speaker,
+                    &version,
+                    "SPL Horizontal",
+                    api_key.as_deref(),
+                    use_demo,
+                )
+                .await?;
+                directivity(&raw)
+            }
+        });
+
+        let vert_task = tokio::spawn({
+            let speaker = speaker.clone();
+            let version = version.clone();
+            let api_key = api_key.clone();
+            async move {
+                let raw = fetch_measurement_plot_data(
+                    &speaker,
+                    &version,
+                    "SPL Vertical",
+                    api_key.as_deref(),
+                    use_demo,
+                )
+                .await?;
+                directivity(&raw)
+            }
+        });
+
+        let contour_task = tokio::spawn(async move {
+            fetch_contour_data(
+                &speaker,
+                &version,
+                "horizontal",
+                api_key.as_deref(),
+                use_demo,
+            )
+            .await
+            .ok()
+        });
+
+        let (cea_res, horiz_res, vert_res, contour_res) =
+            tokio::join!(cea_task, horiz_task, vert_task, contour_task);
+
+        let cea2034 = cea_res
+            .map_err(|e| e.to_string())
+            .and_then(|inner| inner);
+        let directivity = match (
+            horiz_res.ok().and_then(Result::ok),
+            vert_res.ok().and_then(Result::ok),
+        ) {
+            (Some(horizontal), Some(vertical)) => Some(DirectivityData {
+                horizontal,
+                vertical,
+            }),
+            _ => None,
+        };
+        let contour = contour_res.ok().flatten();
+        SpeakerDataBundle {
+            cea2034,
+            directivity,
+            contour,
+        }
+    }
+
+    #[cfg(target_family = "wasm")]
+    {
+        let cea_fut = async {
+            let plot_data = fetch_measurement_plot_data(
+                &speaker,
+                &version,
+                &measurement,
+                api_key.as_deref(),
+                use_demo,
+            )
+            .await?;
+            extract_cea2034_curves_original(&plot_data, &measurement)
+        };
+        let dir_fut = async {
+            fetch_directivity_data(&speaker, &version, api_key.as_deref(), use_demo)
+                .await
+                .ok()
+        };
+        let contour_fut = async {
+            fetch_contour_data(
+                &speaker,
+                &version,
+                "horizontal",
+                api_key.as_deref(),
+                use_demo,
+            )
+            .await
+            .ok()
+        };
+        let (cea2034, directivity, contour) = join3(cea_fut, dir_fut, contour_fut).await;
+        SpeakerDataBundle {
+            cea2034,
+            directivity,
+            contour,
+        }
+    }
 }
 
 fn contour(plot: &Value) -> Result<ContourPlotData, String> {
@@ -1260,5 +1457,41 @@ mod tests {
         assert_eq!(data.angles.last(), Some(&180.0));
         assert_eq!(data.spl.len(), data.angle_count * data.freq_count);
         assert!(data.freq_count > 100);
+    }
+
+    #[test]
+    fn join2_and_join3_poll_futures_concurrently() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+        use std::task::{Context, Poll, Waker};
+
+        // Each future yields once before resolving; a sequential join would
+        // never reach the second future before the first finishes.
+        let started = Arc::new(AtomicUsize::new(0));
+        let make_yielding = |value: u32, started: Arc<AtomicUsize>| {
+            let mut polled = false;
+            std::future::poll_fn(move |_cx| {
+                if polled {
+                    Poll::Ready(value)
+                } else {
+                    polled = true;
+                    started.fetch_add(1, Ordering::SeqCst);
+                    Poll::Pending
+                }
+            })
+        };
+
+        let mut cx = Context::from_waker(Waker::noop());
+        let mut fut = std::pin::pin!(join3(
+            make_yielding(10, Arc::clone(&started)),
+            make_yielding(20, Arc::clone(&started)),
+            make_yielding(30, Arc::clone(&started)),
+        ));
+        assert!(matches!(fut.as_mut().poll(&mut cx), Poll::Pending));
+        // All 3 futures must have started on the very first poll.
+        assert_eq!(started.load(Ordering::SeqCst), 3);
+        assert_eq!(fut.as_mut().poll(&mut cx), Poll::Ready((10, 20, 30)));
     }
 }

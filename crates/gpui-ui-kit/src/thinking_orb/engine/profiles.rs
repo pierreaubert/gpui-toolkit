@@ -3,7 +3,7 @@
 //! applies count / radius multipliers on top. Ported from `thinking-orbs`
 //! 0.3.1 `engine/profiles.ts`, MIT © Jakub Antalik.
 
-use std::collections::HashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use super::ModeKey;
 
@@ -12,7 +12,7 @@ use super::ModeKey;
 /// 0-opt-out). Missing keys read as their per-mode default via [`ModeOpts::get`].
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ModeOpts {
-    values: HashMap<&'static str, f64>,
+    values: FxHashMap<&'static str, f64>,
 }
 
 impl ModeOpts {
@@ -94,7 +94,7 @@ const RADIUS_KEYS: [&str; 9] = [
 /// total count scales linearly). A 0 value is an opt-out and is left alone.
 pub fn scale_counts(opts: &ModeOpts, scale: f64) -> ModeOpts {
     let mut out = opts.clone();
-    let mut done: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    let mut done: FxHashSet<&str> = FxHashSet::default();
     let rt = scale.sqrt();
     for (a, b) in COUNT_PAIRS {
         if out.contains(a) && out.contains(b) && !done.contains(a) && !done.contains(b) {

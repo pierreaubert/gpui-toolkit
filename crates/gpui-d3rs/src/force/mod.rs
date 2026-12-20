@@ -8,13 +8,99 @@ use std::rc::Rc;
 
 use crate::quadtree::QuadTree;
 
+#[derive(Clone, Copy)]
+struct DupCoordSlot {
+    generation: u32,
+    bx: u64,
+    by: u64,
+    count: u32,
+}
+
+/// Generation-stamped open-addressing hash table for O(n) exact-duplicate
+/// coordinate detection without per-tick sorting or clearing.
+struct DupCoordTable {
+    slots: Vec<DupCoordSlot>,
+    generation: u32,
+}
+
+impl DupCoordTable {
+    const fn new() -> Self {
+        Self {
+            slots: Vec::new(),
+            generation: 0,
+        }
+    }
+
+    fn begin(&mut self, count: usize) {
+        let needed = count.saturating_mul(2).max(16).next_power_of_two();
+        if self.slots.len() < needed {
+            self.slots.resize(
+                needed,
+                DupCoordSlot {
+                    generation: 0,
+                    bx: 0,
+                    by: 0,
+                    count: 0,
+                },
+            );
+            self.generation = 1;
+            return;
+        }
+        if self.generation == u32::MAX {
+            for slot in &mut self.slots {
+                slot.generation = 0;
+            }
+            self.generation = 1;
+        } else {
+            self.generation += 1;
+        }
+    }
+
+    #[inline]
+    fn insert_or_increment(&mut self, bx: u64, by: u64) -> u32 {
+        let h = (bx.wrapping_mul(0x517c_c1b7_2722_0a95) ^ by.rotate_left(17))
+            .wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        let mask = self.slots.len() - 1;
+        let mut idx = (h as usize) & mask;
+        let generation = self.generation;
+        loop {
+            let slot = &mut self.slots[idx];
+            if slot.generation != generation {
+                *slot = DupCoordSlot {
+                    generation,
+                    bx,
+                    by,
+                    count: 0,
+                };
+                return 0;
+            }
+            if slot.bx == bx && slot.by == by {
+                slot.count += 1;
+                return slot.count;
+            }
+            idx = (idx + 1) & mask;
+        }
+    }
+
+    fn trim(&mut self, max_entries: usize) {
+        if self.slots.len() > max_entries.saturating_mul(2) {
+            self.slots = Vec::new();
+            self.generation = 0;
+        }
+    }
+}
+
 thread_local! {
-    /// Reusable positions buffer for the Barnes-Hut many-body force.
-    static MANY_BODY_POSITIONS: RefCell<Vec<(usize, f64, f64)>> = const { RefCell::new(Vec::new()) };
-    /// Reusable index permutation for O(n log n) duplicate-coordinate symmetry breaking.
-    static MANY_BODY_SORT_ORDER: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
+    /// Reusable effective `(x, y)` positions buffer for the Barnes-Hut many-body force.
+    static MANY_BODY_POSITIONS: RefCell<Vec<(f64, f64)>> = const { RefCell::new(Vec::new()) };
+    /// Reusable generation-stamped hash table for O(n) duplicate-coordinate symmetry breaking.
+    static MANY_BODY_DUP_TABLE: RefCell<DupCoordTable> = const { RefCell::new(DupCoordTable::new()) };
+    /// Reusable arena-backed QuadTree for `ForceManyBody` (eliminates per-tick heap churn).
+    static MANY_BODY_TREE: RefCell<QuadTree<usize>> = RefCell::new(QuadTree::new());
     /// Reusable `(node_index, px, py, radius)` buffer for QuadTree-accelerated `ForceCollide`.
     static COLLIDE_ENTRIES: RefCell<Vec<(usize, f64, f64, f64)>> = const { RefCell::new(Vec::new()) };
+    /// Reusable arena-backed QuadTree for `ForceCollide`.
+    static COLLIDE_TREE: RefCell<QuadTree<(usize, f64)>> = RefCell::new(QuadTree::new());
 }
 
 const MAX_RETAINED_FORCE_SCRATCH: usize = 64 * 1024;
@@ -827,46 +913,69 @@ impl Force for ForceCollide {
 
         COLLIDE_ENTRIES.with(|entries_cell| {
             let mut entries = entries_cell.borrow_mut();
-            for _ in 0..self.iterations {
-                entries.clear();
-                entries.reserve(n);
-                for (idx, node_rc) in nodes.iter().enumerate() {
-                    let b = node_rc.borrow();
-                    entries.push((idx, b.x + b.vx, b.y + b.vy, self.radius_for(idx)));
-                }
-
-                let mut tree = QuadTree::from_data(&entries, |e| e.1, |e| e.2);
-                tree.compute_max_by(|e| e.3);
-
-                for i in 0..n {
-                    let radius_i = self.radius_for(i);
-                    let (xi, yi) = {
-                        let s = nodes[i].borrow();
-                        (s.x + s.vx, s.y + s.vy)
-                    };
-
-                    tree.visit(|x0, y0, x1, y1, qnode| match qnode {
-                        crate::quadtree::QuadNode::Internal(_, agg) => {
-                            let max_r = agg.map_or(0.0, |a| a.mass);
-                            let reach = radius_i + max_r;
-                            !(x0 > xi + reach || x1 < xi - reach || y0 > yi + reach || y1 < yi - reach)
+            COLLIDE_TREE.with(|tree_cell| {
+                let mut tree = tree_cell.borrow_mut();
+                for _ in 0..self.iterations {
+                    entries.clear();
+                    entries.reserve(n);
+                    let mut x0 = f64::INFINITY;
+                    let mut y0 = f64::INFINITY;
+                    let mut x1 = f64::NEG_INFINITY;
+                    let mut y1 = f64::NEG_INFINITY;
+                    for (idx, node_rc) in nodes.iter().enumerate() {
+                        let b = node_rc.borrow();
+                        let px = b.x + b.vx;
+                        let py = b.y + b.vy;
+                        if px.is_finite() && py.is_finite() {
+                            x0 = x0.min(px);
+                            y0 = y0.min(py);
+                            x1 = x1.max(px);
+                            y1 = y1.max(py);
                         }
-                        crate::quadtree::QuadNode::Leaf(point) => {
-                            let mut cur = Some(point);
-                            while let Some(p) = cur {
-                                let j = p.data.0;
+                        entries.push((idx, px, py, self.radius_for(idx)));
+                    }
+
+                    tree.reset_from_points(
+                        entries.iter().map(|&(idx, px, py, r)| (px, py, (idx, r))),
+                        x0,
+                        y0,
+                        x1,
+                        y1,
+                        entries.len(),
+                    );
+                    tree.compute_max_by(|e| e.1);
+
+                    for i in 0..n {
+                        let radius_i = self.radius_for(i);
+                        let (xi, yi) = {
+                            let s = nodes[i].borrow();
+                            (s.x + s.vx, s.y + s.vy)
+                        };
+
+                        tree.visit_points(
+                            |bx0, by0, bx1, by1, agg| {
+                                let max_r = agg.map_or(0.0, |a| a.mass);
+                                let reach = radius_i + max_r;
+                                !(bx0 > xi + reach
+                                    || bx1 < xi - reach
+                                    || by0 > yi + reach
+                                    || by1 < yi - reach)
+                            },
+                            |_bx0, _by0, _bx1, _by1, _px, _py, &(j, radius_j)| {
                                 if j > i {
-                                    let radius_j = p.data.3;
                                     let min_distance = radius_i + radius_j;
                                     if min_distance > 0.0 {
                                         let mut source = nodes[i].borrow_mut();
                                         let mut target = nodes[j].borrow_mut();
 
-                                        let mut dx = (target.x + target.vx) - (source.x + source.vx);
-                                        let mut dy = (target.y + target.vy) - (source.y + source.vy);
-                                        let mut distance = (dx * dx + dy * dy).sqrt();
+                                        let mut dx =
+                                            (target.x + target.vx) - (source.x + source.vx);
+                                        let mut dy =
+                                            (target.y + target.vy) - (source.y + source.vy);
+                                        let dist_sq = dx * dx + dy * dy;
 
-                                        if distance < min_distance {
+                                        if dist_sq < min_distance * min_distance {
+                                            let mut distance = dist_sq.sqrt();
                                             if distance < 1e-12 {
                                                 dx = 1e-6;
                                                 dy = 0.0;
@@ -875,7 +984,9 @@ impl Force for ForceCollide {
 
                                             // d3-force collide.js: `l = (r - dist) / dist * strength` —
                                             // the impulse is NOT scaled by alpha (bugs-20251215.md D5).
-                                            let impulse = (min_distance - distance) * self.strength / distance;
+                                            let impulse = (min_distance - distance)
+                                                * self.strength
+                                                / distance;
                                             let radius_i2 = radius_i * radius_i;
                                             let radius_j2 = radius_j * radius_j;
                                             let bias = if radius_i2 + radius_j2 > 0.0 {
@@ -893,12 +1004,16 @@ impl Force for ForceCollide {
                                         }
                                     }
                                 }
-                                cur = p.next.as_deref();
-                            }
-                            false
-                        }
-                    });
+                            },
+                        );
+                    }
                 }
+                tree.clear();
+                tree.shrink_arena_to(MAX_RETAINED_FORCE_SCRATCH);
+            });
+            entries.clear();
+            if entries.capacity() > MAX_RETAINED_FORCE_SCRATCH {
+                entries.shrink_to(MAX_RETAINED_FORCE_SCRATCH);
             }
         });
     }
@@ -1033,29 +1148,38 @@ impl Force for ForceManyBody {
             return;
         }
 
+        let alpha_strength = alpha * self.strength;
+        let distance_min = self.distance_min;
+        let distance_min2 = distance_min * distance_min;
+        let distance_max2 = self.distance_max * self.distance_max;
+
         MANY_BODY_POSITIONS.with(|positions| {
             let mut positions = positions.borrow_mut();
-            MANY_BODY_SORT_ORDER.with(|order_cell| {
-                let mut order = order_cell.borrow_mut();
-                Self::prepare_effective_positions(nodes, &mut positions, &mut order);
+            MANY_BODY_DUP_TABLE.with(|dup_cell| {
+                let mut dup_table = dup_cell.borrow_mut();
+                let (x0, y0, x1, y1) =
+                    Self::prepare_effective_positions(nodes, &mut positions, &mut dup_table);
 
                 // The infinite opening angle keeps the exact all-pairs behavior.
                 if self.theta.is_infinite() {
                     for i in 0..n {
-                        let (_, xi, yi) = positions[i];
+                        let (xi, yi) = positions[i];
                         let mut sum_fx = 0.0;
                         let mut sum_fy = 0.0;
                         for j in (i + 1)..n {
-                            let (_, xj, yj) = positions[j];
+                            let (xj, yj) = positions[j];
                             let mut fx = 0.0;
                             let mut fy = 0.0;
+                            let dx = xj - xi;
+                            let dy = yj - yi;
                             Self::apply_force_kernel(
-                                alpha,
-                                self.strength,
-                                self.distance_min,
-                                self.distance_max,
-                                xj - xi,
-                                yj - yi,
+                                alpha_strength,
+                                distance_min,
+                                distance_min2,
+                                distance_max2,
+                                dx,
+                                dy,
+                                dx * dx + dy * dy,
                                 1.0,
                                 &mut fx,
                                 &mut fy,
@@ -1071,94 +1195,103 @@ impl Force for ForceManyBody {
                         node_i.vy += sum_fy;
                     }
                 } else {
-                    // Barnes-Hut approximation.
+                    // Barnes-Hut approximation using a reusable arena QuadTree.
                     let theta2 = self.theta * self.theta;
 
-                    let mut tree = QuadTree::from_data(&positions, |p| p.1, |p| p.2);
-                    tree.compute_aggregates();
+                    MANY_BODY_TREE.with(|tree_cell| {
+                        let mut tree = tree_cell.borrow_mut();
+                        tree.reset_from_points(
+                            positions.iter().enumerate().map(|(i, &(px, py))| (px, py, i)),
+                            x0,
+                            y0,
+                            x1,
+                            y1,
+                            n,
+                        );
+                        tree.compute_aggregates();
 
-                    for (i, node_rc) in nodes.iter().enumerate().take(n) {
-                        let (_, target_x, target_y) = positions[i];
+                        for (i, node_rc) in nodes.iter().enumerate().take(n) {
+                            let (target_x, target_y) = positions[i];
 
-                        let mut fx = 0.0;
-                        let mut fy = 0.0;
+                            let mut force = (0.0_f64, 0.0_f64);
 
-                        tree.visit_aggregate(|x0, y0, x1, y1, node, aggregate| match node {
-                            crate::quadtree::QuadNode::Leaf(point) => {
-                                let mut current = Some(point);
-                                while let Some(p) = current {
-                                    if p.data.0 != i {
+                            tree.visit_points_with(
+                                &mut force,
+                                |(fx, fy), bx0, by0, bx1, by1, aggregate| {
+                                    let Some(agg) = aggregate else {
+                                        return true;
+                                    };
+                                    if agg.mass == 0.0 {
+                                        return false;
+                                    }
+
+                                    // Never approximate a node that contains the target point,
+                                    // because the aggregate includes the target itself.
+                                    if target_x >= bx0
+                                        && target_x <= bx1
+                                        && target_y >= by0
+                                        && target_y <= by1
+                                    {
+                                        return true;
+                                    }
+
+                                    let width = bx1 - bx0;
+                                    let width2 = width * width;
+                                    let dx = agg.x - target_x;
+                                    let dy = agg.y - target_y;
+                                    let dist2 = dx * dx + dy * dy;
+
+                                    // Approximate this internal node as a single body when it appears
+                                    // small relative to its distance from the target.
+                                    if width2 < theta2 * dist2 {
                                         Self::apply_force_kernel(
-                                            alpha,
-                                            self.strength,
-                                            self.distance_min,
-                                            self.distance_max,
-                                            p.x - target_x,
-                                            p.y - target_y,
+                                            alpha_strength,
+                                            distance_min,
+                                            distance_min2,
+                                            distance_max2,
+                                            dx,
+                                            dy,
+                                            dist2,
+                                            agg.mass,
+                                            fx,
+                                            fy,
+                                        );
+                                        false
+                                    } else {
+                                        true
+                                    }
+                                },
+                                |(fx, fy), _bx0, _by0, _bx1, _by1, px, py, &idx| {
+                                    if idx != i {
+                                        let dx = px - target_x;
+                                        let dy = py - target_y;
+                                        Self::apply_force_kernel(
+                                            alpha_strength,
+                                            distance_min,
+                                            distance_min2,
+                                            distance_max2,
+                                            dx,
+                                            dy,
+                                            dx * dx + dy * dy,
                                             1.0,
-                                            &mut fx,
-                                            &mut fy,
+                                            fx,
+                                            fy,
                                         );
                                     }
-                                    current = p.next.as_deref();
-                                }
-                                false
-                            }
-                            crate::quadtree::QuadNode::Internal(_, _) => {
-                                let Some(agg) = aggregate else {
-                                    return true;
-                                };
-                                if agg.mass == 0.0 {
-                                    return false;
-                                }
+                                },
+                            );
 
-                                // Never approximate a node that contains the target point,
-                                // because the aggregate includes the target itself.
-                                if target_x >= x0
-                                    && target_x <= x1
-                                    && target_y >= y0
-                                    && target_y <= y1
-                                {
-                                    return true;
-                                }
+                            let mut node = node_rc.borrow_mut();
+                            node.vx += force.0;
+                            node.vy += force.1;
+                        }
 
-                                let width = x1 - x0;
-                                let width2 = width * width;
-                                let dx = agg.x - target_x;
-                                let dy = agg.y - target_y;
-                                let dist2 = dx * dx + dy * dy;
-
-                                // Approximate this internal node as a single body when it appears
-                                // small relative to its distance from the target.
-                                if width2 < theta2 * dist2 {
-                                    Self::apply_force_kernel(
-                                        alpha,
-                                        self.strength,
-                                        self.distance_min,
-                                        self.distance_max,
-                                        dx,
-                                        dy,
-                                        agg.mass,
-                                        &mut fx,
-                                        &mut fy,
-                                    );
-                                    false
-                                } else {
-                                    true
-                                }
-                            }
-                        });
-
-                        let mut node = node_rc.borrow_mut();
-                        node.vx += fx;
-                        node.vy += fy;
-                    }
+                        tree.clear();
+                        tree.shrink_arena_to(MAX_RETAINED_FORCE_SCRATCH);
+                    });
                 }
 
-                order.clear();
-                if order.capacity() > MAX_RETAINED_FORCE_SCRATCH {
-                    order.shrink_to(MAX_RETAINED_FORCE_SCRATCH);
-                }
+                dup_table.trim(MAX_RETAINED_FORCE_SCRATCH);
             });
             positions.clear();
             if positions.capacity() > MAX_RETAINED_FORCE_SCRATCH {
@@ -1169,16 +1302,18 @@ impl Force for ForceManyBody {
 }
 
 impl ForceManyBody {
-    /// Collect `(index, x, y)` and deterministically offset exact duplicate
-    /// coordinates on a phyllotaxis micro-disk (`~1e-6`) so coincident nodes
-    /// separate cleanly (matching D3's symmetry-breaking jiggle) and subdivide
-    /// in the Barnes-Hut quadtree in `O(n log n)` instead of chaining into an
-    /// `O(n^2)` coincident leaf list. Distinct coordinates are left untouched.
+    /// Collect effective `(x, y)` coordinates in a single O(n) pass and
+    /// deterministically offset exact duplicate coordinates on a phyllotaxis
+    /// micro-disk (`~1e-6`) so coincident nodes separate cleanly (matching D3's
+    /// symmetry-breaking jiggle) and subdivide in the Barnes-Hut quadtree in
+    /// `O(n log n)` instead of chaining into an `O(n^2)` coincident leaf list.
+    /// Distinct coordinates are left untouched. Returns the finite `(x0, y0, x1, y1)`
+    /// bounding box for direct quadtree seeding.
     fn prepare_effective_positions(
         nodes: &[Rc<RefCell<SimulationNode>>],
-        positions: &mut Vec<(usize, f64, f64)>,
-        order: &mut Vec<usize>,
-    ) {
+        positions: &mut Vec<(f64, f64)>,
+        dup_table: &mut DupCoordTable,
+    ) -> (f64, f64, f64, f64) {
         #[inline]
         fn norm_bits(v: f64) -> u64 {
             if v == 0.0 { 0.0_f64.to_bits() } else { v.to_bits() }
@@ -1187,64 +1322,71 @@ impl ForceManyBody {
         const GOLDEN_ANGLE: f64 = 2.399_963_229_728_653;
 
         positions.clear();
-        positions.extend(nodes.iter().enumerate().map(|(i, node)| {
+        positions.reserve(nodes.len());
+        dup_table.begin(nodes.len());
+
+        let mut x0 = f64::INFINITY;
+        let mut y0 = f64::INFINITY;
+        let mut x1 = f64::NEG_INFINITY;
+        let mut y1 = f64::NEG_INFINITY;
+
+        for node in nodes {
             let node = node.borrow();
-            (i, node.x, node.y)
-        }));
-
-        order.clear();
-        order.extend(0..positions.len());
-        order.sort_unstable_by_key(|&idx| {
-            let (_, x, y) = positions[idx];
-            (norm_bits(x), norm_bits(y), idx)
-        });
-
-        let mut prev_bits: Option<(u64, u64)> = None;
-        let mut dup_rank = 0usize;
-        for &idx in order.iter() {
-            let (_, x, y) = positions[idx];
-            let key = (norm_bits(x), norm_bits(y));
-            if prev_bits == Some(key) {
-                dup_rank += 1;
+            let x = node.x;
+            let y = node.y;
+            let dup_rank = dup_table.insert_or_increment(norm_bits(x), norm_bits(y));
+            let (eff_x, eff_y) = if dup_rank != 0 {
+                let rank_f = f64::from(dup_rank);
                 let scale = 1e-6_f64.max(x.abs().max(y.abs()) * 1e-9);
-                let r = scale * (dup_rank as f64).sqrt();
-                let angle = (dup_rank as f64) * GOLDEN_ANGLE;
-                positions[idx].1 = x + r * angle.cos();
-                positions[idx].2 = y + r * angle.sin();
+                let r = scale * rank_f.sqrt();
+                let angle = rank_f * GOLDEN_ANGLE;
+                (x + r * angle.cos(), y + r * angle.sin())
             } else {
-                prev_bits = Some(key);
-                dup_rank = 0;
+                (x, y)
+            };
+            if eff_x.is_finite() && eff_y.is_finite() {
+                x0 = x0.min(eff_x);
+                y0 = y0.min(eff_y);
+                x1 = x1.max(eff_x);
+                y1 = y1.max(eff_y);
             }
+            positions.push((eff_x, eff_y));
         }
+
+        (x0, y0, x1, y1)
     }
 
+    #[inline]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "force kernel passes precomputed squared thresholds to avoid per-pair sqrt"
+    )]
     fn apply_force_kernel(
-        alpha: f64,
-        strength: f64,
+        alpha_strength: f64,
         distance_min: f64,
-        distance_max: f64,
+        distance_min2: f64,
+        distance_max2: f64,
         dx: f64,
         dy: f64,
+        mut l2: f64,
         mass: f64,
         fx: &mut f64,
         fy: &mut f64,
     ) {
-        let mut l2 = dx * dx + dy * dy;
-        let l = l2.sqrt();
-
-        if l < distance_min {
-            // D3 soft-core clamping: `l2 = sqrt(distance_min^2 * l^2) = distance_min * l`
-            // so close/jiggled nodes receive bounded magnitude `|strength| * alpha / distance_min`.
-            l2 = distance_min * l.max(1e-6);
-        }
-        if l > distance_max {
+        if l2 > distance_max2 {
             return;
+        }
+        if l2 < distance_min2 {
+            // D3 soft-core clamping: `l2 = sqrt(distance_min^2 * l^2) = distance_min * l`
+            // Only compute `sqrt` in the rare close-range branch.
+            let l = l2.sqrt();
+            l2 = distance_min * l.max(1e-6);
         }
         if l2 < 1e-12 {
             l2 = 1e-12; // Small epsilon to avoid division by zero
         }
 
-        let k = mass * strength * alpha / l2;
+        let k = mass * alpha_strength / l2;
         *fx += dx * k;
         *fy += dy * k;
     }

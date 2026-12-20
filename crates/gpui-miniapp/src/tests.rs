@@ -1,16 +1,18 @@
+use super::browser_fonts::BrowserFonts;
 use super::mini_app::{
     AppliedMenuSignature, MiniApp, QUIT_KEYSTROKE, TOGGLE_THEME_KEYSTROKE, should_refresh_menus,
 };
 use super::mini_app_config::MiniAppConfig;
 use super::mini_app_shell::MiniAppShell;
-use super::misc::bundled_ui_fonts;
-use super::misc::current_platform;
-use super::misc::decode_query_component;
-use super::misc::design_language_from_param;
-use gpui::{Menu, MenuItem, px, size};
+use super::misc::{
+    bundled_ui_fonts, current_platform, decode_query_component, design_language_from_param,
+    parse_query_param_cow, theme_variant_from_param,
+};
+use gpui::{AssetSource, Menu, MenuItem, px, size};
 use gpui_design::DesignLanguage;
 use gpui_ui_kit::i18n::Language;
 use gpui_ui_kit::theme::ThemeVariant;
+use std::borrow::Cow;
 
 // ========================================================================
 // Basic Configuration Tests
@@ -471,7 +473,6 @@ fn test_current_platform_returns_ok() {
 // Performance behavior tests
 // ========================================================================
 
-#[cfg(feature = "builder")]
 #[test]
 fn content_size_fills_the_shell_without_retained_cache_state() {
     let first = MiniAppShell::content_size(800.0, 600.0);
@@ -769,13 +770,145 @@ fn menu_refresh_skips_unchanged_checked_states() {
 }
 
 #[test]
-fn bundled_ui_fonts_cover_wasm_set() {
-    // Nine demo fonts: four IBM Plex Sans and four Lilex faces, plus
-    // DejaVu Sans for chess and other symbols. Guards the include paths and the
-    // count native harnesses rely on for font parity.
+fn query_param_parser_borrows_plain_values_and_decodes_escapes() {
+    let search = "?view=Quad&theme=Carbon-Gray-10&title=hello+world%21&bad=%2";
+    assert_eq!(
+        parse_query_param_cow(search, "view"),
+        Some(Cow::Borrowed("Quad"))
+    );
+    assert_eq!(
+        parse_query_param_cow(search, "theme"),
+        Some(Cow::Borrowed("Carbon-Gray-10"))
+    );
+    assert_eq!(
+        parse_query_param_cow(search, "title"),
+        Some(Cow::Owned("hello world!".to_owned()))
+    );
+    assert_eq!(parse_query_param_cow(search, "bad"), None);
+    assert_eq!(parse_query_param_cow(search, "missing"), None);
+    assert_eq!(parse_query_param_cow("", "view"), None);
+}
+
+#[test]
+fn theme_param_maps_all_variants_case_insensitively() {
+    assert_eq!(theme_variant_from_param(None), ThemeVariant::Dark);
+    assert_eq!(theme_variant_from_param(Some("")), ThemeVariant::Dark);
+    assert_eq!(theme_variant_from_param(Some("LIGHT")), ThemeVariant::Light);
+    assert_eq!(
+        theme_variant_from_param(Some("Midnight")),
+        ThemeVariant::Midnight
+    );
+    assert_eq!(
+        theme_variant_from_param(Some("Forest")),
+        ThemeVariant::Forest
+    );
+    assert_eq!(
+        theme_variant_from_param(Some("Black-And-White")),
+        ThemeVariant::BlackAndWhite
+    );
+    assert_eq!(
+        theme_variant_from_param(Some("black_and_white")),
+        ThemeVariant::BlackAndWhite
+    );
+    assert_eq!(theme_variant_from_param(Some("ONYX")), ThemeVariant::Onyx);
+    assert_eq!(
+        theme_variant_from_param(Some("carbon-white")),
+        ThemeVariant::CarbonWhite
+    );
+    assert_eq!(
+        theme_variant_from_param(Some("CARBON_WHITE")),
+        ThemeVariant::CarbonWhite
+    );
+    assert_eq!(
+        theme_variant_from_param(Some("carbon-gray-10")),
+        ThemeVariant::CarbonGray10
+    );
+    assert_eq!(
+        theme_variant_from_param(Some("CARBON_GRAY_10")),
+        ThemeVariant::CarbonGray10
+    );
+    assert_eq!(
+        theme_variant_from_param(Some("carbon-gray-90")),
+        ThemeVariant::CarbonGray90
+    );
+    assert_eq!(
+        theme_variant_from_param(Some("CARBON_GRAY_90")),
+        ThemeVariant::CarbonGray90
+    );
+    assert_eq!(
+        theme_variant_from_param(Some("carbon-gray-100")),
+        ThemeVariant::CarbonGray100
+    );
+    assert_eq!(
+        theme_variant_from_param(Some("CARBON_GRAY_100")),
+        ThemeVariant::CarbonGray100
+    );
+    assert_eq!(
+        theme_variant_from_param(Some("unknown")),
+        ThemeVariant::Dark
+    );
+}
+
+#[test]
+fn style_param_supports_all_design_language_aliases_case_insensitively() {
+    assert_eq!(
+        design_language_from_param(Some("APPLE_HIG_MACOS")),
+        Some(DesignLanguage::Macos)
+    );
+    assert_eq!(
+        design_language_from_param(Some("Apple_Hig")),
+        Some(DesignLanguage::AppleHig)
+    );
+    assert_eq!(
+        design_language_from_param(Some("GTK")),
+        Some(DesignLanguage::Adwaita)
+    );
+    assert_eq!(
+        design_language_from_param(Some("Gnome")),
+        Some(DesignLanguage::Adwaita)
+    );
+    assert_eq!(
+        design_language_from_param(Some("KDE")),
+        Some(DesignLanguage::Breeze)
+    );
+    assert_eq!(
+        design_language_from_param(Some("CARBON")),
+        Some(DesignLanguage::Carbon)
+    );
+}
+
+#[test]
+fn bundled_ui_fonts_match_active_font_feature() {
     let fonts = bundled_ui_fonts();
-    assert_eq!(fonts.len(), 9);
+    #[cfg(feature = "bundled-fonts")]
+    let expected_len = 9;
+    #[cfg(all(not(feature = "bundled-fonts"), feature = "minimal-font"))]
+    let expected_len = 1;
+    #[cfg(not(any(feature = "bundled-fonts", feature = "minimal-font")))]
+    let expected_len = 0;
+
+    assert_eq!(fonts.len(), expected_len);
     for font in &fonts {
         assert!(!font.is_empty());
     }
+}
+
+#[test]
+fn browser_fonts_asset_source_matches_active_font_feature() {
+    let assets = BrowserFonts;
+    let plex = assets
+        .load("fonts/ibm-plex-sans/IBMPlexSans-Regular.ttf")
+        .expect("asset load should not fail");
+    let lilex = assets
+        .load("fonts/lilex/Lilex-Regular.ttf")
+        .expect("asset load should not fail");
+    let unknown = assets
+        .load("fonts/unknown.ttf")
+        .expect("asset load should not fail");
+
+    assert!(unknown.is_none());
+    let expect_plex = cfg!(any(feature = "bundled-fonts", feature = "minimal-font"));
+    let expect_lilex = cfg!(feature = "bundled-fonts");
+    assert_eq!(plex.is_some(), expect_plex);
+    assert_eq!(lilex.is_some(), expect_lilex);
 }

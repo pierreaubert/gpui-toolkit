@@ -113,7 +113,7 @@ use gpui_ui_kit::{GameSurface, OrbSize, OrbState, Scene2DState, ThinkingOrb};
 use serde::Deserialize;
 use serde_json::Value;
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::env;
 use std::fmt;
 use std::fs;
@@ -7783,6 +7783,50 @@ fn px_chart_ids(value: &Value, live_ids: &mut HashSet<String>) {
 
 // Match the desktop navigation width when estimating the Scene2D content budget.
 const PYTHON_SHOWCASE_SIDEBAR_WIDTH: f32 = 240.0;
+const MAX_TABLE_CELL_CACHE_ENTRIES: usize = 4_096;
+
+/// Bounded FIFO cache mapping `(row_index, col_index)` to a `SharedString` so
+/// visible table row renders clone in O(1) without heap `String` allocation
+/// and memory stays capped across large or scrolling tables.
+pub(super) struct TableCellCache {
+    entries: HashMap<(usize, usize), SharedString>,
+    order: VecDeque<(usize, usize)>,
+    capacity: usize,
+}
+
+impl TableCellCache {
+    pub(super) fn new(capacity: usize) -> Self {
+        Self {
+            entries: HashMap::new(),
+            order: VecDeque::new(),
+            capacity: capacity.max(1),
+        }
+    }
+
+    pub(super) fn get_or_insert(&mut self, key: (usize, usize), value: &str) -> SharedString {
+        if let Some(existing) = self.entries.get_mut(&key) {
+            if existing.as_ref() != value {
+                *existing = SharedString::from(value.to_owned());
+            }
+            return existing.clone();
+        }
+        while self.entries.len() >= self.capacity {
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            self.entries.remove(&oldest);
+        }
+        let shared = SharedString::from(value.to_owned());
+        self.order.push_back(key);
+        self.entries.insert(key, shared.clone());
+        shared
+    }
+
+    #[cfg(test)]
+    pub(super) fn len(&self) -> usize {
+        self.entries.len()
+    }
+}
 
 pub(super) struct PythonIrShowcase {
     app: Option<PythonAppIr>,
@@ -7794,7 +7838,7 @@ pub(super) struct PythonIrShowcase {
     pub(super) gpui_3d: Gpui3DCache,
     pub(super) mesh_plots: GpuiMeshPlotCache,
     pub(super) spec_cache: TypedSpecCache,
-    pub(super) table_cells: HashMap<(usize, usize), (String, SharedString)>,
+    pub(super) table_cells: TableCellCache,
     form_focus: HashMap<String, FocusHandle>,
     /// Host-owned select dropdown open state, keyed by Python node id. The
     /// retained `Select` widget is rebuilt every frame, so without this the
@@ -7933,7 +7977,7 @@ impl PythonIrShowcase {
             gpui_3d: Gpui3DCache::new(),
             mesh_plots: GpuiMeshPlotCache::new(),
             spec_cache: TypedSpecCache::new(),
-            table_cells: HashMap::new(),
+            table_cells: TableCellCache::new(MAX_TABLE_CELL_CACHE_ENTRIES),
             form_focus: HashMap::new(),
             select_open: Rc::new(RefCell::new(HashMap::new())),
             color_pickers: HashMap::new(),
@@ -15615,6 +15659,16 @@ impl PythonIrShowcase {
             columns.sort_by_key(|(_, column)| !column.pinned);
             let column_widths = self.table_column_widths.clone();
             let table_id = table_id.clone();
+            let column_specs = columns
+                .into_iter()
+                .map(|(source, column)| {
+                    (
+                        source,
+                        (table_id.clone(), column.id),
+                        column.width.unwrap_or(180.0),
+                    )
+                })
+                .collect::<Vec<_>>();
             let action = node
                 .selection_action
                 .clone()
@@ -15641,48 +15695,63 @@ impl PythonIrShowcase {
                     stable_element_id(format_args!("python-table-virtual-{table_id}")),
                     rows.len(),
                     move |range, _, _| {
+                        let resolved_widths = {
+                            let widths = column_widths.borrow();
+                            column_specs
+                                .iter()
+                                .map(|(source, key, default_width)| {
+                                    (*source, widths.get(key).copied().unwrap_or(*default_width))
+                                })
+                                .collect::<Vec<_>>()
+                        };
                         range
                             .map(|index| {
-                                let (row_id, values, selected) = rows
-                                    .row(index)
+                                let (row_id, display, selected) = rows
+                                    .display_row(index)
                                     .expect("uniform list requested a row outside its window");
-                                let display = values.iter().map(table_cell_text).collect::<Vec<_>>();
-                                let row_id_for_event = row_id.clone();
-                                let values_for_event = values;
+                                let click_rows = Rc::clone(&rows);
                                 let table_id_for_event = list_table_id.clone();
                                 let action = list_action.clone();
                                 let sink = list_sink.clone();
                                 let focus_handle = list_focus.clone();
                                 div()
-                                    .id(stable_element_id(format_args!("python-table-row-{list_table_id}-{row_id}")))
+                                    .id(stable_element_id(format_args!(
+                                        "python-table-row-{list_table_id}-{row_id}"
+                                    )))
                                     .h(px(row_height))
                                     .flex()
                                     .items_center()
-                                    .bg(if selected { table_accent } else { table_surface })
+                                    .bg(if selected {
+                                        table_accent
+                                    } else {
+                                        table_surface
+                                    })
                                     .border_b_1()
                                     .border_color(table_border)
                                     .cursor_pointer()
-                                    .children(columns.iter().map(|(source, column)| {
-                                        let width = column_widths
-                                            .borrow()
-                                            .get(&(list_table_id.clone(), column.id.clone()))
-                                            .copied()
-                                            .unwrap_or_else(|| column.width.unwrap_or(180.0));
+                                    .children(resolved_widths.iter().map(|&(source, width)| {
                                         div()
                                             .w(px(width))
                                             .px(px(table_padding_x))
                                             .text_size(px(table_small_text))
-                                            .text_color(if selected { table_selected_text } else { table_text })
-                                            .child(display.get(*source).cloned().unwrap_or_default())
+                                            .text_color(if selected {
+                                                table_selected_text
+                                            } else {
+                                                table_text
+                                            })
+                                            .child(display.get(source).cloned().unwrap_or_default())
                                     }))
                                     .on_click(move |_, window, cx| {
                                         focus_handle.focus(window, cx);
-                                        if let Some(sink) = &sink {
+                                        if let Some(sink) = &sink
+                                            && let Some((row_id, values, _)) =
+                                                click_rows.row(index)
+                                        {
                                             let _ = sink.dispatch(
                                                 table_id_for_event.clone(),
                                                 "select",
                                                 action.clone(),
-                                                serde_json::json!({"row_id": row_id_for_event, "cells": values_for_event}),
+                                                serde_json::json!({"row_id": row_id, "cells": values}),
                                             );
                                         }
                                     })
@@ -15773,11 +15842,17 @@ impl PythonIrShowcase {
                     ));
                 }
             } else {
-                for row in node.typed_rows.iter().skip(offset).take(visible_count) {
+                for (index, row) in node
+                    .typed_rows
+                    .iter()
+                    .enumerate()
+                    .skip(offset)
+                    .take(visible_count)
+                {
                     let cells = row.cells.iter().map(table_cell_text).collect::<Vec<_>>();
                     table = table.child(self.render_table_row(
                         &cells,
-                        0,
+                        index + 1,
                         false,
                         &node.columns,
                         theme,
@@ -15932,14 +16007,8 @@ impl PythonIrShowcase {
             .border_b_1()
             .border_color(theme.border)
             .children(column_order.into_iter().map(|(col, column)| {
-                let cell = row.get(col).cloned().unwrap_or_default();
-                let cached = self
-                    .table_cells
-                    .entry((row_index, col))
-                    .or_insert_with(|| (cell.clone(), SharedString::from(cell.clone())));
-                if cached.0 != cell {
-                    *cached = (cell.clone(), SharedString::from(cell.clone()));
-                }
+                let cell = row.get(col).map_or("", String::as_str);
+                let label = self.table_cells.get_or_insert((row_index, col), cell);
                 div()
                     .w(px(column.width.unwrap_or(180.0)))
                     .px(px(ds.spacing.control_padding_x))
@@ -15955,7 +16024,7 @@ impl PythonIrShowcase {
                     } else {
                         theme.text_secondary
                     })
-                    .child(cached.1.clone())
+                    .child(label)
             }))
     }
 

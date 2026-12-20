@@ -451,3 +451,24 @@ fn prepared_ownership_releases_payloads_when_the_last_owner_and_sample_drop() {
     drop(output);
     assert!(weak.upgrade().is_none());
 }
+
+#[test]
+fn intersected_masks_are_cached_and_shared_across_samples() {
+    let mut a = tetrahedron().with_field(Field::scalar("p", vec![1.0, 2.0, 3.0, 4.0]));
+    a.point_data[0].valid = Some(vec![true, false, true, true].into());
+    let mut b = tetrahedron().with_field(Field::scalar("p", vec![5.0, 6.0, 7.0, 8.0]));
+    b.point_data[0].valid = Some(vec![true, true, false, true].into());
+    let prepared = TimeSeries::new(vec![a, b], vec![0.0, 1.0])
+        .unwrap()
+        .prepare()
+        .unwrap();
+    let early = prepared.sample(0.25).unwrap();
+    let late = prepared.sample(0.75).unwrap();
+    let early_mask = early.point_data[0].valid.as_ref().unwrap();
+    let late_mask = late.point_data[0].valid.as_ref().unwrap();
+    assert_eq!(early_mask.as_ref(), &[true, false, false, true]);
+    assert!(
+        Arc::ptr_eq(early_mask, late_mask),
+        "t-invariant mask intersection should be cached and shared across samples"
+    );
+}

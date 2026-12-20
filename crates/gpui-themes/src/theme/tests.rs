@@ -825,3 +825,67 @@ fn test_transition_animation_gate_and_preview_progress() {
     };
     assert!((linear.preview_progress(50, false) - 0.5).abs() < 1e-6);
 }
+
+#[test]
+fn test_srgb_lut_matches_exact_formula_for_all_256_values() {
+    use super::misc::relative_luminance;
+    for v in 0..=255_u8 {
+        let s = f32::from(v) / 255.0;
+        let expected = if s <= 0.04045 {
+            s / 12.92
+        } else {
+            ((s + 0.055) / 1.055).powf(2.4)
+        };
+        let actual = relative_luminance(Color::new(v, v, v, 255));
+        assert!(
+            (actual - expected).abs() < 1e-6,
+            "LUT mismatch at {v}: actual={actual} expected={expected}"
+        );
+    }
+}
+
+#[test]
+fn test_accessibility_badge_counts_directly_without_solver() {
+    let ok = EditorTheme::dark();
+    assert_eq!(ok.accessibility_issue_count(), 0);
+    assert_eq!(ok.accessibility_badge_static(), "WCAG AA: pass");
+    assert_eq!(ok.accessibility_badge(), "WCAG AA: pass");
+
+    let mut one = ok.clone();
+    one.text_on_accent = one.accent;
+    assert_eq!(one.accessibility_issue_count(), 1);
+    assert_eq!(one.accessibility_badge(), "WCAG AA: 1 issue(s)");
+
+    let mut two = ok.clone();
+    two.text_primary = two.background;
+    two.surface = Color::from_hex(0xffffff);
+    two.text_primary = Color::from_hex(0x000000);
+    two.background = Color::from_hex(0x000000);
+    two.text_on_accent = two.accent;
+    assert_eq!(two.accessibility_issue_count(), 2);
+    assert_eq!(two.accessibility_badge(), "WCAG AA: 2 issue(s)");
+
+    let mut three = ok;
+    three.text_primary = three.background;
+    three.surface = three.background;
+    three.text_on_accent = three.accent;
+    assert_eq!(three.accessibility_issue_count(), 3);
+    assert_eq!(three.accessibility_badge(), "WCAG AA: 3 issue(s)");
+}
+
+#[test]
+fn test_style_dictionary_json_includes_alpha_hex_and_matches_tokens() {
+    let mut theme = EditorTheme::dark();
+    theme.accent = Color::new(0x12, 0x34, 0x56, 0x80);
+    let json = theme.to_style_dictionary_json().unwrap();
+    let doc: serde_json::Value = serde_json::from_str(&json).unwrap();
+    let colors = doc["color"].as_array().unwrap();
+    let tokens = theme.style_dictionary_tokens();
+    assert_eq!(colors.len(), tokens.len());
+    let accent = colors
+        .iter()
+        .find(|entry| entry["name"] == "color.accent")
+        .unwrap();
+    assert_eq!(accent["value"], "#12345680");
+    assert_eq!(accent["type"], "color");
+}

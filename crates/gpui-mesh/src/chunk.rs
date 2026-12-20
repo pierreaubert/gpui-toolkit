@@ -5,6 +5,7 @@
 use crate::dataset::{CellType, DataSet, MeshError, ValidatedDataSet};
 use crate::structured_boundary::CanonicalHexGrid;
 use std::collections::HashMap;
+use std::hash::{BuildHasherDefault, Hasher};
 use std::num::NonZeroU8;
 #[cfg(test)]
 use std::num::NonZeroUsize;
@@ -33,6 +34,46 @@ impl Face {
         })
     }
 
+    #[inline]
+    fn sorted_nodes(self) -> ([u32; 4], bool) {
+        let mut a = self.nodes[0];
+        let mut b = self.nodes[1];
+        let mut c = self.nodes[2];
+        if self.len.get() == 4 {
+            let mut d = self.nodes[3];
+            // Optimal 5-comparator sorting network for 4 elements.
+            if a > b {
+                std::mem::swap(&mut a, &mut b);
+            }
+            if c > d {
+                std::mem::swap(&mut c, &mut d);
+            }
+            if a > c {
+                std::mem::swap(&mut a, &mut c);
+            }
+            if b > d {
+                std::mem::swap(&mut b, &mut d);
+            }
+            if b > c {
+                std::mem::swap(&mut b, &mut c);
+            }
+            ([a, b, c, d], true)
+        } else {
+            // Optimal 3-comparator sorting network for 3 elements.
+            if a > b {
+                std::mem::swap(&mut a, &mut b);
+            }
+            if b > c {
+                std::mem::swap(&mut b, &mut c);
+            }
+            if a > b {
+                std::mem::swap(&mut a, &mut b);
+            }
+            ([a, b, c, 0], false)
+        }
+    }
+
+    #[cfg(test)]
     fn key(self) -> [u32; 5] {
         let len = usize::from(self.len.get());
         let mut key = [0; 5];
@@ -74,9 +115,43 @@ impl Default for SurfaceExtractionLimits {
 }
 
 struct FaceRecord {
-    key: [u32; 5],
-    cell: usize,
-    face: u8,
+    nodes: [u32; 4],
+    /// Bit-packed `(cell << 4) | (u64::from(is_quad) << 3) | u64::from(face)`.
+    /// `cell < 2^60` holds whenever `cells.cell(cell)` is `Some`, because
+    /// `cells.offsets: Arc<[u64]>` has at most `isize::MAX / 8 < 2^60` entries.
+    meta: u64,
+}
+
+const _: () = assert!(size_of::<FaceRecord>() == 24);
+
+impl FaceRecord {
+    #[inline]
+    fn new(nodes: [u32; 4], is_quad: bool, cell: usize, face: u8) -> Self {
+        debug_assert!(u64::try_from(cell).is_ok_and(|c| c < (1u64 << 60)));
+        debug_assert!(face < 8);
+        let meta = ((cell as u64) << 4) | (u64::from(is_quad) << 3) | u64::from(face);
+        Self { nodes, meta }
+    }
+
+    #[inline]
+    fn is_quad(&self) -> bool {
+        (self.meta & 0b1000) != 0
+    }
+
+    #[inline]
+    fn cell(&self) -> usize {
+        (self.meta >> 4) as usize
+    }
+
+    #[inline]
+    fn face(&self) -> u8 {
+        (self.meta & 0b0111) as u8
+    }
+
+    #[inline]
+    fn key(&self) -> (bool, [u32; 4]) {
+        (self.is_quad(), self.nodes)
+    }
 }
 
 enum BoundaryError<E> {
@@ -264,11 +339,8 @@ fn visit_boundary_with_grid<E>(
             CellType::Tetra | CellType::Hexahedron | CellType::Wedge | CellType::Pyramid => {
                 for (face_index, face) in volume_faces(kind).iter().enumerate() {
                     if let Some(polygon) = Face::new(nodes, face) {
-                        faces.push(FaceRecord {
-                            key: polygon.key(),
-                            cell,
-                            face: face_index as u8,
-                        });
+                        let (sorted, is_quad) = polygon.sorted_nodes();
+                        faces.push(FaceRecord::new(sorted, is_quad, cell, face_index as u8));
                     }
                 }
             }
@@ -277,17 +349,23 @@ fn visit_boundary_with_grid<E>(
     }
     // In-place sorting avoids a map plus a second surviving-face allocation.
     // Equal keys are all interior/nonmanifold, irrespective of multiplicity.
-    faces.sort_unstable_by_key(|record| record.key);
+    faces.sort_unstable_by_key(FaceRecord::key);
     let mut start = 0;
     while start < faces.len() {
+        let start_key = faces[start].key();
         let mut end = start + 1;
-        while end < faces.len() && faces[end].key == faces[start].key {
+        while end < faces.len() && faces[end].key() == start_key {
             end += 1;
         }
         if end == start + 1 {
             let record = &faces[start];
-            visit_face(dataset, record.cell, usize::from(record.face), &mut visit)
-                .map_err(BoundaryError::Callback)?;
+            visit_face(
+                dataset,
+                record.cell(),
+                usize::from(record.face()),
+                &mut visit,
+            )
+            .map_err(BoundaryError::Callback)?;
         }
         start = end;
     }
@@ -460,8 +538,8 @@ fn visit_chunks_with_limits<E>(
     record_owners: bool,
     visit: impl FnMut(SurfaceChunk, &[usize]) -> Result<(), E>,
 ) -> Result<(), BoundaryError<E>> {
-    let mut chunks = ChunkBuilder::new(max_triangles, record_owners, visit);
     let grid = CanonicalHexGrid::detect(dataset);
+    let mut chunks = ChunkBuilder::new(dataset, grid, max_triangles, record_owners, visit);
     if let Some(local) = PointRemap::for_grid(grid, chunks.max_triangles)? {
         chunks.local = local;
     }
@@ -471,8 +549,40 @@ fn visit_chunks_with_limits<E>(
     chunks.finish().map_err(BoundaryError::Callback)
 }
 
+const MAX_PREALLOC_TRIANGLES: usize = 65_536;
+
+#[derive(Default)]
+struct PointHasher {
+    hash: u64,
+}
+
+impl Hasher for PointHasher {
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        for &byte in bytes {
+            self.hash =
+                (self.hash.rotate_left(5) ^ u64::from(byte)).wrapping_mul(0x517c_c1b7_2722_0a95);
+        }
+    }
+
+    #[inline]
+    fn write_u32(&mut self, i: u32) {
+        // Mix upper bits into low bits so power-of-2 grid strides (nx, plane)
+        // do not cluster in hashbrown's low-bit bucket selection.
+        let mixed = u64::from(i).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        self.hash = mixed ^ (mixed >> 32);
+    }
+
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.hash
+    }
+}
+
+type FastPointMap = HashMap<u32, u32, BuildHasherDefault<PointHasher>>;
+
 enum PointRemap {
-    Hash(HashMap<u32, u32>),
+    Hash(FastPointMap),
     Boundary {
         grid: CanonicalHexGrid,
         slots: Vec<u32>,
@@ -517,6 +627,9 @@ impl PointRemap {
 
 struct ChunkBuilder<F> {
     max_triangles: usize,
+    point_count: usize,
+    remaining_triangles: Option<usize>,
+    upper_bound_triangles: usize,
     record_owners: bool,
     triangle_count: usize,
     local: PointRemap,
@@ -527,13 +640,22 @@ struct ChunkBuilder<F> {
 }
 
 impl<F> ChunkBuilder<F> {
-    fn new(max_triangles: usize, record_owners: bool, visit: F) -> Self {
+    fn new(
+        dataset: &DataSet,
+        grid: Option<CanonicalHexGrid>,
+        max_triangles: usize,
+        record_owners: bool,
+        visit: F,
+    ) -> Self {
         assert!(max_triangles > 0, "max_triangles must be at least 1");
         Self {
             max_triangles: max_triangles.min(u32::MAX as usize / 3),
+            point_count: dataset.point_count(),
+            remaining_triangles: grid.map(CanonicalHexGrid::total_triangles),
+            upper_bound_triangles: dataset.cells.connectivity.len().saturating_mul(2),
             record_owners,
             triangle_count: 0,
-            local: PointRemap::Hash(HashMap::new()),
+            local: PointRemap::Hash(FastPointMap::default()),
             point_ids: Vec::new(),
             indices: Vec::new(),
             cell_ids: Vec::new(),
@@ -541,10 +663,45 @@ impl<F> ChunkBuilder<F> {
         }
     }
 
+    fn reserve_for_chunk(&mut self) {
+        let chunk_tris = match (&self.local, self.remaining_triangles) {
+            (PointRemap::Boundary { .. }, Some(rem)) => rem.min(self.max_triangles),
+            (_, Some(rem)) => rem.min(self.max_triangles).min(MAX_PREALLOC_TRIANGLES),
+            (_, None) => self
+                .max_triangles
+                .min(self.upper_bound_triangles)
+                .min(MAX_PREALLOC_TRIANGLES),
+        };
+        let chunk_points = match &self.local {
+            PointRemap::Boundary { slots, .. } => slots.len(),
+            PointRemap::Hash(_) => {
+                if chunk_tris <= 32 {
+                    chunk_tris.saturating_mul(3).min(self.point_count)
+                } else {
+                    chunk_tris.min(self.point_count)
+                }
+            }
+        };
+        self.indices.reserve_exact(chunk_tris.saturating_mul(3));
+        self.point_ids.reserve(chunk_points);
+        if self.record_owners && self.cell_ids.capacity() < chunk_tris {
+            self.cell_ids
+                .reserve_exact(chunk_tris - self.cell_ids.len());
+        }
+        if let PointRemap::Hash(local) = &mut self.local
+            && local.capacity() < chunk_points
+        {
+            local.reserve(chunk_points - local.len());
+        }
+    }
+
     fn push<E>(&mut self, cell: usize, triangle: [u32; 3]) -> Result<(), E>
     where
         F: FnMut(SurfaceChunk, &[usize]) -> Result<(), E>,
     {
+        if self.triangle_count == 0 {
+            self.reserve_for_chunk();
+        }
         match &mut self.local {
             PointRemap::Hash(local) => {
                 for point in triangle {
@@ -573,6 +730,9 @@ impl<F> ChunkBuilder<F> {
         }
         self.triangle_count += 1;
         if self.triangle_count == self.max_triangles {
+            if let Some(rem) = &mut self.remaining_triangles {
+                *rem = rem.saturating_sub(self.triangle_count);
+            }
             (self.visit)(
                 SurfaceChunk {
                     point_ids: std::mem::take(&mut self.point_ids),
@@ -1171,5 +1331,58 @@ mod tests {
             chunks.iter().map(|c| c.indices.len() / 3).sum::<usize>(),
             boundary_triangles(&volume).len()
         );
+    }
+
+    #[test]
+    fn face_record_packing_and_sorting_network_match_reference_keys() {
+        assert_eq!(size_of::<FaceRecord>(), 24);
+        // Check all 6 permutations of 3 nodes and all 24 permutations of 4 nodes.
+        let tri_vals = [10u32, 30, 20];
+        for i in 0..3 {
+            for j in 0..3 {
+                if j == i {
+                    continue;
+                }
+                let k = 3 - i - j;
+                let nodes = [tri_vals[i], tri_vals[j], tri_vals[k]];
+                let face = Face::new(&nodes, &[0, 1, 2, 2]).unwrap();
+                let (sorted, is_quad) = face.sorted_nodes();
+                assert!(!is_quad);
+                let ref_key = face.key();
+                assert_eq!(ref_key[0], 3);
+                assert_eq!(sorted, [ref_key[1], ref_key[2], ref_key[3], ref_key[4]]);
+            }
+        }
+        let quad_vals = [5u32, u32::MAX, 1, 99];
+        for i in 0..4 {
+            for j in 0..4 {
+                if j == i {
+                    continue;
+                }
+                for k in 0..4 {
+                    if k == i || k == j {
+                        continue;
+                    }
+                    let l = 6 - i - j - k;
+                    let nodes = [quad_vals[i], quad_vals[j], quad_vals[k], quad_vals[l]];
+                    let face = Face::new(&nodes, &[0, 1, 2, 3]).unwrap();
+                    let (sorted, is_quad) = face.sorted_nodes();
+                    assert!(is_quad);
+                    let ref_key = face.key();
+                    assert_eq!(ref_key[0], 4);
+                    assert_eq!(sorted, [ref_key[1], ref_key[2], ref_key[3], ref_key[4]]);
+                }
+            }
+        }
+        for (cell, face_idx, is_quad) in [
+            (0usize, 0u8, false),
+            (123_456, 5, true),
+            ((1usize << 30) + 7, 3, false),
+        ] {
+            let record = FaceRecord::new([1, 2, 3, 4], is_quad, cell, face_idx);
+            assert_eq!(record.cell(), cell);
+            assert_eq!(record.face(), face_idx);
+            assert_eq!(record.is_quad(), is_quad);
+        }
     }
 }

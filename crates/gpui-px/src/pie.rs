@@ -16,8 +16,9 @@ use d3rs::text::{
     render_glyph_text_anchored,
 };
 use gpui::prelude::*;
-use gpui::{AnyElement, IntoElement, PathBuilder, canvas, div, hsla, point, px, rgb};
+use gpui::{AnyElement, ElementId, IntoElement, PathBuilder, canvas, div, hsla, point, px, rgb};
 use gpui_design::DesignSystem;
+use std::panic::Location;
 use std::sync::Arc as StdArc;
 
 /// Default color palette (Plotly)
@@ -29,6 +30,9 @@ pub(crate) const DEFAULT_PALETTE: [u32; 10] = [
 /// Pie chart builder.
 #[derive(Clone)]
 pub struct PieChart {
+    id: Option<ElementId>,
+    #[cfg_attr(not(feature = "vello"), allow(dead_code))]
+    caller: &'static Location<'static>,
     labels: Option<Vec<String>>,
     values: StdArc<[f64]>,
     title: Option<String>,
@@ -50,6 +54,23 @@ pub struct PieChart {
 }
 
 impl PieChart {
+    /// Set an explicit GPUI element ID for stable retained rendering across sibling charts.
+    pub fn id(mut self, id: impl Into<ElementId>) -> Self {
+        self.id = Some(id.into());
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn resolved_vello_id(&self) -> ElementId {
+        crate::resolved_chart_element_id(
+            self.id.as_ref(),
+            self.caller,
+            self.title.as_deref(),
+            "px-pie",
+            0,
+        )
+    }
+
     /// Select the high-level 2D renderer. Vello is the default when enabled.
     pub fn renderer_2d(mut self, renderer: Renderer2D) -> Self {
         self.renderer_2d = renderer;
@@ -418,47 +439,49 @@ impl PieChart {
         // Render function
         let renderer_2d = self.renderer_2d;
         let vello_backend = self.vello_backend;
-        let legacy_slice_paths = slice_paths.clone();
-        let legacy_colors = slice_colors.clone();
-        let legacy_render_element = canvas(
-            move |bounds, _, _| (legacy_slice_paths, legacy_colors, bounds),
-            move |_, (slice_paths, slice_colors, bounds), window, _| {
-                let origin_x: f32 = bounds.origin.x.into();
-                let origin_y: f32 = bounds.origin.y.into();
+        let build_legacy_pie = |slice_paths: StdArc<[Vec<gpui::Point<gpui::Pixels>>]>,
+                                slice_colors: Vec<u32>| {
+            canvas(
+                move |bounds, _, _| (slice_paths, slice_colors, bounds),
+                move |_, (slice_paths, slice_colors, bounds), window, _| {
+                    let origin_x: f32 = bounds.origin.x.into();
+                    let origin_y: f32 = bounds.origin.y.into();
 
-                for (i, path_points) in slice_paths.iter().enumerate() {
-                    if path_points.is_empty() {
-                        continue;
-                    }
+                    for (i, path_points) in slice_paths.iter().enumerate() {
+                        if path_points.is_empty() {
+                            continue;
+                        }
 
-                    let hex = slice_colors.get(i).copied().unwrap_or(DEFAULT_PALETTE[0]);
-                    let fill_color = D3Color::from_hex(hex).to_rgba();
+                        let hex = slice_colors.get(i).copied().unwrap_or(DEFAULT_PALETTE[0]);
+                        let fill_color = D3Color::from_hex(hex).to_rgba();
 
-                    let mut builder = PathBuilder::fill();
+                        let mut builder = PathBuilder::fill();
 
-                    let first = path_points[0];
-                    builder.move_to(point(
-                        px(origin_x + f32::from(first.x)),
-                        px(origin_y + f32::from(first.y)),
-                    ));
-                    for p in path_points.iter().skip(1) {
-                        builder.line_to(point(
-                            px(origin_x + f32::from(p.x)),
-                            px(origin_y + f32::from(p.y)),
+                        let first = path_points[0];
+                        builder.move_to(point(
+                            px(origin_x + f32::from(first.x)),
+                            px(origin_y + f32::from(first.y)),
                         ));
-                    }
+                        for p in path_points.iter().skip(1) {
+                            builder.line_to(point(
+                                px(origin_x + f32::from(p.x)),
+                                px(origin_y + f32::from(p.y)),
+                            ));
+                        }
 
-                    builder.close();
+                        builder.close();
 
-                    if let Ok(gpui_path) = builder.build() {
-                        window.paint_path(gpui_path, fill_color);
+                        if let Ok(gpui_path) = builder.build() {
+                            window.paint_path(gpui_path, fill_color);
+                        }
                     }
-                }
-            },
-        )
-        .size_full()
-        .absolute()
-        .inset_0();
+                },
+            )
+            .size_full()
+            .absolute()
+            .inset_0()
+            .into_any_element()
+        };
         let render_element: AnyElement = {
             #[cfg(feature = "vello")]
             if renderer_2d == Renderer2D::Vello {
@@ -475,15 +498,20 @@ impl PieChart {
                     cache_key.add(*color);
                 }
                 let cache_key = cache_key.finish();
-                let paths = slice_paths.clone();
-                let colors_vec = slice_colors.clone();
+                let elem_id = crate::resolved_chart_element_id(
+                    self.id.as_ref(),
+                    self.caller,
+                    self.title.as_deref(),
+                    "px-pie",
+                    0,
+                );
                 d3rs::vello2d::VelloChartElement::with_builder(move |width, height| {
                     pie_chart_scene(
-                        &paths,
-                        if colors_vec.is_empty() {
+                        &slice_paths,
+                        if slice_colors.is_empty() {
                             &DEFAULT_PALETTE
                         } else {
-                            &colors_vec
+                            &slice_colors
                         },
                         plot_width,
                         plot_height,
@@ -491,17 +519,18 @@ impl PieChart {
                         height,
                     )
                 })
+                .id(elem_id)
                 .cache_key(cache_key)
                 .backend(vello_backend)
                 .absolute()
                 .into_any_element()
             } else {
-                legacy_render_element.into_any_element()
+                build_legacy_pie(slice_paths, slice_colors)
             }
             #[cfg(not(feature = "vello"))]
             {
                 let _ = (renderer_2d, vello_backend);
-                legacy_render_element.into_any_element()
+                build_legacy_pie(slice_paths, slice_colors)
             }
         };
 
@@ -706,8 +735,11 @@ pub fn pie_chart_scene(
 ///     .build()?;
 /// # Ok::<(), gpui_px::ChartError>(())
 /// ```
+#[track_caller]
 pub fn pie(values: &[f64]) -> PieChart {
     PieChart {
+        id: None,
+        caller: Location::caller(),
         labels: None,
         values: StdArc::from(values),
         title: None,
@@ -754,6 +786,7 @@ impl PieChart {
 /// let chart = donut(&values).title("My Donut").build()?;
 /// # Ok::<(), gpui_px::ChartError>(())
 /// ```
+#[track_caller]
 pub fn donut(values: &[f64]) -> PieChart {
     pie(values).hole(0.5)
 }
@@ -906,5 +939,25 @@ mod tests {
         // Sum is positive, should build
         let result = pie(&[0.0, 0.0, 10.0]).build();
         result.unwrap();
+    }
+
+    #[test]
+    fn pie_and_donut_sibling_element_ids_do_not_collide() {
+        let vals = [10.0, 20.0, 30.0];
+        let a = pie(&vals);
+        let b = pie(&vals);
+        let c = donut(&vals);
+        let d = donut(&vals);
+        assert_ne!(a.resolved_vello_id(), b.resolved_vello_id());
+        assert_ne!(c.resolved_vello_id(), d.resolved_vello_id());
+
+        let make = |title: &str| pie(&vals).title(title);
+        assert_ne!(make("P1").resolved_vello_id(), make("P2").resolved_vello_id());
+
+        let explicit = pie(&vals).id("custom-pie");
+        assert_eq!(
+            explicit.resolved_vello_id(),
+            ElementId::Name("custom-pie".into())
+        );
     }
 }

@@ -11,14 +11,15 @@ use gpui::{Bounds, CustomDraw, Pixels};
 use gpui_macos::{MetalCustomDraw, MetalCustomDrawAdapter};
 use metal::{
     CommandBufferRef, DepthStencilDescriptor, DepthStencilState, DeviceRef, MTLCompareFunction,
-    MTLLoadAction, MTLPixelFormat, MTLPrimitiveType, MTLResourceOptions, MTLScissorRect,
-    MTLStorageMode, MTLStoreAction, MTLTextureUsage, MTLViewport, RenderPipelineState, Texture,
-    TextureDescriptor, TextureRef,
+    MTLIndexType, MTLLoadAction, MTLPixelFormat, MTLPrimitiveType, MTLResourceOptions,
+    MTLScissorRect, MTLStorageMode, MTLStoreAction, MTLTextureUsage, MTLViewport,
+    RenderPipelineState, Texture, TextureDescriptor, TextureRef,
 };
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::ffi::c_void;
 use std::ptr;
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 use web_time::Instant;
 
 #[repr(C)]
@@ -261,105 +262,37 @@ fn metal_triad_vertices(camera: Option<&Camera3D>) -> [MetalVertex; 6] {
     output
 }
 
-struct MetalResources {
-    geometry_rev: GeometryRevision,
-    field_rev: FieldRevision,
-    vertices: metal::Buffer,
-    /// Triple-buffered 3D scalar values ring so dynamic field updates never
-    /// race with in-flight GPU frames. The 2D shader retains its historical
-    /// interleaved value ABI and leaves this unset.
-    values: Option<[metal::Buffer; FIELD_RING_SLOTS]>,
-    values_slot: usize,
-    lines: metal::Buffer,
+/// Compiled Metal pipeline and depth-stencil states shared across geometry
+/// swaps and sibling renderers on the same `(device.registry_id(), format, is_3d)`.
+struct MetalPipelines {
     pipeline: RenderPipelineState,
     line_pipeline: RenderPipelineState,
     triad_pipeline: Option<RenderPipelineState>,
-    depth: Texture,
     depth_state: DepthStencilState,
     triad_depth_state: Option<DepthStencilState>,
-    vertex_count: usize,
-    value_count: usize,
-    line_count: usize,
-    triad_count: usize,
-    target_width: u64,
-    target_height: u64,
-    target_format: MTLPixelFormat,
-    is_3d: bool,
-    geometry_bytes: u64,
-    field_capacity_bytes: u64,
-    resident_bytes: u64,
 }
 
-impl MetalResources {
-    fn new(
-        device: &DeviceRef,
-        texture: &TextureRef,
-        revision: GeometryRevision,
-        upload: &MeshUpload,
-        is_3d: bool,
-    ) -> Option<Self> {
-        let normals = vertex_normals(upload);
-        let mut vertices = Vec::with_capacity(upload.indices.len());
-        for (cell, triangle) in upload.indices.as_chunks::<3>().0.iter().enumerate() {
-            for &index in triangle {
-                let position = *upload.positions_f32.get(index as usize)?;
-                vertices.push(metal_vertex(
-                    position,
-                    normals
-                        .get(index as usize)
-                        .copied()
-                        .unwrap_or([0.0, 0.0, 1.0]),
-                    // 2D keeps using this interleaved value. The 3D shader
-                    // reads its value from the dedicated triple-buffered ring below.
-                    if is_3d {
-                        0.0
-                    } else {
-                        upload
-                            .cell_values_f32
-                            .as_ref()
-                            .and_then(|values| values.get(cell).copied())
-                            .or_else(|| {
-                                upload
-                                    .values_f32
-                                    .as_ref()
-                                    .and_then(|values| values.get(index as usize).copied())
-                            })
-                            .unwrap_or(0.5)
-                    },
-                ));
-            }
+thread_local! {
+    /// Metal custom draws execute on GPUI's render thread. A weak cache keyed
+    /// by `(device_registry_id, pixel_format, is_3d)` reuses compiled MSL
+    /// pipelines without extending a device's lifetime past renderer teardown.
+    static METAL_MESH_PIPELINES: RefCell<HashMap<(u64, u64, bool), Weak<MetalPipelines>>> =
+        RefCell::default();
+}
+
+fn cached_metal_pipelines(
+    device: &DeviceRef,
+    target_format: MTLPixelFormat,
+    is_3d: bool,
+) -> Option<Rc<MetalPipelines>> {
+    let key = (device.registry_id(), target_format as u64, is_3d);
+    METAL_MESH_PIPELINES.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        cache.retain(|_, entry| entry.upgrade().is_some());
+        if let Some(pipelines) = cache.get(&key).and_then(Weak::upgrade) {
+            return Some(pipelines);
         }
-        let mut lines = Vec::with_capacity(upload.edge_indices.len());
-        for &index in &upload.edge_indices {
-            lines.push(metal_vertex(
-                *upload.positions_f32.get(index as usize)?,
-                [0.0, 0.0, 1.0],
-                0.0,
-            ));
-        }
-        let options = MTLResourceOptions::StorageModeShared;
-        let vertex_buffer = device.new_buffer_with_data(
-            vertices.as_ptr().cast::<c_void>(),
-            (vertices.len() * std::mem::size_of::<MetalVertex>()) as u64,
-            options,
-        );
-        let field_values = is_3d.then(|| metal_field_values(upload));
-        let value_buffers = field_values.as_ref().map(|values| {
-            let byte_len = (values.len() * std::mem::size_of::<f32>()).max(4) as u64;
-            let slot0 = if values.is_empty() {
-                device.new_buffer(byte_len, options)
-            } else {
-                device.new_buffer_with_data(values.as_ptr().cast::<c_void>(), byte_len, options)
-            };
-            let slot1 = device.new_buffer(byte_len, options);
-            let slot2 = device.new_buffer(byte_len, options);
-            [slot0, slot1, slot2]
-        });
-        let line_buffer = device.new_buffer_with_data(
-            lines.as_ptr().cast::<c_void>(),
-            (lines.len() * std::mem::size_of::<MetalVertex>()) as u64,
-            options,
-        );
+
         let library = device
             .new_library_with_source(
                 if is_3d { MESH_3D_MSL } else { MESH_MSL },
@@ -382,7 +315,6 @@ impl MetalResources {
                 None,
             )
             .ok()?;
-        let target_format = texture.pixel_format();
         let make_pipeline =
             |label: &str, vertex: &metal::FunctionRef, fragment: &metal::FunctionRef| {
                 let descriptor = metal::RenderPipelineDescriptor::new();
@@ -396,12 +328,11 @@ impl MetalResources {
                 descriptor.set_depth_attachment_pixel_format(MTLPixelFormat::Depth32Float);
                 device.new_render_pipeline_state(&descriptor).ok()
             };
-        let depth = Self::create_depth_texture(device, texture.width(), texture.height());
         let depth_state_descriptor = DepthStencilDescriptor::new();
         depth_state_descriptor.set_depth_compare_function(MTLCompareFunction::LessEqual);
         depth_state_descriptor.set_depth_write_enabled(true);
         let depth_state = device.new_depth_stencil_state(&depth_state_descriptor);
-        let (triad_pipeline, triad_depth_state, triad_count) = if is_3d {
+        let (triad_pipeline, triad_depth_state) = if is_3d {
             let triad_vertex = library.get_function("vs_triad", None).ok()?;
             let triad_fragment = library.get_function("fs_triad", None).ok()?;
             let triad_pipeline = make_pipeline(
@@ -415,13 +346,251 @@ impl MetalResources {
             (
                 Some(triad_pipeline),
                 Some(device.new_depth_stencil_state(&descriptor)),
-                6,
             )
         } else {
-            (None, None, 0)
+            (None, None)
         };
-        let vertex_bytes = (vertices.len() * std::mem::size_of::<MetalVertex>()) as u64;
-        let line_bytes = (lines.len() * std::mem::size_of::<MetalVertex>()) as u64;
+        let pipelines = Rc::new(MetalPipelines {
+            pipeline: make_pipeline("mesh_metal_fill", vertex.as_ref(), fragment.as_ref())?,
+            line_pipeline: make_pipeline(
+                "mesh_metal_lines",
+                vertex.as_ref(),
+                line_fragment.as_ref(),
+            )?,
+            triad_pipeline,
+            depth_state,
+            triad_depth_state,
+        });
+        cache.insert(key, Rc::downgrade(&pipelines));
+        Some(pipelines)
+    })
+}
+
+fn new_shared_buffer<T>(
+    device: &DeviceRef,
+    slice: &[T],
+    options: MTLResourceOptions,
+) -> (metal::Buffer, u64) {
+    let byte_len = std::mem::size_of_val(slice) as u64;
+    if slice.is_empty() {
+        (device.new_buffer(4, options), 4)
+    } else {
+        (
+            device.new_buffer_with_data(slice.as_ptr().cast::<c_void>(), byte_len, options),
+            byte_len,
+        )
+    }
+}
+
+struct MetalResources {
+    geometry_rev: GeometryRevision,
+    field_rev: FieldRevision,
+    vertices: metal::Buffer,
+    /// Compact `u32` triangle index buffer used for smooth/vertex-valued meshes
+    /// (`is_cell == false`). `None` on the unshared per-cell flat path.
+    indices: Option<metal::Buffer>,
+    /// Compact `u32` wireframe edge index buffer referencing `vertices` on the
+    /// smooth indexed path.
+    edge_indices: Option<metal::Buffer>,
+    /// Expanded wireframe vertex buffer used only on the non-indexed cell path.
+    lines: Option<metal::Buffer>,
+    /// Triple-buffered 3D scalar values ring so dynamic field updates never
+    /// race with in-flight GPU frames. The 2D shader retains its historical
+    /// interleaved value ABI and leaves this unset.
+    values: Option<[metal::Buffer; FIELD_RING_SLOTS]>,
+    values_slot: usize,
+    pipelines: Rc<MetalPipelines>,
+    depth: Texture,
+    vertex_count: usize,
+    index_count: usize,
+    value_count: usize,
+    line_count: usize,
+    triad_count: usize,
+    target_width: u64,
+    target_height: u64,
+    target_format: MTLPixelFormat,
+    is_3d: bool,
+    is_cell: bool,
+    geometry_bytes: u64,
+    field_capacity_bytes: u64,
+    resident_bytes: u64,
+}
+
+impl MetalResources {
+    fn new(
+        device: &DeviceRef,
+        texture: &TextureRef,
+        revision: GeometryRevision,
+        upload: &MeshUpload,
+        is_3d: bool,
+        pipelines: Rc<MetalPipelines>,
+    ) -> Option<Self> {
+        let normals = vertex_normals(upload);
+        let options = MTLResourceOptions::StorageModeShared;
+        let is_cell = upload.cell_values_f32.is_some();
+
+        let (
+            vertex_buffer,
+            vertex_bytes,
+            index_buffer,
+            index_bytes,
+            edge_index_buffer,
+            edge_index_bytes,
+            line_buffer,
+            line_bytes,
+            vertex_count,
+            index_count,
+            line_count,
+            field_values,
+        ) = if is_cell {
+            // Flat/cell-valued path: unshared per-triangle corners carry distinct
+            // per-cell scalar values.
+            let mut vertices = Vec::with_capacity(upload.indices.len());
+            for (cell, triangle) in upload.indices.as_chunks::<3>().0.iter().enumerate() {
+                for &index in triangle {
+                    let position = *upload.positions_f32.get(index as usize)?;
+                    vertices.push(metal_vertex(
+                        position,
+                        normals
+                            .get(index as usize)
+                            .copied()
+                            .unwrap_or([0.0, 0.0, 1.0]),
+                        // 2D keeps using this interleaved value. The 3D shader
+                        // reads its value from the dedicated triple-buffered ring below.
+                        if is_3d {
+                            0.0
+                        } else {
+                            upload
+                                .cell_values_f32
+                                .as_ref()
+                                .and_then(|values| values.get(cell).copied())
+                                .or_else(|| {
+                                    upload
+                                        .values_f32
+                                        .as_ref()
+                                        .and_then(|values| values.get(index as usize).copied())
+                                })
+                                .unwrap_or(0.5)
+                        },
+                    ));
+                }
+            }
+            let mut lines = Vec::with_capacity(upload.edge_indices.len());
+            for &index in &upload.edge_indices {
+                lines.push(metal_vertex(
+                    *upload.positions_f32.get(index as usize)?,
+                    [0.0, 0.0, 1.0],
+                    0.0,
+                ));
+            }
+            let (vertex_buffer, vertex_bytes) = new_shared_buffer(device, &vertices, options);
+            let (line_buffer, line_bytes) = new_shared_buffer(device, &lines, options);
+            let field_values = is_3d.then(|| metal_field_values(upload));
+            (
+                vertex_buffer,
+                vertex_bytes,
+                None,
+                0u64,
+                None,
+                0u64,
+                Some(line_buffer),
+                line_bytes,
+                vertices.len(),
+                0usize,
+                lines.len(),
+                field_values,
+            )
+        } else {
+            // Smooth/vertex-valued path: shared per-vertex buffer + compact u32
+            // index buffers (~6-8x VRAM reduction vs. non-indexed triangle soup).
+            let vertex_limit = upload.positions_f32.len();
+            if upload
+                .indices
+                .iter()
+                .any(|&idx| (idx as usize) >= vertex_limit)
+                || upload
+                    .edge_indices
+                    .iter()
+                    .any(|&idx| (idx as usize) >= vertex_limit)
+            {
+                return None;
+            }
+            let mut vertices = Vec::with_capacity(vertex_limit);
+            for (idx, &position) in upload.positions_f32.iter().enumerate() {
+                vertices.push(metal_vertex(
+                    position,
+                    normals.get(idx).copied().unwrap_or([0.0, 0.0, 1.0]),
+                    if is_3d {
+                        0.0
+                    } else {
+                        upload
+                            .values_f32
+                            .as_ref()
+                            .and_then(|values| values.get(idx).copied())
+                            .unwrap_or(0.5)
+                    },
+                ));
+            }
+            let (vertex_buffer, vertex_bytes) = new_shared_buffer(device, &vertices, options);
+            let (index_buffer, index_bytes) = if upload.indices.is_empty() {
+                (None, 0u64)
+            } else {
+                let (buf, bytes) = new_shared_buffer(device, &upload.indices, options);
+                (Some(buf), bytes)
+            };
+            let (edge_index_buffer, edge_index_bytes) = if upload.edge_indices.is_empty() {
+                (None, 0u64)
+            } else {
+                let (buf, bytes) = new_shared_buffer(device, &upload.edge_indices, options);
+                (Some(buf), bytes)
+            };
+            let field_values = is_3d.then(|| {
+                if let Some(values) = upload.values_f32.as_ref()
+                    && values.len() == vertex_limit
+                {
+                    values.clone()
+                } else {
+                    (0..vertex_limit)
+                        .map(|idx| {
+                            upload
+                                .values_f32
+                                .as_ref()
+                                .and_then(|values| values.get(idx).copied())
+                                .unwrap_or(0.5)
+                        })
+                        .collect()
+                }
+            });
+            (
+                vertex_buffer,
+                vertex_bytes,
+                index_buffer,
+                index_bytes,
+                edge_index_buffer,
+                edge_index_bytes,
+                None,
+                0u64,
+                vertices.len(),
+                upload.indices.len(),
+                upload.edge_indices.len(),
+                field_values,
+            )
+        };
+
+        let value_buffers = field_values.as_ref().map(|values| {
+            let byte_len = (values.len() * std::mem::size_of::<f32>()).max(4) as u64;
+            let slot0 = if values.is_empty() {
+                device.new_buffer(byte_len, options)
+            } else {
+                device.new_buffer_with_data(values.as_ptr().cast::<c_void>(), byte_len, options)
+            };
+            let slot1 = device.new_buffer(byte_len, options);
+            let slot2 = device.new_buffer(byte_len, options);
+            [slot0, slot1, slot2]
+        });
+        let target_format = texture.pixel_format();
+        let depth = Self::create_depth_texture(device, texture.width(), texture.height());
+        let triad_count = if is_3d { 6 } else { 0 };
         let value_slot_bytes = field_values.as_ref().map_or(0, |values| {
             (values.len() * std::mem::size_of::<f32>()).max(4) as u64
         });
@@ -430,39 +599,38 @@ impl MetalResources {
             .width()
             .saturating_mul(texture.height())
             .saturating_mul(4);
+        let geometry_bytes = vertex_bytes
+            .saturating_add(index_bytes)
+            .saturating_add(edge_index_bytes)
+            .saturating_add(line_bytes);
         Some(Self {
             geometry_rev: revision,
             field_rev: FieldRevision::default(),
             vertices: vertex_buffer,
+            indices: index_buffer,
+            edge_indices: edge_index_buffer,
+            lines: line_buffer,
             values: value_buffers,
             values_slot: 0,
-            lines: line_buffer,
-            pipeline: make_pipeline("mesh_metal_fill", vertex.as_ref(), fragment.as_ref())?,
-            line_pipeline: make_pipeline(
-                "mesh_metal_lines",
-                vertex.as_ref(),
-                line_fragment.as_ref(),
-            )?,
-            triad_pipeline,
+            pipelines,
             depth,
-            depth_state,
-            triad_depth_state,
-            vertex_count: vertices.len(),
-            value_count: field_values.as_ref().map_or(vertices.len(), Vec::len),
-            line_count: lines.len(),
+            vertex_count,
+            index_count,
+            value_count: field_values.as_ref().map_or(vertex_count, Vec::len),
+            line_count,
             triad_count,
             target_width: texture.width(),
             target_height: texture.height(),
             target_format,
             is_3d,
-            geometry_bytes: vertex_bytes.saturating_add(line_bytes),
+            is_cell,
+            geometry_bytes,
             field_capacity_bytes: if is_3d {
                 value_ring_bytes
             } else {
-                (vertices.len() * std::mem::size_of::<f32>()) as u64
+                (vertex_count * std::mem::size_of::<f32>()) as u64
             },
-            resident_bytes: vertex_bytes
-                .saturating_add(line_bytes)
+            resident_bytes: geometry_bytes
                 .saturating_add(value_ring_bytes)
                 .saturating_add(depth_bytes),
         })
@@ -500,12 +668,49 @@ impl MetalResources {
             let Some(values_ring) = self.values.as_ref() else {
                 return 0;
             };
+            let next_slot = (self.values_slot + 1) % FIELD_RING_SLOTS;
+            let values_buffer = &values_ring[next_slot];
+            if !self.is_cell {
+                if let Some(values) = upload.values_f32.as_ref()
+                    && values.len() == self.value_count
+                {
+                    let byte_len = std::mem::size_of_val(values.as_slice());
+                    // SAFETY: every slot in the triple-buffered shared scalar ring
+                    // is allocated for at least `self.value_count` f32 values, and
+                    // `values.len() == self.value_count` is checked above.
+                    unsafe {
+                        ptr::copy_nonoverlapping(
+                            values.as_ptr().cast::<u8>(),
+                            values_buffer.contents().cast::<u8>(),
+                            byte_len,
+                        );
+                    };
+                    self.values_slot = next_slot;
+                    return byte_len as u64;
+                }
+                if upload.positions_f32.len() != self.value_count {
+                    return 0;
+                }
+                let dst = values_buffer.contents().cast::<f32>();
+                for idx in 0..self.value_count {
+                    let value = upload
+                        .values_f32
+                        .as_ref()
+                        .and_then(|values| values.get(idx).copied())
+                        .unwrap_or(0.5);
+                    // SAFETY: `dst` points to a shared Metal buffer holding at
+                    // least `self.value_count` f32 elements, and `idx < self.value_count`.
+                    unsafe {
+                        *dst.add(idx) = value;
+                    }
+                }
+                self.values_slot = next_slot;
+                return (self.value_count * std::mem::size_of::<f32>()) as u64;
+            }
             let values = metal_field_values(upload);
             if values.len() > self.value_count {
                 return 0;
             }
-            let next_slot = (self.values_slot + 1) % FIELD_RING_SLOTS;
-            let values_buffer = &values_ring[next_slot];
             // SAFETY: every slot in the triple-buffered shared scalar ring is
             // allocated for at least `value_count` f32 values, and `values` is
             // checked against `self.value_count` above.
@@ -518,6 +723,30 @@ impl MetalResources {
             };
             self.values_slot = next_slot;
             return std::mem::size_of_val(values.as_slice()) as u64;
+        }
+
+        if !self.is_cell {
+            if !interleaved_upload_fits_retained_vertices(
+                upload.positions_f32.len(),
+                self.vertex_count,
+            ) {
+                return 0;
+            }
+            let contents = self.vertices.contents().cast::<MetalVertex>();
+            for idx in 0..self.vertex_count {
+                let value = upload
+                    .values_f32
+                    .as_ref()
+                    .and_then(|values| values.get(idx).copied())
+                    .unwrap_or(0.5);
+                // SAFETY: `contents` belongs to the shared Metal vertex buffer
+                // allocated for `self.vertex_count` `MetalVertex` elements, and
+                // `idx < self.vertex_count`.
+                unsafe {
+                    (*contents.add(idx)).value = value;
+                }
+            }
+            return (self.vertex_count * std::mem::size_of::<f32>()) as u64;
         }
 
         // Geometry resources are retained across scalar-field writes, but a
@@ -568,6 +797,7 @@ pub struct MetalMeshRenderer {
 struct MetalMeshDraw {
     state: Rc<RefCell<MeshSceneState>>,
     resources: Rc<RefCell<Option<MetalResources>>>,
+    cached_pipelines: RefCell<Option<(u64, u64, Rc<MetalPipelines>)>>,
     is_3d: bool,
     camera: Option<Rc<RefCell<Camera3D>>>,
 }
@@ -599,15 +829,34 @@ impl MetalCustomDraw for MetalMeshDraw {
         if resources.as_ref().is_none_or(|resources| {
             resources.geometry_rev != state.geometry_rev
                 || resources.target_format != drawable_texture.pixel_format()
+                || resources.is_cell != upload.cell_values_f32.is_some()
         }) {
             let geometry_started = Instant::now();
-            *resources = MetalResources::new(
-                device,
-                drawable_texture,
-                state.geometry_rev,
-                upload,
-                self.is_3d,
-            );
+            let device_id = device.registry_id();
+            let pixel_format = drawable_texture.pixel_format();
+            let pipelines = {
+                let mut cached = self.cached_pipelines.borrow_mut();
+                if let Some((cached_dev, cached_fmt, ref pipes)) = *cached
+                    && cached_dev == device_id
+                    && cached_fmt == pixel_format as u64
+                {
+                    Some(Rc::clone(pipes))
+                } else {
+                    cached_metal_pipelines(device, pixel_format, self.is_3d).inspect(|pipes| {
+                        *cached = Some((device_id, pixel_format as u64, Rc::clone(pipes)));
+                    })
+                }
+            };
+            *resources = pipelines.and_then(|pipelines| {
+                MetalResources::new(
+                    device,
+                    drawable_texture,
+                    state.geometry_rev,
+                    upload,
+                    self.is_3d,
+                    pipelines,
+                )
+            });
             geometry_upload_time = Some(geometry_started.elapsed());
             created_geometry_resource = true;
         } else if let Some(resources) = resources.as_mut()
@@ -697,8 +946,8 @@ impl MetalCustomDraw for MetalMeshDraw {
             width: (right - left) as u64,
             height: (bottom - top) as u64,
         });
-        encoder.set_depth_stencil_state(&resources.depth_state);
-        encoder.set_render_pipeline_state(&resources.pipeline);
+        encoder.set_depth_stencil_state(&resources.pipelines.depth_state);
+        encoder.set_render_pipeline_state(&resources.pipelines.pipeline);
         encoder.set_vertex_buffer(0, Some(&resources.vertices), 0);
         // Pass small uniforms (<4 KiB) inline via command-buffer bytes so
         // per-frame uniform updates never race with in-flight GPU frames.
@@ -720,17 +969,37 @@ impl MetalCustomDraw for MetalMeshDraw {
             encoder.set_vertex_bytes(1, uniform_len, uniform_ptr);
             encoder.set_fragment_bytes(1, uniform_len, uniform_ptr);
         }
-        if resources.vertex_count != 0 {
+        if let Some(index_buffer) = resources.indices.as_ref() {
+            if resources.index_count != 0 {
+                encoder.draw_indexed_primitives(
+                    MTLPrimitiveType::Triangle,
+                    resources.index_count as u64,
+                    MTLIndexType::UInt32,
+                    index_buffer,
+                    0,
+                );
+            }
+        } else if resources.vertex_count != 0 {
             encoder.draw_primitives(MTLPrimitiveType::Triangle, 0, resources.vertex_count as u64);
         }
         if state.color.wireframe && resources.line_count != 0 {
-            encoder.set_render_pipeline_state(&resources.line_pipeline);
-            encoder.set_vertex_buffer(0, Some(&resources.lines), 0);
-            encoder.draw_primitives(MTLPrimitiveType::Line, 0, resources.line_count as u64);
+            encoder.set_render_pipeline_state(&resources.pipelines.line_pipeline);
+            if let Some(edge_index_buffer) = resources.edge_indices.as_ref() {
+                encoder.draw_indexed_primitives(
+                    MTLPrimitiveType::Line,
+                    resources.line_count as u64,
+                    MTLIndexType::UInt32,
+                    edge_index_buffer,
+                    0,
+                );
+            } else if let Some(lines) = resources.lines.as_ref() {
+                encoder.set_vertex_buffer(0, Some(lines), 0);
+                encoder.draw_primitives(MTLPrimitiveType::Line, 0, resources.line_count as u64);
+            }
         }
         if let (Some(pipeline), Some(depth_state)) = (
-            resources.triad_pipeline.as_ref(),
-            resources.triad_depth_state.as_ref(),
+            resources.pipelines.triad_pipeline.as_ref(),
+            resources.pipelines.triad_depth_state.as_ref(),
         ) && resources.triad_count != 0
         {
             let triad_vertices = metal_triad_vertices(camera.as_ref());
@@ -781,6 +1050,7 @@ impl MetalMeshRenderer {
         let draw: Rc<dyn CustomDraw> = Rc::new(MetalCustomDrawAdapter(Rc::new(MetalMeshDraw {
             state: state.clone(),
             resources: resources.clone(),
+            cached_pipelines: RefCell::new(None),
             is_3d,
             camera,
         })));

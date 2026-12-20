@@ -76,6 +76,20 @@ impl GameSurface {
         }
     }
 
+    /// Creates a surface from a pre-validated shared scene and explicit `ElementId`.
+    pub(crate) fn from_validated_scene(
+        id: ElementId,
+        scene: Arc<super::types::Scene2DScene>,
+    ) -> Self {
+        Self {
+            id,
+            state: Scene2DState::from_validated_arc(scene),
+            on_input: None,
+            aria_label: None,
+            aria_role: None,
+        }
+    }
+
     /// Returns a cloneable handle for replacing scenes and routing direct input.
     pub fn state(&self) -> Scene2DState {
         self.state.clone()

@@ -11,6 +11,7 @@ use super::surface_config::SurfaceConfig;
 use crate::text::{GlyphTextConfig, HorizontalTextAnchor, VerticalTextAnchor, paint_chart_text_at};
 use gpui::prelude::*;
 use gpui::*;
+use std::cell::Cell;
 use std::collections::hash_map::DefaultHasher;
 use std::f32::consts::PI;
 use std::hash::{Hash, Hasher};
@@ -69,10 +70,14 @@ pub struct SurfaceElement {
     pub(super) id: ElementId,
     /// Caller source location.
     pub(super) source_location: &'static panic::Location<'static>,
-    /// The surface mesh
-    pub(super) mesh: SurfaceMesh,
+    /// The surface mesh, built lazily on a geometry cache miss so cache-hit
+    /// frames skip triangulation and color-scale evaluation altogether.
+    pub(super) mesh: Option<SurfaceMesh>,
     /// The surface data (for range info)
     pub(super) data: SurfaceData,
+    /// Cached hash of `self.data` points so repeated generation queries never
+    /// re-hash the entire grid in the same frame.
+    data_hash: Cell<Option<u64>>,
     /// Configuration
     pub(super) config: SurfaceConfig,
     /// Element width
@@ -96,20 +101,17 @@ impl SurfaceElement {
     #[track_caller]
     pub fn new(data: &SurfaceData, config: SurfaceConfig, width: f32, height: f32) -> Self {
         let source_location = panic::Location::caller();
-        // Normalize data to unit cube for consistent rendering
+        // Normalize data to unit cube for consistent rendering. Mesh creation
+        // and color-scale application are deferred until a geometry cache miss
+        // in `prepaint`/`prepare_geometry`.
         let normalized = data.normalize();
-
-        // Create mesh from normalized data
-        let mut mesh = SurfaceMesh::from_surface_data(&normalized);
-
-        // Apply color scale
-        mesh.apply_color_scale(normalized.t_range, |t| config.get_color(t));
 
         Self {
             id: ElementId::CodeLocation(*source_location),
             source_location,
-            mesh,
+            mesh: None,
             data: normalized,
+            data_hash: Cell::new(None),
             config,
             width: px(width),
             height: px(height),
@@ -236,23 +238,28 @@ impl SurfaceElement {
             }
         }
 
-        // Data points
-        for row in self.data.points() {
-            for p in row {
-                hash_point3d(p, &mut hasher);
+        // Data points (hashed once per element and cached across generation queries).
+        let grid_hash = self.data_hash.get().unwrap_or_else(|| {
+            let mut grid_hasher = DefaultHasher::new();
+            for row in self.data.points() {
+                for p in row {
+                    hash_point3d(p, &mut grid_hasher);
+                }
             }
-        }
+            let h = grid_hasher.finish();
+            self.data_hash.set(Some(h));
+            h
+        });
+        grid_hash.hash(&mut hasher);
 
         hasher.finish()
     }
 
-    /// Compute a generation key for the paint-time axis/tick cache.
-    ///
-    /// Extends the geometry cache key with label-related state so that changes
-    /// to axis ranges or labels invalidate the formatted tick strings.
-    pub(super) fn compute_paint_generation(&self, bounds: &Bounds<Pixels>) -> u64 {
+    /// Compute a paint-time axis/tick cache key from an already-computed
+    /// geometry generation key, avoiding re-hashing the entire surface grid.
+    pub(super) fn compute_paint_generation_from_geometry(&self, geometry_generation: u64) -> u64 {
         let mut hasher = DefaultHasher::new();
-        self.compute_generation(bounds).hash(&mut hasher);
+        geometry_generation.hash(&mut hasher);
 
         if let Some(((x_min, x_max), (y_min, y_max), (z_min, z_max))) = self.config.axis_ranges {
             x_min.to_bits().hash(&mut hasher);
@@ -272,40 +279,62 @@ impl SurfaceElement {
         hasher.finish()
     }
 
-    /// Prepare geometry for rendering: depth-sort, apply lighting, and project vertices.
+    /// Compute a generation key for the paint-time axis/tick cache.
+    ///
+    /// Extends the geometry cache key with label-related state so that changes
+    /// to axis ranges or labels invalidate the formatted tick strings.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(super) fn compute_paint_generation(&self, bounds: &Bounds<Pixels>) -> u64 {
+        let geometry_generation = self.compute_generation(bounds);
+        self.compute_paint_generation_from_geometry(geometry_generation)
+    }
+
+    /// Prepare geometry for rendering: build mesh lazily, depth-sort, apply lighting, and project vertices.
     ///
     /// This is split out from the GPUI `prepaint` callback so it can be unit-tested without a
     /// window/app context.
     pub(super) fn prepare_geometry(&mut self, bounds: Bounds<Pixels>) {
         let generation = self.compute_generation(&bounds);
+        self.prepare_geometry_with_generation(bounds, generation);
+    }
+
+    fn prepare_geometry_with_generation(&mut self, bounds: Bounds<Pixels>, generation: u64) {
         if self.has_cached_projected && self.cache_generation == generation {
             return;
         }
 
         let projection = self.create_projection(&bounds);
 
+        // Build the surface mesh only on a geometry cache miss.
+        let mut mesh_was_just_built = false;
+        let mesh = self.mesh.get_or_insert_with(|| {
+            mesh_was_just_built = true;
+            SurfaceMesh::from_surface_data(&self.data)
+        });
+
         // Precompute centroid depths once ($O(T)$) before sorting ($O(T \log T)$)
         // instead of recomputing centroids + projections on every comparator call.
-        let mut order: Vec<(f64, usize)> = self
-            .mesh
+        let mut order: Vec<(f64, usize)> = mesh
             .triangles
             .iter()
             .enumerate()
             .map(|(idx, tri)| (projection.point_depth(&tri.centroid()), idx))
             .collect();
         order.sort_by(|a, b| b.0.total_cmp(&a.0));
-        let mut sorted_tris = Vec::with_capacity(self.mesh.triangles.len());
+        let mut sorted_tris = Vec::with_capacity(mesh.triangles.len());
         for (_, idx) in order {
-            sorted_tris.push(self.mesh.triangles[idx].clone());
+            sorted_tris.push(mesh.triangles[idx].clone());
         }
-        self.mesh.triangles = sorted_tris;
+        mesh.triangles = sorted_tris;
+
+        // Apply color scale once (always on first build or before re-applying lighting).
+        if mesh_was_just_built || self.config.lighting {
+            mesh.apply_color_scale(self.data.t_range, |t| self.config.get_color(t));
+        }
 
         // Apply lighting if enabled
         if self.config.lighting {
-            // Re-apply color scale first (lighting modifies colors)
-            self.mesh
-                .apply_color_scale(self.data.t_range, |t| self.config.get_color(t));
-            self.mesh.apply_lighting(
+            mesh.apply_lighting(
                 self.config.light_direction,
                 self.config.ambient,
                 self.config.diffuse,
@@ -315,8 +344,8 @@ impl SurfaceElement {
         // Pre-project all vertices once, centered at origin
         let offset = -0.5;
         self.cached_projected.clear();
-        self.cached_projected.reserve(self.mesh.triangles.len());
-        for triangle in &self.mesh.triangles {
+        self.cached_projected.reserve(mesh.triangles.len());
+        for triangle in &mesh.triangles {
             let p0 = projection.project(
                 triangle.vertices[0].x + offset,
                 triangle.vertices[0].y + offset,
@@ -429,7 +458,7 @@ impl Element for SurfaceElement {
                         let pcache = state.paint_cache.take();
                         return ((cloned, pcache), state);
                     }
-                    self.prepare_geometry(bounds);
+                    self.prepare_geometry_with_generation(bounds, generation);
                     let built: Arc<[ProjectedTriangle]> =
                         std::mem::take(&mut self.cached_projected).into();
                     let state = RetainedSurfaceState {
@@ -496,7 +525,7 @@ impl Element for SurfaceElement {
 
         // Draw 3D axes if enabled
         if self.config.show_axes {
-            let generation = self.compute_paint_generation(&bounds);
+            let generation = self.compute_paint_generation_from_geometry(self.cache_generation);
             if self
                 .paint_cache
                 .as_ref()

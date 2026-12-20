@@ -25,8 +25,11 @@ use crate::{ChartSize, DEFAULT_HEIGHT, DEFAULT_WIDTH};
 ///     .build()
 ///     .unwrap();
 /// ```
+#[track_caller]
 pub fn treemap(root: &TreemapNode) -> Treemap {
     Treemap {
+        id: None,
+        caller: std::panic::Location::caller(),
         root: root.clone(),
         title: None,
         tiling_method: TilingMethod::default(),

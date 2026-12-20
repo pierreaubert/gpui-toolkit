@@ -210,10 +210,10 @@ type AuParamObserver = Arc<dyn Fn(u32, f32) + Send + Sync + 'static>;
 /// Immutable lock-free parameter index swapped on `add_parameter`.
 ///
 /// Dense ids `< DENSE_CAP` resolve in O(1); arbitrary sparse ids resolve in
-/// O(log N) via `sorted_by_id`. Retired tables stay alive inside
-/// `ParamTreeWriter::retired` until `AuParameterTree::drop(&mut self)`, so
-/// real-time audio threads can read `&*self.lookup.load(Acquire)` with zero
-/// locks and zero atomic reference-count traffic.
+/// O(log N) via `sorted_by_id`. Retired tables are reclaimed immediately as
+/// soon as no real-time reader holds an active lookup guard (`active_readers == 0`),
+/// preventing O(N^2) memory retention across N registrations while keeping
+/// audio-thread lookups wait-free (no locks, no allocations).
 struct ParamLookup {
     dense: Vec<Option<Arc<AuParameter>>>,
     sorted_by_id: Vec<Arc<AuParameter>>,
@@ -253,6 +253,37 @@ impl ParamLookup {
         }
     }
 
+    /// Next table with a batch of validated, non-duplicate parameters inserted
+    /// in a single O((N + M) log(N + M)) rebuild.
+    fn inserted_batch(&self, params: &[Arc<AuParameter>]) -> Self {
+        let mut dense = self.dense.clone();
+        let mut max_dense: Option<usize> = None;
+        for param in params {
+            if param.id() < Self::DENSE_CAP {
+                let slot = param.id() as usize;
+                max_dense = Some(max_dense.map_or(slot, |prev| prev.max(slot)));
+            }
+        }
+        if let Some(max_slot) = max_dense
+            && max_slot >= dense.len()
+        {
+            dense.resize(max_slot + 1, None);
+        }
+        for param in params {
+            if param.id() < Self::DENSE_CAP {
+                dense[param.id() as usize] = Some(Arc::clone(param));
+            }
+        }
+        let mut sorted_by_id = Vec::with_capacity(self.sorted_by_id.len() + params.len());
+        sorted_by_id.extend(self.sorted_by_id.iter().cloned());
+        sorted_by_id.extend(params.iter().cloned());
+        sorted_by_id.sort_unstable_by_key(|p| p.id());
+        Self {
+            dense,
+            sorted_by_id,
+        }
+    }
+
     #[inline]
     fn find(&self, id: u32) -> Option<&AuParameter> {
         if let Some(slot) = self.dense.get(id as usize) {
@@ -274,22 +305,48 @@ struct ParamTreeWriter {
 }
 
 // SAFETY: `retired` holds exclusively owned heap `ParamLookup` allocations
-// containing `Arc<AuParameter>` (`Send + Sync`); they are only freed in `Drop`.
+// containing `Arc<AuParameter>` (`Send + Sync`); they are freed only once
+// unreachable by any active reader or in `Drop`.
 unsafe impl Send for ParamTreeWriter {}
+
+/// Active-reader guard keeping the loaded [`ParamLookup`] table live for the
+/// duration of a wait-free lookup without locking `writer`.
+struct LookupGuard<'a> {
+    tree: &'a AuParameterTree,
+    lookup: &'a ParamLookup,
+}
+
+impl std::ops::Deref for LookupGuard<'_> {
+    type Target = ParamLookup;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        self.lookup
+    }
+}
+
+impl Drop for LookupGuard<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        self.tree.active_readers.fetch_sub(1, Ordering::Release);
+    }
+}
 
 /// Owned set of [`AuParameter`]s with lock-free value lookup; observer fan-out
 /// clones the observer list under the observer lock on the setter thread.
 ///
 /// Audio/automation threads call [`get_value`](Self::get_value) and
 /// [`set_value`](Self::set_value) without locking `params`: parameter lookup
-/// reads an append-only atomic table (`O(1)` for dense ids `< 256`, `O(log N)`
-/// for sparse ids) and mutates `AtomicU32` value bits directly.
+/// reads an atomic table (`O(1)` for dense ids `< 256`, `O(log N)` for sparse
+/// ids) under a wait-free active-reader guard and mutates `AtomicU32` value
+/// bits directly.
 ///
 /// Observer callbacks are snapshotted into a local `SmallVec` before releasing
 /// `self.observers`, so observers may safely call `observe`, `remove_observer`,
 /// `get_value`, or `set_value` reentrantly without deadlocking.
 pub struct AuParameterTree {
     lookup: AtomicPtr<ParamLookup>,
+    active_readers: AtomicUsize,
     writer: Mutex<ParamTreeWriter>,
     observers: Mutex<Vec<(u64, AuParamObserver)>>,
     observer_count: AtomicUsize,
@@ -331,6 +388,7 @@ impl AuParameterTree {
         let initial = Box::into_raw(Box::new(ParamLookup::empty()));
         Self {
             lookup: AtomicPtr::new(initial),
+            active_readers: AtomicUsize::new(0),
             writer: Mutex::new(ParamTreeWriter {
                 in_order: Vec::new(),
                 retired: Vec::new(),
@@ -357,18 +415,42 @@ impl AuParameterTree {
     }
 
     #[inline]
-    fn current_lookup(&self) -> &ParamLookup {
-        // SAFETY: `self.lookup` always points to a valid `ParamLookup` that
-        // outlives `&self` (retired tables are freed only in `Drop`).
-        unsafe { &*self.lookup.load(Ordering::Acquire) }
+    fn read_lookup(&self) -> LookupGuard<'_> {
+        // Dekker ordering: increment `active_readers` (`SeqCst`) BEFORE
+        // loading `self.lookup` (`SeqCst`). Writers swap `self.lookup`
+        // (`SeqCst`) BEFORE checking `active_readers == 0` (`SeqCst`) to
+        // reclaim retired tables, so the loaded table cannot be freed while
+        // this guard is live.
+        self.active_readers.fetch_add(1, Ordering::SeqCst);
+        let ptr = self.lookup.load(Ordering::SeqCst);
+        // SAFETY: `ptr` was allocated via `Box::into_raw` and cannot be
+        // reclaimed while `active_readers > 0` after the `SeqCst` increment.
+        let lookup = unsafe { &*ptr };
+        LookupGuard { tree: self, lookup }
+    }
+
+    fn publish_and_reclaim(&self, writer: &mut ParamTreeWriter, next_lookup: *mut ParamLookup) {
+        let prev_lookup = self.lookup.swap(next_lookup, Ordering::SeqCst);
+        writer.retired.push(prev_lookup);
+        if self.active_readers.load(Ordering::SeqCst) == 0 {
+            for retired in writer.retired.drain(..) {
+                // SAFETY: `self.lookup.swap(..., SeqCst)` published the newer
+                // table before `active_readers.load(SeqCst) == 0`, and every
+                // reader increments `active_readers` (`SeqCst`) before loading
+                // `self.lookup` and decrements (`Release`) after finishing.
+                // Therefore no reader can reference any retired table.
+                unsafe {
+                    drop(Box::from_raw(retired));
+                }
+            }
+        }
     }
 
     /// Register a parameter. Fails on duplicate ids and invalid ranges.
     ///
-    /// Each registration swaps in a fresh lookup table (O(N) in the
-    /// current parameter count, kept allocation-light by incremental
-    /// insertion); registering all parameters up front at init is the
-    /// intended pattern.
+    /// Each registration swaps in a fresh lookup table and immediately
+    /// reclaims retired tables once no real-time reader is in flight,
+    /// keeping retained memory O(N) instead of O(N^2).
     pub fn add_parameter(
         &self,
         id: u32,
@@ -385,16 +467,66 @@ impl AuParameterTree {
             default_value,
         )?);
         let mut writer = self.writer.lock();
-        let current = self.current_lookup();
-        if current.find(id).is_some() {
-            return Err(AuParamError::DuplicateParameter(id));
-        }
-        let next_lookup = Box::into_raw(Box::new(current.inserted(&param)));
+        let next_lookup = {
+            // SAFETY: `self.writer` serializes all mutations to `self.lookup`,
+            // so the currently published table stays live until we swap it.
+            let current = unsafe { &*self.lookup.load(Ordering::Relaxed) };
+            if current.find(id).is_some() {
+                return Err(AuParamError::DuplicateParameter(id));
+            }
+            Box::into_raw(Box::new(current.inserted(&param)))
+        };
         writer.in_order.push(param);
-        let prev_lookup = self.lookup.swap(next_lookup, Ordering::AcqRel);
-        writer.retired.push(prev_lookup);
+        self.publish_and_reclaim(&mut writer, next_lookup);
         self.change_generation.fetch_add(1, Ordering::Release);
         Ok(())
+    }
+
+    /// Register a batch of parameters in one atomic lookup-table swap.
+    ///
+    /// Validates every parameter (range and uniqueness against both existing
+    /// parameters and earlier entries in the batch) before mutating the tree,
+    /// so failures leave the tree unchanged.
+    pub fn add_parameters<I, S>(&self, params: I) -> Result<(), AuParamError>
+    where
+        I: IntoIterator<Item = (u32, S, f32, f32, f32)>,
+        S: Into<String>,
+    {
+        let mut built = Vec::new();
+        for (id, name, min_value, max_value, default_value) in params {
+            built.push(Arc::new(AuParameter::new(
+                id,
+                name,
+                min_value,
+                max_value,
+                default_value,
+            )?));
+        }
+        if built.is_empty() {
+            return Ok(());
+        }
+        let mut writer = self.writer.lock();
+        let next_lookup = {
+            // SAFETY: `self.writer` serializes all mutations to `self.lookup`.
+            let current = unsafe { &*self.lookup.load(Ordering::Relaxed) };
+            let mut batch_ids = std::collections::HashSet::with_capacity(built.len());
+            for param in &built {
+                let id = param.id();
+                if current.find(id).is_some() || !batch_ids.insert(id) {
+                    return Err(AuParamError::DuplicateParameter(id));
+                }
+            }
+            Box::into_raw(Box::new(current.inserted_batch(&built)))
+        };
+        writer.in_order.extend(built);
+        self.publish_and_reclaim(&mut writer, next_lookup);
+        self.change_generation.fetch_add(1, Ordering::Release);
+        Ok(())
+    }
+
+    #[cfg(test)]
+    fn retired_table_count(&self) -> usize {
+        self.writer.lock().retired.len()
     }
 
     /// Lock-free monotonic generation counter incremented whenever a parameter
@@ -406,12 +538,12 @@ impl AuParameterTree {
 
     /// Number of registered parameters.
     pub fn parameter_count(&self) -> usize {
-        self.current_lookup().sorted_by_id.len()
+        self.read_lookup().sorted_by_id.len()
     }
 
     /// Current value of a parameter, or `None` for an unknown id (lock-free).
     pub fn get_value(&self, id: u32) -> Option<f32> {
-        self.current_lookup().find(id).map(AuParameter::get)
+        self.read_lookup().find(id).map(AuParameter::get)
     }
 
     /// Store a clamped value (lock-free when no observers are registered) and
@@ -420,11 +552,13 @@ impl AuParameterTree {
     /// must not call this while observers exist.
     /// Returns the stored value, or [`AuParamError::UnknownParameter`].
     pub fn set_value(&self, id: u32, value: f32) -> Result<f32, AuParamError> {
-        let param = self
-            .current_lookup()
-            .find(id)
-            .ok_or(AuParamError::UnknownParameter(id))?;
-        let (stored, changed) = param.set_with_changed(value);
+        let (stored, changed) = {
+            let guard = self.read_lookup();
+            let param = guard
+                .find(id)
+                .ok_or(AuParamError::UnknownParameter(id))?;
+            param.set_with_changed(value)
+        };
         if changed {
             self.change_generation.fetch_add(1, Ordering::Release);
         }
@@ -739,5 +873,78 @@ mod tests {
         assert_eq!(followup_calls.load(Ordering::Relaxed), 0);
         assert_eq!(tree.set_value(1000, 2.5), Ok(2.5));
         assert_eq!(followup_calls.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn add_parameter_reclaims_retired_tables_instead_of_retaining_quadratic_history() {
+        let tree = AuParameterTree::new();
+        for id in 0..1000u32 {
+            tree.add_parameter(id, format!("p{id}"), 0.0, 1.0, 0.5)
+                .expect("unique id registers");
+        }
+        assert_eq!(tree.parameter_count(), 1000);
+        assert_eq!(
+            tree.retired_table_count(),
+            0,
+            "retired lookup tables must be reclaimed once idle instead of growing O(N^2)"
+        );
+    }
+
+    #[test]
+    fn add_parameters_batch_registers_atomically_and_rejects_duplicates() {
+        let tree = AuParameterTree::new();
+        tree.add_parameters([
+            (10, "ten", 0.0, 1.0, 0.25),
+            (300, "sparse", -1.0, 1.0, 0.5),
+            (2, "two", 0.0, 10.0, 5.0),
+        ])
+        .expect("batch registers");
+        assert_eq!(tree.parameter_count(), 3);
+        assert_eq!(tree.get_value(10), Some(0.25));
+        assert_eq!(tree.get_value(300), Some(0.5));
+        assert_eq!(tree.get_value(2), Some(5.0));
+        assert_eq!(tree.retired_table_count(), 0);
+
+        // Duplicate inside batch leaves tree untouched.
+        assert_eq!(
+            tree.add_parameters([
+                (50, "fifty", 0.0, 1.0, 0.0),
+                (50, "fifty-dup", 0.0, 1.0, 0.0),
+            ]),
+            Err(AuParamError::DuplicateParameter(50))
+        );
+        assert_eq!(tree.get_value(50), None);
+        assert_eq!(tree.parameter_count(), 3);
+    }
+
+    #[test]
+    fn concurrent_readers_stay_safe_while_writer_swaps_and_reclaims_tables() {
+        use std::sync::atomic::AtomicBool;
+        let tree = Arc::new(AuParameterTree::with_default_plugin_params());
+        let done = Arc::new(AtomicBool::new(false));
+        let mut readers = Vec::new();
+        for _ in 0..4 {
+            let tree = Arc::clone(&tree);
+            let done = Arc::clone(&done);
+            readers.push(std::thread::spawn(move || {
+                while !done.load(Ordering::Relaxed) {
+                    assert!(tree.get_value(0).is_some());
+                    let _ = tree.get_value(500);
+                }
+            }));
+        }
+        for id in 2..600u32 {
+            tree.add_parameter(id, format!("p{id}"), 0.0, 1.0, 0.5)
+                .expect("unique id");
+        }
+        done.store(true, Ordering::Relaxed);
+        for reader in readers {
+            reader.join().expect("reader thread should finish cleanly");
+        }
+        // One final registration after readers finish drains any table that
+        // happened to retire while a reader was mid-lookup.
+        tree.add_parameter(600, "p600", 0.0, 1.0, 0.5)
+            .expect("final id");
+        assert_eq!(tree.retired_table_count(), 0);
     }
 }

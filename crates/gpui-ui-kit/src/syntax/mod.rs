@@ -347,6 +347,40 @@ pub struct SyntaxTheme {
 }
 
 impl SyntaxTheme {
+    /// Deterministic fast hash of all syntax palette colors for cache keying.
+    pub(crate) fn theme_hash(&self) -> u64 {
+        use rustc_hash::FxHasher;
+        use std::hash::{Hash, Hasher};
+
+        let mut hasher = FxHasher::default();
+        for color in [
+            self.plain,
+            self.keyword,
+            self.control_keyword,
+            self.type_name,
+            self.builtin,
+            self.function,
+            self.macro_name,
+            self.attribute,
+            self.constant,
+            self.string,
+            self.escape,
+            self.number,
+            self.comment,
+            self.doc_comment,
+            self.operator,
+            self.punctuation,
+            self.property,
+            self.tag,
+        ] {
+            color.r.to_bits().hash(&mut hasher);
+            color.g.to_bits().hash(&mut hasher);
+            color.b.to_bits().hash(&mut hasher);
+            color.a.to_bits().hash(&mut hasher);
+        }
+        hasher.finish()
+    }
+
     /// Resolve the foreground [`Rgba`] for `token`.
     pub const fn color_for(&self, token: HighlightToken) -> Rgba {
         match token {

@@ -1,14 +1,58 @@
 //! Aligned natural-width GFM tables powered by `gpui-pretext` character metrics.
 
-use super::MarkdownTheme;
+use super::{MarkdownTheme, indexed_md_id, indexed_md_id2};
 use super::inline::{InlineLinkHandlers, InlineRuns, InlineRunsView};
 use super::parser::{MdColumnAlign, MdTable};
 use crate::accessibility::{
     AccessibilityExt, AccessibilityNode, AriaProps, AriaRole, apply_native_accessibility,
 };
 use gpui::prelude::{InteractiveElement, ParentElement, StatefulInteractiveElement, Styled};
-use gpui::{App, ElementId, FontWeight, Rgba, Stateful, div, px};
+use gpui::{App, ElementId, FontWeight, Rgba, SharedString, Stateful, div, px};
 use gpui_pretext::{EngineProfile, PrepareOptions, TextMeasure, layout, prepare};
+use rustc_hash::{FxHashMap, FxHasher};
+use std::cell::RefCell;
+use std::collections::VecDeque;
+use std::hash::{Hash, Hasher};
+
+const MAX_PRETEXT_HEIGHT_CACHE_ENTRIES: usize = 512;
+const MAX_PRETEXT_MEASURE_CACHE_ENTRIES: usize = 512;
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct TextBlockHeightKey {
+    text_hash: u64,
+    text_len: usize,
+    font_px_bits: u32,
+    line_height_bits: u32,
+    max_width_bits: u32,
+}
+
+#[derive(Default)]
+struct PretextHeightCache {
+    entries: FxHashMap<TextBlockHeightKey, f32>,
+    order: VecDeque<TextBlockHeightKey>,
+    #[cfg(test)]
+    misses: usize,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct InlineMeasureKey {
+    text_hash: u64,
+    text_len: usize,
+    font_px_bits: u64,
+}
+
+#[derive(Default)]
+struct PretextMeasureCache {
+    entries: FxHashMap<InlineMeasureKey, f64>,
+    order: VecDeque<InlineMeasureKey>,
+}
+
+thread_local! {
+    static PRETEXT_HEIGHT_CACHE: RefCell<PretextHeightCache> =
+        RefCell::new(PretextHeightCache::default());
+    static PRETEXT_MEASURE_CACHE: RefCell<PretextMeasureCache> =
+        RefCell::new(PretextMeasureCache::default());
+}
 
 /// Minimum column width in logical pixels.
 pub const MIN_TABLE_COL_WIDTH: f32 = 80.0;
@@ -68,38 +112,87 @@ pub fn estimate_text_block_height(text: &str, font_px: f32, line_height_px: f32,
     if text.trim().is_empty() {
         return line_height_px;
     }
-    let measure = MarkdownTextMeasure {
-        font_px: f64::from(font_px),
+    let clamped_width = max_width_px.max(120.0);
+    let mut hasher = FxHasher::default();
+    text.hash(&mut hasher);
+    let key = TextBlockHeightKey {
+        text_hash: hasher.finish(),
+        text_len: text.len(),
+        font_px_bits: font_px.to_bits(),
+        line_height_bits: line_height_px.to_bits(),
+        max_width_bits: clamped_width.to_bits(),
     };
-    let profile = EngineProfile::default();
-    let options = PrepareOptions::default();
-    let prepared = prepare(text, &measure, &profile, &options);
-    let res = layout(
-        &prepared,
-        f64::from(max_width_px.max(120.0)),
-        f64::from(line_height_px),
-        &profile,
-    );
-    (res.height as f32).max(line_height_px)
+    PRETEXT_HEIGHT_CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if let Some(&cached) = cache.entries.get(&key) {
+            return cached;
+        }
+        #[cfg(test)]
+        let () = { cache.misses += 1 };
+        let measure = MarkdownTextMeasure {
+            font_px: f64::from(font_px),
+        };
+        let profile = EngineProfile::default();
+        let options = PrepareOptions::default();
+        let prepared = prepare(text, &measure, &profile, &options);
+        let res = layout(
+            &prepared,
+            f64::from(clamped_width),
+            f64::from(line_height_px),
+            &profile,
+        );
+        let height = (res.height as f32).max(line_height_px);
+        while cache.entries.len() >= MAX_PRETEXT_HEIGHT_CACHE_ENTRIES {
+            let Some(evict) = cache.order.pop_front() else {
+                break;
+            };
+            cache.entries.remove(&evict);
+        }
+        cache.order.push_back(key);
+        cache.entries.insert(key, height);
+        height
+    })
 }
 
 fn measure_inline_runs_px(runs: &InlineRuns, measure: &MarkdownTextMeasure, bold_boost: f64) -> f64 {
     if runs.is_empty() {
         return 0.0;
     }
-    let profile = EngineProfile::default();
-    let options = PrepareOptions::default();
-    let prepared = prepare(runs.as_str(), measure, &profile, &options);
-    // Measure unconstrained single-line width via wide line budget, adding code-pill bonus.
-    let single = layout(&prepared, 100_000.0, measure.font_px * 1.4, &profile);
-    let base_w = if single.line_count <= 1 {
-        measure.measure_width(runs.as_str())
-    } else {
-        runs.as_str()
-            .lines()
-            .map(|l| measure.measure_width(l))
-            .fold(0.0_f64, f64::max)
+    let text = runs.as_str();
+    let mut hasher = FxHasher::default();
+    text.hash(&mut hasher);
+    let key = InlineMeasureKey {
+        text_hash: hasher.finish(),
+        text_len: text.len(),
+        font_px_bits: measure.font_px.to_bits(),
     };
+    let base_w = PRETEXT_MEASURE_CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if let Some(&cached) = cache.entries.get(&key) {
+            return cached;
+        }
+        let profile = EngineProfile::default();
+        let options = PrepareOptions::default();
+        let prepared = prepare(text, measure, &profile, &options);
+        // Measure unconstrained single-line width via wide line budget, adding code-pill bonus.
+        let single = layout(&prepared, 100_000.0, measure.font_px * 1.4, &profile);
+        let computed = if single.line_count <= 1 {
+            measure.measure_width(text)
+        } else {
+            text.lines()
+                .map(|l| measure.measure_width(l))
+                .fold(0.0_f64, f64::max)
+        };
+        while cache.entries.len() >= MAX_PRETEXT_MEASURE_CACHE_ENTRIES {
+            let Some(evict) = cache.order.pop_front() else {
+                break;
+            };
+            cache.entries.remove(&evict);
+        }
+        cache.order.push_back(key);
+        cache.entries.insert(key, computed);
+        computed
+    });
     let code_spans_bonus: f64 = runs
         .spans
         .iter()
@@ -160,9 +253,10 @@ pub fn render_gfm_table(
         .max(table.headers.len())
         .max(table.rows.iter().map(Vec::len).max().unwrap_or(0));
 
+    let table_label: SharedString = format!("Markdown table ({columns} columns)").into();
     cx.register_accessible(AccessibilityNode {
         element_id: id.clone(),
-        label: format!("Markdown table ({columns} columns)").into(),
+        label: table_label.clone(),
         props: AriaProps::with_role(AriaRole::Table),
     });
 
@@ -214,8 +308,8 @@ pub fn render_gfm_table(
                 .copied()
                 .unwrap_or(MdColumnAlign::None);
             let cell_runs = table.headers.get(col).cloned().unwrap_or_default();
-            let cell_id = ElementId::from((id.clone(), format!("th-{col}")));
-            let inline_id = ElementId::from((id.clone(), format!("th-in-{col}")));
+            let cell_id = indexed_md_id(&id, "md-th", col);
+            let inline_id = indexed_md_id(&id, "md-th-in", col);
 
             let mut cell = div()
                 .id(cell_id)
@@ -249,7 +343,7 @@ pub fn render_gfm_table(
     // Body rows with zebra striping
     let row_count = table.rows.len();
     for (r_idx, row) in table.rows.iter().enumerate() {
-        let row_id = ElementId::from((id.clone(), format!("tr-{r_idx}")));
+        let row_id = indexed_md_id(&id, "md-tr", r_idx);
         let mut tr = div()
             .id(row_id)
             .flex()
@@ -279,8 +373,8 @@ pub fn render_gfm_table(
                 .copied()
                 .unwrap_or(MdColumnAlign::None);
             let cell_runs = row.get(col).cloned().unwrap_or_default();
-            let cell_id = ElementId::from((id.clone(), format!("td-{r_idx}-{col}")));
-            let inline_id = ElementId::from((id.clone(), format!("td-in-{r_idx}-{col}")));
+            let cell_id = indexed_md_id2(&id, "md-td", r_idx, col);
+            let inline_id = indexed_md_id2(&id, "md-td-in", r_idx, col);
 
             let mut cell = div()
                 .id(cell_id)
@@ -318,7 +412,7 @@ pub fn render_gfm_table(
             .w_full()
             .min_w_0()
             .child(div().id(scroll_id).w_full().overflow_x_scroll().child(grid)),
-        format!("Markdown table ({columns} columns)"),
+        table_label,
         &AriaProps::with_role(AriaRole::Table),
     )
 }
@@ -328,5 +422,24 @@ fn apply_cell_alignment(cell: Stateful<gpui::Div>, align: MdColumnAlign) -> Stat
         MdColumnAlign::None | MdColumnAlign::Left => cell.justify_start().text_left(),
         MdColumnAlign::Center => cell.justify_center().text_center(),
         MdColumnAlign::Right => cell.justify_end().text_right(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pretext_height_cache_avoids_recomputing() {
+        let text = "A deterministic paragraph for pretext height measurement caching.";
+        let before = PRETEXT_HEIGHT_CACHE.with(|c| c.borrow().misses);
+        let h1 = estimate_text_block_height(text, 14.0, 21.0, 320.0);
+        let after_first = PRETEXT_HEIGHT_CACHE.with(|c| c.borrow().misses);
+        let h2 = estimate_text_block_height(text, 14.0, 21.0, 320.0);
+        let after_second = PRETEXT_HEIGHT_CACHE.with(|c| c.borrow().misses);
+
+        assert_eq!(after_first, before + 1);
+        assert_eq!(after_second, after_first, "second call should hit cache");
+        assert!((h1 - h2).abs() < f32::EPSILON);
     }
 }

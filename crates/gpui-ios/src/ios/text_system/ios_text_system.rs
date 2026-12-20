@@ -1,6 +1,6 @@
 use super::font::font_style_to_fontkit;
 use super::font::font_weight_to_fontkit;
-use super::ios_text_system_state::IosTextSystemState;
+use super::ios_text_system_state::{IosTextSystemState, next_ios_text_system_id};
 use super::misc::lenient_font_attributes;
 use super::misc::metrics_to_font_metrics;
 use super::misc::rectf_to_bounds_f32;
@@ -22,6 +22,7 @@ pub struct IosTextSystem(pub(super) RwLock<IosTextSystemState>);
 impl IosTextSystem {
     pub fn new() -> Self {
         Self(RwLock::new(IosTextSystemState {
+            instance_id: next_ios_text_system_id(),
             memory_source: MemSource::empty(),
             system_source: SystemSource::new(),
             fonts: Vec::new(),
@@ -29,6 +30,7 @@ impl IosTextSystem {
             font_ids_by_postscript_name: HashMap::default(),
             font_ids_by_font_key: HashMap::default(),
             postscript_names_by_font_id: HashMap::default(),
+            is_emoji: Vec::new(),
             layout_cache: Default::default(),
         }))
     }

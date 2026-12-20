@@ -29,7 +29,7 @@ use gpui::{
     MouseMoveEvent, Pixels, ScrollHandle, Stateful, Window, div, point, px,
 };
 use std::cell::RefCell;
-use std::collections::HashMap;
+use rustc_hash::FxHashMap;
 use std::time::Duration;
 use web_time::Instant;
 
@@ -144,8 +144,8 @@ thread_local! {
     /// Per-element scroll state, keyed by the ScrollArea id (same
     /// retention pattern as `Select`). RenderOnce components are
     /// rebuilt every frame, so the handle cannot live in the struct.
-    static SCROLL_AREA_STATES: RefCell<HashMap<ElementId, ScrollAreaState>> =
-        RefCell::new(HashMap::new());
+    static SCROLL_AREA_STATES: RefCell<FxHashMap<ElementId, ScrollAreaState>> =
+        RefCell::new(FxHashMap::default());
 }
 
 fn scroll_area_state(id: &ElementId, make_focus: impl FnOnce() -> FocusHandle) -> ScrollAreaState {

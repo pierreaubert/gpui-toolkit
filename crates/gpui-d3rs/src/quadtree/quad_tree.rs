@@ -3,14 +3,41 @@ use super::quad_node::{Aggregate, QuadNode};
 use super::quad_point::QuadPoint;
 use std::fmt;
 
+const NONE_IDX: u32 = u32::MAX;
+
+#[derive(Debug, Clone)]
+pub(super) enum ArenaNode {
+    /// Leaf pointing to the head index in `points` (`next == NONE_IDX` terminates the chain).
+    Leaf { head: u32 },
+    /// Internal node with four child indices (`[NW, NE, SW, SE]`, `NONE_IDX` = empty)
+    /// and an optional aggregate.
+    Internal {
+        children: [u32; 4],
+        aggregate: Option<Aggregate>,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct ArenaPoint<T> {
+    pub(super) x: f64,
+    pub(super) y: f64,
+    pub(super) data: T,
+    pub(super) next: u32,
+}
+
 /// `QuadTree` for 2D spatial indexing
 ///
 /// A quadtree recursively partitions 2D space into quadrants, enabling efficient
-/// spatial queries like nearest neighbor search.
+/// spatial queries like nearest neighbor search. Backed by a flat contiguous
+/// node/point arena to avoid per-node heap allocations.
 #[derive(Debug, Clone)]
 pub struct QuadTree<T> {
-    /// Root node of the tree
-    pub(super) root: Option<QuadNode<T>>,
+    /// Flat arena of internal and leaf nodes
+    pub(super) nodes: Vec<ArenaNode>,
+    /// Flat arena of points (coincident points chain via `ArenaPoint::next`)
+    pub(super) points: Vec<ArenaPoint<T>>,
+    /// Index of the root node in `nodes`, or `NONE_IDX` when empty
+    pub(super) root: u32,
     /// Bounding box of the tree
     pub(super) extent: Option<Extent>,
     /// Number of points in the tree
@@ -61,9 +88,111 @@ impl<T: Clone> QuadTree<T> {
     /// Create a new empty quadtree
     pub fn new() -> Self {
         Self {
-            root: None,
+            nodes: Vec::new(),
+            points: Vec::new(),
+            root: NONE_IDX,
             extent: None,
             size: 0,
+        }
+    }
+
+    /// Create an empty quadtree with pre-allocated arena capacity for `point_capacity` points.
+    pub fn with_capacity(point_capacity: usize) -> Self {
+        Self {
+            nodes: Vec::with_capacity(point_capacity.saturating_mul(2)),
+            points: Vec::with_capacity(point_capacity),
+            root: NONE_IDX,
+            extent: None,
+            size: 0,
+        }
+    }
+
+    /// Clear all points and nodes while retaining the underlying arena buffers
+    /// for allocation-free reuse across simulation ticks.
+    pub fn clear(&mut self) {
+        self.nodes.clear();
+        self.points.clear();
+        self.root = NONE_IDX;
+        self.extent = None;
+        self.size = 0;
+    }
+
+    /// Shrink retained arena buffers if they exceed `max_points`.
+    pub fn shrink_arena_to(&mut self, max_points: usize) {
+        if self.points.capacity() > max_points {
+            self.points.shrink_to(max_points);
+        }
+        let max_nodes = max_points.saturating_mul(2);
+        if self.nodes.capacity() > max_nodes {
+            self.nodes.shrink_to(max_nodes);
+        }
+    }
+
+    /// Reset and rebuild the quadtree from `data` while reusing existing arena capacity.
+    pub fn reset_from_data<F, G>(&mut self, data: &[T], x: F, y: G)
+    where
+        F: Fn(&T) -> f64,
+        G: Fn(&T) -> f64,
+    {
+        self.clear();
+        if data.is_empty() {
+            return;
+        }
+
+        let mut x0 = f64::INFINITY;
+        let mut y0 = f64::INFINITY;
+        let mut x1 = f64::NEG_INFINITY;
+        let mut y1 = f64::NEG_INFINITY;
+        let mut finite_count = 0usize;
+
+        for item in data {
+            let px = x(item);
+            let py = y(item);
+            if px.is_finite() && py.is_finite() {
+                x0 = x0.min(px);
+                y0 = y0.min(py);
+                x1 = x1.max(px);
+                y1 = y1.max(py);
+                finite_count += 1;
+            }
+        }
+
+        if finite_count == 0 {
+            return;
+        }
+
+        self.points.reserve(finite_count);
+        self.nodes.reserve(finite_count.saturating_mul(2));
+        self.cover(x0, y0);
+        self.cover(x1, y1);
+
+        for item in data {
+            let px = x(item);
+            let py = y(item);
+            if px.is_finite() && py.is_finite() {
+                self.add_covered(px, py, item.clone());
+            }
+        }
+    }
+
+    /// Reset and rebuild the quadtree from an iterator of `(x, y, data)` tuples,
+    /// reusing existing arena buffers without cloning data.
+    pub fn reset_from_points<I>(&mut self, iter: I, x0: f64, y0: f64, x1: f64, y1: f64, len_hint: usize)
+    where
+        I: IntoIterator<Item = (f64, f64, T)>,
+    {
+        self.clear();
+        if !x0.is_finite() || !y0.is_finite() || !x1.is_finite() || !y1.is_finite() {
+            return;
+        }
+        self.points.reserve(len_hint);
+        self.nodes.reserve(len_hint.saturating_mul(2));
+        self.cover(x0, y0);
+        self.cover(x1, y1);
+        for (px, py, data) in iter {
+            if px.is_finite() && py.is_finite() {
+                self.add_covered(px, py, data);
+            }
         }
     }
 
@@ -78,42 +207,8 @@ impl<T: Clone> QuadTree<T> {
         F: Fn(&T) -> f64,
         G: Fn(&T) -> f64,
     {
-        let mut tree = Self::new();
-
-        if data.is_empty() {
-            return tree;
-        }
-
-        // Compute extent
-        let mut x0 = f64::INFINITY;
-        let mut y0 = f64::INFINITY;
-        let mut x1 = f64::NEG_INFINITY;
-        let mut y1 = f64::NEG_INFINITY;
-
-        for item in data {
-            let px = x(item);
-            let py = y(item);
-            if px.is_finite() && py.is_finite() {
-                x0 = x0.min(px);
-                y0 = y0.min(py);
-                x1 = x1.max(px);
-                y1 = y1.max(py);
-            }
-        }
-
-        // Make extent square and slightly larger
-        tree.cover(x0, y0);
-        tree.cover(x1, y1);
-
-        // Add all points
-        for item in data {
-            let px = x(item);
-            let py = y(item);
-            if px.is_finite() && py.is_finite() {
-                tree.add(px, py, item.clone());
-            }
-        }
-
+        let mut tree = Self::with_capacity(data.len());
+        tree.reset_from_data(data, x, y);
         tree
     }
 
@@ -124,7 +219,7 @@ impl<T: Clone> QuadTree<T> {
         F: Fn(&T) -> f64,
         G: Fn(&T) -> f64,
     {
-        let mut tree = Self::new();
+        let mut tree = Self::with_capacity(data.len());
         tree.try_add_all(data, x, y)?;
         Ok(tree)
     }
@@ -138,8 +233,8 @@ impl<T: Clone> QuadTree<T> {
         match &mut self.extent {
             None => {
                 // Initialize with a unit square centered on the point
-                let x0 = (x).floor();
-                let y0 = (y).floor();
+                let x0 = x.floor();
+                let y0 = y.floor();
                 self.extent = Some(Extent::new(x0, y0, x0 + 1.0, y0 + 1.0));
             }
             Some(ext) => {
@@ -190,11 +285,16 @@ impl<T: Clone> QuadTree<T> {
 
                     // Wrap existing root in new internal node
                     // D3.js places old node at parent[i] where i is the cover direction
-                    if self.root.is_some() {
-                        let old_root = self.root.take();
-                        let mut new_children: [Option<QuadNode<T>>; 4] = [None, None, None, None];
-                        new_children[i] = old_root;
-                        self.root = Some(QuadNode::Internal(Box::new(new_children), None));
+                    if self.root != NONE_IDX {
+                        let old_root = self.root;
+                        let mut children = [NONE_IDX; 4];
+                        children[i] = old_root;
+                        let new_root = self.nodes.len() as u32;
+                        self.nodes.push(ArenaNode::Internal {
+                            children,
+                            aggregate: None,
+                        });
+                        self.root = new_root;
                     }
                 }
 
@@ -210,29 +310,120 @@ impl<T: Clone> QuadTree<T> {
         }
 
         self.cover(x, y);
+        self.add_covered(x, y, data);
+        self
+    }
+
+    /// Insert a finite point whose coordinates are already covered by `self.extent`.
+    #[inline]
+    fn add_covered(&mut self, px: f64, py: f64, data: T) {
         self.size += 1;
 
-        let ext = self.extent.unwrap();
-        let point = QuadPoint::new(x, y, data);
+        let point_idx = self.points.len() as u32;
+        self.points.push(ArenaPoint {
+            x: px,
+            y: py,
+            data,
+            next: NONE_IDX,
+        });
 
-        // If tree is empty, set root to the point
-        if self.root.is_none() {
-            self.root = Some(QuadNode::Leaf(point));
-            return self;
+        let ext = self.extent.unwrap();
+        if self.root == NONE_IDX {
+            let leaf_idx = self.nodes.len() as u32;
+            self.nodes.push(ArenaNode::Leaf { head: point_idx });
+            self.root = leaf_idx;
+            return;
         }
 
-        // Navigate to the correct position and insert
-        self.root = Some(Self::add_to_node(
-            self.root.take().unwrap(),
-            point,
-            ext.x0,
-            ext.y0,
-            ext.x1,
-            ext.y1,
-            0,
-        ));
+        let mut cur_idx = self.root;
+        let mut x0 = ext.x0;
+        let mut y0 = ext.y0;
+        let mut x1 = ext.x1;
+        let mut y1 = ext.y1;
+        let mut depth: u8 = 0;
 
-        self
+        loop {
+            match self.nodes[cur_idx as usize] {
+                ArenaNode::Internal { children, .. } => {
+                    let xm = f64::midpoint(x0, x1);
+                    let ym = f64::midpoint(y0, y1);
+                    let q = Self::quadrant(px, py, xm, ym);
+                    let child = children[q];
+                    if child == NONE_IDX {
+                        let leaf_idx = self.nodes.len() as u32;
+                        self.nodes.push(ArenaNode::Leaf { head: point_idx });
+                        if let ArenaNode::Internal {
+                            ref mut children,
+                            ref mut aggregate,
+                        } = self.nodes[cur_idx as usize]
+                        {
+                            children[q] = leaf_idx;
+                            *aggregate = None;
+                        }
+                        return;
+                    }
+                    if let ArenaNode::Internal {
+                        ref mut aggregate, ..
+                    } = self.nodes[cur_idx as usize]
+                    {
+                        *aggregate = None;
+                    }
+                    let (nx0, ny0, nx1, ny1) = Self::child_extent(q, x0, y0, x1, y1, xm, ym);
+                    cur_idx = child;
+                    x0 = nx0;
+                    y0 = ny0;
+                    x1 = nx1;
+                    y1 = ny1;
+                    depth = depth.saturating_add(1);
+                }
+                ArenaNode::Leaf { head } => {
+                    let ex = self.points[head as usize].x;
+                    let ey = self.points[head as usize].y;
+                    let xm = f64::midpoint(x0, x1);
+                    let ym = f64::midpoint(y0, y1);
+                    let cannot_subdivide = depth >= MAX_QUADTREE_DEPTH
+                        || ((xm == x0 || xm == x1) && (ym == y0 || ym == y1));
+                    // Chain only exact coincident coordinates (or when MAX_QUADTREE_DEPTH / f64 ULP limit is reached)
+                    if (ex == px && ey == py) || cannot_subdivide {
+                        let old_next = self.points[head as usize].next;
+                        self.points[point_idx as usize].next = old_next;
+                        self.points[head as usize].next = point_idx;
+                        return;
+                    }
+                    let old_q = Self::quadrant(ex, ey, xm, ym);
+                    let new_q = Self::quadrant(px, py, xm, ym);
+                    if old_q != new_q {
+                        let old_leaf = self.nodes.len() as u32;
+                        self.nodes.push(ArenaNode::Leaf { head });
+                        let new_leaf = self.nodes.len() as u32;
+                        self.nodes.push(ArenaNode::Leaf { head: point_idx });
+                        let mut children = [NONE_IDX; 4];
+                        children[old_q] = old_leaf;
+                        children[new_q] = new_leaf;
+                        self.nodes[cur_idx as usize] = ArenaNode::Internal {
+                            children,
+                            aggregate: None,
+                        };
+                        return;
+                    }
+                    let child_leaf = self.nodes.len() as u32;
+                    self.nodes.push(ArenaNode::Leaf { head });
+                    let mut children = [NONE_IDX; 4];
+                    children[old_q] = child_leaf;
+                    self.nodes[cur_idx as usize] = ArenaNode::Internal {
+                        children,
+                        aggregate: None,
+                    };
+                    let (nx0, ny0, nx1, ny1) = Self::child_extent(old_q, x0, y0, x1, y1, xm, ym);
+                    cur_idx = child_leaf;
+                    x0 = nx0;
+                    y0 = ny0;
+                    x1 = nx1;
+                    y1 = ny1;
+                    depth = depth.saturating_add(1);
+                }
+            }
+        }
     }
 
     /// Add a point to the quadtree, returning an error for non-finite
@@ -242,97 +433,17 @@ impl<T: Clone> QuadTree<T> {
         Ok(self.add(x, y, data))
     }
 
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "quadtree insertion carries bounds and explicit depth cap"
-    )]
-    pub(super) fn add_to_node(
-        node: QuadNode<T>,
-        point: QuadPoint<T>,
-        x0: f64,
-        y0: f64,
-        x1: f64,
-        y1: f64,
-        depth: u8,
-    ) -> QuadNode<T> {
-        match node {
-            QuadNode::Leaf(mut existing) => {
-                let xm = f64::midpoint(x0, x1);
-                let ym = f64::midpoint(y0, y1);
-                let cannot_subdivide = depth >= MAX_QUADTREE_DEPTH
-                    || ((xm == x0 || xm == x1) && (ym == y0 || ym == y1));
-                // Chain only exact coincident coordinates (or when MAX_QUADTREE_DEPTH / f64 ULP limit is reached)
-                if (existing.x == point.x && existing.y == point.y) || cannot_subdivide {
-                    let mut new_point = point;
-                    new_point.next = existing.next.take();
-                    existing.next = Some(Box::new(new_point));
-                    QuadNode::Leaf(existing)
-                } else {
-                    let mut internal = QuadNode::new_internal();
-                    internal =
-                        Self::insert_into_internal(internal, existing, x0, y0, x1, y1, depth);
-                    internal = Self::insert_into_internal(internal, point, x0, y0, x1, y1, depth);
-                    internal
-                }
-            }
-            QuadNode::Internal(mut children, _) => {
-                let xm = f64::midpoint(x0, x1);
-                let ym = f64::midpoint(y0, y1);
-                let i = Self::quadrant(point.x, point.y, xm, ym);
-
-                let (nx0, ny0, nx1, ny1) = Self::child_extent(i, x0, y0, x1, y1, xm, ym);
-
-                children[i] = Some(match children[i].take() {
-                    None => QuadNode::Leaf(point),
-                    Some(child) => {
-                        Self::add_to_node(child, point, nx0, ny0, nx1, ny1, depth.saturating_add(1))
-                    }
-                });
-
-                QuadNode::Internal(children, None)
-            }
-        }
-    }
-
-    pub(super) fn insert_into_internal(
-        node: QuadNode<T>,
-        point: QuadPoint<T>,
-        x0: f64,
-        y0: f64,
-        x1: f64,
-        y1: f64,
-        depth: u8,
-    ) -> QuadNode<T> {
-        match node {
-            QuadNode::Internal(mut children, _) => {
-                let xm = f64::midpoint(x0, x1);
-                let ym = f64::midpoint(y0, y1);
-                let i = Self::quadrant(point.x, point.y, xm, ym);
-
-                let (nx0, ny0, nx1, ny1) = Self::child_extent(i, x0, y0, x1, y1, xm, ym);
-
-                children[i] = Some(match children[i].take() {
-                    None => QuadNode::Leaf(point),
-                    Some(child) => {
-                        Self::add_to_node(child, point, nx0, ny0, nx1, ny1, depth.saturating_add(1))
-                    }
-                });
-
-                QuadNode::Internal(children, None)
-            }
-            QuadNode::Leaf(_) => panic!("Expected internal node"),
-        }
-    }
-
     /// Determine which quadrant a point belongs to
     /// D3.js convention: i = (bottom << 1) | right
     /// Returns: 0=NW (left, top), 1=NE (right, top), 2=SW (left, bottom), 3=SE (right, bottom)
+    #[inline]
     pub(super) fn quadrant(x: f64, y: f64, xm: f64, ym: f64) -> usize {
         let right = x >= xm;
         let bottom = y >= ym;
         usize::from(bottom) << 1 | usize::from(right)
     }
 
+    #[inline]
     pub(super) fn child_extent(
         i: usize,
         x0: f64,
@@ -409,7 +520,7 @@ impl<T: Clone> QuadTree<T> {
     ///
     /// Returns true if a point was removed
     pub fn remove(&mut self, x: f64, y: f64) -> bool {
-        if !x.is_finite() || !y.is_finite() || self.root.is_none() {
+        if !x.is_finite() || !y.is_finite() || self.root == NONE_IDX {
             return false;
         }
 
@@ -422,15 +533,9 @@ impl<T: Clone> QuadTree<T> {
             return false;
         }
 
-        let (new_root, removed) = Self::remove_from_node(
-            self.root.take().unwrap(),
-            x,
-            y,
-            ext.x0,
-            ext.y0,
-            ext.x1,
-            ext.y1,
-        );
+        let root = self.root;
+        let (new_root, removed) =
+            self.remove_from_node(root, x, y, ext.x0, ext.y0, ext.x1, ext.y1);
 
         self.root = new_root;
 
@@ -441,95 +546,109 @@ impl<T: Clone> QuadTree<T> {
         removed
     }
 
-    pub(super) fn remove_from_node(
-        node: QuadNode<T>,
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "quadtree removal carries node index and bounds explicitly"
+    )]
+    fn remove_from_node(
+        &mut self,
+        node_idx: u32,
         x: f64,
         y: f64,
         x0: f64,
         y0: f64,
         x1: f64,
         y1: f64,
-    ) -> (Option<QuadNode<T>>, bool) {
-        match node {
-            QuadNode::Leaf(mut point) => {
+    ) -> (u32, bool) {
+        match self.nodes[node_idx as usize] {
+            ArenaNode::Leaf { head } => {
                 // Match exact coordinates first so distinct nearby points in a max-depth leaf
                 // are never confused, falling back to 1e-12 only if no exact match exists.
-                if point.x == x && point.y == y {
-                    if let Some(next) = point.next.take() {
-                        return (Some(QuadNode::Leaf(*next)), true);
-                    }
-                    return (None, true);
-                }
+                if let Some(new_head) =
+                    self.unlink_point(head, |p| p.x == x && p.y == y)
                 {
-                    let mut current = &mut point.next;
-                    while let Some(next) = current {
-                        if next.x == x && next.y == y {
-                            *current = next.next.take();
-                            return (Some(QuadNode::Leaf(point)), true);
-                        }
-                        current = &mut current.as_mut().unwrap().next;
+                    if new_head == NONE_IDX {
+                        return (NONE_IDX, true);
                     }
+                    self.nodes[node_idx as usize] = ArenaNode::Leaf { head: new_head };
+                    return (node_idx, true);
                 }
-                if (point.x - x).abs() < 1e-12 && (point.y - y).abs() < 1e-12 {
-                    if let Some(next) = point.next.take() {
-                        (Some(QuadNode::Leaf(*next)), true)
-                    } else {
-                        (None, true)
+                if let Some(new_head) = self.unlink_point(head, |p| {
+                    (p.x - x).abs() < 1e-12 && (p.y - y).abs() < 1e-12
+                }) {
+                    if new_head == NONE_IDX {
+                        return (NONE_IDX, true);
                     }
-                } else {
-                    let mut removed = false;
-                    let mut current = &mut point.next;
-
-                    while let Some(next) = current {
-                        if (next.x - x).abs() < 1e-12 && (next.y - y).abs() < 1e-12 {
-                            *current = next.next.take();
-                            removed = true;
-                            break;
-                        }
-                        current = &mut current.as_mut().unwrap().next;
-                    }
-
-                    (Some(QuadNode::Leaf(point)), removed)
+                    self.nodes[node_idx as usize] = ArenaNode::Leaf { head: new_head };
+                    return (node_idx, true);
                 }
+                (node_idx, false)
             }
-            QuadNode::Internal(mut children, _) => {
+            ArenaNode::Internal { mut children, .. } => {
                 let xm = f64::midpoint(x0, x1);
                 let ym = f64::midpoint(y0, y1);
                 let i = Self::quadrant(x, y, xm, ym);
 
-                if let Some(child) = children[i].take() {
+                let child = children[i];
+                if child == NONE_IDX {
+                    (node_idx, false)
+                } else {
                     let (nx0, ny0, nx1, ny1) = Self::child_extent(i, x0, y0, x1, y1, xm, ym);
                     let (new_child, removed) =
-                        Self::remove_from_node(child, x, y, nx0, ny0, nx1, ny1);
+                        self.remove_from_node(child, x, y, nx0, ny0, nx1, ny1);
                     children[i] = new_child;
 
                     // Check if we can collapse the node
                     let mut non_empty_count = 0;
-                    let mut single_leaf = None;
+                    let mut single_leaf = NONE_IDX;
 
-                    for (idx, child) in children.iter().enumerate() {
-                        if child.is_some() {
+                    for &c in &children {
+                        if c != NONE_IDX {
                             non_empty_count += 1;
-                            if matches!(child, Some(QuadNode::Leaf(_))) {
-                                single_leaf = Some(idx);
+                            if matches!(self.nodes[c as usize], ArenaNode::Leaf { .. }) {
+                                single_leaf = c;
                             }
                         }
                     }
 
                     if non_empty_count == 0 {
-                        (None, removed)
-                    } else if non_empty_count == 1 && single_leaf.is_some() {
+                        (NONE_IDX, removed)
+                    } else if non_empty_count == 1 && single_leaf != NONE_IDX {
                         // Collapse to single leaf
-                        let leaf = children[single_leaf.unwrap()].take();
-                        (leaf, removed)
+                        (single_leaf, removed)
                     } else {
-                        (Some(QuadNode::Internal(children, None)), removed)
+                        self.nodes[node_idx as usize] = ArenaNode::Internal {
+                            children,
+                            aggregate: None,
+                        };
+                        (node_idx, removed)
                     }
-                } else {
-                    (Some(QuadNode::Internal(children, None)), false)
                 }
             }
         }
+    }
+
+    /// Unlink the first point in the chain starting at `head` that matches `pred`.
+    /// Returns `Some(new_head)` if a point was removed (`NONE_IDX` if the chain became empty).
+    fn unlink_point<F>(&mut self, head: u32, pred: F) -> Option<u32>
+    where
+        F: Fn(&ArenaPoint<T>) -> bool,
+    {
+        if pred(&self.points[head as usize]) {
+            return Some(self.points[head as usize].next);
+        }
+        let mut prev = head;
+        let mut cur = self.points[head as usize].next;
+        while cur != NONE_IDX {
+            if pred(&self.points[cur as usize]) {
+                let next = self.points[cur as usize].next;
+                self.points[prev as usize].next = next;
+                return Some(head);
+            }
+            prev = cur;
+            cur = self.points[cur as usize].next;
+        }
+        None
     }
 
     /// Remove all points matching the predicate
@@ -537,22 +656,15 @@ impl<T: Clone> QuadTree<T> {
     where
         F: Fn(&T, f64, f64) -> bool,
     {
-        // Collect matching coordinates through a borrowed visit so point data
-        // is never cloned (the old implementation cloned every point via
-        // `data()`). Removal happens afterwards since it needs `&mut self`.
         let mut points_to_remove: Vec<(f64, f64)> = Vec::new();
-        self.visit(|_x0, _y0, _x1, _y1, node| {
-            if let QuadNode::Leaf(point) = node {
-                let mut current = Some(point);
-                while let Some(p) = current {
-                    if predicate(&p.data, p.x, p.y) {
-                        points_to_remove.push((p.x, p.y));
-                    }
-                    current = p.next.as_deref();
+        self.visit_points(
+            |_, _, _, _, _| true,
+            |_, _, _, _, px, py, data| {
+                if predicate(data, px, py) {
+                    points_to_remove.push((px, py));
                 }
-            }
-            true
-        });
+            },
+        );
 
         let mut removed = 0;
         for (x, y) in points_to_remove {
@@ -574,13 +686,15 @@ impl<T: Clone> QuadTree<T> {
     /// # Returns
     /// Reference to the closest point's data, or None if no point found
     pub fn find(&self, x: f64, y: f64, radius: Option<f64>) -> Option<&T> {
-        self.root.as_ref()?;
+        if self.root == NONE_IDX {
+            return None;
+        }
         let ext = self.extent?;
         let mut best: Option<(&T, f64)> = None;
         let mut max_dist_sq = radius.map_or(f64::INFINITY, |r| r * r);
 
-        Self::find_recursive(
-            self.root.as_ref().unwrap(),
+        self.find_recursive(
+            self.root,
             x,
             y,
             ext.x0,
@@ -598,8 +712,9 @@ impl<T: Clone> QuadTree<T> {
         clippy::too_many_arguments,
         reason = "quadtree recursion carries node bounds and search state explicitly"
     )]
-    pub(super) fn find_recursive<'a>(
-        node: &'a QuadNode<T>,
+    fn find_recursive<'a>(
+        &'a self,
+        node_idx: u32,
         x: f64,
         y: f64,
         x0: f64,
@@ -609,11 +724,11 @@ impl<T: Clone> QuadTree<T> {
         best: &mut Option<(&'a T, f64)>,
         max_dist_sq: &mut f64,
     ) {
-        match node {
-            QuadNode::Leaf(point) => {
-                // Check this point and all coincident points
-                let mut current = Some(point);
-                while let Some(p) = current {
+        match self.nodes[node_idx as usize] {
+            ArenaNode::Leaf { head } => {
+                let mut cur = head;
+                while cur != NONE_IDX {
+                    let p = &self.points[cur as usize];
                     let dx = p.x - x;
                     let dy = p.y - y;
                     let dist_sq = dx * dx + dy * dy;
@@ -623,10 +738,10 @@ impl<T: Clone> QuadTree<T> {
                         *best = Some((&p.data, dist_sq));
                     }
 
-                    current = p.next.as_deref();
+                    cur = p.next;
                 }
             }
-            QuadNode::Internal(children, _) => {
+            ArenaNode::Internal { children, .. } => {
                 let xm = f64::midpoint(x0, x1);
                 let ym = f64::midpoint(y0, y1);
 
@@ -642,14 +757,14 @@ impl<T: Clone> QuadTree<T> {
                 order.sort_by(|a, b| a.1.total_cmp(&b.1));
 
                 for (i, dist_sq) in order {
-                    // Skip if this quadrant is farther than current best
                     if dist_sq >= *max_dist_sq {
                         continue;
                     }
 
-                    if let Some(child) = &children[i] {
+                    let child = children[i];
+                    if child != NONE_IDX {
                         let (cx0, cy0, cx1, cy1) = Self::child_extent(i, x0, y0, x1, y1, xm, ym);
-                        Self::find_recursive(child, x, y, cx0, cy0, cx1, cy1, best, max_dist_sq);
+                        self.find_recursive(child, x, y, cx0, cy0, cx1, cy1, best, max_dist_sq);
                     }
                 }
             }
@@ -657,6 +772,7 @@ impl<T: Clone> QuadTree<T> {
     }
 
     /// Compute squared distance from point to box
+    #[inline]
     pub(super) fn box_distance_sq(x: f64, y: f64, x0: f64, y0: f64, x1: f64, y1: f64) -> f64 {
         let dx = if x < x0 {
             x0 - x
@@ -677,6 +793,142 @@ impl<T: Clone> QuadTree<T> {
         dx * dx + dy * dy
     }
 
+    /// Zero-allocation pre-order traversal of the flat arena carrying shared mutable state.
+    ///
+    /// For internal nodes, calls `on_internal(state, x0, y0, x1, y1, aggregate) -> bool`
+    /// (returning `true` visits children, `false` prunes the subtree).
+    /// For leaf nodes, calls `on_leaf(state, x0, y0, x1, y1, px, py, &data)` for every
+    /// point stored in the leaf.
+    pub fn visit_points_with<S, FI, FL>(&self, state: &mut S, mut on_internal: FI, mut on_leaf: FL)
+    where
+        FI: FnMut(&mut S, f64, f64, f64, f64, Option<Aggregate>) -> bool,
+        FL: FnMut(&mut S, f64, f64, f64, f64, f64, f64, &T),
+    {
+        if self.root != NONE_IDX
+            && let Some(ext) = self.extent
+        {
+            self.visit_points_recursive(
+                self.root,
+                ext.x0,
+                ext.y0,
+                ext.x1,
+                ext.y1,
+                state,
+                &mut on_internal,
+                &mut on_leaf,
+            );
+        }
+    }
+
+    /// Zero-allocation pre-order traversal of the flat arena.
+    ///
+    /// For internal nodes, calls `on_internal(x0, y0, x1, y1, aggregate) -> bool`
+    /// (returning `true` visits children, `false` prunes the subtree).
+    /// For leaf nodes, calls `on_leaf(x0, y0, x1, y1, px, py, &data)` for every
+    /// point stored in the leaf.
+    pub fn visit_points<FI, FL>(&self, mut on_internal: FI, mut on_leaf: FL)
+    where
+        FI: FnMut(f64, f64, f64, f64, Option<Aggregate>) -> bool,
+        FL: FnMut(f64, f64, f64, f64, f64, f64, &T),
+    {
+        self.visit_points_with(
+            &mut (),
+            |(), x0, y0, x1, y1, agg| on_internal(x0, y0, x1, y1, agg),
+            |(), x0, y0, x1, y1, px, py, data| on_leaf(x0, y0, x1, y1, px, py, data),
+        );
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "arena traversal carries node index, bounds, shared state, and split callbacks"
+    )]
+    fn visit_points_recursive<S, FI, FL>(
+        &self,
+        node_idx: u32,
+        x0: f64,
+        y0: f64,
+        x1: f64,
+        y1: f64,
+        state: &mut S,
+        on_internal: &mut FI,
+        on_leaf: &mut FL,
+    ) where
+        FI: FnMut(&mut S, f64, f64, f64, f64, Option<Aggregate>) -> bool,
+        FL: FnMut(&mut S, f64, f64, f64, f64, f64, f64, &T),
+    {
+        match self.nodes[node_idx as usize] {
+            ArenaNode::Leaf { head } => {
+                let mut cur = head;
+                while cur != NONE_IDX {
+                    let p = &self.points[cur as usize];
+                    on_leaf(state, x0, y0, x1, y1, p.x, p.y, &p.data);
+                    cur = p.next;
+                }
+            }
+            ArenaNode::Internal {
+                children,
+                aggregate,
+            } => {
+                if !on_internal(state, x0, y0, x1, y1, aggregate) {
+                    return;
+                }
+                let xm = f64::midpoint(x0, x1);
+                let ym = f64::midpoint(y0, y1);
+                for (i, &child) in children.iter().enumerate() {
+                    if child != NONE_IDX {
+                        let (cx0, cy0, cx1, cy1) = Self::child_extent(i, x0, y0, x1, y1, xm, ym);
+                        self.visit_points_recursive(
+                            child,
+                            cx0,
+                            cy0,
+                            cx1,
+                            cy1,
+                            state,
+                            on_internal,
+                            on_leaf,
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    fn materialize_leaf(&self, head: u32) -> QuadNode<T> {
+        let p0 = &self.points[head as usize];
+        let mut root_pt = QuadPoint::new(p0.x, p0.y, p0.data.clone());
+        let mut cur = p0.next;
+        if cur != NONE_IDX {
+            let mut tail = &mut root_pt.next;
+            while cur != NONE_IDX {
+                let p = &self.points[cur as usize];
+                let boxed = Box::new(QuadPoint::new(p.x, p.y, p.data.clone()));
+                *tail = Some(boxed);
+                tail = &mut tail.as_mut().unwrap().next;
+                cur = p.next;
+            }
+        }
+        QuadNode::Leaf(root_pt)
+    }
+
+    fn leaf_aggregate(&self, head: u32) -> Aggregate {
+        let mut mass = 0.0;
+        let mut x = 0.0;
+        let mut y = 0.0;
+        let mut cur = head;
+        while cur != NONE_IDX {
+            let p = &self.points[cur as usize];
+            mass += 1.0;
+            x += p.x;
+            y += p.y;
+            cur = p.next;
+        }
+        if mass == 0.0 {
+            Aggregate::new(0.0, 0.0, 0.0)
+        } else {
+            Aggregate::new(mass, x / mass, y / mass)
+        }
+    }
+
     /// Visit each node in pre-order (node before children)
     ///
     /// The callback receives the node extent and a reference to the node.
@@ -685,33 +937,68 @@ impl<T: Clone> QuadTree<T> {
     where
         F: FnMut(f64, f64, f64, f64, &QuadNode<T>) -> bool,
     {
-        if let (Some(root), Some(ext)) = (&self.root, &self.extent) {
-            Self::visit_recursive(root, ext.x0, ext.y0, ext.x1, ext.y1, &mut callback);
+        if self.root != NONE_IDX
+            && let Some(ext) = self.extent
+        {
+            let mut scratch_internal = QuadNode::new_internal();
+            self.visit_recursive(
+                self.root,
+                ext.x0,
+                ext.y0,
+                ext.x1,
+                ext.y1,
+                &mut scratch_internal,
+                &mut callback,
+            );
         }
     }
 
-    pub(super) fn visit_recursive<F>(
-        node: &QuadNode<T>,
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "pre-order traversal carries bounds and reusable internal scratch node"
+    )]
+    fn visit_recursive<F>(
+        &self,
+        node_idx: u32,
         x0: f64,
         y0: f64,
         x1: f64,
         y1: f64,
+        scratch_internal: &mut QuadNode<T>,
         callback: &mut F,
     ) where
         F: FnMut(f64, f64, f64, f64, &QuadNode<T>) -> bool,
     {
-        if !callback(x0, y0, x1, y1, node) {
-            return;
-        }
-
-        if let QuadNode::Internal(children, _) = node {
-            let xm = f64::midpoint(x0, x1);
-            let ym = f64::midpoint(y0, y1);
-
-            for (i, child) in children.iter().enumerate() {
-                if let Some(c) = child {
-                    let (cx0, cy0, cx1, cy1) = Self::child_extent(i, x0, y0, x1, y1, xm, ym);
-                    Self::visit_recursive(c, cx0, cy0, cx1, cy1, callback);
+        match self.nodes[node_idx as usize] {
+            ArenaNode::Leaf { head } => {
+                let leaf = self.materialize_leaf(head);
+                let _ = callback(x0, y0, x1, y1, &leaf);
+            }
+            ArenaNode::Internal {
+                children,
+                aggregate,
+            } => {
+                if let QuadNode::Internal(_, ref mut agg) = *scratch_internal {
+                    *agg = aggregate;
+                }
+                if !callback(x0, y0, x1, y1, scratch_internal) {
+                    return;
+                }
+                let xm = f64::midpoint(x0, x1);
+                let ym = f64::midpoint(y0, y1);
+                for (i, &child) in children.iter().enumerate() {
+                    if child != NONE_IDX {
+                        let (cx0, cy0, cx1, cy1) = Self::child_extent(i, x0, y0, x1, y1, xm, ym);
+                        self.visit_recursive(
+                            child,
+                            cx0,
+                            cy0,
+                            cx1,
+                            cy1,
+                            scratch_internal,
+                            callback,
+                        );
+                    }
                 }
             }
         }
@@ -722,34 +1009,69 @@ impl<T: Clone> QuadTree<T> {
     where
         F: FnMut(f64, f64, f64, f64, &QuadNode<T>),
     {
-        if let (Some(root), Some(ext)) = (&self.root, &self.extent) {
-            Self::visit_after_recursive(root, ext.x0, ext.y0, ext.x1, ext.y1, &mut callback);
+        if self.root != NONE_IDX
+            && let Some(ext) = self.extent
+        {
+            let mut scratch_internal = QuadNode::new_internal();
+            self.visit_after_recursive(
+                self.root,
+                ext.x0,
+                ext.y0,
+                ext.x1,
+                ext.y1,
+                &mut scratch_internal,
+                &mut callback,
+            );
         }
     }
 
-    pub(super) fn visit_after_recursive<F>(
-        node: &QuadNode<T>,
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "post-order traversal carries bounds and reusable internal scratch node"
+    )]
+    fn visit_after_recursive<F>(
+        &self,
+        node_idx: u32,
         x0: f64,
         y0: f64,
         x1: f64,
         y1: f64,
+        scratch_internal: &mut QuadNode<T>,
         callback: &mut F,
     ) where
         F: FnMut(f64, f64, f64, f64, &QuadNode<T>),
     {
-        if let QuadNode::Internal(children, _) = node {
-            let xm = f64::midpoint(x0, x1);
-            let ym = f64::midpoint(y0, y1);
-
-            for (i, child) in children.iter().enumerate() {
-                if let Some(c) = child {
-                    let (cx0, cy0, cx1, cy1) = Self::child_extent(i, x0, y0, x1, y1, xm, ym);
-                    Self::visit_after_recursive(c, cx0, cy0, cx1, cy1, callback);
+        match self.nodes[node_idx as usize] {
+            ArenaNode::Leaf { head } => {
+                let leaf = self.materialize_leaf(head);
+                callback(x0, y0, x1, y1, &leaf);
+            }
+            ArenaNode::Internal {
+                children,
+                aggregate,
+            } => {
+                let xm = f64::midpoint(x0, x1);
+                let ym = f64::midpoint(y0, y1);
+                for (i, &child) in children.iter().enumerate() {
+                    if child != NONE_IDX {
+                        let (cx0, cy0, cx1, cy1) = Self::child_extent(i, x0, y0, x1, y1, xm, ym);
+                        self.visit_after_recursive(
+                            child,
+                            cx0,
+                            cy0,
+                            cx1,
+                            cy1,
+                            scratch_internal,
+                            callback,
+                        );
+                    }
                 }
+                if let QuadNode::Internal(_, ref mut agg) = *scratch_internal {
+                    *agg = aggregate;
+                }
+                callback(x0, y0, x1, y1, scratch_internal);
             }
         }
-
-        callback(x0, y0, x1, y1, node);
     }
 
     /// Compute center-of-mass aggregates for every internal node.
@@ -757,37 +1079,41 @@ impl<T: Clone> QuadTree<T> {
     /// Each leaf point is assigned a mass of one, so coincident points
     /// contribute their full count to the aggregate.
     pub fn compute_aggregates(&mut self) {
-        let Some(root) = self.root.as_mut() else {
+        if self.root == NONE_IDX || self.extent.is_none() {
             return;
-        };
-        let Some(ext) = self.extent else {
-            return;
-        };
-        Self::compute_aggregates_recursive(root, ext.x0, ext.y0, ext.x1, ext.y1);
+        }
+        let root = self.root;
+        let _ = self.compute_aggregates_at(root);
     }
 
-    pub(super) fn compute_aggregates_recursive(
-        node: &mut QuadNode<T>,
-        x0: f64,
-        y0: f64,
-        x1: f64,
-        y1: f64,
-    ) {
-        if let QuadNode::Internal(children, _) = node {
-            let xm = f64::midpoint(x0, x1);
-            let ym = f64::midpoint(y0, y1);
-
-            let mut aggregate: Option<Aggregate> = None;
-            for (i, child) in children.iter_mut().enumerate() {
-                if let Some(c) = child {
-                    let (cx0, cy0, cx1, cy1) = Self::child_extent(i, x0, y0, x1, y1, xm, ym);
-                    Self::compute_aggregates_recursive(c, cx0, cy0, cx1, cy1);
-                    if let Some(child_agg) = c.aggregate() {
-                        aggregate = Some(aggregate.map_or(child_agg, |a| a.merge(child_agg)));
+    fn compute_aggregates_at(&mut self, node_idx: u32) -> Aggregate {
+        match self.nodes[node_idx as usize] {
+            ArenaNode::Leaf { head } => self.leaf_aggregate(head),
+            ArenaNode::Internal { children, .. } => {
+                let mut total_mass = 0.0;
+                let mut sum_mx = 0.0;
+                let mut sum_my = 0.0;
+                for child in children {
+                    if child != NONE_IDX {
+                        let child_agg = self.compute_aggregates_at(child);
+                        total_mass += child_agg.mass;
+                        sum_mx += child_agg.mass * child_agg.x;
+                        sum_my += child_agg.mass * child_agg.y;
                     }
                 }
+                let agg = if total_mass == 0.0 {
+                    Aggregate::new(0.0, 0.0, 0.0)
+                } else {
+                    Aggregate::new(total_mass, sum_mx / total_mass, sum_my / total_mass)
+                };
+                if let ArenaNode::Internal {
+                    ref mut aggregate, ..
+                } = self.nodes[node_idx as usize]
+                {
+                    *aggregate = Some(agg);
+                }
+                agg
             }
-            node.set_aggregate(aggregate.unwrap_or(Aggregate::new(0.0, 0.0, 0.0)));
         }
     }
 
@@ -797,37 +1123,46 @@ impl<T: Clone> QuadTree<T> {
     where
         F: Fn(&T) -> f64,
     {
-        if let Some(root) = self.root.as_mut() {
-            Self::compute_max_recursive(root, &f);
+        if self.root != NONE_IDX {
+            let root = self.root;
+            let _ = self.compute_max_at(root, &f);
         }
     }
 
-    fn compute_max_recursive<F>(node: &mut QuadNode<T>, f: &F) -> f64
+    fn compute_max_at<F>(&mut self, node_idx: u32, f: &F) -> f64
     where
         F: Fn(&T) -> f64,
     {
-        match node {
-            QuadNode::Leaf(point) => {
+        match self.nodes[node_idx as usize] {
+            ArenaNode::Leaf { head } => {
                 let mut max_v = 0.0_f64;
-                let mut cur: Option<&QuadPoint<T>> = Some(&*point);
-                while let Some(p) = cur {
+                let mut cur = head;
+                while cur != NONE_IDX {
+                    let p = &self.points[cur as usize];
                     let v = f(&p.data);
                     if v > max_v {
                         max_v = v;
                     }
-                    cur = p.next.as_deref();
+                    cur = p.next;
                 }
                 max_v
             }
-            QuadNode::Internal(children, agg) => {
+            ArenaNode::Internal { children, .. } => {
                 let mut max_v = 0.0_f64;
-                for c in children.iter_mut().flatten() {
-                    let cv = Self::compute_max_recursive(c, f);
-                    if cv > max_v {
-                        max_v = cv;
+                for child in children {
+                    if child != NONE_IDX {
+                        let cv = self.compute_max_at(child, f);
+                        if cv > max_v {
+                            max_v = cv;
+                        }
                     }
                 }
-                *agg = Some(Aggregate::new(max_v, 0.0, 0.0));
+                if let ArenaNode::Internal {
+                    ref mut aggregate, ..
+                } = self.nodes[node_idx as usize]
+                {
+                    *aggregate = Some(Aggregate::new(max_v, 0.0, 0.0));
+                }
                 max_v
             }
         }
@@ -843,34 +1178,69 @@ impl<T: Clone> QuadTree<T> {
     where
         F: FnMut(f64, f64, f64, f64, &QuadNode<T>, Option<Aggregate>) -> bool,
     {
-        if let (Some(root), Some(ext)) = (&self.root, &self.extent) {
-            Self::visit_aggregate_recursive(root, ext.x0, ext.y0, ext.x1, ext.y1, &mut callback);
+        if self.root != NONE_IDX
+            && let Some(ext) = self.extent
+        {
+            let mut scratch_internal = QuadNode::new_internal();
+            self.visit_aggregate_recursive(
+                self.root,
+                ext.x0,
+                ext.y0,
+                ext.x1,
+                ext.y1,
+                &mut scratch_internal,
+                &mut callback,
+            );
         }
     }
 
-    pub(super) fn visit_aggregate_recursive<F>(
-        node: &QuadNode<T>,
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "aggregate traversal carries bounds and reusable internal scratch node"
+    )]
+    fn visit_aggregate_recursive<F>(
+        &self,
+        node_idx: u32,
         x0: f64,
         y0: f64,
         x1: f64,
         y1: f64,
+        scratch_internal: &mut QuadNode<T>,
         callback: &mut F,
     ) where
         F: FnMut(f64, f64, f64, f64, &QuadNode<T>, Option<Aggregate>) -> bool,
     {
-        let aggregate = node.aggregate();
-        if !callback(x0, y0, x1, y1, node, aggregate) {
-            return;
-        }
-
-        if let QuadNode::Internal(children, _) = node {
-            let xm = f64::midpoint(x0, x1);
-            let ym = f64::midpoint(y0, y1);
-
-            for (i, child) in children.iter().enumerate() {
-                if let Some(c) = child {
-                    let (cx0, cy0, cx1, cy1) = Self::child_extent(i, x0, y0, x1, y1, xm, ym);
-                    Self::visit_aggregate_recursive(c, cx0, cy0, cx1, cy1, callback);
+        match self.nodes[node_idx as usize] {
+            ArenaNode::Leaf { head } => {
+                let leaf = self.materialize_leaf(head);
+                let agg = leaf.aggregate();
+                let _ = callback(x0, y0, x1, y1, &leaf, agg);
+            }
+            ArenaNode::Internal {
+                children,
+                aggregate,
+            } => {
+                if let QuadNode::Internal(_, ref mut agg) = *scratch_internal {
+                    *agg = aggregate;
+                }
+                if !callback(x0, y0, x1, y1, scratch_internal, aggregate) {
+                    return;
+                }
+                let xm = f64::midpoint(x0, x1);
+                let ym = f64::midpoint(y0, y1);
+                for (i, &child) in children.iter().enumerate() {
+                    if child != NONE_IDX {
+                        let (cx0, cy0, cx1, cy1) = Self::child_extent(i, x0, y0, x1, y1, xm, ym);
+                        self.visit_aggregate_recursive(
+                            child,
+                            cx0,
+                            cy0,
+                            cx1,
+                            cy1,
+                            scratch_internal,
+                            callback,
+                        );
+                    }
                 }
             }
         }
@@ -891,16 +1261,12 @@ impl<T: Clone> QuadTree<T> {
     pub fn extend_data_into(&self, out: &mut Vec<(f64, f64, T)>) {
         out.reserve(self.size);
 
-        self.visit(|_x0, _y0, _x1, _y1, node| {
-            if let QuadNode::Leaf(point) = node {
-                let mut current = Some(point);
-                while let Some(p) = current {
-                    out.push((p.x, p.y, p.data.clone()));
-                    current = p.next.as_deref();
-                }
-            }
-            true
-        });
+        self.visit_points(
+            |_, _, _, _, _| true,
+            |_, _, _, _, px, py, data| {
+                out.push((px, py, data.clone()));
+            },
+        );
     }
 
     /// Get the number of points in the tree
@@ -929,53 +1295,55 @@ impl<T: Clone> QuadTree<T> {
     /// appends references to all points within `radius` of `(x, y)` into
     /// `out`, so callers can reuse one buffer across repeated queries.
     pub fn find_all_into<'a>(&'a self, x: f64, y: f64, radius: f64, out: &mut Vec<&'a T>) {
+        if self.root == NONE_IDX {
+            return;
+        }
+        let Some(ext) = self.extent else { return };
         let radius_sq = radius * radius;
-
-        Self::find_all_recursive(self.root.as_ref(), x, y, radius_sq, self.extent, out);
+        self.find_all_recursive(self.root, x, y, radius_sq, ext, out);
     }
 
-    pub(super) fn find_all_recursive<'a>(
-        node: Option<&'a QuadNode<T>>,
+    fn find_all_recursive<'a>(
+        &'a self,
+        node_idx: u32,
         x: f64,
         y: f64,
         radius_sq: f64,
-        extent: Option<Extent>,
+        ext: Extent,
         result: &mut Vec<&'a T>,
     ) {
-        let Some(node) = node else { return };
-        let Some(ext) = extent else { return };
-
         // Check if this box could contain points within radius
         if Self::box_distance_sq(x, y, ext.x0, ext.y0, ext.x1, ext.y1) > radius_sq {
             return;
         }
 
-        match node {
-            QuadNode::Leaf(point) => {
-                let mut current = Some(point);
-                while let Some(p) = current {
+        match self.nodes[node_idx as usize] {
+            ArenaNode::Leaf { head } => {
+                let mut cur = head;
+                while cur != NONE_IDX {
+                    let p = &self.points[cur as usize];
                     let dx = p.x - x;
                     let dy = p.y - y;
                     if dx * dx + dy * dy <= radius_sq {
                         result.push(&p.data);
                     }
-                    current = p.next.as_deref();
+                    cur = p.next;
                 }
             }
-            QuadNode::Internal(children, _) => {
+            ArenaNode::Internal { children, .. } => {
                 let xm = f64::midpoint(ext.x0, ext.x1);
                 let ym = f64::midpoint(ext.y0, ext.y1);
 
-                for (i, child) in children.iter().enumerate() {
-                    if child.is_some() {
+                for (i, &child) in children.iter().enumerate() {
+                    if child != NONE_IDX {
                         let (cx0, cy0, cx1, cy1) =
                             Self::child_extent(i, ext.x0, ext.y0, ext.x1, ext.y1, xm, ym);
-                        Self::find_all_recursive(
-                            child.as_ref(),
+                        self.find_all_recursive(
+                            child,
                             x,
                             y,
                             radius_sq,
-                            Some(Extent::new(cx0, cy0, cx1, cy1)),
+                            Extent::new(cx0, cy0, cx1, cy1),
                             result,
                         );
                     }
@@ -1372,6 +1740,38 @@ mod tests {
         huge.add(-1e308, -1e308, "min");
         huge.add(1e308, 1e308, "max");
         assert_eq!(huge.size(), 2);
+    }
+
+    #[test]
+    fn visit_points_with_shares_mutable_state_across_internal_and_leaf() {
+        let mut tree = QuadTree::new();
+        for i in 0..16 {
+            tree.add(f64::from(i % 4), f64::from(i / 4), i);
+        }
+        tree.compute_aggregates();
+
+        // Accumulate (pruned_internal_mass, visited_leaf_count) via shared state.
+        let mut acc = (0.0_f64, 0usize);
+        tree.visit_points_with(
+            &mut acc,
+            |(pruned_mass, _), x0, _y0, x1, _y1, agg| {
+                // Prune subtrees strictly to the right of x = 1.5 using aggregate mass.
+                if x0 > 1.5 && x1 > 1.5 {
+                    if let Some(a) = agg {
+                        *pruned_mass += a.mass;
+                    }
+                    false
+                } else {
+                    true
+                }
+            },
+            |(_, leaf_count), _x0, _y0, _x1, _y1, _px, _py, _data| {
+                *leaf_count += 1;
+            },
+        );
+
+        assert!(acc.0 > 0.0, "expected at least one pruned internal subtree");
+        assert_eq!(acc.0 + acc.1 as f64, 16.0);
     }
 
     #[test]

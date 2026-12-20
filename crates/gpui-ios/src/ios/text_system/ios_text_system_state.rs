@@ -10,7 +10,7 @@ use core_foundation::{
     string::CFString,
 };
 use core_graphics::{
-    base::{CGFloat, CGGlyph, kCGImageAlphaPremultipliedLast},
+    base::{CGFloat, CGGlyph, kCGBitmapByteOrder32Little, kCGImageAlphaPremultipliedFirst},
     color_space::CGColorSpace,
     context::{CGContext, CGTextDrawingMode},
     geometry::CGPoint,
@@ -44,6 +44,7 @@ use smallvec::SmallVec;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::{borrow::Borrow, borrow::Cow, char, sync::Arc};
 
 struct TwoGenCache<K, V> {
@@ -107,9 +108,37 @@ impl LayoutCache {
     }
 }
 
+static NEXT_IOS_TEXT_SYSTEM_ID: AtomicU64 = AtomicU64::new(1);
+
+pub(super) fn next_ios_text_system_id() -> u64 {
+    NEXT_IOS_TEXT_SYSTEM_ID.fetch_add(1, Ordering::Relaxed)
+}
+
+/// Un-premultiply BGRA pixels rendered by CoreGraphics
+/// (`kCGImageAlphaPremultipliedFirst | kCGBitmapByteOrder32Little`) in place.
+///
+/// CoreGraphics outputs BGRA directly so no R/B channel swap is needed; fully
+/// transparent (`a == 0`) and fully opaque (`a == 255`) pixels are skipped in
+/// O(1), and semi-transparent edge pixels (`1..255`) use one reciprocal
+/// multiply instead of three float divisions.
+#[inline]
+pub(super) fn unpremultiply_bgra_in_place(bitmap: &mut [u8]) {
+    for pixel in bitmap.as_chunks_mut::<4>().0 {
+        let a = pixel[3];
+        if a == 0 || a == 255 {
+            continue;
+        }
+        let inv_a = 255.0_f32 / f32::from(a);
+        pixel[0] = (f32::from(pixel[0]) * inv_a) as u8;
+        pixel[1] = (f32::from(pixel[1]) * inv_a) as u8;
+        pixel[2] = (f32::from(pixel[2]) * inv_a) as u8;
+    }
+}
+
 thread_local! {
-    /// Reusable CTFonts for glyph rendering at a given font size (2-gen bounded).
-    static GLYPH_FONT_CACHE: RefCell<TwoGenCache<(usize, u32), CTFont>> =
+    /// Reusable CTFonts for glyph rendering at a given `(instance_id, font_id, font_size)`
+    /// (2-gen bounded). Keying by `instance_id` avoids cross-instance `FontId` collisions.
+    static GLYPH_FONT_CACHE: RefCell<TwoGenCache<(u64, usize, u32), CTFont>> =
         RefCell::new(TwoGenCache::new());
     /// Reusable Core Graphics color space for emoji glyph rasterization.
     static GLYPH_EMOJI_COLOR_SPACE: RefCell<Option<CGColorSpace>> = const { RefCell::new(None) };
@@ -184,6 +213,7 @@ impl<'a> Borrow<dyn AsLayoutCacheKeyRef + 'a> for LayoutCacheKey {
 }
 
 pub(super) struct IosTextSystemState {
+    pub(super) instance_id: u64,
     pub(super) memory_source: MemSource,
     pub(super) system_source: SystemSource,
     pub(super) fonts: Vec<FontKitFont>,
@@ -191,12 +221,24 @@ pub(super) struct IosTextSystemState {
     pub(super) font_ids_by_postscript_name: HashMap<String, FontId>,
     pub(super) font_ids_by_font_key: HashMap<FontKey, Arc<[FontId]>>,
     pub(super) postscript_names_by_font_id: HashMap<FontId, String>,
+    pub(super) is_emoji: Vec<bool>,
     pub(super) layout_cache: LayoutCache,
+}
+
+impl Drop for IosTextSystemState {
+    fn drop(&mut self) {
+        let id = self.instance_id;
+        let _ = GLYPH_FONT_CACHE.try_with(|cache| {
+            let mut cache = cache.borrow_mut();
+            cache.current.retain(|&(inst, _, _), _| inst != id);
+            cache.previous.retain(|&(inst, _, _), _| inst != id);
+        });
+    }
 }
 
 impl IosTextSystemState {
     fn glyph_font(&self, font_id: FontId, font_size: Pixels) -> CTFont {
-        let key = (font_id.0, f32::from(font_size).to_bits());
+        let key = (self.instance_id, font_id.0, f32::from(font_size).to_bits());
         GLYPH_FONT_CACHE.with(|cache| {
             let mut cache = cache.borrow_mut();
             if let Some(found) = cache.current.get(&key) {
@@ -262,14 +304,10 @@ impl IosTextSystemState {
         for font in family.fonts() {
             let mut font = font.load()?;
             apply_features_and_fallbacks(&mut font, features, fallbacks)?;
-            {
-                let has_m_glyph = font.glyph_for_char('m').is_some();
-                let is_segoe_fluent_icons = font.full_name() == "Segoe Fluent Icons";
-                if !has_m_glyph && !is_segoe_fluent_icons {
-                    log::warn!(
-                        "font '{}' has no 'm' character and was not loaded",
-                        font.full_name()
-                    );
+            if font.glyph_for_char('m').is_none() {
+                let full_name = font.full_name();
+                if full_name != "Segoe Fluent Icons" {
+                    log::warn!("font '{full_name}' has no 'm' character and was not loaded");
                     continue;
                 }
             }
@@ -300,7 +338,10 @@ impl IosTextSystemState {
             }
             let font_id = FontId(self.fonts.len());
             font_ids.push(font_id);
-            if let Some(postscript_name) = font.postscript_name() {
+            let postscript_name = font.postscript_name();
+            let is_emoji = postscript_name.as_deref() == Some("AppleColorEmoji")
+                || postscript_name.as_deref() == Some(".AppleColorEmojiUI");
+            if let Some(postscript_name) = postscript_name {
                 self.font_ids_by_postscript_name
                     .insert(postscript_name.clone(), font_id);
                 self.postscript_names_by_font_id
@@ -311,6 +352,7 @@ impl IosTextSystemState {
                     font.full_name()
                 );
             }
+            self.is_emoji.push(is_emoji);
             self.fonts.push(font);
         }
         Ok(Arc::from(font_ids.as_slice()))
@@ -329,10 +371,13 @@ impl IosTextSystemState {
             *font_id
         } else {
             let font_id = FontId(self.fonts.len());
+            let is_emoji =
+                postscript_name == "AppleColorEmoji" || postscript_name == ".AppleColorEmojiUI";
             self.font_ids_by_postscript_name
                 .insert(postscript_name.clone(), font_id);
             self.postscript_names_by_font_id
                 .insert(font_id, postscript_name);
+            self.is_emoji.push(is_emoji);
             self.fonts
                 .push(font_kit::font::Font::from_core_graphics_font(
                     requested_font.copy_to_CGFont(),
@@ -342,11 +387,7 @@ impl IosTextSystemState {
     }
 
     pub(super) fn is_emoji(&self, font_id: FontId) -> bool {
-        self.postscript_names_by_font_id
-            .get(&font_id)
-            .is_some_and(|postscript_name| {
-                postscript_name == "AppleColorEmoji" || postscript_name == ".AppleColorEmojiUI"
-            })
+        self.is_emoji.get(font_id.0).copied().unwrap_or(false)
     }
 
     pub(super) fn raster_bounds(&self, params: &RenderGlyphParams) -> Result<Bounds<DevicePixels>> {
@@ -441,14 +482,16 @@ impl IosTextSystemState {
                 .clone()
         });
         let bytes_per_row = req_width * 4;
+        // Render directly into native premultiplied BGRA (little-endian ARGB32)
+        // so we skip the per-pixel R/B channel swizzle in Rust.
         let cx = CGContext::create_bitmap_context(
-            Some(bitmap.as_mut_ptr() as *mut _),
+            Some(bitmap.as_mut_ptr().cast()),
             req_width,
             req_height,
             8,
             bytes_per_row,
             &color_space,
-            kCGImageAlphaPremultipliedLast,
+            kCGImageAlphaPremultipliedFirst | kCGBitmapByteOrder32Little,
         );
         cx.save();
         cx.translate(
@@ -461,7 +504,7 @@ impl IosTextSystemState {
         );
         let subpixel_shift = params
             .subpixel_variant
-            .map(|v| v as f32 / SUBPIXEL_VARIANTS_X as f32);
+            .map(|v| f32::from(v) / f32::from(SUBPIXEL_VARIANTS_X));
         cx.set_text_drawing_mode(CGTextDrawingMode::CGTextFill);
         cx.set_gray_fill_color(0.0, 1.0);
         cx.set_allows_antialiasing(true);
@@ -481,9 +524,7 @@ impl IosTextSystemState {
             );
         cx.restore();
         drop(cx);
-        for pixel in bitmap.as_chunks_mut::<4>().0 {
-            gpui::swap_rgba_pa_to_bgra(pixel);
-        }
+        unpremultiply_bgra_in_place(bitmap);
 
         Ok(bitmap_size)
     }
@@ -543,6 +584,10 @@ impl IosTextSystemState {
         let mut string = CFMutableAttributedString::new();
         let mut max_ascent = 0.0f32;
         let mut max_descent = 0.0f32;
+        // Retain the exact CTFont handles attached to this line so CTRun
+        // readout resolves primary (and repeated fallback) fonts by pointer
+        // identity without allocating a CFString/String PostScript name per run.
+        let mut run_fonts: SmallVec<[(CTFont, FontId); 4]> = SmallVec::new();
         {
             let mut text = text;
             let mut break_ligature = true;
@@ -559,17 +604,24 @@ impl IosTextSystemState {
                 let font_scale = font_size.as_f32() / font_metrics.units_per_em as f32;
                 max_ascent = max_ascent.max(font_metrics.ascent * font_scale);
                 max_descent = max_descent.max(-font_metrics.descent * font_scale);
-                let font_size = if break_ligature {
+                let run_font_size = if break_ligature {
                     px(font_size.as_f32().next_up())
                 } else {
                     font_size
                 };
+                let ct_font = self.glyph_font(run.font_id, run_font_size);
+                // SAFETY: `cf_range` addresses the live mutable attributed
+                // string and `ct_font` outlives `set_attribute`.
                 unsafe {
-                    string.set_attribute(
-                        cf_range,
-                        kCTFontAttributeName,
-                        &self.glyph_font(run.font_id, font_size),
-                    );
+                    string.set_attribute(cf_range, kCTFontAttributeName, &ct_font);
+                }
+                let ct_ptr = ct_font.as_concrete_TypeRef();
+                if run_fonts.len() < 16
+                    && !run_fonts
+                        .iter()
+                        .any(|(cached, _)| cached.as_concrete_TypeRef() == ct_ptr)
+                {
+                    run_fonts.push((ct_font, run.font_id));
                 }
                 break_ligature = !break_ligature;
             }
@@ -578,15 +630,29 @@ impl IosTextSystemState {
         let glyph_runs = line.glyph_runs();
         let mut runs = <Vec<ShapedRun>>::with_capacity(glyph_runs.len() as usize);
         let mut ix_converter = StringIndexConverter::new(text);
-        for run in glyph_runs.into_iter() {
+        for run in &glyph_runs {
             let attributes = run.attributes().unwrap();
+            // SAFETY: every run has `kCTFontAttributeName` set above (or by
+            // CoreText font fallback); `downcast` validates the CFType.
             let font = unsafe {
                 attributes
                     .get(kCTFontAttributeName)
                     .downcast::<CTFont>()
                     .unwrap()
             };
-            let font_id = self.id_for_native_font(font);
+            let font_ptr = font.as_concrete_TypeRef();
+            let font_id = if let Some(&(_, id)) = run_fonts
+                .iter()
+                .find(|(cached, _)| cached.as_concrete_TypeRef() == font_ptr)
+            {
+                id
+            } else {
+                let id = self.id_for_native_font(font.clone());
+                if run_fonts.len() < 16 {
+                    run_fonts.push((font, id));
+                }
+                id
+            };
             let is_emoji = self.is_emoji(font_id);
             let glyphs = match runs.last_mut() {
                 Some(run) if run.font_id == font_id => &mut run.glyphs,

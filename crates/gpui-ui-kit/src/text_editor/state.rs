@@ -14,13 +14,17 @@ use super::selection::{
     visual_move_right,
 };
 use super::wrap::{WrapMap, WrapMode};
-use crate::syntax::{LineState, LineStateLexer, SyntaxLanguage};
+use crate::syntax::{LineState, LineStateLexer, SyntaxLanguage, SyntaxTheme};
 use gpui::{
-    Bounds, ClipboardItem, Context, EntityInputHandler, EventEmitter, FocusHandle, Pixels, Point,
-    SharedString, TextInputConfiguration, UTF16Selection, Window, point, px, size,
+    Bounds, ClipboardItem, Context, EntityInputHandler, EventEmitter, FocusHandle, Font,
+    HighlightStyle, Hsla, Pixels, Point, ShapedLine, SharedString, TextInputConfiguration, TextRun,
+    UTF16Selection, Window, point, px, size,
 };
+use rustc_hash::{FxHashMap, FxHasher};
 use smallvec::SmallVec;
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+use std::collections::VecDeque;
+use std::hash::{Hash, Hasher};
 use std::ops::Range;
 use std::rc::Rc;
 use web_time::Instant;
@@ -28,6 +32,68 @@ use web_time::Instant;
 const UNLEXED_LINE_STATE: LineState = LineState(u16::MAX);
 const EAGER_SYNTAX_LINE_THRESHOLD: usize = 5_000;
 const MAX_BRACKET_SCAN_BYTES: usize = 32 * 1024;
+const MAX_LINE_SYNTAX_CACHE_ENTRIES: usize = 1024;
+const MAX_GUTTER_NUMBER_CACHE_ENTRIES: usize = 1024;
+const MAX_FOLD_CHEVRON_CACHE_ENTRIES: usize = 16;
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct LineSyntaxCacheKey {
+    language: SyntaxLanguage,
+    start_state: LineState,
+    line_hash: u64,
+    line_len: usize,
+    theme_hash: u64,
+}
+
+#[derive(Default)]
+pub(crate) struct LineSyntaxCache {
+    entries: FxHashMap<LineSyntaxCacheKey, Rc<[(Range<usize>, HighlightStyle)]>>,
+    order: VecDeque<LineSyntaxCacheKey>,
+    #[cfg(test)]
+    pub(crate) misses: usize,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct GutterNumberCacheKey {
+    line_number: usize,
+    font_size_bits: u32,
+    color_bits: [u32; 4],
+    font_hash: u64,
+    scale_bits: u32,
+}
+
+#[derive(Default)]
+pub(crate) struct GutterNumberCache {
+    entries: FxHashMap<GutterNumberCacheKey, ShapedLine>,
+    order: VecDeque<GutterNumberCacheKey>,
+    #[cfg(test)]
+    pub(crate) misses: usize,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct FoldChevronCacheKey {
+    is_folded: bool,
+    font_size_bits: u32,
+    color_bits: [u32; 4],
+    font_hash: u64,
+    scale_bits: u32,
+}
+
+#[derive(Default)]
+pub(crate) struct FoldChevronCache {
+    entries: FxHashMap<FoldChevronCacheKey, ShapedLine>,
+    order: VecDeque<FoldChevronCacheKey>,
+}
+
+#[inline]
+fn hsla_bits(color: Hsla) -> [u32; 4] {
+    [
+        color.h.to_bits(),
+        color.s.to_bits(),
+        color.l.to_bits(),
+        color.a.to_bits(),
+    ]
+}
 
 /// High-level semantic preset for [`super::TextEditor`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -129,6 +195,10 @@ pub struct TextEditorState {
     syntax_frontier: usize,
     last_relexed_lines: usize,
     diagnostics: Vec<EditorDiagnostic>,
+    /// Running prefix maximum of `d.range.end.max(d.range.start + 1)` over
+    /// `diagnostics`, enabling $O(\log D)$ binary-search window queries without
+    /// missing multi-line diagnostics that started before the viewport.
+    diag_prefix_max_end: Vec<usize>,
     completion_provider: Option<CompletionProvider>,
     completion: CompletionPopupState,
     find: FindReplaceState,
@@ -142,6 +212,9 @@ pub struct TextEditorState {
     drag_mode: DragMode,
     last_edit_instant: Instant,
     pub(crate) layout_snapshot: Rc<Cell<LayoutSnapshot>>,
+    pub(crate) line_syntax_cache: RefCell<LineSyntaxCache>,
+    pub(crate) gutter_number_cache: RefCell<GutterNumberCache>,
+    pub(crate) fold_chevron_cache: RefCell<FoldChevronCache>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
@@ -220,6 +293,7 @@ impl TextEditorState {
             syntax_frontier: 0,
             last_relexed_lines: 0,
             diagnostics: Vec::new(),
+            diag_prefix_max_end: Vec::new(),
             completion_provider: None,
             completion: CompletionPopupState::default(),
             find: FindReplaceState::default(),
@@ -233,6 +307,9 @@ impl TextEditorState {
             drag_mode: DragMode::None,
             last_edit_instant: Instant::now(),
             layout_snapshot: Rc::new(Cell::new(LayoutSnapshot::default())),
+            line_syntax_cache: RefCell::new(LineSyntaxCache::default()),
+            gutter_number_cache: RefCell::new(GutterNumberCache::default()),
+            fold_chevron_cache: RefCell::new(FoldChevronCache::default()),
         };
         if language != SyntaxLanguage::PlainText && line_count <= EAGER_SYNTAX_LINE_THRESHOLD {
             state.ensure_syntax_up_to(line_count.saturating_sub(1));
@@ -406,7 +483,214 @@ impl TextEditorState {
         }
         diagnostics.sort_by_key(|d| (d.range.start, d.severity));
         self.diagnostics = diagnostics;
+        self.rebuild_diag_prefix_max_end();
         cx.notify();
+    }
+
+    fn rebuild_diag_prefix_max_end(&mut self) {
+        self.diag_prefix_max_end.clear();
+        self.diag_prefix_max_end.reserve(self.diagnostics.len());
+        let mut running_max = 0usize;
+        for d in &self.diagnostics {
+            let eff_end = d.range.end.max(d.range.start.saturating_add(1));
+            running_max = running_max.max(eff_end);
+            self.diag_prefix_max_end.push(running_max);
+        }
+    }
+
+    /// Return the $O(\log D)$ slice of diagnostics that may intersect `line_byte_range`
+    /// under the gutter-dot predicate (`ds <= line_end && de > line_start`).
+    #[inline]
+    pub(crate) fn diagnostics_for_line(&self, line_byte_range: Range<usize>) -> &[EditorDiagnostic] {
+        if self.diagnostics.is_empty() {
+            return &[];
+        }
+        let lo = self
+            .diag_prefix_max_end
+            .partition_point(|&max_end| max_end <= line_byte_range.start);
+        let hi = self
+            .diagnostics
+            .partition_point(|d| d.range.start <= line_byte_range.end);
+        if lo >= hi {
+            &[]
+        } else {
+            &self.diagnostics[lo..hi]
+        }
+    }
+
+    /// Return the $O(\log D)$ slice of diagnostics that may strictly overlap `byte_range`
+    /// (`d.range.end > byte_range.start && d.range.start < byte_range.end`).
+    #[inline]
+    pub(crate) fn diagnostics_overlapping_strict(
+        &self,
+        byte_range: Range<usize>,
+    ) -> &[EditorDiagnostic] {
+        if self.diagnostics.is_empty() || byte_range.is_empty() {
+            return &[];
+        }
+        let lo = self
+            .diag_prefix_max_end
+            .partition_point(|&max_end| max_end <= byte_range.start);
+        let hi = self
+            .diagnostics
+            .partition_point(|d| d.range.start < byte_range.end);
+        if lo >= hi {
+            &[]
+        } else {
+            &self.diagnostics[lo..hi]
+        }
+    }
+
+    /// Read the already-computed incoming [`LineState`] for `row` without mutating state.
+    #[inline]
+    pub(crate) fn incoming_syntax_state_cached(&self, row: usize) -> LineState {
+        if self.language == SyntaxLanguage::PlainText || row == 0 {
+            return LineState::NORMAL;
+        }
+        self.syntax_states
+            .get(row - 1)
+            .copied()
+            .filter(|&s| s != UNLEXED_LINE_STATE)
+            .unwrap_or(LineState::NORMAL)
+    }
+
+    /// Return cached lexed syntax highlight runs for one visible line, keyed by
+    /// `(language, start_state, line_content_hash, line_len, theme_hash)`.
+    pub(crate) fn cached_line_highlights(
+        &self,
+        language: SyntaxLanguage,
+        start_state: LineState,
+        line: &str,
+        syntax_theme: &SyntaxTheme,
+        theme_hash: u64,
+    ) -> Rc<[(Range<usize>, HighlightStyle)]> {
+        if language == SyntaxLanguage::PlainText || line.is_empty() {
+            return Rc::from([]);
+        }
+        let mut hasher = FxHasher::default();
+        line.hash(&mut hasher);
+        let key = LineSyntaxCacheKey {
+            language,
+            start_state,
+            line_hash: hasher.finish(),
+            line_len: line.len(),
+            theme_hash,
+        };
+        let mut cache = self.line_syntax_cache.borrow_mut();
+        if let Some(cached) = cache.entries.get(&key) {
+            return Rc::clone(cached);
+        }
+        #[cfg(test)]
+        let () = { cache.misses += 1 };
+        let (_, hl) = LineStateLexer::highlights_for_line(language, start_state, line, syntax_theme);
+        let hl: Rc<[(Range<usize>, HighlightStyle)]> = hl.into();
+        while cache.entries.len() >= MAX_LINE_SYNTAX_CACHE_ENTRIES {
+            let Some(evict) = cache.order.pop_front() else {
+                break;
+            };
+            cache.entries.remove(&evict);
+        }
+        cache.order.push_back(key);
+        cache.entries.insert(key, Rc::clone(&hl));
+        hl
+    }
+
+    /// Return a cached shaped gutter line number for `line_number` (1-indexed).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn cached_gutter_number(
+        &self,
+        line_number: usize,
+        font_size: Pixels,
+        color: Hsla,
+        base_font: &Font,
+        font_hash: u64,
+        scale_bits: u32,
+        window: &mut Window,
+    ) -> ShapedLine {
+        let key = GutterNumberCacheKey {
+            line_number,
+            font_size_bits: f32::from(font_size).to_bits(),
+            color_bits: hsla_bits(color),
+            font_hash,
+            scale_bits,
+        };
+        let mut cache = self.gutter_number_cache.borrow_mut();
+        if let Some(cached) = cache.entries.get(&key) {
+            return cached.clone();
+        }
+        #[cfg(test)]
+        let () = { cache.misses += 1 };
+        let num_str = SharedString::from(line_number.to_string());
+        let num_run = TextRun {
+            len: num_str.len(),
+            font: base_font.clone(),
+            color,
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        };
+        let shaped = window
+            .text_system()
+            .shape_line(num_str, font_size, &[num_run], None);
+        while cache.entries.len() >= MAX_GUTTER_NUMBER_CACHE_ENTRIES {
+            let Some(evict) = cache.order.pop_front() else {
+                break;
+            };
+            cache.entries.remove(&evict);
+        }
+        cache.order.push_back(key);
+        cache.entries.insert(key, shaped.clone());
+        shaped
+    }
+
+    /// Return a cached shaped fold chevron (`▸` or `▾`).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn cached_fold_chevron(
+        &self,
+        is_folded: bool,
+        font_size: Pixels,
+        color: Hsla,
+        base_font: &Font,
+        font_hash: u64,
+        scale_bits: u32,
+        window: &mut Window,
+    ) -> ShapedLine {
+        let key = FoldChevronCacheKey {
+            is_folded,
+            font_size_bits: f32::from(font_size).to_bits(),
+            color_bits: hsla_bits(color),
+            font_hash,
+            scale_bits,
+        };
+        let mut cache = self.fold_chevron_cache.borrow_mut();
+        if let Some(cached) = cache.entries.get(&key) {
+            return cached.clone();
+        }
+        let chev = if is_folded {
+            SharedString::new_static("▸")
+        } else {
+            SharedString::new_static("▾")
+        };
+        let chev_run = TextRun {
+            len: chev.len(),
+            font: base_font.clone(),
+            color,
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        };
+        let shaped = window
+            .text_system()
+            .shape_line(chev, font_size, &[chev_run], None);
+        while cache.entries.len() >= MAX_FOLD_CHEVRON_CACHE_ENTRIES {
+            let Some(evict) = cache.order.pop_front() else {
+                break;
+            };
+            cache.entries.remove(&evict);
+        }
+        cache.order.push_back(key);
+        cache.entries.insert(key, shaped.clone());
+        shaped
     }
 
     /// Install or clear an autocomplete [`CompletionProvider`].
@@ -751,6 +1035,8 @@ impl TextEditorState {
                 .min(max_len)
                 .max(diag.range.start);
         }
+        self.diagnostics.sort_by_key(|d| (d.range.start, d.severity));
+        self.rebuild_diag_prefix_max_end();
     }
 
     /// Undo the last edit transaction.
@@ -2277,5 +2563,118 @@ const fn matching_open_bracket(b: u8) -> u8 {
         b']' => b'[',
         b'}' => b'{',
         _ => b,
+    }
+}
+
+#[cfg(test)]
+mod perf_cache_tests {
+    use super::*;
+    use crate::text_editor::diagnostics::DiagnosticSeverity;
+    use gpui::{AppContext, TestAppContext};
+
+    #[gpui::test]
+    fn binary_search_diagnostics_matches_full_scan(cx: &mut TestAppContext) {
+        let mut text = String::new();
+        for i in 0..400 {
+            text.push_str(&format!("let var_{i:04}: usize = {i};\n"));
+        }
+        let state = cx.new(|cx| TextEditorState::code(&text, SyntaxLanguage::Rust, cx));
+        let mut diags = Vec::new();
+        // Mix of single-line, zero-length, and multi-line diagnostics.
+        for row in (0..400).step_by(3) {
+            let range = state.read_with(cx, |s, _| s.rope().line_byte_range(row));
+            diags.push(EditorDiagnostic::warning(
+                range.start..(range.start + 5),
+                "warn",
+            ));
+            diags.push(EditorDiagnostic::info(range.start..range.start, "point"));
+        }
+        // Multi-line diagnostic spanning lines 50..120.
+        let r50 = state.read_with(cx, |s, _| s.rope().line_byte_range(50));
+        let r120 = state.read_with(cx, |s, _| s.rope().line_byte_range(120));
+        diags.push(EditorDiagnostic::error(r50.start..r120.end, "multiline"));
+
+        state.update(cx, |s, cx| s.set_diagnostics(diags, cx));
+
+        state.read_with(cx, |s, _| {
+            for row in 0..400 {
+                let lr = s.rope().line_byte_range(row);
+                let expected_worst = s
+                    .diagnostics()
+                    .iter()
+                    .filter(|d| {
+                        let ds = d.range.start;
+                        let de = d.range.end.max(d.range.start + 1);
+                        ds <= lr.end && de > lr.start
+                    })
+                    .map(|d| d.severity)
+                    .min();
+                let fast_worst = s
+                    .diagnostics_for_line(lr.clone())
+                    .iter()
+                    .filter(|d| {
+                        let ds = d.range.start;
+                        let de = d.range.end.max(d.range.start + 1);
+                        ds <= lr.end && de > lr.start
+                    })
+                    .map(|d| d.severity)
+                    .min();
+                assert_eq!(fast_worst, expected_worst, "row {row} mismatch");
+
+                let strict_expected: Vec<DiagnosticSeverity> = s
+                    .diagnostics()
+                    .iter()
+                    .filter(|d| d.range.end > lr.start && d.range.start < lr.end)
+                    .map(|d| d.severity)
+                    .collect();
+                let strict_fast: Vec<DiagnosticSeverity> = s
+                    .diagnostics_overlapping_strict(lr.clone())
+                    .iter()
+                    .filter(|d| d.range.end > lr.start && d.range.start < lr.end)
+                    .map(|d| d.severity)
+                    .collect();
+                assert_eq!(strict_fast, strict_expected, "strict row {row} mismatch");
+            }
+        });
+    }
+
+    #[gpui::test]
+    fn line_syntax_cache_hits_on_matching_content_and_state(cx: &mut TestAppContext) {
+        let state = cx.new(|cx| TextEditorState::code("fn demo() {}", SyntaxLanguage::Rust, cx));
+        let theme = SyntaxTheme::default();
+        let theme_hash = theme.theme_hash();
+
+        state.read_with(cx, |s, _| {
+            let line = "fn demo(x: usize) -> usize { x + 1 }";
+            let h1 = s.cached_line_highlights(
+                SyntaxLanguage::Rust,
+                LineState::NORMAL,
+                line,
+                &theme,
+                theme_hash,
+            );
+            let misses_1 = s.line_syntax_cache.borrow().misses;
+            let h2 = s.cached_line_highlights(
+                SyntaxLanguage::Rust,
+                LineState::NORMAL,
+                line,
+                &theme,
+                theme_hash,
+            );
+            let misses_2 = s.line_syntax_cache.borrow().misses;
+            assert_eq!(misses_1, 1);
+            assert_eq!(misses_2, 1, "identical line and state must hit cache");
+            assert!(Rc::ptr_eq(&h1, &h2));
+
+            // Changing start_state must miss cache.
+            let _h3 = s.cached_line_highlights(
+                SyntaxLanguage::Rust,
+                LineState(1),
+                line,
+                &theme,
+                theme_hash,
+            );
+            assert_eq!(s.line_syntax_cache.borrow().misses, 2);
+        });
     }
 }

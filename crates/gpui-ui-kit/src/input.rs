@@ -72,29 +72,29 @@ use gpui::{
     MouseUpEvent, Pixels, Render, Rgba, ShapedLine, SharedString, Subscription, UTF16Selection,
     WeakEntity, Window, WindowId, div, px,
 };
+use rustc_hash::FxHashMap;
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
 use std::ops::Range;
 use std::rc::Rc;
 
 thread_local! {
-    static FOCUS_HANDLES: RefCell<HashMap<ElementId, FocusHandle>> = RefCell::new(HashMap::new());
+    static FOCUS_HANDLES: RefCell<FxHashMap<ElementId, FocusHandle>> = RefCell::new(FxHashMap::default());
 }
 thread_local! {
-    static EDIT_STATES: RefCell<HashMap<ElementId, Rc<RefCell<EditState>>>> = RefCell::new(HashMap::new());
+    static EDIT_STATES: RefCell<FxHashMap<ElementId, Rc<RefCell<EditState>>>> = RefCell::new(FxHashMap::default());
 }
 thread_local! {
-    static TEXT_ORIGINS: RefCell<HashMap<ElementId, f32>> = RefCell::new(HashMap::new());
+    static TEXT_ORIGINS: RefCell<FxHashMap<ElementId, f32>> = RefCell::new(FxHashMap::default());
 }
 thread_local! {
-    static FOCUS_SUBS: RefCell<HashMap<ElementId, (WindowId, Subscription)>> = RefCell::new(HashMap::new());
+    static FOCUS_SUBS: RefCell<FxHashMap<ElementId, (WindowId, Subscription)>> = RefCell::new(FxHashMap::default());
 }
 thread_local! {
     // Cached render entities so repeated renders reuse the same GPUI entity.
     // Stored as weak references so the entities can be dropped when no longer
     // referenced by the element tree, avoiding leaked-handle panics in tests.
-    static INPUT_ENTITIES: RefCell<HashMap<ElementId, WeakEntity<InputEntity>>> =
-        RefCell::new(HashMap::new());
+    static INPUT_ENTITIES: RefCell<FxHashMap<ElementId, WeakEntity<InputEntity>>> =
+        RefCell::new(FxHashMap::default());
 }
 
 mod cleanup;

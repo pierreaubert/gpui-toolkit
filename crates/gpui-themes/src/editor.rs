@@ -11,3 +11,4 @@ mod theme_editor;
 mod types;
 
 pub use theme_editor::*;
+pub use types::{EditorTab, ExportFormat};

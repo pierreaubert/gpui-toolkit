@@ -5,6 +5,7 @@
 //! [`LayoutPreferences`] when calling the solver.
 
 use crate::types::{Axis, LayoutPreferences, sanitize_ratio};
+use std::sync::OnceLock;
 
 /// A stored fractional ratio override for a specific slot/axis pair.
 #[derive(Debug, Clone, PartialEq)]
@@ -200,43 +201,85 @@ impl LayoutState {
 
     /// Build solver lookups that borrow identifiers from this state.
     fn build_preferences(&self) -> LayoutPreferences<'_> {
-        let mut prefs = LayoutPreferences::default();
-        for entry in &self.ratio_overrides {
-            prefs
-                .ratios
-                .insert((entry.slot_id.as_str(), entry.axis), entry.ratio);
-        }
-        for entry in &self.collapsed {
-            prefs
-                .collapsed
-                .insert(entry.slot_id.as_str(), entry.collapsed);
-        }
+        let mut prefs =
+            LayoutPreferences::with_capacity(self.ratio_overrides.len(), self.collapsed.len());
+        self.populate_preferences(&mut prefs);
         prefs
     }
 
+    /// Populate an existing [`LayoutPreferences`] from this state, clearing and
+    /// reusing its hash-map capacity so steady-state frame solves do not
+    /// allocate fresh maps.
+    pub fn write_preferences<'a>(&'a self, target: &mut LayoutPreferences<'a>) {
+        target.clear();
+        self.populate_preferences(target);
+    }
+
+    fn populate_preferences<'a>(&'a self, target: &mut LayoutPreferences<'a>) {
+        if !self.ratio_overrides.is_empty() {
+            target.ratios.reserve(self.ratio_overrides.len());
+            for entry in &self.ratio_overrides {
+                target
+                    .ratios
+                    .insert((entry.slot_id.as_str(), entry.axis), entry.ratio);
+            }
+        }
+        if !self.collapsed.is_empty() {
+            target.collapsed.reserve(self.collapsed.len());
+            for entry in &self.collapsed {
+                target
+                    .collapsed
+                    .insert(entry.slot_id.as_str(), entry.collapsed);
+            }
+        }
+    }
+
     /// Build a solver-ready preference snapshot that borrows from this state.
+    ///
+    /// Lookup maps are materialized lazily on first access so creating a
+    /// snapshot (or inspecting its slices) allocates no `HashMap`s.
     pub fn preferences(&self) -> LayoutPreferenceSnapshot<'_> {
         LayoutPreferenceSnapshot {
             state: self,
-            preferences: self.build_preferences(),
+            preferences: OnceLock::new(),
         }
     }
 }
 
 /// Borrowed preferences derived from [`LayoutState`].
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub struct LayoutPreferenceSnapshot<'a> {
     state: &'a LayoutState,
-    preferences: LayoutPreferences<'a>,
+    preferences: OnceLock<LayoutPreferences<'a>>,
+}
+
+impl PartialEq for LayoutPreferenceSnapshot<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        self.state == other.state
+    }
 }
 
 impl<'a> LayoutPreferenceSnapshot<'a> {
     /// Borrow these preferences as a solver input.
     ///
-    /// This clones the snapshot's [`LayoutPreferences`]. For a zero-allocation
-    /// borrow, use [`Self::as_preferences_ref`].
+    /// Builds the [`LayoutPreferences`] directly without cloning when the
+    /// snapshot's lazy cache has not been initialized yet. For a reusable
+    /// borrow across multiple solves on the same snapshot, use
+    /// [`Self::as_preferences_ref`]; to take ownership without cloning, use
+    /// [`Self::into_preferences`].
     pub fn as_preferences(&self) -> LayoutPreferences<'a> {
-        self.preferences.clone()
+        if let Some(prefs) = self.preferences.get() {
+            prefs.clone()
+        } else {
+            self.state.build_preferences()
+        }
+    }
+
+    /// Consume this snapshot and return its [`LayoutPreferences`] without cloning.
+    pub fn into_preferences(self) -> LayoutPreferences<'a> {
+        self.preferences
+            .into_inner()
+            .unwrap_or_else(|| self.state.build_preferences())
     }
 
     /// Borrow the snapshot's [`LayoutPreferences`] without cloning.
@@ -244,7 +287,8 @@ impl<'a> LayoutPreferenceSnapshot<'a> {
     /// The returned reference borrows `self.state`, so the preferences remain
     /// valid as long as the snapshot (and the reference) is alive.
     pub fn as_preferences_ref(&self) -> &LayoutPreferences<'a> {
-        &self.preferences
+        self.preferences
+            .get_or_init(|| self.state.build_preferences())
     }
 
     fn ratios_slice(&self) -> Vec<(&'a str, Axis, f32)> {
@@ -459,5 +503,28 @@ mod tests {
         let prefs = snap.as_preferences_ref();
         assert_eq!(prefs.ratio_for("panel", Axis::Horizontal), Some(0.25));
         assert!(prefs.is_collapsed("panel"));
+    }
+
+    #[test]
+    fn snapshot_lazy_cache_preserves_equality_send_sync_and_write_reuse() {
+        fn assert_send_sync<T: Send + Sync>() {}
+        assert_send_sync::<super::LayoutPreferenceSnapshot<'_>>();
+
+        let mut state = LayoutState::new();
+        state.set_ratio("left", Axis::Horizontal, 0.35);
+        state.set_collapsed("right", true);
+
+        let snap_a = state.preferences();
+        let snap_b = state.preferences();
+        let _ = snap_a.as_preferences_ref();
+        assert_eq!(snap_a, snap_b);
+
+        let owned = snap_b.into_preferences();
+        assert_eq!(owned.ratio_for("left", Axis::Horizontal), Some(0.35));
+        assert!(owned.is_collapsed("right"));
+
+        let mut reusable = crate::types::LayoutPreferences::with_capacity(4, 4);
+        state.write_preferences(&mut reusable);
+        assert_eq!(reusable, owned);
     }
 }

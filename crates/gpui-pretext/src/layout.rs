@@ -19,7 +19,25 @@ pub use walk::*;
 
 use misc::build_line_text_cow;
 use to::to_layout_line_range;
-use to::to_line_break_data;
+use to::with_line_break_data;
+
+/// O(1) initial capacity estimate for `Vec<LayoutLine>` that avoids a separate
+/// full pre-walk over all segments before `walk_prepared_lines`.
+fn estimate_line_count(core: &PreparedCore, max_width: f64) -> usize {
+    let min_lines = core.chunks.len().max(1);
+    if !max_width.is_finite() || max_width <= 0.0 || core.total_width <= 0.0 {
+        return min_lines;
+    }
+    let ratio = core.total_width / max_width;
+    if !ratio.is_finite() || ratio <= 1.0 {
+        return min_lines;
+    }
+    let max_estimate = core.widths.len().max(min_lines);
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let raw = (ratio.ceil() as usize).min(max_estimate);
+    let with_slack = raw.saturating_add(raw / 8).saturating_add(1);
+    with_slack.clamp(min_lines, max_estimate)
+}
 
 /// Fast layout: returns line count and total height.
 pub fn layout(
@@ -28,8 +46,9 @@ pub fn layout(
     line_height: f64,
     profile: &EngineProfile,
 ) -> LayoutResult {
-    let data = to_line_break_data(&prepared.core);
-    let line_count = count_prepared_lines(&data, max_width, profile);
+    let line_count = with_line_break_data(&prepared.core, Some(max_width), profile, |data| {
+        count_prepared_lines(data, max_width, profile)
+    });
     LayoutResult {
         line_count,
         height: line_count as f64 * line_height,
@@ -43,8 +62,6 @@ pub fn layout_with_lines<'a>(
     line_height: f64,
     profile: &EngineProfile,
 ) -> LayoutLinesResult<'a> {
-    let data = to_line_break_data(&prepared.core);
-
     if prepared.core.widths.is_empty() {
         return LayoutLinesResult {
             line_count: 0,
@@ -53,40 +70,38 @@ pub fn layout_with_lines<'a>(
         };
     }
 
-    // The line-break count is allocation-free and gives the exact capacity
-    // needed before we materialize line text/cursors below.
-    let expected_line_count = count_prepared_lines(&data, max_width, profile);
-    let mut lines = Vec::with_capacity(expected_line_count);
+    let mut lines = Vec::with_capacity(estimate_line_count(&prepared.core, max_width));
     let segments = &prepared.segments;
     let kinds = &prepared.core.kinds;
 
-    let line_count = walk_prepared_lines(
-        &data,
-        max_width,
-        profile,
-        Some(&mut |line: &InternalLayoutLine| {
-            lines.push(LayoutLine {
-                text: build_line_text_cow(
-                    segments,
-                    kinds,
-                    line.start_segment_index,
-                    line.start_grapheme_index,
-                    line.end_segment_index,
-                    line.end_grapheme_index,
-                ),
-                width: line.width,
-                start: LayoutCursor {
-                    segment_index: line.start_segment_index,
-                    grapheme_index: line.start_grapheme_index,
-                },
-                end: LayoutCursor {
-                    segment_index: line.end_segment_index,
-                    grapheme_index: line.end_grapheme_index,
-                },
-            });
-        }),
-    );
-    debug_assert_eq!(line_count, expected_line_count);
+    let line_count = with_line_break_data(&prepared.core, Some(max_width), profile, |data| {
+        walk_prepared_lines(
+            data,
+            max_width,
+            profile,
+            Some(&mut |line: &InternalLayoutLine| {
+                lines.push(LayoutLine {
+                    text: build_line_text_cow(
+                        segments,
+                        kinds,
+                        line.start_segment_index,
+                        line.start_grapheme_index,
+                        line.end_segment_index,
+                        line.end_grapheme_index,
+                    ),
+                    width: line.width,
+                    start: LayoutCursor {
+                        segment_index: line.start_segment_index,
+                        grapheme_index: line.start_grapheme_index,
+                    },
+                    end: LayoutCursor {
+                        segment_index: line.end_segment_index,
+                        grapheme_index: line.end_grapheme_index,
+                    },
+                });
+            }),
+        )
+    });
 
     LayoutLinesResult {
         line_count,
@@ -107,8 +122,9 @@ pub fn layout_optimal(
     profile: &EngineProfile,
     params: &KnuthPlassParams,
 ) -> LayoutResult {
-    let data = to_line_break_data(&prepared.core);
-    let line_count = count_prepared_lines_optimal(&data, max_width, profile, params);
+    let line_count = with_line_break_data(&prepared.core, None, profile, |data| {
+        count_prepared_lines_optimal(data, max_width, profile, params)
+    });
     LayoutResult {
         line_count,
         height: line_count as f64 * line_height,
@@ -123,8 +139,6 @@ pub fn layout_with_lines_optimal<'a>(
     profile: &EngineProfile,
     params: &KnuthPlassParams,
 ) -> LayoutLinesResult<'a> {
-    let data = to_line_break_data(&prepared.core);
-
     if prepared.core.widths.is_empty() {
         return LayoutLinesResult {
             line_count: 0,
@@ -133,37 +147,39 @@ pub fn layout_with_lines_optimal<'a>(
         };
     }
 
-    let mut lines = Vec::new();
+    let mut lines = Vec::with_capacity(estimate_line_count(&prepared.core, max_width));
     let segments = &prepared.segments;
     let kinds = &prepared.core.kinds;
 
-    let line_count = walk_prepared_lines_optimal(
-        &data,
-        max_width,
-        profile,
-        params,
-        Some(&mut |line: &InternalLayoutLine| {
-            lines.push(LayoutLine {
-                text: build_line_text_cow(
-                    segments,
-                    kinds,
-                    line.start_segment_index,
-                    line.start_grapheme_index,
-                    line.end_segment_index,
-                    line.end_grapheme_index,
-                ),
-                width: line.width,
-                start: LayoutCursor {
-                    segment_index: line.start_segment_index,
-                    grapheme_index: line.start_grapheme_index,
-                },
-                end: LayoutCursor {
-                    segment_index: line.end_segment_index,
-                    grapheme_index: line.end_grapheme_index,
-                },
-            });
-        }),
-    );
+    let line_count = with_line_break_data(&prepared.core, None, profile, |data| {
+        walk_prepared_lines_optimal(
+            data,
+            max_width,
+            profile,
+            params,
+            Some(&mut |line: &InternalLayoutLine| {
+                lines.push(LayoutLine {
+                    text: build_line_text_cow(
+                        segments,
+                        kinds,
+                        line.start_segment_index,
+                        line.start_grapheme_index,
+                        line.end_segment_index,
+                        line.end_grapheme_index,
+                    ),
+                    width: line.width,
+                    start: LayoutCursor {
+                        segment_index: line.start_segment_index,
+                        grapheme_index: line.start_grapheme_index,
+                    },
+                    end: LayoutCursor {
+                        segment_index: line.end_segment_index,
+                        grapheme_index: line.end_grapheme_index,
+                    },
+                });
+            }),
+        )
+    });
 
     LayoutLinesResult {
         line_count,
@@ -213,13 +229,20 @@ pub fn layout_next_line<'a>(
     max_width: f64,
     profile: &EngineProfile,
 ) -> Option<LayoutLine<'a>> {
-    let data = to_line_break_data(&prepared.core);
+    if start.grapheme_index > 0 {
+        prepared.core.ensure_breakable_segment(
+            start.segment_index,
+            profile.prefer_prefix_widths_for_breakable_runs,
+        );
+    }
     let cursor = LineBreakCursor {
         segment_index: start.segment_index,
         grapheme_index: start.grapheme_index,
     };
 
-    let line = layout_next_line_range(&data, cursor, max_width, profile)?;
+    let line = with_line_break_data(&prepared.core, Some(max_width), profile, |data| {
+        layout_next_line_range(data, cursor, max_width, profile)
+    })?;
     let range = to_layout_line_range(&line);
 
     Some(LayoutLine {

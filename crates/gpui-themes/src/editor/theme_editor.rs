@@ -2,7 +2,7 @@ use super::color_field::ColorField;
 use super::color_field::all_color_fields;
 use super::misc::TRANSPARENT;
 use super::misc::editor_header_presets;
-use super::types::EditorTab;
+use super::types::{EditorTab, ExportFormat};
 use crate::showcase::ComponentShowcase;
 use crate::theme::{BuiltInThemePreset, Color, ColorGroup, EditorTheme, slugify_theme_name};
 use gpui::prelude::StatefulInteractiveElement;
@@ -18,7 +18,6 @@ use std::sync::OnceLock;
 
 #[derive(Clone)]
 struct ColorDetailText {
-    hex: SharedString,
     rgba: SharedString,
     hsl: SharedString,
 }
@@ -27,7 +26,6 @@ impl ColorDetailText {
     fn from_color(color: Color) -> Self {
         let (h, s, l) = color.to_hsl();
         Self {
-            hex: SharedString::from(color.to_hex_string()),
             rgba: SharedString::from(format!(
                 "RGBA: {}, {}, {}, {}",
                 color.r, color.g, color.b, color.a
@@ -60,28 +58,32 @@ pub struct ThemeEditor {
     pub color_picker: Option<Entity<ColorPickerView>>,
     /// Component showcase model
     pub showcase: Entity<ComponentShowcase>,
-    /// Export format (json or rust)
-    pub export_format: String,
+    /// Export format (json, rust, css, or tokens)
+    pub export_format: ExportFormat,
     /// Show color picker modal
     pub show_color_modal: bool,
     /// Field being edited in modal
     pub editing_field: Option<ColorField>,
+    /// Cached `SharedString` for `theme.name` to avoid per-frame `String` clones.
+    cached_theme_name: SharedString,
     /// Cached export format used to generate `cached_export_content`
-    cached_export_format: String,
+    cached_export_format: ExportFormat,
     /// Cached serialized export content for the export tab
     cached_export_content: SharedString,
     /// Cached export filename derived from theme name and format
     cached_export_filename: SharedString,
     /// Last file-export outcome shown in the export tab.
     export_status: Option<SharedString>,
-    /// Theme Arc that `cached_export_content` corresponds to
-    /// Set by edits; export content is regenerated only when it is viewed or used.
+    /// Set by edits; export content is regenerated lazily when the Export tab is viewed.
     export_cache_dirty: bool,
-    /// Cached WCAG AA badge string, refreshed whenever `self.theme` changes.
+    /// Cached WCAG AA badge string, refreshed lazily when the Export tab is active & dirty.
     cached_accessibility_badge: SharedString,
+    /// Whether `cached_accessibility_badge` needs recomputation from `self.theme`.
+    accessibility_badge_dirty: bool,
     /// Cached hex strings for color fields, keyed by field name
     hex_cache: HashMap<&'static str, SharedString>,
-    color_detail_cache: HashMap<&'static str, ColorDetailText>,
+    /// Cached RGBA/HSL detail strings for only the single active selected field.
+    selected_color_detail: Option<(&'static str, Color, ColorDetailText)>,
 }
 
 /// Stable element ID for a color group row.
@@ -164,15 +166,10 @@ impl ThemeEditor {
         let showcase = cx.new(|_| ComponentShowcase::new(theme.clone()));
 
         let hex_cache = Self::build_hex_cache(&theme);
-        let color_detail_cache = Self::build_color_detail_cache(&theme);
-        let cached_export_content =
-            SharedString::from(theme.to_json().unwrap_or_else(|e| format!("Error: {e}")));
-        let cached_export_filename =
-            SharedString::from(format!("{}_theme.json", slugify_theme_name(&theme.name)));
-        let cached_accessibility_badge = SharedString::from(theme.accessibility_badge());
+        let cached_theme_name = SharedString::from(theme.name.clone());
 
-        Self {
-            theme: theme.clone(),
+        let mut editor = Self {
+            theme,
             selected_group: ColorGroup::Base,
             selected_field_index: 0,
             current_tab: EditorTab::Colors,
@@ -180,18 +177,22 @@ impl ThemeEditor {
             expanded_sections: vec![SharedString::from("Base Colors")],
             color_picker: None,
             showcase,
-            export_format: "json".to_string(),
+            export_format: ExportFormat::Json,
             show_color_modal: false,
             editing_field: None,
-            cached_export_format: "json".to_string(),
-            cached_export_content,
-            cached_export_filename,
+            cached_theme_name,
+            cached_export_format: ExportFormat::Json,
+            cached_export_content: SharedString::default(),
+            cached_export_filename: SharedString::default(),
             export_status: None,
-            export_cache_dirty: false,
-            cached_accessibility_badge,
+            export_cache_dirty: true,
+            cached_accessibility_badge: SharedString::default(),
+            accessibility_badge_dirty: true,
             hex_cache,
-            color_detail_cache,
-        }
+            selected_color_detail: None,
+        };
+        editor.refresh_selected_color_detail();
+        editor
     }
 
     /// Get fields for a specific group
@@ -222,58 +223,61 @@ impl ThemeEditor {
 
     /// Build a fresh hex string cache from the given theme.
     fn build_hex_cache(theme: &Arc<EditorTheme>) -> HashMap<&'static str, SharedString> {
-        let mut cache = HashMap::new();
-        for &field in all_color_fields() {
+        let fields = all_color_fields();
+        let mut cache = HashMap::with_capacity(fields.len());
+        for &field in fields {
             let color = (field.getter)(theme);
             cache.insert(field.name, SharedString::from(color.to_hex_string()));
         }
         cache
     }
 
-    fn build_color_detail_cache(
-        theme: &Arc<EditorTheme>,
-    ) -> HashMap<&'static str, ColorDetailText> {
-        all_color_fields()
-            .iter()
-            .map(|field| {
-                (
-                    field.name,
-                    ColorDetailText::from_color((field.getter)(theme)),
-                )
-            })
-            .collect()
+    /// Refresh RGBA/HSL detail strings only for the currently selected color field.
+    fn refresh_selected_color_detail(&mut self) {
+        let Some(field) = self.current_field() else {
+            self.selected_color_detail = None;
+            return;
+        };
+        let color = (field.getter)(&self.theme);
+        if self
+            .selected_color_detail
+            .as_ref()
+            .is_some_and(|(name, cached_color, _)| *name == field.name && *cached_color == color)
+        {
+            return;
+        }
+        self.selected_color_detail = Some((field.name, color, ColorDetailText::from_color(color)));
     }
 
-    /// Refresh the export tab cache if the format or theme Arc has changed.
+    /// Refresh the export tab cache lazily when the Export tab is active and dirty.
     fn refresh_export_cache(&mut self) {
         if self.current_tab != EditorTab::Export {
             return;
         }
+        if self.accessibility_badge_dirty {
+            self.cached_accessibility_badge =
+                SharedString::new_static(self.theme.accessibility_badge_static());
+            self.accessibility_badge_dirty = false;
+        }
         if self.export_cache_dirty || self.cached_export_format != self.export_format {
-            self.cached_export_format.clone_from(&self.export_format);
-            let content = match self.export_format.as_str() {
-                "rust" => self.theme.to_rust_code(),
-                "css" => self.theme.to_css_variables(),
-                "tokens" => self
+            self.cached_export_format = self.export_format;
+            let content = match self.export_format {
+                ExportFormat::Rust => self.theme.to_rust_code(),
+                ExportFormat::Css => self.theme.to_css_variables(),
+                ExportFormat::Tokens => self
                     .theme
                     .to_style_dictionary_json()
                     .unwrap_or_else(|e| format!("Error: {e}")),
-                _ => self
+                ExportFormat::Json => self
                     .theme
                     .to_json()
                     .unwrap_or_else(|e| format!("Error: {e}")),
             };
             self.cached_export_content = SharedString::from(content);
-            let extension = match self.export_format.as_str() {
-                "rust" => "rs",
-                "css" => "css",
-                "tokens" => "tokens.json",
-                _ => "json",
-            };
             let filename = format!(
                 "{}_theme.{}",
                 slugify_theme_name(&self.theme.name),
-                extension
+                self.export_format.extension()
             );
             self.cached_export_filename = SharedString::from(filename);
             self.export_cache_dirty = false;
@@ -282,9 +286,13 @@ impl ThemeEditor {
 
     /// One-line WCAG AA badge for the export tab, backed by a cached
     /// [`EditorTheme::accessibility_badge`](crate::theme::EditorTheme::accessibility_badge)
-    /// snapshot refreshed only when the theme changes.
+    /// snapshot refreshed lazily when the Export tab is active.
     pub fn accessibility_badge(&self) -> SharedString {
-        self.cached_accessibility_badge.clone()
+        if self.accessibility_badge_dirty {
+            SharedString::new_static(self.theme.accessibility_badge_static())
+        } else {
+            self.cached_accessibility_badge.clone()
+        }
     }
 
     /// Update a color and sync to showcase
@@ -297,7 +305,7 @@ impl ThemeEditor {
         let mut theme = (*self.theme).clone();
         (field.setter)(&mut theme, color);
         self.theme = Arc::new(theme);
-        self.cached_accessibility_badge = SharedString::from(self.theme.accessibility_badge());
+        self.accessibility_badge_dirty = true;
         // Refresh cached hex for the changed field
         self.export_cache_dirty = true;
         let updated_color = (field.getter)(&self.theme);
@@ -305,9 +313,8 @@ impl ThemeEditor {
             field.name,
             SharedString::from(updated_color.to_hex_string()),
         );
-        self.color_detail_cache
-            .insert(field.name, ColorDetailText::from_color(updated_color));
-        // Export content depends on the theme, so refresh it
+        self.refresh_selected_color_detail();
+        // Export content depends on the theme; refreshes only if Export tab is active
         self.refresh_export_cache();
         // Update showcase with a cheap Arc clone
         let new_theme = self.theme.clone();
@@ -325,12 +332,13 @@ impl ThemeEditor {
                 .unwrap_or_default()
                 .to_theme(),
         );
-        self.cached_accessibility_badge = SharedString::from(self.theme.accessibility_badge());
+        self.cached_theme_name = SharedString::from(self.theme.name.clone());
+        self.accessibility_badge_dirty = true;
         // Rebuild the hex cache for the new preset theme
         self.hex_cache = Self::build_hex_cache(&self.theme);
-        self.color_detail_cache = Self::build_color_detail_cache(&self.theme);
+        self.refresh_selected_color_detail();
         self.export_cache_dirty = true;
-        // Export content depends on the theme, so refresh it
+        // Export content depends on the theme; refreshes only if Export tab is active
         self.refresh_export_cache();
         self.showcase.update(cx, |showcase, cx| {
             showcase.set_theme(self.theme.clone());
@@ -430,6 +438,7 @@ impl ThemeEditor {
                             move |this, _: &MouseUpEvent, _window, cx| {
                                 this.selected_group = group;
                                 this.selected_field_index = 0;
+                                this.refresh_selected_color_detail();
                                 cx.notify();
                             }
                         }),
@@ -484,6 +493,7 @@ impl ThemeEditor {
                         cx.listener({
                             move |this, _: &MouseUpEvent, _window, cx| {
                                 this.selected_field_index = idx;
+                                this.refresh_selected_color_detail();
                                 cx.notify();
                             }
                         }),
@@ -527,12 +537,20 @@ impl ThemeEditor {
 
         if let Some(field) = self.current_field() {
             let color = (field.getter)(&self.theme);
-
-            let detail = self
-                .color_detail_cache
+            let hex = self
+                .hex_cache
                 .get(field.name)
                 .cloned()
-                .unwrap_or_else(|| ColorDetailText::from_color(color));
+                .unwrap_or_else(|| SharedString::from(color.to_hex_string()));
+
+            let detail = match &self.selected_color_detail {
+                Some((name, cached_color, detail))
+                    if *name == field.name && *cached_color == color =>
+                {
+                    detail.clone()
+                }
+                _ => ColorDetailText::from_color(color),
+            };
 
             div().p_4().child(
                 VStack::new()
@@ -572,7 +590,7 @@ impl ThemeEditor {
                                     .color(theme.text_secondary.to_rgba()),
                             )
                             .child(
-                                Text::new(detail.hex.clone())
+                                Text::new(hex)
                                     .size(TextSize::Md)
                                     .weight(TextWeight::Medium)
                                     .color(theme.text_primary.to_rgba()),
@@ -581,13 +599,13 @@ impl ThemeEditor {
                     )
                     // RGBA display
                     .child(
-                        Text::new(detail.rgba.clone())
+                        Text::new(detail.rgba)
                             .size(TextSize::Sm)
                             .color(theme.text_muted.to_rgba()),
                     )
                     // HSL display
                     .child(
-                        Text::new(detail.hsl.clone())
+                        Text::new(detail.hsl)
                             .size(TextSize::Sm)
                             .color(theme.text_muted.to_rgba()),
                     )
@@ -660,9 +678,10 @@ impl ThemeEditor {
         self.refresh_export_cache();
 
         let theme = &self.theme;
-        let export_format = self.export_format.clone();
+        let export_format = self.export_format;
         let export_content = self.cached_export_content.clone();
         let export_status = self.export_status.clone();
+        let theme_name = self.cached_theme_name.clone();
 
         div().p_6().size_full().child(
             VStack::new()
@@ -678,7 +697,7 @@ impl ThemeEditor {
                                 .color(theme.text_primary.to_rgba()),
                         )
                         .child(
-                            Text::new(SharedString::from(self.theme.name.clone()))
+                            Text::new(theme_name)
                                 .size(TextSize::Md)
                                 .color(theme.text_primary.to_rgba()),
                         )
@@ -700,7 +719,7 @@ impl ThemeEditor {
                         )
                         .child(
                             Button::new("format-json", "JSON")
-                                .variant(if export_format == "json" {
+                                .variant(if export_format == ExportFormat::Json {
                                     ButtonVariant::Primary
                                 } else {
                                     ButtonVariant::Secondary
@@ -708,14 +727,14 @@ impl ThemeEditor {
                                 .size(ButtonSize::Sm)
                                 .build()
                                 .on_click(cx.listener(|this, _: &ClickEvent, _window, cx| {
-                                    this.export_format = "json".to_string();
+                                    this.export_format = ExportFormat::Json;
                                     this.refresh_export_cache();
                                     cx.notify();
                                 })),
                         )
                         .child(
                             Button::new("format-rust", "Rust")
-                                .variant(if export_format == "rust" {
+                                .variant(if export_format == ExportFormat::Rust {
                                     ButtonVariant::Primary
                                 } else {
                                     ButtonVariant::Secondary
@@ -723,14 +742,14 @@ impl ThemeEditor {
                                 .size(ButtonSize::Sm)
                                 .build()
                                 .on_click(cx.listener(|this, _: &ClickEvent, _window, cx| {
-                                    this.export_format = "rust".to_string();
+                                    this.export_format = ExportFormat::Rust;
                                     this.refresh_export_cache();
                                     cx.notify();
                                 })),
                         )
                         .child(
                             Button::new("format-css", "CSS")
-                                .variant(if export_format == "css" {
+                                .variant(if export_format == ExportFormat::Css {
                                     ButtonVariant::Primary
                                 } else {
                                     ButtonVariant::Secondary
@@ -738,14 +757,14 @@ impl ThemeEditor {
                                 .size(ButtonSize::Sm)
                                 .build()
                                 .on_click(cx.listener(|this, _: &ClickEvent, _window, cx| {
-                                    this.export_format = "css".to_string();
+                                    this.export_format = ExportFormat::Css;
                                     this.refresh_export_cache();
                                     cx.notify();
                                 })),
                         )
                         .child(
                             Button::new("format-tokens", "Tokens")
-                                .variant(if export_format == "tokens" {
+                                .variant(if export_format == ExportFormat::Tokens {
                                     ButtonVariant::Primary
                                 } else {
                                     ButtonVariant::Secondary
@@ -753,7 +772,7 @@ impl ThemeEditor {
                                 .size(ButtonSize::Sm)
                                 .build()
                                 .on_click(cx.listener(|this, _: &ClickEvent, _window, cx| {
-                                    this.export_format = "tokens".to_string();
+                                    this.export_format = ExportFormat::Tokens;
                                     this.refresh_export_cache();
                                     cx.notify();
                                 })),
@@ -804,15 +823,31 @@ impl ThemeEditor {
                                     this.refresh_export_cache();
                                     let content = this.cached_export_content.to_string();
                                     let filename = this.cached_export_filename.to_string();
-                                    if let Err(error) = std::fs::write(&filename, content) {
-                                        this.export_status = Some(SharedString::from(format!(
-                                            "Could not save {filename}: {error}"
-                                        )));
-                                    } else {
-                                        this.export_status =
-                                            Some(SharedString::from(format!("Saved {filename}")));
-                                    }
+                                    this.export_status =
+                                        Some(SharedString::from(format!("Saving {filename}...")));
                                     cx.notify();
+                                    cx.spawn(async move |this: WeakEntity<Self>, cx| {
+                                        let (filename, write_result) = cx
+                                            .background_executor()
+                                            .spawn(async move {
+                                                let result = std::fs::write(&filename, content);
+                                                (filename, result)
+                                            })
+                                            .await;
+                                        let status = match write_result {
+                                            Ok(()) => {
+                                                SharedString::from(format!("Saved {filename}"))
+                                            }
+                                            Err(error) => SharedString::from(format!(
+                                                "Could not save {filename}: {error}"
+                                            )),
+                                        };
+                                        let _ = this.update(cx, |editor, cx| {
+                                            editor.export_status = Some(status);
+                                            cx.notify();
+                                        });
+                                    })
+                                    .detach();
                                 })),
                         )
                         .when_some(export_status, |row, status| {
@@ -1143,5 +1178,17 @@ mod theme_editor_tests {
         let label2 = field_edit_label(&field);
         assert_eq!(label1.as_ref(), format!("Edit: {}", field.name));
         assert_eq!(label1, label2);
+    }
+
+    #[test]
+    fn test_export_format_copy_and_extensions() {
+        use super::ExportFormat;
+        let fmt = ExportFormat::default();
+        assert_eq!(fmt, ExportFormat::Json);
+        assert_eq!(fmt, "json");
+        assert_eq!(ExportFormat::Json.extension(), "json");
+        assert_eq!(ExportFormat::Rust.extension(), "rs");
+        assert_eq!(ExportFormat::Css.extension(), "css");
+        assert_eq!(ExportFormat::Tokens.extension(), "tokens.json");
     }
 }

@@ -25,9 +25,15 @@ name = "gpui_miniapp"
 path = "src/lib.rs"
 
 [features]
-default = ["builder"]
+default = ["bundled-fonts"]
 autoeq = []
 builder = ["dep:gpui-builder"]
+# Embed the full 9-TTF UI/code/symbol font bundle (~2.3 MB). Enabled by default
+# so existing apps and visual parity harnesses keep identical font coverage.
+bundled-fonts = []
+# Lightweight alternative embedding only IBM Plex Sans Regular (~196 KB) for
+# minimal WASM apps that disable default features.
+minimal-font = []
 gpu-2d = []
 gpu-3d = []
 reqwest = []

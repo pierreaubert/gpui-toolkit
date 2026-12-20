@@ -1,5 +1,5 @@
 use super::to::to_layout_line_range;
-use super::to::to_line_break_data;
+use super::to::with_line_break_data;
 use super::types::LayoutLineRange;
 use super::types::PreparedTextWithSegments;
 use crate::line_break::{
@@ -14,20 +14,20 @@ pub fn walk_line_ranges(
     profile: &EngineProfile,
     mut on_line: impl FnMut(&LayoutLineRange),
 ) -> usize {
-    let data = to_line_break_data(&prepared.core);
-
     if prepared.core.widths.is_empty() {
         return 0;
     }
 
-    walk_prepared_lines(
-        &data,
-        max_width,
-        profile,
-        Some(&mut |line: &InternalLayoutLine| {
-            on_line(&to_layout_line_range(line));
-        }),
-    )
+    with_line_break_data(&prepared.core, Some(max_width), profile, |data| {
+        walk_prepared_lines(
+            data,
+            max_width,
+            profile,
+            Some(&mut |line: &InternalLayoutLine| {
+                on_line(&to_layout_line_range(line));
+            }),
+        )
+    })
 }
 
 /// Iterate line ranges using Knuth-Plass optimal line breaking.
@@ -38,19 +38,19 @@ pub fn walk_line_ranges_optimal(
     params: &KnuthPlassParams,
     mut on_line: impl FnMut(&LayoutLineRange),
 ) -> usize {
-    let data = to_line_break_data(&prepared.core);
-
     if prepared.core.widths.is_empty() {
         return 0;
     }
 
-    walk_prepared_lines_optimal(
-        &data,
-        max_width,
-        profile,
-        params,
-        Some(&mut |line: &InternalLayoutLine| {
-            on_line(&to_layout_line_range(line));
-        }),
-    )
+    with_line_break_data(&prepared.core, None, profile, |data| {
+        walk_prepared_lines_optimal(
+            data,
+            max_width,
+            profile,
+            params,
+            Some(&mut |line: &InternalLayoutLine| {
+                on_line(&to_layout_line_range(line));
+            }),
+        )
+    })
 }

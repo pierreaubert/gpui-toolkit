@@ -14,6 +14,7 @@ struct Node {
     max: [f64; 3],
     first: u32,
     count: u32,
+    min_cell: u32,
 }
 
 pub(crate) struct StencilLocator<'a> {
@@ -99,7 +100,7 @@ impl<'a> StencilLocator<'a> {
         if count > 0 {
             nodes.push(Node::default());
             if count <= LEAF_CELLS {
-                let _ = Self::build_leaf(dataset, &cells, &mut nodes, 0, 0, count);
+                let _ = Self::build_leaf(dataset, &mut cells, &mut nodes, 0, 0, count);
             } else {
                 // Pack 10-bit quantized 3D cell centroids into one u32 alongside cell id
                 // (`(u32, u32)` = 8 bytes/cell) so `select_nth_unstable_by` never recomputes
@@ -153,12 +154,16 @@ impl<'a> StencilLocator<'a> {
 
     fn build_leaf(
         dataset: &DataSet,
-        cells: &[u32],
+        cells: &mut [u32],
         nodes: &mut [Node],
         node: usize,
         first: usize,
         count: usize,
-    ) -> ([f64; 3], [f64; 3]) {
+    ) -> ([f64; 3], [f64; 3], u32) {
+        // Keep leaf cells in ascending id order so `min_cell` is `cells[first]`
+        // and the first hit inside a leaf immediately terminates the leaf scan.
+        cells[first..first + count].sort_unstable();
+        let min_cell = cells[first];
         let mut min = [f64::INFINITY; 3];
         let mut max = [f64::NEG_INFINITY; 3];
         for &cell in &cells[first..first + count] {
@@ -174,8 +179,9 @@ impl<'a> StencilLocator<'a> {
             max: hi,
             first: first as u32,
             count: count as u32,
+            min_cell,
         };
-        (min, max)
+        (min, max, min_cell)
     }
 
     fn build(
@@ -186,7 +192,7 @@ impl<'a> StencilLocator<'a> {
         node: usize,
         first: usize,
         count: usize,
-    ) -> ([f64; 3], [f64; 3]) {
+    ) -> ([f64; 3], [f64; 3], u32) {
         if count <= LEAF_CELLS {
             for (dst, &(_, cell)) in cells[first..first + count]
                 .iter_mut()
@@ -215,19 +221,21 @@ impl<'a> StencilLocator<'a> {
         });
         let left = nodes.len();
         nodes.extend([Node::default(); 2]);
-        let (min_l, max_l) = Self::build(dataset, keys, cells, nodes, left, first, mid);
-        let (min_r, max_r) =
+        let (min_l, max_l, min_cell_l) = Self::build(dataset, keys, cells, nodes, left, first, mid);
+        let (min_r, max_r, min_cell_r) =
             Self::build(dataset, keys, cells, nodes, left + 1, first + mid, count - mid);
         let min = std::array::from_fn(|a| min_l[a].min(min_r[a]));
         let max = std::array::from_fn(|a| max_l[a].max(max_r[a]));
+        let min_cell = min_cell_l.min(min_cell_r);
         let (lo, hi) = expanded(min, max);
         nodes[node] = Node {
             min: lo,
             max: hi,
             first: left as u32,
             count: 0,
+            min_cell,
         };
-        (min, max)
+        (min, max, min_cell)
     }
 
     pub(crate) fn has_volume(&self) -> bool {
@@ -315,22 +323,38 @@ impl<'a> StencilLocator<'a> {
         while len > 0 {
             len -= 1;
             let node = self.nodes[stack[len]];
-            if !contains(node.min, node.max, p) {
+            if node.min_cell as usize >= best_cell || !contains(node.min, node.max, p) {
                 continue;
             }
             if node.count == 0 {
-                let first = node.first as usize;
-                stack[len] = first + 1;
-                stack[len + 1] = first;
-                len += 2;
+                let left = node.first as usize;
+                let right = left + 1;
+                let left_min = self.nodes[left].min_cell as usize;
+                let right_min = self.nodes[right].min_cell as usize;
+                // Push the higher `min_cell` child first so the lower-id subtree
+                // is popped first, tightening `best_cell` earlier for pruning.
+                let (second, second_min, first_visit, first_min) = if left_min <= right_min {
+                    (right, right_min, left, left_min)
+                } else {
+                    (left, left_min, right, right_min)
+                };
+                if second_min < best_cell {
+                    stack[len] = second;
+                    len += 1;
+                }
+                if first_min < best_cell {
+                    stack[len] = first_visit;
+                    len += 1;
+                }
                 continue;
             }
             let first = node.first as usize;
             let count = node.count as usize;
-            for &cell_u32 in &self.cells[first..first + count] {
+            'leaf: for &cell_u32 in &self.cells[first..first + count] {
                 let cell = cell_u32 as usize;
                 if cell >= best_cell {
-                    continue;
+                    // Leaf cells are sorted in ascending id order.
+                    break;
                 }
                 let kind = self.dataset.cells.types[cell];
                 if kind != CellType::Tetra {
@@ -356,7 +380,7 @@ impl<'a> StencilLocator<'a> {
                         if cell == self.first_cell {
                             return (best, Some(best_cell));
                         }
-                        break;
+                        break 'leaf;
                     }
                 }
             }
@@ -426,15 +450,24 @@ pub(crate) fn barycentric(tet: [[f64; 3]; 4], p: [f64; 3]) -> Option<[f64; 4]> {
             + mm[0][2] * (mm[1][0] * mm[2][1] - mm[1][1] * mm[2][0]))
             / det
     };
-    let w = [solve(0), solve(1), solve(2)];
-    let weights = [1.0 - w[0] - w[1] - w[2], w[0], w[1], w[2]];
-    if !weights
-        .iter()
-        .all(|&x| x.is_finite() && (-1e-9..=1.0 + 1e-9).contains(&x))
-    {
+    let in_bounds = |x: f64| x.is_finite() && (-1e-9..=1.0 + 1e-9).contains(&x);
+    let w0 = solve(0);
+    if !in_bounds(w0) {
         return None;
     }
-    let weights = weights.map(|w| w.max(0.0));
+    let w1 = solve(1);
+    if !in_bounds(w1) {
+        return None;
+    }
+    let w2 = solve(2);
+    if !in_bounds(w2) {
+        return None;
+    }
+    let w_root = 1.0 - w0 - w1 - w2;
+    if !in_bounds(w_root) {
+        return None;
+    }
+    let weights = [w_root, w0, w1, w2].map(|w| w.max(0.0));
     let sum: f64 = weights.iter().sum();
     Some(weights.map(|w| w / sum))
 }
@@ -596,5 +629,43 @@ mod tests {
         assert!(locator.has_volume());
         assert_eq!(locator.cells.capacity(), 0);
         assert_eq!(locator.nodes.capacity(), 0);
+    }
+
+    #[test]
+    fn min_cell_subtree_pruning_preserves_lowest_cell_priority_across_many_leaves() {
+        // 200 overlapping tetrahedra spread across spatial offsets so multiple
+        // BVH leaves overlap the query point, with cell 17 as the lowest valid hit.
+        let mut positions = Vec::new();
+        let mut cells = Vec::new();
+        for cell in 0..200u32 {
+            let base = positions.len() as u32;
+            let shift = f64::from(cell % 10) * 0.05;
+            let extent = if cell == 17 { 5.0 } else { 2.0 };
+            positions.extend([
+                [shift, shift, shift],
+                [shift + extent, shift, shift],
+                [shift, shift + extent, shift],
+                [shift, shift, shift + extent],
+            ]);
+            cells.push([base, base + 1, base + 2, base + 3]);
+        }
+        let refs: Vec<(CellType, &[u32])> = cells
+            .iter()
+            .map(|nodes| (CellType::Tetra, nodes.as_slice()))
+            .collect();
+        let dataset = DataSet::new("multi-leaf-overlap", positions, Cells::from_cells(&refs));
+        // Mask out cells 0..17 so cell 17 is the first supported containing cell.
+        let mut mask = vec![true; dataset.point_count()];
+        for cell in 0..17usize {
+            mask[cell * 4] = false;
+        }
+        let locator = StencilLocator::new(&dataset, Some(&mask));
+        for p in [[0.5, 0.5, 0.5], [1.0, 0.6, 0.6], [0.45, 0.45, 0.45]] {
+            assert_eq!(
+                locator.weights(p),
+                reference(&dataset, Some(&mask), p),
+                "mismatch at {p:?}"
+            );
+        }
     }
 }

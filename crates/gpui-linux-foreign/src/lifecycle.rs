@@ -3,10 +3,10 @@
 // Rust guideline compliant 2026-02-21
 
 use gpui_foreign_parent::{EditorHandle, EditorHandleExhausted, OwnedEditorRegistry};
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::marker::PhantomData;
 use std::ops::Deref;
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 use std::sync::OnceLock;
 use std::thread::{ThreadId, current};
 
@@ -96,6 +96,104 @@ impl AttachGuard {
 impl Drop for AttachGuard {
     fn drop(&mut self) {
         let _ = ATTACHING.try_with(|flag| flag.set(false));
+    }
+}
+
+/// Single-thread `Weak`-backed slot for sharing a platform/GPU/text/`AppCell`
+/// context across concurrent foreign editors on the host UI thread.
+///
+/// When the last editor closes, the strong count drops to zero and the context
+/// is released automatically.
+#[cfg_attr(
+    not(target_os = "linux"),
+    allow(dead_code, reason = "used by the Linux X11 foreign backend")
+)]
+pub(crate) struct SharedContextSlot<T> {
+    inner: RefCell<Weak<T>>,
+}
+
+#[cfg_attr(
+    not(target_os = "linux"),
+    allow(dead_code, reason = "used by the Linux X11 foreign backend")
+)]
+impl<T> SharedContextSlot<T> {
+    pub(crate) const fn new() -> Self {
+        Self {
+            inner: RefCell::new(Weak::new()),
+        }
+    }
+
+    /// Return the live shared context, or initialize one with `init`.
+    ///
+    /// A failing `init` leaves the slot untouched.
+    pub(crate) fn get_or_try_init<E>(
+        &self,
+        init: impl FnOnce() -> Result<T, E>,
+    ) -> Result<Rc<T>, E> {
+        if let Some(existing) = self.inner.borrow().upgrade() {
+            return Ok(existing);
+        }
+        let created = Rc::new(init()?);
+        *self.inner.borrow_mut() = Rc::downgrade(&created);
+        Ok(created)
+    }
+}
+
+/// Keyed `Weak`-backed cache for sharing platform/GPU/text/`AppCell` contexts
+/// across concurrent editors that share a host key (such as a Wayland
+/// `(wl_display*, wl_surface*)` pair).
+///
+/// Dead `Weak` entries are pruned lazily on access so closed parents leave no
+/// stale entries behind.
+#[cfg_attr(
+    not(target_os = "linux"),
+    allow(dead_code, reason = "used by the Linux Wayland foreign backend")
+)]
+pub(crate) struct SharedContextMap<K, T> {
+    entries: RefCell<Vec<(K, Weak<T>)>>,
+}
+
+#[cfg_attr(
+    not(target_os = "linux"),
+    allow(dead_code, reason = "used by the Linux Wayland foreign backend")
+)]
+impl<K: Copy + Eq, T> SharedContextMap<K, T> {
+    pub(crate) const fn new() -> Self {
+        Self {
+            entries: RefCell::new(Vec::new()),
+        }
+    }
+
+    /// Return the live shared context for `key`, or initialize one with `init`.
+    ///
+    /// A failing `init` leaves the map unchanged.
+    pub(crate) fn get_or_try_init<E>(
+        &self,
+        key: K,
+        init: impl FnOnce() -> Result<T, E>,
+    ) -> Result<Rc<T>, E> {
+        {
+            let mut entries = self.entries.borrow_mut();
+            let mut found = None;
+            entries.retain(|(entry_key, weak)| {
+                if let Some(strong) = weak.upgrade() {
+                    if *entry_key == key && found.is_none() {
+                        found = Some(strong);
+                    }
+                    true
+                } else {
+                    false
+                }
+            });
+            if let Some(existing) = found {
+                return Ok(existing);
+            }
+        }
+        let created = Rc::new(init()?);
+        self.entries
+            .borrow_mut()
+            .push((key, Rc::downgrade(&created)));
+        Ok(created)
     }
 }
 
@@ -375,5 +473,109 @@ mod tests {
         });
         result.unwrap_err();
         assert!(AttachGuard::enter().is_some());
+    }
+
+    #[test]
+    fn shared_context_slot_reuses_live_instance_and_recreates_after_last_drop() {
+        let slot = SharedContextSlot::new();
+        let mut init_calls = 0usize;
+
+        let first = slot
+            .get_or_try_init(|| -> Result<usize, ()> {
+                init_calls += 1;
+                Ok(init_calls)
+            })
+            .unwrap();
+        let second = slot
+            .get_or_try_init(|| -> Result<usize, ()> {
+                init_calls += 1;
+                Ok(init_calls)
+            })
+            .unwrap();
+        assert_eq!(init_calls, 1);
+        assert!(Rc::ptr_eq(&first, &second));
+
+        drop(first);
+        let third = slot
+            .get_or_try_init(|| -> Result<usize, ()> {
+                init_calls += 1;
+                Ok(init_calls)
+            })
+            .unwrap();
+        assert_eq!(init_calls, 1);
+        assert!(Rc::ptr_eq(&second, &third));
+
+        drop(second);
+        drop(third);
+        let recreated = slot
+            .get_or_try_init(|| -> Result<usize, ()> {
+                init_calls += 1;
+                Ok(init_calls)
+            })
+            .unwrap();
+        assert_eq!(init_calls, 2);
+        assert_eq!(*recreated, 2);
+    }
+
+    #[test]
+    fn shared_context_slot_leaves_slot_empty_on_init_error() {
+        let slot: SharedContextSlot<usize> = SharedContextSlot::new();
+        assert_eq!(
+            slot.get_or_try_init(|| Err("no display")),
+            Err("no display")
+        );
+        let created = slot.get_or_try_init(|| Ok::<_, &str>(7)).unwrap();
+        assert_eq!(*created, 7);
+    }
+
+    #[test]
+    fn shared_context_map_shares_per_key_and_prunes_dead_entries() {
+        let map: SharedContextMap<(usize, usize), usize> = SharedContextMap::new();
+        let mut init_calls = 0usize;
+
+        let a1 = map
+            .get_or_try_init((1, 10), || -> Result<usize, ()> {
+                init_calls += 1;
+                Ok(init_calls)
+            })
+            .unwrap();
+        let a2 = map
+            .get_or_try_init((1, 10), || -> Result<usize, ()> {
+                init_calls += 1;
+                Ok(init_calls)
+            })
+            .unwrap();
+        assert_eq!(init_calls, 1);
+        assert!(Rc::ptr_eq(&a1, &a2));
+
+        let b1 = map
+            .get_or_try_init((1, 20), || -> Result<usize, ()> {
+                init_calls += 1;
+                Ok(init_calls)
+            })
+            .unwrap();
+        assert_eq!(init_calls, 2);
+        assert!(!Rc::ptr_eq(&a1, &b1));
+        assert_eq!(map.entries.borrow().len(), 2);
+
+        drop(a1);
+        drop(a2);
+        // Accessing key B prunes the dead entry for key A.
+        let b2 = map
+            .get_or_try_init((1, 20), || -> Result<usize, ()> {
+                init_calls += 1;
+                Ok(init_calls)
+            })
+            .unwrap();
+        assert_eq!(init_calls, 2);
+        assert!(Rc::ptr_eq(&b1, &b2));
+        assert_eq!(map.entries.borrow().len(), 1);
+
+        // Failed init leaves map unchanged.
+        assert_eq!(
+            map.get_or_try_init((2, 30), || Err("missing")),
+            Err("missing")
+        );
+        assert_eq!(map.entries.borrow().len(), 1);
     }
 }

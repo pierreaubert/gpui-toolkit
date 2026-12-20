@@ -2,6 +2,7 @@ use gpui::Rgba;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::fmt::Write as _;
+use std::sync::Arc;
 
 /// Helper to create Rgba with alpha
 pub(super) fn rgba(hex: u32, alpha: f32) -> Rgba {
@@ -91,7 +92,7 @@ pub(crate) struct LogTickCacheStats {
 /// the cap re-generated every vector on every render.
 #[derive(Default)]
 struct LogTickCache {
-    entries: HashMap<(u64, u64), Vec<f64>>,
+    entries: HashMap<(u64, u64), Arc<[f64]>>,
     order: std::collections::VecDeque<(u64, u64)>,
     retained_bytes: usize,
     high_water_bytes: usize,
@@ -101,20 +102,20 @@ struct LogTickCache {
 }
 
 fn log_tick_charge(ticks: &[f64]) -> usize {
-    // Key (16) + Vec header (24) + map slot slack (32) + payload.
+    // Key (16) + Arc slice fat ptr + control block (32) + map slot slack (24) + payload.
     72 + std::mem::size_of_val(ticks)
 }
 
 impl LogTickCache {
-    fn get(&mut self, key: &(u64, u64)) -> Option<Vec<f64>> {
-        let ticks = self.entries.get(key)?.clone();
+    fn get(&mut self, key: &(u64, u64)) -> Option<Arc<[f64]>> {
+        let ticks = Arc::clone(self.entries.get(key)?);
         self.hits = self.hits.saturating_add(1);
         self.order.retain(|candidate| candidate != key);
         self.order.push_back(*key);
         Some(ticks)
     }
 
-    fn insert(&mut self, key: (u64, u64), ticks: Vec<f64>) {
+    fn insert(&mut self, key: (u64, u64), ticks: Arc<[f64]>) {
         let charge = log_tick_charge(&ticks);
         if charge > MAX_LOG_TICK_CACHE_BYTES {
             self.evictions = self.evictions.saturating_add(1);
@@ -185,18 +186,19 @@ pub(crate) fn trim_log_tick_cache() {
     LOG_TICK_CACHE.with(|cache| cache.borrow_mut().trim());
 }
 
-/// Generate smart tick values for log scales to prevent label collision
-/// Shows 1,2,3,4,5,10,20,30,40,50,100,... pattern
-pub(super) fn generate_log_ticks(min: f64, max: f64) -> Vec<f64> {
+/// Generate smart tick values for log scales to prevent label collision.
+/// Shows 1,2,3,4,5,10,20,30,40,50,100,... pattern and returns a shared `Arc<[f64]>`
+/// so cache hits incur zero `Vec` allocations.
+pub(super) fn generate_log_ticks(min: f64, max: f64) -> Arc<[f64]> {
     let key = (min.to_bits(), max.to_bits());
     LOG_TICK_CACHE.with(|cache| {
         if let Some(cached) = cache.borrow_mut().get(&key) {
             return cached;
         }
-        let ticks = generate_log_ticks_uncached(min, max);
+        let ticks: Arc<[f64]> = Arc::from(generate_log_ticks_uncached(min, max));
         let mut cache = cache.borrow_mut();
         cache.misses = cache.misses.saturating_add(1);
-        cache.insert(key, ticks.clone());
+        cache.insert(key, Arc::clone(&ticks));
         ticks
     })
 }
@@ -317,9 +319,10 @@ mod tests {
     fn test_generate_log_ticks_cache_reuse() {
         // Populate the cache.
         let first = generate_log_ticks(10.0, 1_000.0);
-        // Second call should return a clone of the cached vector.
+        // Second call should return the same shared Arc without cloning the Vec.
         let second = generate_log_ticks(10.0, 1_000.0);
         assert_eq!(first, second);
+        assert!(Arc::ptr_eq(&first, &second));
     }
 
     #[test]

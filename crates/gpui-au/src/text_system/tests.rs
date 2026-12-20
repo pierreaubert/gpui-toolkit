@@ -4,6 +4,7 @@ use gpui::{DevicePixels, FontRun, GlyphId, point, px, size};
 
 fn empty_state() -> AuTextSystemState {
     AuTextSystemState {
+        instance_id: next_text_system_instance_id(),
         memory_source: MemSource::empty(),
         system_source: SystemSource::new(),
         fonts: Vec::new(),
@@ -218,5 +219,42 @@ fn rasterize_glyph_reuses_caller_buffer() {
         bitmap.as_ptr(),
         allocation,
         "second rasterization should reuse the caller-buffer allocation"
+    );
+}
+
+#[test]
+fn glyph_font_cache_isolates_distinct_text_system_instances() {
+    let mut first = empty_state();
+    let mut second = empty_state();
+    let Some(first_id) = load_system_family(&mut first, "Helvetica") else {
+        return;
+    };
+    let Some(second_id) = load_system_family(&mut second, "Courier") else {
+        return;
+    };
+    assert_eq!(first_id, FontId(0));
+    assert_eq!(second_id, FontId(0));
+
+    let first_ct = first.glyph_font(first_id, px(14.0));
+    let second_ct = second.glyph_font(second_id, px(14.0));
+    assert_ne!(
+        first_ct.postscript_name(),
+        second_ct.postscript_name(),
+        "distinct AuTextSystem instances must not collide on FontId(0) in GLYPH_FONT_CACHE"
+    );
+
+    let first_instance_id = first.instance_id;
+    drop(first);
+    let has_dropped_entries = GLYPH_FONT_CACHE.with(|cache| {
+        let cache = cache.borrow();
+        cache
+            .current
+            .keys()
+            .chain(cache.previous.keys())
+            .any(|&(inst, _, _)| inst == first_instance_id)
+    });
+    assert!(
+        !has_dropped_entries,
+        "dropping AuTextSystemState must evict its thread-local GLYPH_FONT_CACHE entries"
     );
 }

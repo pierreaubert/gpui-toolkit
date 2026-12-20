@@ -944,21 +944,46 @@ class Scene2DPatch:
             raise ValueError("Scene2D patch surfaces must have the same id")
         if current.revision != previous.revision + 1:
             raise ValueError("Scene2D patch scenes must have consecutive revisions")
-        old = {node.to_spec()["id"]: node.to_spec() for node in previous.nodes}
-        new = {node.to_spec()["id"]: node.to_spec() for node in current.nodes}
-        upsert = [value for node_id, value in new.items() if old.get(node_id) != value]
-        remove = [node_id for node_id in old if node_id not in new]
-        old_scene, new_scene = previous.scene_spec(), current.scene_spec()
+        old_specs: dict[str, dict[str, Any]] = {}
+        for node in previous.nodes:
+            spec = node.to_spec()
+            old_specs[spec["id"]] = spec
+        upsert: list[dict[str, Any]] = []
+        for node in current.nodes:
+            spec = node.to_spec()
+            node_id = spec["id"]
+            old_spec = old_specs.pop(node_id, _UNSET)
+            if old_spec != spec:
+                upsert.append(spec)
+        remove = list(old_specs)
+        old_view_box = {
+            "x": 0.0,
+            "y": 0.0,
+            "width": float(previous.width),
+            "height": float(previous.height),
+        }
+        new_view_box = {
+            "x": 0.0,
+            "y": 0.0,
+            "width": float(current.width),
+            "height": float(current.height),
+        }
+        old_grid = None if previous.grid is None else previous.grid.to_spec()
+        new_grid = None if current.grid is None else current.grid.to_spec()
+        old_input = previous.input.to_spec()
+        new_input = current.input.to_spec()
+        old_background = _brush_spec(previous.background)
+        new_background = _brush_spec(current.background)
+        old_semantic = None if previous.semantic is None else previous.semantic.to_spec()
+        new_semantic = None if current.semantic is None else current.semantic.to_spec()
         return cls(
             id=current.id, base_revision=previous.revision, revision=current.revision,
             upsert=upsert, remove=remove,
-            view_box=new_scene["view_box"] if old_scene["view_box"] != new_scene["view_box"] else None,
-            grid=new_scene["grid"] if old_scene["grid"] != new_scene["grid"] else _UNSET,
-            input=new_scene["input"] if old_scene["input"] != new_scene["input"] else _UNSET,
-            background=(new_scene["background"]
-                        if old_scene["background"] != new_scene["background"] else _UNSET),
-            semantic=(new_scene["semantic"]
-                      if old_scene["semantic"] != new_scene["semantic"] else _UNSET),
+            view_box=new_view_box if old_view_box != new_view_box else None,
+            grid=new_grid if old_grid != new_grid else _UNSET,
+            input=new_input if old_input != new_input else _UNSET,
+            background=new_background if old_background != new_background else _UNSET,
+            semantic=new_semantic if old_semantic != new_semantic else _UNSET,
         )
 
     def to_op(self) -> dict[str, Any]:

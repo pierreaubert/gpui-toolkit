@@ -7,7 +7,9 @@ use gpui::{Bounds, CustomDraw, Pixels};
 use gpui_wgpu::{WgpuContext, WgpuCustomDraw, WgpuCustomDrawAdapter};
 use std::borrow::Cow;
 use std::cell::RefCell;
-use std::rc::Rc;
+use std::collections::HashMap;
+use std::rc::{Rc, Weak};
+use std::sync::Arc;
 use web_time::Instant;
 
 #[repr(C)]
@@ -18,9 +20,134 @@ struct MeshUniform {
     style: [f32; 4],
 }
 
+/// Compiled WGSL shader pipelines and bind group layout shared across
+/// geometry swaps and mesh renderers on the same `(wgpu::Device, TextureFormat)`.
+struct WgpuMeshPipelines {
+    bind_group_layout: wgpu::BindGroupLayout,
+    fill_pipeline: wgpu::RenderPipeline,
+    line_pipeline: wgpu::RenderPipeline,
+}
+
+thread_local! {
+    /// WGPU custom draws execute on GPUI's render thread. A weak registry
+    /// keyed by `(device_ptr, target_format)` reuses compiled pipelines across
+    /// geometry swaps and sibling renderers without extending a device's lifetime.
+    static WGPU_MESH_PIPELINES: RefCell<HashMap<(usize, wgpu::TextureFormat), Weak<WgpuMeshPipelines>>> =
+        RefCell::default();
+}
+
+fn cached_mesh_pipelines(
+    ctx: &WgpuContext,
+    target_format: wgpu::TextureFormat,
+) -> Rc<WgpuMeshPipelines> {
+    let device_id = Arc::as_ptr(&ctx.device) as usize;
+    let key = (device_id, target_format);
+    WGPU_MESH_PIPELINES.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        cache.retain(|_, entry| entry.upgrade().is_some());
+        if let Some(pipelines) = cache.get(&key).and_then(Weak::upgrade) {
+            return pipelines;
+        }
+
+        let bind_group_layout =
+            ctx.device
+                .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                    label: Some("mesh_bind_group_layout"),
+                    entries: &[
+                        wgpu::BindGroupLayoutEntry {
+                            binding: 0,
+                            visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                            ty: wgpu::BindingType::Buffer {
+                                ty: wgpu::BufferBindingType::Uniform,
+                                has_dynamic_offset: false,
+                                min_binding_size: None,
+                            },
+                            count: None,
+                        },
+                        wgpu::BindGroupLayoutEntry {
+                            binding: 1,
+                            visibility: wgpu::ShaderStages::VERTEX,
+                            ty: wgpu::BindingType::Buffer {
+                                ty: wgpu::BufferBindingType::Storage { read_only: true },
+                                has_dynamic_offset: false,
+                                min_binding_size: None,
+                            },
+                            count: None,
+                        },
+                    ],
+                });
+        let shader = ctx
+            .device
+            .create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("mesh_shader"),
+                source: wgpu::ShaderSource::Wgsl(MESH_WGSL.into()),
+            });
+        let pipeline_layout = ctx
+            .device
+            .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("mesh_pipeline_layout"),
+                bind_group_layouts: &[Some(&bind_group_layout)],
+                immediate_size: 0,
+            });
+        let vertex_layout = wgpu::VertexBufferLayout {
+            array_stride: std::mem::size_of::<[f32; 3]>() as u64,
+            step_mode: wgpu::VertexStepMode::Vertex,
+            attributes: &[wgpu::VertexAttribute {
+                format: wgpu::VertexFormat::Float32x3,
+                offset: 0,
+                shader_location: 0,
+            }],
+        };
+        let make_pipeline = |topology, fragment_entry| {
+            ctx.device
+                .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                    label: Some("mesh_pipeline"),
+                    layout: Some(&pipeline_layout),
+                    vertex: wgpu::VertexState {
+                        module: &shader,
+                        entry_point: Some("vertex"),
+                        buffers: std::slice::from_ref(&vertex_layout),
+                        compilation_options: Default::default(),
+                    },
+                    primitive: wgpu::PrimitiveState {
+                        topology,
+                        strip_index_format: None,
+                        front_face: wgpu::FrontFace::Ccw,
+                        cull_mode: None,
+                        unclipped_depth: false,
+                        polygon_mode: wgpu::PolygonMode::Fill,
+                        conservative: false,
+                    },
+                    depth_stencil: None,
+                    multisample: wgpu::MultisampleState::default(),
+                    fragment: Some(wgpu::FragmentState {
+                        module: &shader,
+                        entry_point: Some(fragment_entry),
+                        targets: &[Some(wgpu::ColorTargetState {
+                            format: target_format,
+                            blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                            write_mask: wgpu::ColorWrites::ALL,
+                        })],
+                        compilation_options: Default::default(),
+                    }),
+                    cache: None,
+                    multiview_mask: None,
+                })
+        };
+        let pipelines = Rc::new(WgpuMeshPipelines {
+            bind_group_layout,
+            fill_pipeline: make_pipeline(wgpu::PrimitiveTopology::TriangleList, "fragment"),
+            line_pipeline: make_pipeline(wgpu::PrimitiveTopology::LineList, "line_fragment"),
+        });
+        cache.insert(key, Rc::downgrade(&pipelines));
+        pipelines
+    })
+}
+
 struct WgpuResources {
     geometry_rev: GeometryRevision,
     field_rev: FieldRevision,
+    target_format: wgpu::TextureFormat,
     positions: wgpu::Buffer,
     triangles: wgpu::Buffer,
     edges: wgpu::Buffer,
@@ -34,8 +161,7 @@ struct WgpuResources {
     /// skip the queue write.
     uniform_cache: BufferUploadCache,
     bind_group: wgpu::BindGroup,
-    fill_pipeline: wgpu::RenderPipeline,
-    line_pipeline: wgpu::RenderPipeline,
+    pipelines: Rc<WgpuMeshPipelines>,
     position_count: usize,
     triangle_index_count: u32,
     edge_index_count: u32,
@@ -43,7 +169,13 @@ struct WgpuResources {
 }
 
 impl WgpuResources {
-    fn new(ctx: &WgpuContext, revision: GeometryRevision, upload: &MeshUpload) -> Self {
+    fn new(
+        ctx: &WgpuContext,
+        target_format: wgpu::TextureFormat,
+        revision: GeometryRevision,
+        upload: &MeshUpload,
+        pipelines: Rc<WgpuMeshPipelines>,
+    ) -> Self {
         let render_upload = expand_cell_upload(upload);
         let field_values = render_upload.values_f32.as_deref().unwrap_or(&[0.5]);
         let positions_bytes =
@@ -84,95 +216,11 @@ impl WgpuResources {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        let bind_group_layout =
-            ctx.device
-                .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                    label: Some("mesh_bind_group_layout"),
-                    entries: &[
-                        wgpu::BindGroupLayoutEntry {
-                            binding: 0,
-                            visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
-                            ty: wgpu::BindingType::Buffer {
-                                ty: wgpu::BufferBindingType::Uniform,
-                                has_dynamic_offset: false,
-                                min_binding_size: None,
-                            },
-                            count: None,
-                        },
-                        wgpu::BindGroupLayoutEntry {
-                            binding: 1,
-                            visibility: wgpu::ShaderStages::VERTEX,
-                            ty: wgpu::BindingType::Buffer {
-                                ty: wgpu::BufferBindingType::Storage { read_only: true },
-                                has_dynamic_offset: false,
-                                min_binding_size: None,
-                            },
-                            count: None,
-                        },
-                    ],
-                });
-        let bind_group = make_bind_group(ctx, &bind_group_layout, &uniform, &values);
-        let shader = ctx
-            .device
-            .create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some("mesh_shader"),
-                source: wgpu::ShaderSource::Wgsl(MESH_WGSL.into()),
-            });
-        let pipeline_layout = ctx
-            .device
-            .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                label: Some("mesh_pipeline_layout"),
-                bind_group_layouts: &[Some(&bind_group_layout)],
-                immediate_size: 0,
-            });
-        let vertex_layout = wgpu::VertexBufferLayout {
-            array_stride: std::mem::size_of::<[f32; 3]>() as u64,
-            step_mode: wgpu::VertexStepMode::Vertex,
-            attributes: &[wgpu::VertexAttribute {
-                format: wgpu::VertexFormat::Float32x3,
-                offset: 0,
-                shader_location: 0,
-            }],
-        };
-        let pipeline = |topology, fragment_entry| {
-            ctx.device
-                .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                    label: Some("mesh_pipeline"),
-                    layout: Some(&pipeline_layout),
-                    vertex: wgpu::VertexState {
-                        module: &shader,
-                        entry_point: Some("vertex"),
-                        buffers: std::slice::from_ref(&vertex_layout),
-                        compilation_options: Default::default(),
-                    },
-                    primitive: wgpu::PrimitiveState {
-                        topology,
-                        strip_index_format: None,
-                        front_face: wgpu::FrontFace::Ccw,
-                        cull_mode: None,
-                        unclipped_depth: false,
-                        polygon_mode: wgpu::PolygonMode::Fill,
-                        conservative: false,
-                    },
-                    depth_stencil: None,
-                    multisample: wgpu::MultisampleState::default(),
-                    fragment: Some(wgpu::FragmentState {
-                        module: &shader,
-                        entry_point: Some(fragment_entry),
-                        targets: &[Some(wgpu::ColorTargetState {
-                            format: ctx.color_texture_format(),
-                            blend: Some(wgpu::BlendState::ALPHA_BLENDING),
-                            write_mask: wgpu::ColorWrites::ALL,
-                        })],
-                        compilation_options: Default::default(),
-                    }),
-                    cache: None,
-                    multiview_mask: None,
-                })
-        };
+        let bind_group = make_bind_group(ctx, &pipelines.bind_group_layout, &uniform, &values);
         Self {
             geometry_rev: revision,
             field_rev: FieldRevision::default(),
+            target_format,
             positions,
             triangles,
             edges,
@@ -190,8 +238,7 @@ impl WgpuResources {
             uniform,
             uniform_cache: BufferUploadCache::new(),
             bind_group,
-            fill_pipeline: pipeline(wgpu::PrimitiveTopology::TriangleList, "fragment"),
-            line_pipeline: pipeline(wgpu::PrimitiveTopology::LineList, "line_fragment"),
+            pipelines,
             position_count: render_upload.positions_f32.len(),
             triangle_index_count: render_upload.indices.len() as u32,
             edge_index_count: render_upload.edge_indices.len() as u32,
@@ -300,9 +347,9 @@ fn make_bind_group(
 /// the portable 2D shader. Shared indexed vertices cannot carry two different
 /// cell values, so the cell path duplicates each triangle's vertices once per
 /// triangle and rebuilds its wireframe indices in that expanded vertex space.
-fn expand_cell_upload(upload: &MeshUpload) -> MeshUpload {
+fn expand_cell_upload(upload: &MeshUpload) -> Cow<'_, MeshUpload> {
     if upload.cell_values_f32.is_none() {
-        return upload.clone();
+        return Cow::Borrowed(upload);
     }
 
     let mut expanded = expand_cell_shading(upload);
@@ -322,7 +369,16 @@ fn expand_cell_upload(upload: &MeshUpload) -> MeshUpload {
             ]
         })
         .collect();
-    expanded
+    Cow::Owned(expanded)
+}
+
+fn field_value_count(upload: &MeshUpload) -> usize {
+    if let Some(cell_values) = &upload.cell_values_f32 {
+        cell_values.len().saturating_mul(3).min(upload.indices.len())
+    } else {
+        upload.values_f32.as_ref().map_or(0, Vec::len)
+    }
+    .max(1)
 }
 
 fn field_values(upload: &MeshUpload) -> Cow<'_, [f32]> {
@@ -348,6 +404,9 @@ pub struct WgpuMeshRenderer {
 struct WgpuMeshDraw {
     state: Rc<RefCell<MeshSceneState>>,
     resources: Rc<RefCell<Option<WgpuResources>>>,
+    /// Keeps compiled pipelines alive across geometry swaps (`resources.take()`)
+    /// while still dropping them when the renderer itself is destroyed.
+    cached_pipelines: RefCell<Option<(usize, wgpu::TextureFormat, Rc<WgpuMeshPipelines>)>>,
 }
 
 impl CustomDraw for WgpuMeshDraw {
@@ -362,7 +421,7 @@ impl WgpuCustomDraw for WgpuMeshDraw {
         ctx: &WgpuContext,
         encoder: &mut wgpu::CommandEncoder,
         target: &wgpu::TextureView,
-        _target_format: wgpu::TextureFormat,
+        target_format: wgpu::TextureFormat,
         _target_size: [u32; 2],
         bounds: Bounds<Pixels>,
         _full_bounds: Bounds<Pixels>,
@@ -381,7 +440,6 @@ impl WgpuCustomDraw for WgpuMeshDraw {
         let mut resources = self.resources.borrow_mut();
         let mut created_geometry_resource = false;
         let mut geometry_upload_time = None;
-        let field = field_values(upload);
         let field_is_cell = upload.cell_values_f32.is_some();
         let position_count = if field_is_cell {
             upload.indices.len()
@@ -393,9 +451,10 @@ impl WgpuCustomDraw for WgpuMeshDraw {
         } else {
             upload.edge_indices.len()
         };
-        let value_count = field.len().max(1);
+        let value_count = field_value_count(upload);
         if resources.as_ref().is_none_or(|resources| {
             resources.geometry_rev != state.geometry_rev
+                || resources.target_format != target_format
                 || resources.position_count != position_count
                 || resources.triangle_index_count != upload.indices.len() as u32
                 || resources.edge_index_count != edge_index_count as u32
@@ -403,7 +462,27 @@ impl WgpuCustomDraw for WgpuMeshDraw {
                 || resources.field_is_cell != field_is_cell
         }) {
             let geometry_started = Instant::now();
-            *resources = Some(WgpuResources::new(ctx, state.geometry_rev, upload));
+            let device_id = Arc::as_ptr(&ctx.device) as usize;
+            let pipelines = {
+                let mut cached = self.cached_pipelines.borrow_mut();
+                if let Some((cached_dev, cached_fmt, ref pipes)) = *cached
+                    && cached_dev == device_id
+                    && cached_fmt == target_format
+                {
+                    Rc::clone(pipes)
+                } else {
+                    let pipes = cached_mesh_pipelines(ctx, target_format);
+                    *cached = Some((device_id, target_format, Rc::clone(&pipes)));
+                    pipes
+                }
+            };
+            *resources = Some(WgpuResources::new(
+                ctx,
+                target_format,
+                state.geometry_rev,
+                upload,
+                pipelines,
+            ));
             geometry_upload_time = Some(geometry_started.elapsed());
             created_geometry_resource = true;
         }
@@ -414,10 +493,10 @@ impl WgpuCustomDraw for WgpuMeshDraw {
         let field_write_bytes = if resources.field_rev == state.field_rev {
             0
         } else {
+            let field = field_values(upload);
             resources.update_field(ctx, state.field_rev, field.as_ref())
         };
         let field_write_time = field_write_started.elapsed();
-        drop(field);
         if created_geometry_resource {
             state.record_gpu_geometry_upload(resources.geometry_bytes);
             if let Some(elapsed) = geometry_upload_time {
@@ -453,12 +532,12 @@ impl WgpuCustomDraw for WgpuMeshDraw {
             pass.set_vertex_buffer(0, resources.positions.slice(..));
             pass.set_bind_group(0, &resources.bind_group, &[]);
             if resources.triangle_index_count != 0 {
-                pass.set_pipeline(&resources.fill_pipeline);
+                pass.set_pipeline(&resources.pipelines.fill_pipeline);
                 pass.set_index_buffer(resources.triangles.slice(..), wgpu::IndexFormat::Uint32);
                 pass.draw_indexed(0..resources.triangle_index_count, 0, 0..1);
             }
             if state.color.wireframe && resources.edge_index_count != 0 {
-                pass.set_pipeline(&resources.line_pipeline);
+                pass.set_pipeline(&resources.pipelines.line_pipeline);
                 pass.set_index_buffer(resources.edges.slice(..), wgpu::IndexFormat::Uint32);
                 pass.draw_indexed(0..resources.edge_index_count, 0, 0..1);
             }
@@ -473,6 +552,7 @@ impl WgpuMeshRenderer {
         let draw: Rc<dyn CustomDraw> = Rc::new(WgpuCustomDrawAdapter(Rc::new(WgpuMeshDraw {
             state: state.clone(),
             resources: resources.clone(),
+            cached_pipelines: RefCell::new(None),
         })));
         let custom_id = gpui::register_custom_draw(draw);
         Self {

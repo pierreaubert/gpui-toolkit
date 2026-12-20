@@ -25,7 +25,21 @@ use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-type ContourBandsCache = Arc<Mutex<Option<(u64, Arc<[ContourBand]>)>>>;
+pub(super) struct CachedContourBands {
+    key: u64,
+    z: Arc<[f64]>,
+    grid_width: usize,
+    grid_height: usize,
+    contour_upsample_factor: usize,
+    x_scale_type: ScaleType,
+    y_scale_type: ScaleType,
+    x_extent: (f64, f64),
+    y_extent: (f64, f64),
+    z_extent: (f64, f64),
+    bands: Arc<[ContourBand]>,
+}
+
+pub(super) type ContourBandsCache = Arc<Mutex<Option<CachedContourBands>>>;
 
 /// Contour chart builder (filled bands between thresholds).
 #[derive(Clone)]
@@ -153,12 +167,36 @@ impl ContourChart {
 
     /// Compute or retrieve memoized Marching Squares `ContourBand`s for this chart.
     pub fn contour_bands(&self) -> Result<Arc<[ContourBand]>, ChartError> {
-        let (_, _, bands) = self.resolved_axes_and_bands()?;
+        let (_, _, _, bands) = self.resolved_extents_and_bands()?;
         Ok(bands)
     }
 
     #[allow(clippy::type_complexity)]
-    fn resolved_axes_and_bands(&self) -> Result<(Vec<f64>, Vec<f64>, Arc<[ContourBand]>), ChartError> {
+    fn resolved_extents_and_bands(
+        &self,
+    ) -> Result<((f64, f64), (f64, f64), (f64, f64), Arc<[ContourBand]>), ChartError> {
+        // Consult the cache BEFORE O(W*H) Z validation/scans and axis copies.
+        // Cache entries are only populated after all validations succeed and hold
+        // a strong `Arc` reference to `z` so pointer identity cannot suffer ABA.
+        let key = self.bands_cache_key();
+        if let Ok(guard) = self.bands_cache.lock()
+            && let Some(ref cached) = *guard
+            && cached.key == key
+            && Arc::ptr_eq(&cached.z, &self.z)
+            && cached.grid_width == self.grid_width
+            && cached.grid_height == self.grid_height
+            && cached.contour_upsample_factor == self.contour_upsample_factor
+            && cached.x_scale_type == self.x_scale_type
+            && cached.y_scale_type == self.y_scale_type
+        {
+            return Ok((
+                cached.x_extent,
+                cached.y_extent,
+                cached.z_extent,
+                Arc::clone(&cached.bands),
+            ));
+        }
+
         validate_data_array(&self.z, "z")?;
         validate_grid_dimensions(&self.z, self.grid_width, self.grid_height)?;
 
@@ -179,15 +217,9 @@ impl ContourChart {
             "log scale requires explicit positive y values",
         )?;
 
-        let key = self.bands_cache_key();
-        if let Ok(guard) = self.bands_cache.lock()
-            && let Some((cached_key, ref bands)) = *guard
-            && cached_key == key
-        {
-            return Ok((x_values, y_values, Arc::clone(bands)));
-        }
-
-        let (z_min, z_max) = extent_padded(&self.z, 0.0);
+        let x_extent = extent_padded(&x_values, 0.0);
+        let y_extent = extent_padded(&y_values, 0.0);
+        let z_extent @ (z_min, z_max) = extent_padded(&self.z, 0.0);
         let thresholds = self.thresholds.clone().unwrap_or_else(|| {
             let n = 10;
             (0..=n)
@@ -196,8 +228,8 @@ impl ContourChart {
         });
 
         let generator = ContourGenerator::new(self.grid_width, self.grid_height)
-            .x_values(x_values.clone())
-            .y_values(y_values.clone())
+            .x_values(x_values)
+            .y_values(y_values)
             .upsample_factor(self.contour_upsample_factor)
             .x_log_interpolation(self.x_scale_type.requires_positive())
             .y_log_interpolation(self.y_scale_type.requires_positive());
@@ -205,9 +237,21 @@ impl ContourChart {
         self.compute_count.fetch_add(1, Ordering::Relaxed);
 
         if let Ok(mut guard) = self.bands_cache.lock() {
-            *guard = Some((key, Arc::clone(&bands)));
+            *guard = Some(CachedContourBands {
+                key,
+                z: Arc::clone(&self.z),
+                grid_width: self.grid_width,
+                grid_height: self.grid_height,
+                contour_upsample_factor: self.contour_upsample_factor,
+                x_scale_type: self.x_scale_type,
+                y_scale_type: self.y_scale_type,
+                x_extent,
+                y_extent,
+                z_extent,
+                bands: Arc::clone(&bands),
+            });
         }
-        Ok((x_values, y_values, bands))
+        Ok((x_extent, y_extent, z_extent, bands))
     }
 
     /// Export this contour chart as deterministic SVG.
@@ -220,17 +264,13 @@ impl ContourChart {
         &self,
         mut options: crate::StaticSvgOptions,
     ) -> Result<String, ChartError> {
-        validate_data_array(&self.z, "z")?;
-        validate_grid_dimensions(&self.z, self.grid_width, self.grid_height)?;
+        let (x_extent, y_extent, (z_min, z_max), bands) = self.resolved_extents_and_bands()?;
         validate_dimensions(options.width, options.height)?;
-
-        let (x_values, y_values, bands) = self.resolved_axes_and_bands()?;
 
         // A2: the colorbar's tick labels are sized from `band_domain`, which
         // depends on the contour bands — so compute it (and the z extent it
         // falls back to) before the margin reservation and make the
         // reservation label-aware. Pure functions of `self`; no options.
-        let (z_min, z_max) = extent_padded(&self.z, 0.0);
         let band_domain = if bands.is_empty() {
             (z_min, z_max)
         } else {
@@ -258,10 +298,10 @@ impl ContourChart {
 
         let x_domain = self
             .x_range
-            .map_or_else(|| extent_padded(&x_values, 0.0), |[min, max]| (min, max));
+            .map_or(x_extent, |[min, max]| (min, max));
         let y_domain = self
             .y_range
-            .map_or_else(|| extent_padded(&y_values, 0.0), |[min, max]| (min, max));
+            .map_or(y_extent, |[min, max]| (min, max));
         let x_domain = if self.x_scale_type.requires_positive() {
             (x_domain.0.max(1e-10), x_domain.1)
         } else {
@@ -555,7 +595,7 @@ impl ContourChart {
         let (layout_width, layout_height) = resolved_chart_dimensions(self.chart_size);
 
         validate_dimensions(layout_width, layout_height)?;
-        let (x_values, y_values, bands) = self.resolved_axes_and_bands()?;
+        let (x_extent, y_extent, (z_min, z_max), bands) = self.resolved_extents_and_bands()?;
 
         // Calculate plot area (reserve space for title and axes)
         let title_height = if self.title.is_some() {
@@ -593,17 +633,8 @@ impl ContourChart {
         }
 
         // Calculate domains with padding, or use explicit ranges if set
-        let (x_min, x_max) = if let Some([min, max]) = self.x_range {
-            (min, max)
-        } else {
-            extent_padded(&x_values, 0.0)
-        };
-        let (y_min, y_max) = if let Some([min, max]) = self.y_range {
-            (min, max)
-        } else {
-            extent_padded(&y_values, 0.0)
-        };
-        let (z_min, z_max) = extent_padded(&self.z, 0.0);
+        let (x_min, x_max) = self.x_range.map_or(x_extent, |[min, max]| (min, max));
+        let (y_min, y_max) = self.y_range.map_or(y_extent, |[min, max]| (min, max));
 
         // Build config with color scale
         let color_fn = self.color_scale.to_fn();
@@ -1183,5 +1214,33 @@ mod tests {
         assert_eq!(chart.contour_upsample_factor, 8);
         let chart = contour(&z, 3, 3).contour_upsample_factor(0);
         assert_eq!(chart.contour_upsample_factor, 1);
+    }
+
+    #[test]
+    fn contour_cache_hits_on_steady_state_and_revalidates_on_z_replacement() {
+        let z: Arc<[f64]> = Arc::from([1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0]);
+        let chart = contour(&[], 3, 3).with_shared_z(Arc::clone(&z));
+        assert_eq!(chart.marching_squares_runs(), 0);
+
+        let first = chart.contour_bands().expect("initial compute succeeds");
+        assert_eq!(chart.marching_squares_runs(), 1);
+
+        // Steady-state re-render and SVG export hit the cache without re-running Marching Squares.
+        let second = chart.contour_bands().expect("cached compute succeeds");
+        assert!(Arc::ptr_eq(&first, &second));
+        assert_eq!(chart.marching_squares_runs(), 1);
+        chart.clone().build().expect("cached build succeeds");
+        assert_eq!(chart.marching_squares_runs(), 1);
+        chart.to_svg().expect("cached svg export succeeds");
+        assert_eq!(chart.marching_squares_runs(), 1);
+
+        // Replacing `z` with an invalid buffer misses the cache and reports the validation error.
+        let bad_z: Arc<[f64]> = Arc::from([1.0, f64::NAN, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0]);
+        let invalid = chart.clone().with_shared_z(bad_z);
+        assert!(matches!(
+            invalid.build(),
+            Err(ChartError::InvalidData { field: "z", .. })
+        ));
+        assert_eq!(chart.marching_squares_runs(), 1);
     }
 }

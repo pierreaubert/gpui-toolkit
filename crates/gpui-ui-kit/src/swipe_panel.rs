@@ -26,16 +26,16 @@ use gpui::{
     AnyElement, App, AppContext, Context, ElementId, Entity, FocusHandle, KeyDownEvent,
     MouseButton, Pixels, Rgba, WeakEntity, Window, div, px,
 };
+use rustc_hash::FxHashMap;
 use std::cell::RefCell;
-use std::collections::HashMap;
 use std::time::Duration;
 // `std::time::Instant` panics on wasm32-unknown-unknown ("time not implemented
 // on this platform"); web-time aliases std on native targets.
 use web_time::Instant;
 
 thread_local! {
-    static SWIPE_PANEL_ENTITIES: RefCell<HashMap<ElementId, WeakEntity<SwipePanelEntity>>> =
-        RefCell::new(HashMap::new());
+    static SWIPE_PANEL_ENTITIES: RefCell<FxHashMap<ElementId, WeakEntity<SwipePanelEntity>>> =
+        RefCell::new(FxHashMap::default());
 }
 
 const MAX_SWIPE_PANEL_ENTITIES: usize = 1024;

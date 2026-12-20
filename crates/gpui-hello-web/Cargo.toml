@@ -17,8 +17,11 @@ path = "src/main.rs"
 [target.'cfg(target_family = "wasm")'.dependencies]
 gpui = { workspace = true }
 gpui-design = { workspace = true }
-gpui-miniapp = { workspace = true }
-gpui-ui-kit = { workspace = true }
+# Direct path deps disable default features cleanly without changing workspace
+# defaults: drops `vello` (+ `vello_cpu`) from ui-kit and embeds only IBM Plex
+# Sans Regular (~196 KB) instead of the 2.3 MB 9-TTF bundle.
+gpui-miniapp = { path = "../gpui-miniapp", version = "0.12", default-features = false, features = ["minimal-font"] }
+gpui-ui-kit = { path = "../gpui-ui-kit", version = "0.12", default-features = false }
 js-sys = "0.3"
 wasm-bindgen = "0.2"
 web-sys = { version = "0.3.104", features = ["Window", "Document", "Element", "HtmlElement", "console", "ResizeObserver", "ResizeObserverEntry", "DomRectReadOnly"] }

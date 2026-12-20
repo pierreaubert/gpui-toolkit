@@ -291,6 +291,9 @@ pub fn validate_layout_with(
     nodes: &[LayoutNode],
     customs: &CustomComponents,
 ) -> Result<(), ValidationError> {
+    if customs.is_empty() {
+        return super::validate_layout(nodes);
+    }
     let resolved = resolve_layout(nodes, customs)?;
     super::validate_layout(&resolved)
 }
@@ -394,5 +397,13 @@ mod tests {
         assert_eq!(customs.len(), 0);
         let nodes = parse_layout("V > B\"Hi\"").unwrap();
         assert_eq!(resolve_layout(&nodes, &customs).unwrap(), nodes);
+        validate_layout_with(&nodes, &customs).unwrap();
+        let unknown = parse_layout("V > Unknown\"Hi\"").unwrap();
+        assert!(
+            validate_layout_with(&unknown, &customs)
+                .unwrap_err()
+                .message
+                .contains("unknown component")
+        );
     }
 }

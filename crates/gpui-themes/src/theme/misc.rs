@@ -114,6 +114,22 @@ fn srgb_channel_to_linear(value: f32) -> f32 {
     }
 }
 
+/// 256-entry static sRGB-to-linear lookup table for 8-bit color channels,
+/// avoiding three `f32::powf(2.4)` calls per `relative_luminance()` evaluation.
+fn srgb_u8_to_linear(channel: u8) -> f32 {
+    use std::sync::OnceLock;
+    static LUT: OnceLock<[f32; 256]> = OnceLock::new();
+    let lut = LUT.get_or_init(|| {
+        let mut table = [0.0_f32; 256];
+        for (i, slot) in table.iter_mut().enumerate() {
+            let byte = u8::try_from(i).expect("LUT index fits in u8");
+            *slot = srgb_channel_to_linear(f32::from(byte) / 255.0);
+        }
+        table
+    });
+    lut[usize::from(channel)]
+}
+
 fn relative_luminance_srgb(r: f32, g: f32, b: f32) -> f32 {
     0.2126 * srgb_channel_to_linear(r)
         + 0.7152 * srgb_channel_to_linear(g)
@@ -121,9 +137,7 @@ fn relative_luminance_srgb(r: f32, g: f32, b: f32) -> f32 {
 }
 
 pub(super) fn relative_luminance(color: Color) -> f32 {
-    relative_luminance_srgb(
-        f32::from(color.r) / 255.0,
-        f32::from(color.g) / 255.0,
-        f32::from(color.b) / 255.0,
-    )
+    0.2126 * srgb_u8_to_linear(color.r)
+        + 0.7152 * srgb_u8_to_linear(color.g)
+        + 0.0722 * srgb_u8_to_linear(color.b)
 }

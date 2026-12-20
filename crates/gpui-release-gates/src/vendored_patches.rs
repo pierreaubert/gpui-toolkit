@@ -2,7 +2,9 @@
 
 // Rust guideline compliant 2026-02-21
 
+use std::fmt::Write as _;
 use std::path::PathBuf;
+use std::sync::OnceLock;
 
 /// Schema version for [`VendoredPatchManifest`].
 pub const VENDORED_PATCH_SCHEMA_VERSION: u32 = 1;
@@ -55,7 +57,7 @@ pub fn sotf_third_parties_dir() -> Option<PathBuf> {
         return Some(PathBuf::from(dir));
     }
     let rev = cargo_lock_third_parties_rev()?;
-    for cargo_home in cargo_home_candidates() {
+    for cargo_home in cargo_home_candidates().into_iter().flatten() {
         let Ok(entries) = std::fs::read_dir(cargo_home.join("git/checkouts")) else {
             continue;
         };
@@ -89,19 +91,23 @@ pub fn sotf_third_parties_dir() -> Option<PathBuf> {
 }
 
 /// Cargo home candidates in lookup order.
-fn cargo_home_candidates() -> Vec<PathBuf> {
-    let mut homes = Vec::new();
-    if let Some(home) = std::env::var_os("CARGO_HOME") {
-        homes.push(PathBuf::from(home));
-    }
-    if let Some(home) = std::env::var_os("HOME") {
-        homes.push(PathBuf::from(home).join(".cargo"));
-    }
-    homes
+fn cargo_home_candidates() -> [Option<PathBuf>; 2] {
+    [
+        std::env::var_os("CARGO_HOME").map(PathBuf::from),
+        std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".cargo")),
+    ]
 }
 
-/// Revision of `sotf-3rdparties` pinned in the workspace `Cargo.lock`.
-fn cargo_lock_third_parties_rev() -> Option<String> {
+/// Cached revision of `sotf-3rdparties` pinned in the workspace `Cargo.lock`.
+fn cargo_lock_third_parties_rev() -> Option<&'static str> {
+    static CACHED_REV: OnceLock<Option<String>> = OnceLock::new();
+    CACHED_REV
+        .get_or_init(read_cargo_lock_third_parties_rev)
+        .as_deref()
+}
+
+/// Read the `sotf-3rdparties` revision pinned in the workspace `Cargo.lock`.
+fn read_cargo_lock_third_parties_rev() -> Option<String> {
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let lock = manifest_dir
         .ancestors()
@@ -126,9 +132,10 @@ fn gpui_lock_source_rev(content: &str) -> Option<String> {
 /// if that line names the repository. Accepts an optional `?query` fragment
 /// (e.g. `?branch=...`) between the URL and the `#rev` fragment.
 fn lock_source_rev(line: &str) -> Option<String> {
-    let base = format!("git+{SOTF_THIRD_PARTIES_GIT_URL}");
     let source = line.trim().strip_prefix("source = \"")?.strip_suffix('"')?;
-    let rest = source.strip_prefix(base.as_str())?;
+    let rest = source
+        .strip_prefix("git+")?
+        .strip_prefix(SOTF_THIRD_PARTIES_GIT_URL)?;
     if !rest.starts_with('#') && !rest.starts_with('?') {
         return None;
     }
@@ -240,7 +247,9 @@ impl VendoredPatchManifest {
 
     /// Render the manifest as Markdown for release notes or QA reports.
     pub fn to_markdown_table(self) -> String {
-        let mut markdown = format!(
+        let mut markdown = String::with_capacity(256 + self.patches.len().saturating_mul(256));
+        let _ = write!(
+            markdown,
             "# GPUI Toolkit Vendored Patch Manifest\n\n\
              - schema_version: {}\n\
              - report_type: `{}`\n\n\
@@ -250,17 +259,23 @@ impl VendoredPatchManifest {
         );
 
         for patch in self.patches {
-            markdown.push_str(&format!(
-                "| {} | {} | {} | {} | `{}` | {} | {} | {} |\n",
+            let _ = write!(
+                markdown,
+                "| {} | {} | {} | {} | `{}` | {} | ",
                 patch.name,
                 patch.status.as_str(),
                 patch.maintenance.as_str(),
                 patch.upstream_base,
                 patch.local_path,
                 patch.reason,
-                patch.retained_changes.join("<br>"),
-                patch.verification_gate
-            ));
+            );
+            for (idx, change) in patch.retained_changes.iter().enumerate() {
+                if idx > 0 {
+                    markdown.push_str("<br>");
+                }
+                markdown.push_str(change);
+            }
+            let _ = writeln!(markdown, " | {} |", patch.verification_gate);
         }
 
         markdown

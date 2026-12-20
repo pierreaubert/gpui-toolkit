@@ -25,6 +25,7 @@ use gpui::{AnyWindowHandle, HeadlessAppContext, WindowHandle};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use web_time::Instant;
 
 /// Render viewport in CSS pixels: matches the public site's 1200x800
@@ -292,7 +293,7 @@ fn render_one(
                     state.current_section = section;
                     state.selected_graph_index = graph_index;
                     state.title_override = title;
-                    state.generic_plot = Some(generic);
+                    state.generic_plot = Some(Arc::new(generic));
                     state.generic_load_state = LoadState::Loaded;
                     if matches!(
                         def.renderer,

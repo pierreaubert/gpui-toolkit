@@ -12,17 +12,12 @@ pub struct SegmentTexts {
 }
 
 impl SegmentTexts {
-    pub(super) fn new(storage: Arc<str>, texts: &[String], starts: &[usize]) -> Self {
-        debug_assert_eq!(texts.len(), starts.len());
-        let ranges = texts
-            .iter()
-            .zip(starts)
-            .map(|(text, start)| {
-                let range = *start..start.saturating_add(text.len());
-                debug_assert_eq!(storage.get(range.clone()), Some(text.as_str()));
-                range
-            })
-            .collect();
+    pub(super) fn from_ranges(storage: Arc<str>, ranges: Vec<Range<usize>>) -> Self {
+        debug_assert!(
+            ranges
+                .iter()
+                .all(|range| storage.get(range.clone()).is_some())
+        );
         Self { storage, ranges }
     }
 

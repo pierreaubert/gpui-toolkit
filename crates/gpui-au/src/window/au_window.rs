@@ -12,9 +12,8 @@ use gpui::{
     px, size,
 };
 use gpui_foreign_parent::{CallbackSlot, FrameThrottle, ResizeDebounce, TransitionCell};
-use gpui_wgpu::{GpuContext, WgpuRenderer, WgpuSurfaceConfig};
+use gpui_wgpu::{GpuContext, WgpuContext, WgpuRenderer, WgpuSurfaceConfig};
 use objc::{class, msg_send, runtime::Object, sel, sel_impl};
-use parking_lot::Mutex;
 use raw_window_handle::{
     AppKitDisplayHandle, AppKitWindowHandle, HasDisplayHandle, HasWindowHandle,
 };
@@ -22,12 +21,37 @@ use std::{
     cell::{Cell, RefCell},
     ffi::c_void,
     ptr::NonNull,
-    rc::Rc,
+    rc::{Rc, Weak},
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
 };
+
+thread_local! {
+    /// Main-thread shared `GpuContext` held via `Weak` so all live AU plugin
+    /// instances in the host DAW share one Metal `wgpu::Device`, `wgpu::Queue`,
+    /// and `wgpu::Instance`, and cleanly drop them when the last instance closes.
+    static SHARED_AU_GPU_CONTEXT: RefCell<Weak<RefCell<Option<WgpuContext>>>> =
+        const { RefCell::new(Weak::new()) };
+}
+
+pub(crate) fn shared_au_gpu_context() -> GpuContext {
+    SHARED_AU_GPU_CONTEXT.with(|slot| {
+        if let Some(existing) = slot.borrow().upgrade() {
+            let device_lost = existing
+                .borrow()
+                .as_ref()
+                .is_some_and(WgpuContext::device_lost);
+            if !device_lost {
+                return existing;
+            }
+        }
+        let created: GpuContext = Rc::new(RefCell::new(None));
+        *slot.borrow_mut() = Rc::downgrade(&created);
+        created
+    })
+}
 
 fn sanitize_geometry(width: f32, height: f32, scale: f32) -> Option<(f32, f32, f32)> {
     if !width.is_finite()
@@ -72,9 +96,13 @@ pub(crate) struct AuWindow {
     pub(super) appearance_changed_callback: CallbackSlot<()>,
     pub(super) mouse_position: Cell<Point<Pixels>>,
     pub(super) modifiers: Cell<Modifiers>,
-    pub(super) renderer: Mutex<Option<Rc<Mutex<WgpuRenderer>>>>,
-    /// Shared GPU context, created up front (cheap) and consumed by the
-    /// deferred renderer construction.
+    pub(super) renderer: RefCell<Option<WgpuRenderer>>,
+    /// Cached atlas handle populated when `renderer` initializes so
+    /// `sprite_atlas()` never borrows `renderer` on the hot paint path.
+    sprite_atlas: RefCell<Option<Arc<dyn PlatformAtlas>>>,
+    /// Shared GPU context (process-wide `Weak`-backed main-thread singleton),
+    /// consumed by deferred renderer construction so multiple AU instances
+    /// share one Metal device/queue.
     gpu_context: GpuContext,
     /// Deferred wgpu construction args. `AuWindow::new` runs on the plugin
     /// main thread during AU instantiation, so it only attaches the cheap
@@ -82,7 +110,7 @@ pub(crate) struct AuWindow {
     /// runs lazily from `ensure_renderer_initialized()` on the first frame.
     /// (`AppKit` surface creation is main-thread-affine, so a background
     /// thread cannot safely take this work instead.)
-    pending_gpu_init: Mutex<Option<PendingGpuInit>>,
+    pending_gpu_init: Cell<Option<PendingGpuInit>>,
     /// Debounced wgpu surface reconfiguration (contract §§5–6).
     surface_debounce: ResizeDebounce<Size<DevicePixels>>,
     /// Host-pump frame-request throttle (contract §6).
@@ -92,7 +120,7 @@ pub(crate) struct AuWindow {
     needs_render: AtomicBool,
     /// Last `AuParameterTree::change_generation()` observed by a rendered frame.
     last_param_generation: Cell<u64>,
-    /// Frames dropped because the renderer was busy (`try_lock` failed).
+    /// Frames dropped because the renderer was busy (`try_borrow_mut` failed).
     dropped_frames: AtomicUsize,
     /// Per-window bounded fallback atlas used before wgpu initialization or under contention.
     fallback_atlas: Arc<FallbackAtlas>,
@@ -102,20 +130,23 @@ pub(crate) struct AuWindow {
 }
 
 /// Deferred arguments for lazy wgpu renderer construction.
+#[derive(Clone, Copy)]
 struct PendingGpuInit {
     ns_view: *mut c_void,
     size: Size<DevicePixels>,
 }
 
 impl AuWindow {
-    /// Create a new AU window that renders into the `NSView` from `PENDING_VIEW`.
+    /// Create a new AU window that renders into the `NSView` from `PENDING_VIEW`,
+    /// sharing `gpu_context` across live AU plugin instances.
     ///
     /// The `NSView` must have been set in the `PENDING_VIEW` thread-local by
     /// `gpui_au_create` before calling `app.run()` / `open_window()`.
-    pub(crate) fn with_parameters(
+    pub(crate) fn with_parameters_and_gpu_context(
         _handle: AnyWindowHandle,
         _params: WindowParams,
         parameters: Arc<AuParameterTree>,
+        gpu_context: GpuContext,
     ) -> Self {
         nslog_verbose(b"SOTF AuWindow::new: entry");
 
@@ -140,7 +171,7 @@ impl AuWindow {
             (info.ns_view, width, height, scale)
         } else {
             nslog_verbose(b"SOTF AuWindow::new: No PENDING_VIEW -- creating without renderer");
-            return Self::without_view_with_parameters(parameters);
+            return Self::without_view_with_parameters_and_gpu_context(parameters, gpu_context);
         };
 
         // Configure the NSView with a CAMetalLayer for wgpu rendering.
@@ -189,9 +220,10 @@ impl AuWindow {
             appearance_changed_callback: CallbackSlot::new(),
             mouse_position: Cell::new(Point::default()),
             modifiers: Cell::new(Modifiers::default()),
-            renderer: Mutex::new(None),
-            gpu_context: Rc::new(RefCell::new(None)),
-            pending_gpu_init: Mutex::new(Some(PendingGpuInit {
+            renderer: RefCell::new(None),
+            sprite_atlas: RefCell::new(None),
+            gpu_context,
+            pending_gpu_init: Cell::new(Some(PendingGpuInit {
                 ns_view: ns_view.cast::<c_void>(),
                 size: size(DevicePixels(pixel_w), DevicePixels(pixel_h)),
             })),
@@ -208,7 +240,15 @@ impl AuWindow {
     /// Window without a host view (no `PENDING_VIEW`): placeholder bounds and
     /// no renderer. Drawing falls back to the per-window bounded CPU atlas stub
     /// and all surface work is skipped until a view arrives via `handle_resize`.
+    #[cfg(test)]
     pub(crate) fn without_view_with_parameters(parameters: Arc<AuParameterTree>) -> Self {
+        Self::without_view_with_parameters_and_gpu_context(parameters, shared_au_gpu_context())
+    }
+
+    fn without_view_with_parameters_and_gpu_context(
+        parameters: Arc<AuParameterTree>,
+        gpu_context: GpuContext,
+    ) -> Self {
         let initial_param_generation = parameters.change_generation();
         Self {
             view: std::ptr::null_mut(),
@@ -230,9 +270,10 @@ impl AuWindow {
             appearance_changed_callback: CallbackSlot::new(),
             mouse_position: Cell::new(Point::default()),
             modifiers: Cell::new(Modifiers::default()),
-            renderer: Mutex::new(None),
-            gpu_context: Rc::new(RefCell::new(None)),
-            pending_gpu_init: Mutex::new(None),
+            renderer: RefCell::new(None),
+            sprite_atlas: RefCell::new(None),
+            gpu_context,
+            pending_gpu_init: Cell::new(None),
             surface_debounce: ResizeDebounce::default(),
             frame_throttle: FrameThrottle::default(),
             needs_render: AtomicBool::new(true),
@@ -257,14 +298,23 @@ impl AuWindow {
     /// previous attempt already consumed the deferred args (a later
     /// `handle_resize` re-arms the attempt with the newest size).
     fn ensure_renderer_initialized(&self) {
-        if self.renderer.lock().is_some() || self.view.is_null() {
+        if self.view.is_null() {
             return;
         }
-        let pending = self.pending_gpu_init.lock().take();
-        let Some(pending) = pending else { return };
+        let already_initialized = self
+            .renderer
+            .try_borrow()
+            .is_ok_and(|renderer| renderer.is_some());
+        if already_initialized {
+            return;
+        }
+        let Some(pending) = self.pending_gpu_init.take() else {
+            return;
+        };
         nslog_verbose(b"SOTF AuWindow: lazy wgpu renderer init");
         // Create a lightweight raw window handle for WgpuRenderer::new().
-        // WgpuRenderer::new handles instance + surface creation internally.
+        // WgpuRenderer::new handles instance + surface creation internally and
+        // reuses the shared `WgpuContext` once the first AU window creates it.
         let raw_window = AuRawWindow {
             ns_view: pending.ns_view,
         };
@@ -278,10 +328,11 @@ impl AuWindow {
         };
         match WgpuRenderer::new(Rc::clone(&self.gpu_context), &raw_window, config, None) {
             Ok(renderer) => {
-                // `Rc` (not `Arc`): every use is gated on the host main
-                // thread by `with_au_window`, and `WgpuRenderer` is `!Send`.
                 nslog_verbose(b"SOTF AuWindow: lazy wgpu renderer created OK");
-                *self.renderer.lock() = Some(Rc::new(Mutex::new(renderer)));
+                *self.sprite_atlas.borrow_mut() = Some(renderer.sprite_atlas().clone());
+                if let Ok(mut slot) = self.renderer.try_borrow_mut() {
+                    *slot = Some(renderer);
+                }
             }
             Err(e) => {
                 let msg = format!("SOTF AuWindow: lazy wgpu renderer FAILED: {e:#}");
@@ -291,19 +342,16 @@ impl AuWindow {
     }
 
     /// Attempt a surface reconfigure without blocking: returns false when
-    /// there is no renderer yet or its locks are contended. The realtime
+    /// there is no renderer yet or a reentrant borrow is active. The realtime
     /// path must never wait on the GPU.
     fn try_reconfigure_surface(&self, drawable: Size<DevicePixels>) -> bool {
-        let Some(outer) = self.renderer.try_lock() else {
+        let Ok(mut slot) = self.renderer.try_borrow_mut() else {
             return false;
         };
-        let Some(renderer) = outer.as_ref() else {
+        let Some(renderer) = slot.as_mut() else {
             return false;
         };
-        let Some(mut inner) = renderer.try_lock() else {
-            return false;
-        };
-        inner.update_drawable_size(drawable);
+        renderer.update_drawable_size(drawable);
         true
     }
 
@@ -417,14 +465,19 @@ impl AuWindow {
         // track the newest host size immediately).
         let (pixel_w, pixel_h) = drawable_pixels(width, height, scale);
         let drawable = size(DevicePixels(pixel_w), DevicePixels(pixel_h));
-        if !self.view.is_null() && self.renderer.lock().is_none() {
+        if !self.view.is_null()
+            && self
+                .renderer
+                .try_borrow()
+                .is_ok_and(|renderer| renderer.is_none())
+        {
             // No renderer yet (lazy init pending or a previous attempt
             // failed): refresh the deferred args so the next frame builds
             // the surface at the newest size.
-            *self.pending_gpu_init.lock() = Some(PendingGpuInit {
+            self.pending_gpu_init.set(Some(PendingGpuInit {
                 ns_view: self.view.cast::<c_void>(),
                 size: drawable,
-            });
+            }));
         }
         self.reconfigure_surface(drawable);
         self.mark_dirty();
@@ -762,34 +815,29 @@ impl PlatformWindow for AuWindow {
     fn draw(&self, scene: &Scene) {
         self.ensure_renderer_initialized();
         self.apply_pending_surface_size();
-        // Clone the renderer handle under a short lock so the mutex is not
-        // held across the GPU work. When the lock (or the renderer) is
-        // unavailable the previous frame is still in flight: drop this one
-        // and count it instead of stalling the realtime thread.
-        let renderer = self.renderer.try_lock().and_then(|guard| guard.clone());
-        let Some(renderer) = renderer else {
+        // Non-blocking borrow on the main-thread renderer: if a reentrant
+        // draw is already in flight or the renderer is not ready yet, drop
+        // this frame and re-arm dirty instead of stalling or panicking.
+        let Ok(mut slot) = self.renderer.try_borrow_mut() else {
             self.dropped_frames.fetch_add(1, Ordering::Relaxed);
             if !self.view.is_null() {
                 self.mark_dirty();
             }
             return;
         };
-        let Some(mut inner) = renderer.try_lock() else {
+        let Some(renderer) = slot.as_mut() else {
             self.dropped_frames.fetch_add(1, Ordering::Relaxed);
-            self.mark_dirty();
+            if !self.view.is_null() {
+                self.mark_dirty();
+            }
             return;
         };
-        inner.draw(scene);
+        renderer.draw(scene);
     }
 
     fn sprite_atlas(&self) -> Arc<dyn PlatformAtlas> {
-        // The atlas handle is an `Arc` clone that stays valid after the
-        // locks are released; a contended renderer falls back to the stub.
-        if let Some(outer) = self.renderer.try_lock()
-            && let Some(renderer) = outer.as_ref()
-            && let Some(inner) = renderer.try_lock()
-        {
-            return inner.sprite_atlas().clone();
+        if let Some(atlas) = self.sprite_atlas.borrow().as_ref() {
+            return Arc::clone(atlas);
         }
         Arc::clone(&self.fallback_atlas) as Arc<dyn PlatformAtlas>
     }
@@ -799,13 +847,10 @@ impl PlatformWindow for AuWindow {
     }
 
     fn gpu_specs(&self) -> Option<GpuSpecs> {
-        if let Some(outer) = self.renderer.try_lock()
-            && let Some(renderer) = outer.as_ref()
-            && let Some(inner) = renderer.try_lock()
-        {
-            return Some(inner.gpu_specs());
-        }
-        None
+        self.renderer
+            .try_borrow()
+            .ok()
+            .and_then(|slot| slot.as_ref().map(WgpuRenderer::gpu_specs))
     }
 
     fn update_ime_position(&self, _bounds: Bounds<Pixels>) {}
@@ -1029,5 +1074,26 @@ mod tests {
         assert!(window.restore_plugin_state(&bytes));
         assert!(!window.restore_plugin_state(b"not-a-state"));
         assert_eq!(window.parameter_value(0), Some(0.5));
+    }
+
+    #[test]
+    fn multiple_windows_share_weak_gpu_context_and_release_on_last_drop() {
+        let first = empty_window();
+        let second = empty_window();
+        assert!(
+            Rc::ptr_eq(&first.gpu_context, &second.gpu_context),
+            "concurrent AU windows must share the same GpuContext"
+        );
+        let weak = Rc::downgrade(&first.gpu_context);
+        drop(first);
+        assert!(
+            weak.upgrade().is_some(),
+            "shared GpuContext must stay alive while another AU window is open"
+        );
+        drop(second);
+        assert!(
+            weak.upgrade().is_none(),
+            "shared GpuContext must drop cleanly once the last AU window closes"
+        );
     }
 }

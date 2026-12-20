@@ -105,48 +105,41 @@ impl ChassisLayout {
             let effective_priority = |p: f32| if p.is_nan() { 1.0 } else { p };
 
             // Step 1+2: collapse lowest-priority sections until min-sum fits.
-            loop {
-                let min_sum: f32 = self
-                    .sections
-                    .iter()
-                    .zip(visible.iter())
-                    .filter(|(_, v)| **v)
-                    .map(|(s, _)| s.min_width)
-                    .sum();
-
-                if min_sum <= available_width {
-                    break;
+            // Priorities do not change while collapsing, so sorting collapsible
+            // candidates once yields the exact drop order in O(N log N) instead
+            // of O(N^2) rescans.
+            let mut min_sum: f32 = self.sections.iter().map(|s| s.min_width).sum();
+            if min_sum > available_width {
+                visible_indices.extend(
+                    (0..n).filter(|&i| effective_priority(self.sections[i].priority) < 1.0),
+                );
+                visible_indices.sort_unstable_by(|&a, &b| {
+                    let pa = effective_priority(self.sections[a].priority);
+                    let pb = effective_priority(self.sections[b].priority);
+                    pa.partial_cmp(&pb)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                        .then_with(|| b.cmp(&a)) // tie-break: later index drops first
+                });
+                for &i in &*visible_indices {
+                    if min_sum <= available_width {
+                        break;
+                    }
+                    visible[i] = false;
+                    min_sum -= self.sections[i].min_width;
                 }
-
-                // Find the visible section with the lowest priority. If multiple
-                // tie, drop the rightmost (later in input order) — this keeps
-                // earlier "primary" sections visible longer.
-                let drop_idx = (0..n)
-                    .filter(|i| visible[*i] && effective_priority(self.sections[*i].priority) < 1.0)
-                    .min_by(|a, b| {
-                        let pa = effective_priority(self.sections[*a].priority);
-                        let pb = effective_priority(self.sections[*b].priority);
-                        pa.partial_cmp(&pb)
-                            .unwrap_or(std::cmp::Ordering::Equal)
-                            .then(b.cmp(a)) // tie-break: later index drops first
-                    });
-
-                match drop_idx {
-                    Some(i) => visible[i] = false,
-                    None => break, // nothing left to drop
-                }
+                visible_indices.clear();
             }
 
             // Step 3+4: distribute width across visible sections.
-            visible_indices.extend((0..n).filter(|i| visible[*i]));
-            let min_sum: f32 = visible_indices
-                .iter()
-                .map(|&i| self.sections[i].min_width)
-                .sum();
-            let preferred_extra: f32 = visible_indices
-                .iter()
-                .map(|&i| (self.sections[i].preferred_width - self.sections[i].min_width).max(0.0))
-                .sum();
+            let mut min_sum = 0.0_f32;
+            let mut preferred_extra = 0.0_f32;
+            for (i, section) in self.sections.iter().enumerate() {
+                if visible[i] {
+                    visible_indices.push(i);
+                    min_sum += section.min_width;
+                    preferred_extra += (section.preferred_width - section.min_width).max(0.0);
+                }
+            }
 
             let extra_space = (available_width - min_sum).max(0.0);
             let mut clipped = false;
@@ -159,15 +152,17 @@ impl ChassisLayout {
                 }
             } else {
                 let factor = (extra_space / preferred_extra).min(1.0);
+                let mut allocated = 0.0_f32;
                 for &i in &*visible_indices {
                     let span =
                         (self.sections[i].preferred_width - self.sections[i].min_width).max(0.0);
-                    widths[i] = self.sections[i].min_width + span * factor;
+                    let w = self.sections[i].min_width + span * factor;
+                    widths[i] = w;
+                    allocated += w;
                 }
 
                 // Distribute any leftover (when extra_space > preferred_extra) to
                 // the highest-priority visible section.
-                let allocated: f32 = widths.iter().sum();
                 let leftover = available_width - allocated;
                 if leftover > 0.0
                     && let Some(&i) = visible_indices.iter().max_by(|a, b| {
@@ -195,12 +190,15 @@ impl ChassisLayout {
             let reused_count = solved.sections.len().min(n);
             for i in 0..reused_count {
                 let section = &mut solved.sections[i];
-                section.id.clone_from(&self.sections[i].id);
+                if section.id != self.sections[i].id {
+                    section.id.clone_from(&self.sections[i].id);
+                }
                 section.width = widths[i];
                 section.visible = visible[i];
             }
 
             solved.sections.truncate(n);
+            solved.sections.reserve(n.saturating_sub(reused_count));
             for i in reused_count..n {
                 solved.sections.push(SolvedSection {
                     id: self.sections[i].id.clone(),

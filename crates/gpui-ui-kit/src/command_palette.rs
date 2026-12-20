@@ -23,11 +23,13 @@ use gpui::{
     App, Div, ElementId, FocusHandle, FontWeight, KeyDownEvent, MouseButton, Rgba, SharedString,
     Stateful, Window, div, px,
 };
+use rustc_hash::{FxHashMap, FxHasher};
 use std::cell::RefCell;
-use std::collections::HashMap;
-use std::collections::hash_map::DefaultHasher;
+use std::collections::VecDeque;
 use std::hash::{Hash, Hasher};
+use std::ops::Index;
 use std::rc::Rc;
+use std::sync::{Arc, Weak};
 
 /// Theme colors for command palette
 #[derive(Debug, Clone, ComponentTheme)]
@@ -128,45 +130,91 @@ impl CommandItem {
         self
     }
 
-    fn content_hash<H: Hasher>(&self, hasher: &mut H) {
-        self.id.hash(hasher);
-        self.label.hash(hasher);
+    fn label_hash<H: Hasher>(&self, hasher: &mut H) {
         self.label_lower.hash(hasher);
-        self.shortcut.hash(hasher);
-        self.category.hash(hasher);
-        self.icon.hash(hasher);
-        self.disabled.hash(hasher);
     }
 }
 
-fn items_hash(items: &[CommandItem]) -> u64 {
-    let mut hasher = DefaultHasher::new();
+enum CommandItems {
+    Owned(Vec<CommandItem>),
+    Shared(Arc<[CommandItem]>),
+}
+
+impl CommandItems {
+    #[inline]
+    fn as_slice(&self) -> &[CommandItem] {
+        match self {
+            Self::Owned(v) => v.as_slice(),
+            Self::Shared(arc) => arc.as_ref(),
+        }
+    }
+}
+
+impl Index<usize> for CommandItems {
+    type Output = CommandItem;
+
+    #[inline]
+    fn index(&self, index: usize) -> &Self::Output {
+        &self.as_slice()[index]
+    }
+}
+
+fn items_filter_hash(items: &[CommandItem]) -> u64 {
+    let mut hasher = FxHasher::default();
+    items.len().hash(&mut hasher);
     for item in items {
-        item.content_hash(&mut hasher);
+        item.label_hash(&mut hasher);
     }
     hasher.finish()
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum ItemsCacheIdentity {
+    /// Caller-provided revision token (+ length) for O(1) cache lookup.
+    Revision { revision: u64, len: usize },
+    /// Immutable `Arc<[CommandItem]>` identity (data pointer + length), validated
+    /// against a stored `Weak` guard to eliminate ABA reuse hazards.
+    Shared { ptr: usize, len: usize },
+    /// Content hash over lowercased labels for owned `Vec<CommandItem>` without revision.
+    ContentHash { hash: u64, len: usize },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct FilteredIndicesKey {
     id: ElementId,
     query: SharedString,
-    items_hash: u64,
+    items: ItemsCacheIdentity,
     max_visible: usize,
+}
+
+struct CachedFilteredEntry {
+    indices: Rc<[usize]>,
+    shared_guard: Option<Weak<[CommandItem]>>,
 }
 
 const MAX_FILTERED_INDICES_CACHE_ENTRIES: usize = 64;
 
+#[derive(Default)]
+struct FilteredIndicesCache {
+    entries: FxHashMap<FilteredIndicesKey, CachedFilteredEntry>,
+    order: VecDeque<FilteredIndicesKey>,
+    #[cfg(test)]
+    misses: usize,
+    #[cfg(test)]
+    content_hashes: usize,
+}
+
 thread_local! {
-    static FILTERED_INDICES_CACHE: RefCell<HashMap<FilteredIndicesKey, Rc<[usize]>>> =
-        RefCell::new(HashMap::new());
+    static FILTERED_INDICES_CACHE: RefCell<FilteredIndicesCache> =
+        RefCell::new(FilteredIndicesCache::default());
 }
 
 /// A command palette component
 #[derive(gpui::IntoElement)]
 pub struct CommandPalette {
     id: ElementId,
-    items: Vec<CommandItem>,
+    items: CommandItems,
+    items_revision: Option<u64>,
     placeholder: SharedString,
     query: SharedString,
     selected_index: usize,
@@ -180,9 +228,22 @@ pub struct CommandPalette {
 impl CommandPalette {
     /// Create a new command palette
     pub fn new(id: impl Into<ElementId>, items: Vec<CommandItem>) -> Self {
+        Self::with_items(id, CommandItems::Owned(items))
+    }
+
+    /// Create a new command palette backed by a shared immutable item slice.
+    ///
+    /// Sharing an `Arc<[CommandItem]>` across frames enables O(1) filter-cache
+    /// lookups with zero item cloning and zero per-frame hashing.
+    pub fn from_shared(id: impl Into<ElementId>, items: Arc<[CommandItem]>) -> Self {
+        Self::with_items(id, CommandItems::Shared(items))
+    }
+
+    fn with_items(id: impl Into<ElementId>, items: CommandItems) -> Self {
         Self {
             id: id.into(),
             items,
+            items_revision: None,
             placeholder: "Type a command...".into(),
             query: "".into(),
             selected_index: 0,
@@ -192,6 +253,13 @@ impl CommandPalette {
             on_select: None,
             on_dismiss: None,
         }
+    }
+
+    /// Supply a monotonic revision token for the item list so filter caching
+    /// runs in O(1) without hashing all items on every render.
+    pub fn items_revision(mut self, revision: u64) -> Self {
+        self.items_revision = Some(revision);
+        self
     }
 
     /// Set placeholder text
@@ -249,25 +317,81 @@ impl CommandPalette {
     }
 
     /// Return the indices of items visible for the current query, using a
-    /// thread-local cache keyed by the lowercased query and a hash of the items.
+    /// bounded thread-local cache with O(1) identity checks for shared slices,
+    /// caller-supplied revisions, and empty queries.
     fn filtered_indices(&self) -> Rc<[usize]> {
-        let query_lower: SharedString = self.query.to_lowercase().into();
-        let hash = items_hash(&self.items);
+        let items = self.items.as_slice();
+        if self.query.is_empty() {
+            let count = items.len().min(self.max_visible);
+            return (0..count).collect::<Vec<usize>>().into();
+        }
+
+        let query_lower: SharedString = if self.query.bytes().all(|b| !b.is_ascii_uppercase())
+            && self.query.is_ascii()
+        {
+            self.query.clone()
+        } else {
+            self.query.to_lowercase().into()
+        };
+
+        let (identity, shared_arc) = if let Some(revision) = self.items_revision {
+            (
+                ItemsCacheIdentity::Revision {
+                    revision,
+                    len: items.len(),
+                },
+                None,
+            )
+        } else if let CommandItems::Shared(arc) = &self.items {
+            (
+                ItemsCacheIdentity::Shared {
+                    ptr: Arc::as_ptr(arc).cast::<CommandItem>().addr(),
+                    len: arc.len(),
+                },
+                Some(arc),
+            )
+        } else {
+            #[cfg(test)]
+            FILTERED_INDICES_CACHE.with(|cache| {
+                cache.borrow_mut().content_hashes += 1;
+            });
+            (
+                ItemsCacheIdentity::ContentHash {
+                    hash: items_filter_hash(items),
+                    len: items.len(),
+                },
+                None,
+            )
+        };
+
         let key = FilteredIndicesKey {
             id: self.id.clone(),
             query: query_lower.clone(),
-            items_hash: hash,
+            items: identity,
             max_visible: self.max_visible,
         };
 
         FILTERED_INDICES_CACHE.with(|cache| {
-            if let Some(cached) = cache.borrow().get(&key) {
-                return Rc::clone(cached);
+            let mut cache = cache.borrow_mut();
+            if let Some(entry) = cache.entries.get(&key) {
+                let valid = match (&entry.shared_guard, shared_arc) {
+                    (Some(weak), Some(arc)) => {
+                        weak.upgrade().is_some_and(|alive| Arc::ptr_eq(&alive, arc))
+                    }
+                    (None, None) => true,
+                    _ => false,
+                };
+                if valid {
+                    return Rc::clone(&entry.indices);
+                }
             }
 
-            let mut indices = Vec::new();
-            for (i, item) in self.items.iter().enumerate() {
-                if !query_lower.is_empty() && !item.label_lower.contains(query_lower.as_ref()) {
+            #[cfg(test)]
+            let () = { cache.misses += 1 };
+
+            let mut indices = Vec::with_capacity(self.max_visible.min(items.len()));
+            for (i, item) in items.iter().enumerate() {
+                if !item.label_lower.contains(query_lower.as_ref()) {
                     continue;
                 }
                 indices.push(i);
@@ -277,11 +401,20 @@ impl CommandPalette {
             }
 
             let result: Rc<[usize]> = indices.into();
-            let mut cache = cache.borrow_mut();
-            if cache.len() >= MAX_FILTERED_INDICES_CACHE_ENTRIES {
-                cache.clear();
+            let entry = CachedFilteredEntry {
+                indices: Rc::clone(&result),
+                shared_guard: shared_arc.map(Arc::downgrade),
+            };
+            if !cache.entries.contains_key(&key) {
+                while cache.entries.len() >= MAX_FILTERED_INDICES_CACHE_ENTRIES {
+                    let Some(evict) = cache.order.pop_front() else {
+                        break;
+                    };
+                    cache.entries.remove(&evict);
+                }
+                cache.order.push_back(key.clone());
             }
-            cache.insert(key, Rc::clone(&result));
+            cache.entries.insert(key, entry);
             result
         })
     }
@@ -290,6 +423,7 @@ impl CommandPalette {
     pub fn build_with_theme(self, theme: &CommandPaletteTheme, cx: &mut App) -> Stateful<Div> {
         let palette_id = self.id.clone();
         let filtered = self.filtered_indices();
+        let items = self.items.as_slice();
         let focus_handle = self
             .focus_handle
             .clone()
@@ -318,10 +452,15 @@ impl CommandPalette {
         if on_highlight_change.is_some() || on_select.is_some() || on_dismiss.is_some() {
             let focus_handle_for_key = focus_handle.clone();
             let selected_index = self.selected_index;
-            let filtered_for_key = filtered.clone();
-            let item_ids: Vec<SharedString> =
-                self.items.iter().map(|item| item.id.clone()).collect();
-            let disabled: Vec<bool> = self.items.iter().map(|item| item.disabled).collect();
+            // Only capture metadata for the <= max_visible filtered items rather
+            // than cloning all N item ids and disabled flags on every render.
+            let visible_items: Rc<[(usize, SharedString, bool)]> = filtered
+                .iter()
+                .map(|&idx| {
+                    let item = &items[idx];
+                    (idx, item.id.clone(), item.disabled)
+                })
+                .collect();
             let on_highlight_change_for_key = on_highlight_change.clone();
             let on_select_for_key = on_select.clone();
             let on_dismiss_for_key = on_dismiss.clone();
@@ -342,10 +481,10 @@ impl CommandPalette {
                         | DataNavigationAction::Next
                         | DataNavigationAction::First
                         | DataNavigationAction::Last => {
-                            let enabled_visible: Vec<usize> = filtered_for_key
+                            let enabled_visible: Vec<usize> = visible_items
                                 .iter()
-                                .copied()
-                                .filter(|&idx| !disabled.get(idx).copied().unwrap_or(true))
+                                .filter(|(_, _, disabled)| !*disabled)
+                                .map(|(idx, _, _)| *idx)
                                 .collect();
                             let selected_enabled_pos = enabled_visible
                                 .iter()
@@ -362,29 +501,29 @@ impl CommandPalette {
                                     DataNavigationAction::First => enabled_visible.first().copied(),
                                     DataNavigationAction::Last => enabled_visible.last().copied(),
                                     DataNavigationAction::Next => {
-                                        let cur_vis = filtered_for_key
+                                        let cur_vis = visible_items
                                             .iter()
-                                            .position(|&idx| idx == selected_index);
+                                            .position(|(idx, _, _)| *idx == selected_index);
                                         cur_vis
                                             .and_then(|v| {
-                                                filtered_for_key[v + 1..]
+                                                visible_items[v + 1..]
                                                     .iter()
-                                                    .copied()
-                                                    .find(|&idx| !disabled.get(idx).copied().unwrap_or(true))
+                                                    .find(|(_, _, disabled)| !*disabled)
+                                                    .map(|(idx, _, _)| *idx)
                                             })
                                             .or_else(|| enabled_visible.first().copied())
                                     }
                                     DataNavigationAction::Previous => {
-                                        let cur_vis = filtered_for_key
+                                        let cur_vis = visible_items
                                             .iter()
-                                            .position(|&idx| idx == selected_index);
+                                            .position(|(idx, _, _)| *idx == selected_index);
                                         cur_vis
                                             .and_then(|v| {
-                                                filtered_for_key[..v]
+                                                visible_items[..v]
                                                     .iter()
                                                     .rev()
-                                                    .copied()
-                                                    .find(|&idx| !disabled.get(idx).copied().unwrap_or(true))
+                                                    .find(|(_, _, disabled)| !*disabled)
+                                                    .map(|(idx, _, _)| *idx)
                                             })
                                             .or_else(|| enabled_visible.last().copied())
                                     }
@@ -412,13 +551,14 @@ impl CommandPalette {
                             // the first visible item: the user never highlighted
                             // it, and arrow-key navigation is the sanctioned way
                             // to move the selection into view.
-                            if filtered_for_key.contains(&selected_index)
-                                && !disabled.get(selected_index).copied().unwrap_or(true)
-                                && let Some(id) = item_ids.get(selected_index).cloned()
+                            if let Some((_, id, disabled)) = visible_items
+                                .iter()
+                                .find(|(idx, _, _)| *idx == selected_index)
+                                && !*disabled
                                 && let Some(ref handler) = on_select_for_key
                             {
                                 cx.stop_propagation();
-                                handler(id, window, cx);
+                                handler(id.clone(), window, cx);
                             }
                         }
                         DataNavigationAction::Dismiss => {
@@ -495,7 +635,7 @@ impl CommandPalette {
         let mut current_category: Option<SharedString> = None;
 
         for &i in filtered.iter() {
-            let item = &self.items[i];
+            let item = &items[i];
 
             // Category header
             if let Some(cat) = &item.category
@@ -728,5 +868,62 @@ mod tests {
         assert!(palette.on_select.is_some());
         assert!(palette.on_dismiss.is_some());
         assert!(palette.items[1].disabled);
+    }
+
+    #[test]
+    fn shared_items_and_revision_cache_skip_item_hashing() {
+        use super::FILTERED_INDICES_CACHE;
+        use std::sync::Arc;
+
+        let shared: Arc<[CommandItem]> = Arc::from(vec![
+            CommandItem::new("open", "Open File"),
+            CommandItem::new("save", "Save File"),
+            CommandItem::new("close", "Close Tab"),
+        ]);
+
+        let (hashes_before, misses_before) =
+            FILTERED_INDICES_CACHE.with(|c| (c.borrow().content_hashes, c.borrow().misses));
+        let p1 = CommandPalette::from_shared("shared-cache-test", Arc::clone(&shared)).query("file");
+        let idx1 = p1.filtered_indices();
+        let p2 = CommandPalette::from_shared("shared-cache-test", Arc::clone(&shared)).query("file");
+        let idx2 = p2.filtered_indices();
+        let (hashes_after, misses_after) =
+            FILTERED_INDICES_CACHE.with(|c| (c.borrow().content_hashes, c.borrow().misses));
+
+        assert_eq!(idx1.as_ref(), &[0, 1]);
+        assert_eq!(idx2.as_ref(), &[0, 1]);
+        assert!(Rc::ptr_eq(&idx1, &idx2));
+        assert_eq!(hashes_after, hashes_before, "Arc slice must not hash items");
+        assert_eq!(misses_after, misses_before + 1, "second call must hit cache");
+
+        let rev_hashes_before = FILTERED_INDICES_CACHE.with(|c| c.borrow().content_hashes);
+        let r1 = CommandPalette::new(
+            "rev-cache-test",
+            vec![
+                CommandItem::new("a", "Alpha"),
+                CommandItem::new("b", "Beta"),
+            ],
+        )
+        .items_revision(7)
+        .query("beta");
+        let r_idx1 = r1.filtered_indices();
+        let r2 = CommandPalette::new(
+            "rev-cache-test",
+            vec![
+                CommandItem::new("a", "Alpha"),
+                CommandItem::new("b", "Beta"),
+            ],
+        )
+        .items_revision(7)
+        .query("beta");
+        let r_idx2 = r2.filtered_indices();
+        let rev_hashes_after = FILTERED_INDICES_CACHE.with(|c| c.borrow().content_hashes);
+
+        assert_eq!(r_idx1.as_ref(), &[1]);
+        assert!(Rc::ptr_eq(&r_idx1, &r_idx2));
+        assert_eq!(
+            rev_hashes_after, rev_hashes_before,
+            "items_revision must skip content hashing"
+        );
     }
 }

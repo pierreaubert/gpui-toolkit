@@ -98,6 +98,9 @@ pub struct ShapedRun {
 pub struct FontEngine {
     font: FontContext,
     layout: LayoutContext<()>,
+    /// Reusable parley layout buffer cleared and refilled in `shape` so
+    /// repeated single-line shaping calls reuse internal run/glyph storage.
+    scratch_layout: Layout<()>,
 }
 
 #[cfg(feature = "vello")]
@@ -115,6 +118,7 @@ impl FontEngine {
         Self {
             font,
             layout: LayoutContext::new(),
+            scratch_layout: Layout::new(),
         }
     }
 
@@ -140,11 +144,10 @@ impl FontEngine {
         builder.push_default(StyleProperty::FontFamily(FontFamily::named(family)));
         builder.push_default(StyleProperty::FontSize(size));
         builder.push_default(StyleProperty::FontWeight(weight));
-        let mut layout = Layout::new();
-        builder.build_into(&mut layout, text);
-        layout.break_all_lines(None);
+        builder.build_into(&mut self.scratch_layout, text);
+        self.scratch_layout.break_all_lines(None);
         let mut runs = Vec::new();
-        for line in layout.lines() {
+        for line in self.scratch_layout.lines() {
             for item in line.items() {
                 if let PositionedLayoutItem::GlyphRun(glyph_run) = item {
                     let run = glyph_run.run();

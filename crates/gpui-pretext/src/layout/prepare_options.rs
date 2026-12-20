@@ -1,9 +1,13 @@
+use std::sync::Arc;
+
+use super::types::BreakableMode;
 use super::types::PrepareProfile;
 use super::types::PreparedText;
 use super::types::PreparedTextWithSegments;
 use super::types::measure_analysis;
+use super::types::measure_analysis_with_cache;
 use crate::analysis::{AnalysisProfile, WhiteSpaceMode, analyze_text};
-use crate::measurement::{EngineProfile, TextMeasure};
+use crate::measurement::{EngineProfile, MeasureCache, TextMeasure};
 
 #[derive(Debug, Clone, Copy)]
 pub struct PrepareOptions {
@@ -117,6 +121,10 @@ fn analyze_with_budget<F: FnMut() -> bool>(
 
 /// Prepare text for layout. Segments and measures the text once.
 ///
+/// Reuses a thread-local [`MeasureCache`] across calls on the same thread so
+/// repeated preparations avoid reallocating cache containers (and reuse cached
+/// segment metrics when [`TextMeasure::cache_key_is_stable`] is true).
+///
 /// The returned `PreparedText` can be used with [`crate::layout()`] for fast line counting.
 pub fn prepare(
     text: &str,
@@ -128,7 +136,97 @@ pub fn prepare(
         carry_cjk_after_closing_quote: profile.carry_cjk_after_closing_quote,
     };
     let analysis = analyze_text(text, &analysis_profile, options.white_space);
-    let (core, _) = measure_analysis(&analysis, measure, profile, false);
+    let (core, _) = measure_analysis(
+        &analysis,
+        measure,
+        profile,
+        false,
+        BreakableMode::EagerAbove {
+            min_width: f64::NEG_INFINITY,
+        },
+    );
+    PreparedText { core }
+}
+
+/// Prepare text for layout using a caller-owned reusable [`MeasureCache`].
+///
+/// Avoids per-call cache allocation and lets callers explicitly manage cache
+/// lifetimes, budgets, and provider bindings across `prepare` calls.
+pub fn prepare_with_cache(
+    text: &str,
+    measure: &dyn TextMeasure,
+    profile: &EngineProfile,
+    options: &PrepareOptions,
+    cache: &mut MeasureCache,
+) -> PreparedText {
+    let analysis_profile = AnalysisProfile {
+        carry_cjk_after_closing_quote: profile.carry_cjk_after_closing_quote,
+    };
+    let analysis = analyze_text(text, &analysis_profile, options.white_space);
+    let (core, _) = measure_analysis_with_cache(
+        &analysis,
+        measure,
+        profile,
+        false,
+        cache,
+        BreakableMode::EagerAbove {
+            min_width: f64::NEG_INFINITY,
+        },
+    );
+    PreparedText { core }
+}
+
+/// Prepare text for layout with deferred (lazy) per-grapheme width measurement.
+///
+/// Unlike [`prepare`], this does not eagerly split and measure every grapheme
+/// of every word up front. Instead, per-grapheme widths are measured on demand
+/// during layout only for words that actually overflow the target `max_width`
+/// (or participate in soft-hyphen / optimal breaking), preserving exact
+/// line-break parity with [`prepare`].
+pub fn prepare_lazy(
+    text: &str,
+    measure: Arc<dyn TextMeasure>,
+    profile: &EngineProfile,
+    options: &PrepareOptions,
+) -> PreparedText {
+    let analysis_profile = AnalysisProfile {
+        carry_cjk_after_closing_quote: profile.carry_cjk_after_closing_quote,
+    };
+    let analysis = analyze_text(text, &analysis_profile, options.white_space);
+    let measure_ref = Arc::clone(&measure);
+    let (core, _) = measure_analysis(
+        &analysis,
+        measure_ref.as_ref(),
+        profile,
+        false,
+        BreakableMode::Lazy(measure),
+    );
+    PreparedText { core }
+}
+
+/// Prepare text for layout targeting line widths `>= min_width`.
+///
+/// Skips per-grapheme width measurement for words whose total advance width is
+/// `<= min_width` (unless preceded by a soft hyphen), since those words can
+/// never trigger mid-word overflow wrapping at any `max_width >= min_width`.
+pub fn prepare_for_min_width(
+    text: &str,
+    measure: &dyn TextMeasure,
+    profile: &EngineProfile,
+    options: &PrepareOptions,
+    min_width: f64,
+) -> PreparedText {
+    let analysis_profile = AnalysisProfile {
+        carry_cjk_after_closing_quote: profile.carry_cjk_after_closing_quote,
+    };
+    let analysis = analyze_text(text, &analysis_profile, options.white_space);
+    let (core, _) = measure_analysis(
+        &analysis,
+        measure,
+        profile,
+        false,
+        BreakableMode::EagerAbove { min_width },
+    );
     PreparedText { core }
 }
 
@@ -146,7 +244,97 @@ pub fn prepare_with_segments(
         carry_cjk_after_closing_quote: profile.carry_cjk_after_closing_quote,
     };
     let analysis = analyze_text(text, &analysis_profile, options.white_space);
-    let (core, segments) = measure_analysis(&analysis, measure, profile, true);
+    let (core, segments) = measure_analysis(
+        &analysis,
+        measure,
+        profile,
+        true,
+        BreakableMode::EagerAbove {
+            min_width: f64::NEG_INFINITY,
+        },
+    );
+    PreparedTextWithSegments {
+        core,
+        segments: segments.unwrap_or_default(),
+    }
+}
+
+/// Prepare text with segments using a caller-owned reusable [`MeasureCache`].
+pub fn prepare_with_segments_with_cache(
+    text: &str,
+    measure: &dyn TextMeasure,
+    profile: &EngineProfile,
+    options: &PrepareOptions,
+    cache: &mut MeasureCache,
+) -> PreparedTextWithSegments {
+    let analysis_profile = AnalysisProfile {
+        carry_cjk_after_closing_quote: profile.carry_cjk_after_closing_quote,
+    };
+    let analysis = analyze_text(text, &analysis_profile, options.white_space);
+    let (core, segments) = measure_analysis_with_cache(
+        &analysis,
+        measure,
+        profile,
+        true,
+        cache,
+        BreakableMode::EagerAbove {
+            min_width: f64::NEG_INFINITY,
+        },
+    );
+    PreparedTextWithSegments {
+        core,
+        segments: segments.unwrap_or_default(),
+    }
+}
+
+/// Prepare text with segments using deferred (lazy) per-grapheme measurement.
+///
+/// See [`prepare_lazy`] for details.
+pub fn prepare_with_segments_lazy(
+    text: &str,
+    measure: Arc<dyn TextMeasure>,
+    profile: &EngineProfile,
+    options: &PrepareOptions,
+) -> PreparedTextWithSegments {
+    let analysis_profile = AnalysisProfile {
+        carry_cjk_after_closing_quote: profile.carry_cjk_after_closing_quote,
+    };
+    let analysis = analyze_text(text, &analysis_profile, options.white_space);
+    let measure_ref = Arc::clone(&measure);
+    let (core, segments) = measure_analysis(
+        &analysis,
+        measure_ref.as_ref(),
+        profile,
+        true,
+        BreakableMode::Lazy(measure),
+    );
+    PreparedTextWithSegments {
+        core,
+        segments: segments.unwrap_or_default(),
+    }
+}
+
+/// Prepare text with segments targeting line widths `>= min_width`.
+///
+/// See [`prepare_for_min_width`] for details.
+pub fn prepare_with_segments_for_min_width(
+    text: &str,
+    measure: &dyn TextMeasure,
+    profile: &EngineProfile,
+    options: &PrepareOptions,
+    min_width: f64,
+) -> PreparedTextWithSegments {
+    let analysis_profile = AnalysisProfile {
+        carry_cjk_after_closing_quote: profile.carry_cjk_after_closing_quote,
+    };
+    let analysis = analyze_text(text, &analysis_profile, options.white_space);
+    let (core, segments) = measure_analysis(
+        &analysis,
+        measure,
+        profile,
+        true,
+        BreakableMode::EagerAbove { min_width },
+    );
     PreparedTextWithSegments {
         core,
         segments: segments.unwrap_or_default(),
@@ -185,7 +373,15 @@ pub fn prepare_with_budget_and_cancel<F: FnMut() -> bool>(
     mut cancelled: F,
 ) -> Result<PreparedText, TextPrepareError> {
     let analysis = analyze_with_budget(text, profile, options, budget, &mut cancelled)?;
-    let (core, _) = measure_analysis(&analysis, measure, profile, false);
+    let (core, _) = measure_analysis(
+        &analysis,
+        measure,
+        profile,
+        false,
+        BreakableMode::EagerAbove {
+            min_width: f64::NEG_INFINITY,
+        },
+    );
     if cancelled() {
         return Err(TextPrepareError::Cancelled);
     }
@@ -202,7 +398,15 @@ pub fn prepare_with_segments_with_budget_and_cancel<F: FnMut() -> bool>(
     mut cancelled: F,
 ) -> Result<PreparedTextWithSegments, TextPrepareError> {
     let analysis = analyze_with_budget(text, profile, options, budget, &mut cancelled)?;
-    let (core, segments) = measure_analysis(&analysis, measure, profile, true);
+    let (core, segments) = measure_analysis(
+        &analysis,
+        measure,
+        profile,
+        true,
+        BreakableMode::EagerAbove {
+            min_width: f64::NEG_INFINITY,
+        },
+    );
     if cancelled() {
         return Err(TextPrepareError::Cancelled);
     }
@@ -224,9 +428,22 @@ pub fn profile_prepare(
     };
     let analysis = analyze_text(text, &analysis_profile, options.white_space);
     let analysis_segments = analysis.len();
-    let (core, _) = measure_analysis(&analysis, measure, profile, false);
+    let (core, _) = measure_analysis(
+        &analysis,
+        measure,
+        profile,
+        false,
+        BreakableMode::EagerAbove {
+            min_width: f64::NEG_INFINITY,
+        },
+    );
 
-    let breakable_segments = core.breakable_widths.iter().filter(|w| w.is_some()).count();
+    let breakable_segments = core
+        .breakable_widths
+        .borrow()
+        .iter()
+        .filter(|w| w.is_some())
+        .count();
 
     PrepareProfile {
         analysis_segments,

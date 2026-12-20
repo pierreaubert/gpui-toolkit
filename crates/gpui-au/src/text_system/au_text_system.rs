@@ -1,4 +1,4 @@
-use super::au_text_system_state::AuTextSystemState;
+use super::au_text_system_state::{AuTextSystemState, next_text_system_instance_id};
 use super::font::font_style_to_fontkit;
 use super::font::font_weight_to_fontkit;
 use super::misc::lenient_font_attributes;
@@ -11,16 +11,20 @@ use gpui::{
     Bounds, DevicePixels, Font, FontId, FontMetrics, FontRun, GlyphId, LineLayout, Pixels,
     PlatformTextSystem, RenderGlyphParams, Result, Size, TextRenderingMode,
 };
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
 use smallvec::SmallVec;
 use std::collections::HashMap;
-use std::{borrow::Cow, char, sync::Arc};
+use std::sync::{Arc, Weak};
+use std::{borrow::Cow, char};
+
+static SHARED_AU_TEXT_SYSTEM: Mutex<Weak<AuTextSystem>> = Mutex::new(Weak::new());
 
 pub struct AuTextSystem(pub(super) RwLock<AuTextSystemState>);
 
 impl AuTextSystem {
     pub fn new() -> Self {
         Self(RwLock::new(AuTextSystemState {
+            instance_id: next_text_system_instance_id(),
             memory_source: MemSource::empty(),
             system_source: SystemSource::new(),
             fonts: Vec::new(),
@@ -31,6 +35,21 @@ impl AuTextSystem {
             is_emoji: Vec::new(),
             layout_cache: Default::default(),
         }))
+    }
+
+    /// Process-wide shared text system held via `Weak`.
+    ///
+    /// Created on the first AU plugin instance, reused by all subsequent
+    /// instances in the host process, and cleanly released once the last
+    /// instance drops its `Arc`.
+    pub fn shared() -> Arc<Self> {
+        let mut slot = SHARED_AU_TEXT_SYSTEM.lock();
+        if let Some(existing) = slot.upgrade() {
+            return existing;
+        }
+        let created = Arc::new(Self::new());
+        *slot = Arc::downgrade(&created);
+        created
     }
 }
 
@@ -239,6 +258,16 @@ mod tests {
         assert!(
             Arc::ptr_eq(&initial, &after_second_swap),
             "promoted hot string must survive the subsequent generation swap"
+        );
+    }
+
+    #[test]
+    fn shared_text_system_reuses_instance_across_callers() {
+        let first = AuTextSystem::shared();
+        let second = AuTextSystem::shared();
+        assert!(
+            Arc::ptr_eq(&first, &second),
+            "AuTextSystem::shared() must return the same Arc while an instance is alive"
         );
     }
 }

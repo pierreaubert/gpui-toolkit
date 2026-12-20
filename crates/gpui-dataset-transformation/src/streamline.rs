@@ -78,6 +78,98 @@ pub(crate) fn check_point_budget(seed_count: usize, max_steps: usize) -> Result<
     Ok(())
 }
 
+fn trace_streamline_seed(
+    tracer: &Tracer<'_>,
+    seed: [f64; 3],
+    step: f64,
+    max_steps: usize,
+) -> [Vec<[f64; 3]>; 2] {
+    let mut seed_cell = None;
+    let Some(v_seed) = tracer.velocity_with_hint(seed, &mut seed_cell) else {
+        return [Vec::new(), Vec::new()];
+    };
+    let mut pair = [Vec::new(), Vec::new()];
+    for (dir_idx, direction) in [1.0, -1.0].into_iter().enumerate() {
+        let mut line: Vec<[f64; 3]> = vec![seed];
+        let mut p = seed;
+        let mut v_curr = v_seed;
+        let mut last_cell = seed_cell;
+        for _ in 0..max_steps {
+            let Some(dir) = unit_direction(v_curr) else {
+                break;
+            };
+            let mid = [
+                p[0] + 0.5 * step * direction * dir[0],
+                p[1] + 0.5 * step * direction * dir[1],
+                p[2] + 0.5 * step * direction * dir[2],
+            ];
+            let Some(vm) = tracer.velocity_with_hint(mid, &mut last_cell) else {
+                break;
+            };
+            let Some(dir) = unit_direction(vm) else {
+                break;
+            };
+            let next = [
+                p[0] + step * direction * dir[0],
+                p[1] + step * direction * dir[1],
+                p[2] + step * direction * dir[2],
+            ];
+            // Stop at the boundary instead of emitting an outside point.
+            if next == p {
+                break;
+            }
+            let Some(v_next) = tracer.velocity_with_hint(next, &mut last_cell) else {
+                break;
+            };
+            p = next;
+            v_curr = v_next;
+            line.push(p);
+        }
+        if direction < 0.0 {
+            line.reverse();
+        }
+        if line.len() >= 2 {
+            pair[dir_idx] = line;
+        }
+    }
+    pair
+}
+
+pub(crate) type StitchedLines = (Vec<[f64; 3]>, Vec<[u32; 2]>);
+
+pub(crate) fn stitch_seed_lines(
+    seed_lines: Vec<[Vec<[f64; 3]>; 2]>,
+) -> Result<StitchedLines, TransformError> {
+    let mut total_points = 0usize;
+    let mut total_cells = 0usize;
+    for pair in &seed_lines {
+        for line in pair {
+            if line.len() >= 2 {
+                total_points += line.len();
+                total_cells += line.len() - 1;
+            }
+        }
+    }
+    if total_points > 0 {
+        crate::geometry::output_base(0, total_points)?;
+    }
+    let mut positions = Vec::with_capacity(total_points);
+    let mut cells = Vec::with_capacity(total_cells);
+    for pair in seed_lines {
+        for line in pair {
+            if line.len() < 2 {
+                continue;
+            }
+            let base = crate::geometry::output_base(positions.len(), line.len())?;
+            positions.extend(line.iter().copied());
+            for i in 0..line.len() - 1 {
+                cells.push([base + i as u32, base + i as u32 + 1]);
+            }
+        }
+    }
+    Ok((positions, cells))
+}
+
 /// Traces streamlines from seed points through a vector point field.
 ///
 /// Integration is midpoint (RK2) with fixed arc-length-style steps of
@@ -120,67 +212,122 @@ pub fn streamlines(
             "dataset holds no volume cells".into(),
         ));
     }
-    let mut positions: Vec<[f64; 3]> = Vec::new();
-    let mut cells = Vec::new();
-    for seed in seeds {
-        let mut seed_cell = None;
-        let Some(v_seed) = tracer.velocity_with_hint(*seed, &mut seed_cell) else {
-            continue;
-        };
-        for direction in [1.0, -1.0] {
-            let mut line: Vec<[f64; 3]> = vec![*seed];
-            let mut p = *seed;
-            let mut v_curr = v_seed;
-            let mut last_cell = seed_cell;
-            for _ in 0..max_steps {
-                let Some(dir) = unit_direction(v_curr) else {
-                    break;
-                };
-                let mid = [
-                    p[0] + 0.5 * step * direction * dir[0],
-                    p[1] + 0.5 * step * direction * dir[1],
-                    p[2] + 0.5 * step * direction * dir[2],
-                ];
-                let Some(vm) = tracer.velocity_with_hint(mid, &mut last_cell) else {
-                    break;
-                };
-                let Some(dir) = unit_direction(vm) else {
-                    break;
-                };
-                let next = [
-                    p[0] + step * direction * dir[0],
-                    p[1] + step * direction * dir[1],
-                    p[2] + step * direction * dir[2],
-                ];
-                // Stop at the boundary instead of emitting an outside point.
-                if next == p {
-                    break;
+    let (positions, cells) = if seeds.len() >= 4 {
+        let traced = crate::parallel::parallel_map_with_min(seeds.len(), 4, |i| {
+            trace_streamline_seed(&tracer, seeds[i], step, max_steps)
+        });
+        stitch_seed_lines(traced)?
+    } else {
+        let mut positions: Vec<[f64; 3]> = Vec::new();
+        let mut cells = Vec::new();
+        for &seed in seeds {
+            for line in trace_streamline_seed(&tracer, seed, step, max_steps) {
+                if line.len() < 2 {
+                    continue;
                 }
-                let Some(v_next) = tracer.velocity_with_hint(next, &mut last_cell) else {
-                    break;
-                };
-                p = next;
-                v_curr = v_next;
-                line.push(p);
-            }
-            if direction < 0.0 {
-                line.reverse();
-            }
-            if line.len() < 2 {
-                continue;
-            }
-            let base = crate::geometry::output_base(positions.len(), line.len())?;
-            positions.extend(line.iter().copied());
-            for i in 0..line.len() - 1 {
-                cells.push([base + i as u32, base + i as u32 + 1]);
+                let base = crate::geometry::output_base(positions.len(), line.len())?;
+                positions.extend(line.iter().copied());
+                for i in 0..line.len() - 1 {
+                    cells.push([base + i as u32, base + i as u32 + 1]);
+                }
             }
         }
-    }
+        (positions, cells)
+    };
     Ok(DataSet::new(
         format!("{}-streamlines", dataset.id),
         positions,
         Cells::lines(&cells),
     ))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn trace_adaptive_seed(
+    tracer: &Tracer<'_>,
+    seed: [f64; 3],
+    initial_step: f64,
+    min_step: f64,
+    max_step: f64,
+    tolerance: f64,
+    max_steps: usize,
+) -> [Vec<[f64; 3]>; 2] {
+    // One normalised RK2 step of arc length h in `direction` given pre-sampled `v_p`.
+    let step_from_v = |p: [f64; 3],
+                       v_p: [f64; 3],
+                       direction: f64,
+                       h: f64,
+                       last_cell: &mut Option<usize>|
+     -> Option<[f64; 3]> {
+        let dir = unit_direction(v_p)?;
+        let mid = [
+            p[0] + 0.5 * h * direction * dir[0],
+            p[1] + 0.5 * h * direction * dir[1],
+            p[2] + 0.5 * h * direction * dir[2],
+        ];
+        let vm = tracer.velocity_with_hint(mid, last_cell)?;
+        let dir = unit_direction(vm)?;
+        Some([
+            p[0] + h * direction * dir[0],
+            p[1] + h * direction * dir[1],
+            p[2] + h * direction * dir[2],
+        ])
+    };
+    let mut seed_cell = None;
+    let Some(v_seed) = tracer.velocity_with_hint(seed, &mut seed_cell) else {
+        return [Vec::new(), Vec::new()];
+    };
+    let mut pair = [Vec::new(), Vec::new()];
+    for (dir_idx, direction) in [1.0, -1.0].into_iter().enumerate() {
+        let mut line: Vec<[f64; 3]> = vec![seed];
+        let mut p = seed;
+        let mut v_curr = v_seed;
+        let mut last_cell = seed_cell;
+        let mut h = initial_step.clamp(min_step, max_step);
+        for _ in 0..max_steps {
+            // Step doubling: full step vs two half steps.
+            let (_full, half) = loop {
+                let Some(full) = step_from_v(p, v_curr, direction, h, &mut last_cell) else {
+                    break (None, None);
+                };
+                let Some(mid) = step_from_v(p, v_curr, direction, h * 0.5, &mut last_cell) else {
+                    break (None, None);
+                };
+                let Some(v_mid) = tracer.velocity_with_hint(mid, &mut last_cell) else {
+                    break (None, None);
+                };
+                let Some(half) = step_from_v(mid, v_mid, direction, h * 0.5, &mut last_cell) else {
+                    break (None, None);
+                };
+                let error = ((full[0] - half[0]).powi(2)
+                    + (full[1] - half[1]).powi(2)
+                    + (full[2] - half[2]).powi(2))
+                .sqrt();
+                if error <= tolerance || h <= min_step {
+                    break (Some(full), Some(half));
+                }
+                h = (h * 0.5).max(min_step);
+            };
+            let Some(next) = half else { break };
+            if next == p {
+                break;
+            }
+            let Some(v_next) = tracer.velocity_with_hint(next, &mut last_cell) else {
+                break;
+            };
+            p = next;
+            v_curr = v_next;
+            line.push(p);
+            // Grow cautiously after an accepted step.
+            h = (h * 1.3).min(max_step);
+        }
+        if direction < 0.0 {
+            line.reverse();
+        }
+        if line.len() >= 2 {
+            pair[dir_idx] = line;
+        }
+    }
+    pair
 }
 
 /// Traces streamlines with adaptive step-doubling RK2.
@@ -239,92 +386,44 @@ pub fn streamlines_adaptive(
             "dataset holds no volume cells".into(),
         ));
     }
-    // One normalised RK2 step of arc length h in `direction` given pre-sampled `v_p`.
-    let step_from_v = |p: [f64; 3],
-                       v_p: [f64; 3],
-                       direction: f64,
-                       h: f64,
-                       last_cell: &mut Option<usize>|
-     -> Option<[f64; 3]> {
-        let dir = unit_direction(v_p)?;
-        let mid = [
-            p[0] + 0.5 * h * direction * dir[0],
-            p[1] + 0.5 * h * direction * dir[1],
-            p[2] + 0.5 * h * direction * dir[2],
-        ];
-        let vm = tracer.velocity_with_hint(mid, last_cell)?;
-        let dir = unit_direction(vm)?;
-        Some([
-            p[0] + h * direction * dir[0],
-            p[1] + h * direction * dir[1],
-            p[2] + h * direction * dir[2],
-        ])
-    };
-    let mut positions: Vec<[f64; 3]> = Vec::new();
-    let mut cells = Vec::new();
-    for seed in seeds {
-        let mut seed_cell = None;
-        let Some(v_seed) = tracer.velocity_with_hint(*seed, &mut seed_cell) else {
-            continue;
-        };
-        for direction in [1.0, -1.0] {
-            let mut line: Vec<[f64; 3]> = vec![*seed];
-            let mut p = *seed;
-            let mut v_curr = v_seed;
-            let mut last_cell = seed_cell;
-            let mut h = initial_step.clamp(min_step, max_step);
-            for _ in 0..max_steps {
-                // Step doubling: full step vs two half steps.
-                let (_full, half) = loop {
-                    let Some(full) = step_from_v(p, v_curr, direction, h, &mut last_cell) else {
-                        break (None, None);
-                    };
-                    let Some(mid) = step_from_v(p, v_curr, direction, h * 0.5, &mut last_cell)
-                    else {
-                        break (None, None);
-                    };
-                    let Some(v_mid) = tracer.velocity_with_hint(mid, &mut last_cell) else {
-                        break (None, None);
-                    };
-                    let Some(half) = step_from_v(mid, v_mid, direction, h * 0.5, &mut last_cell)
-                    else {
-                        break (None, None);
-                    };
-                    let error = ((full[0] - half[0]).powi(2)
-                        + (full[1] - half[1]).powi(2)
-                        + (full[2] - half[2]).powi(2))
-                    .sqrt();
-                    if error <= tolerance || h <= min_step {
-                        break (Some(full), Some(half));
-                    }
-                    h = (h * 0.5).max(min_step);
-                };
-                let Some(next) = half else { break };
-                if next == p {
-                    break;
+    let (positions, cells) = if seeds.len() >= 4 {
+        let traced = crate::parallel::parallel_map_with_min(seeds.len(), 4, |i| {
+            trace_adaptive_seed(
+                &tracer,
+                seeds[i],
+                initial_step,
+                min_step,
+                max_step,
+                tolerance,
+                max_steps,
+            )
+        });
+        stitch_seed_lines(traced)?
+    } else {
+        let mut positions: Vec<[f64; 3]> = Vec::new();
+        let mut cells = Vec::new();
+        for &seed in seeds {
+            for line in trace_adaptive_seed(
+                &tracer,
+                seed,
+                initial_step,
+                min_step,
+                max_step,
+                tolerance,
+                max_steps,
+            ) {
+                if line.len() < 2 {
+                    continue;
                 }
-                let Some(v_next) = tracer.velocity_with_hint(next, &mut last_cell) else {
-                    break;
-                };
-                p = next;
-                v_curr = v_next;
-                line.push(p);
-                // Grow cautiously after an accepted step.
-                h = (h * 1.3).min(max_step);
-            }
-            if direction < 0.0 {
-                line.reverse();
-            }
-            if line.len() < 2 {
-                continue;
-            }
-            let base = crate::geometry::output_base(positions.len(), line.len())?;
-            positions.extend(line.iter().copied());
-            for i in 0..line.len() - 1 {
-                cells.push([base + i as u32, base + i as u32 + 1]);
+                let base = crate::geometry::output_base(positions.len(), line.len())?;
+                positions.extend(line.iter().copied());
+                for i in 0..line.len() - 1 {
+                    cells.push([base + i as u32, base + i as u32 + 1]);
+                }
             }
         }
-    }
+        (positions, cells)
+    };
     Ok(DataSet::new(
         format!("{}-streamlines-adaptive", dataset.id),
         positions,
@@ -381,5 +480,46 @@ mod tests {
                 .iter()
                 .all(|p| p[0] >= 0.0 && p[0] <= 3.0 + 1e-9)
         );
+    }
+
+    #[test]
+    fn parallel_multi_seed_matches_single_seed_order_and_positions() {
+        let mut ds = DataSet::structured_grid("rot", [6, 6, 3], [-1.0; 3], [0.4; 3]).unwrap();
+        let velocity: Vec<[f64; 3]> = ds
+            .positions
+            .iter()
+            .map(|p| [-p[1], p[0], 0.1])
+            .collect();
+        ds.point_data.push(Field::vector("v", velocity));
+
+        // Mix of interior, near-boundary, and outside seeds (uneven work).
+        let seeds: Vec<[f64; 3]> = (0..24)
+            .map(|i| {
+                if i % 5 == 0 {
+                    [10.0, 10.0, 10.0] // outside
+                } else {
+                    let t = f64::from(i) / 24.0;
+                    [-0.6 + 1.2 * t, -0.5 + 1.0 * (f64::from(i * 7 % 24) / 24.0), -0.5]
+                }
+            })
+            .collect();
+
+        let batch = streamlines(&ds, "v", &seeds, 0.1, 30).unwrap();
+        let mut expected_positions = Vec::new();
+        for &seed in &seeds {
+            let single = streamlines(&ds, "v", &[seed], 0.1, 30).unwrap();
+            expected_positions.extend(single.positions.iter().copied());
+        }
+        assert_eq!(batch.positions.as_ref(), expected_positions.as_slice());
+
+        let batch_adapt =
+            streamlines_adaptive(&ds, "v", &seeds, 0.1, 0.02, 0.25, 1e-3, 30).unwrap();
+        let mut expected_adapt = Vec::new();
+        for &seed in &seeds {
+            let single =
+                streamlines_adaptive(&ds, "v", &[seed], 0.1, 0.02, 0.25, 1e-3, 30).unwrap();
+            expected_adapt.extend(single.positions.iter().copied());
+        }
+        assert_eq!(batch_adapt.positions.as_ref(), expected_adapt.as_slice());
     }
 }

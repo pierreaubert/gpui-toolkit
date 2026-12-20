@@ -838,11 +838,19 @@ pub struct Scene2DCacheUpdate {
     pub removed: Vec<String>,
 }
 
+#[derive(Debug, Clone)]
+enum NodePath {
+    Top(usize),
+    Nested(Vec<usize>),
+}
+
 /// Retains the last valid scene and applies ID-based patches atomically.
 #[derive(Debug, Clone, Default)]
 pub struct Scene2DCache {
     scene: Option<Scene2DScene>,
     node_indices: HashMap<String, usize>,
+    node_paths: HashMap<String, NodePath>,
+    group_count: usize,
 }
 
 impl Scene2DCache {
@@ -873,9 +881,11 @@ impl Scene2DCache {
                 current: current.revision,
             });
         }
-        let indices = node_indices(&scene.nodes);
+        let (indices, paths, group_count) = build_node_index_maps(&scene.nodes);
         self.scene = Some(scene);
         self.node_indices = indices;
+        self.node_paths = paths;
+        self.group_count = group_count;
         Ok(())
     }
 
@@ -887,6 +897,7 @@ impl Scene2DCache {
     /// # Errors
     /// Returns an error for revision conflicts, unknown removals, duplicate
     /// IDs, or invalid replacement values.
+    #[allow(clippy::too_many_lines)]
     pub fn apply_patch(
         &mut self,
         patch: &Scene2DPatch,
@@ -905,40 +916,70 @@ impl Scene2DCache {
             });
         }
 
-        let current_ids = node_indices(&current.nodes);
+        // Validate scene-level metadata changes up front before any mutation.
+        if let Some(value) = patch.view_box {
+            validate_rect(&value, "view_box", true)?;
+        }
+        if let Some(value) = &patch.semantic {
+            validate_semantic(value.as_ref())?;
+        }
+        if let Some(value) = patch.background {
+            validate_brush(value.as_ref())?;
+        }
+        if let Some(value) = &patch.grid {
+            validate_grid(value.as_ref())?;
+        }
+
         let mut removed = HashSet::with_capacity(patch.remove.len());
+        let mut removed_tree_ids = HashSet::new();
         for id in &patch.remove {
             validate_id(id, "removed node id")?;
             if !removed.insert(id.as_str()) {
                 return Err(Scene2DError::DuplicateNodeId { id: id.clone() });
             }
-            if !current_ids.contains_key(id) {
+            let Some(path) = self.node_paths.get(id) else {
                 return Err(Scene2DError::UnknownNode { id: id.clone() });
+            };
+            // Removing a group also removes its descendants. Collect only the
+            // targeted subtrees via the O(1) path index instead of scanning the
+            // entire scene.
+            if let Some(target) = node_at_path(&current.nodes, path) {
+                collect_subtree_ids(target, &mut removed_tree_ids);
             }
         }
+
         let mut upserted = HashSet::<String>::with_capacity(patch.upsert.len());
         let mut inserted = Vec::new();
         let mut updated = Vec::new();
+        let mut touches_group = false;
         for node in &patch.upsert {
+            if matches!(node.kind, Scene2DNodeKind::Group { .. }) {
+                touches_group = true;
+            }
+            let (group_depth, parent_transform) = if let Some(path) = self.node_paths.get(&node.id)
+            {
+                if let Some(existing) = node_at_path(&current.nodes, path)
+                    && matches!(existing.kind, Scene2DNodeKind::Group { .. })
+                {
+                    touches_group = true;
+                }
+                ancestor_context(&current.nodes, path)
+            } else {
+                (0, Scene2DTransform::identity())
+            };
             let mut count = 0;
             let mut subtree = HashSet::new();
-            validate_node(
-                node,
-                0,
-                Scene2DTransform::identity(),
-                &mut count,
-                &mut subtree,
-            )?;
+            validate_node(node, group_depth, parent_transform, &mut count, &mut subtree)?;
             let mut ids = Vec::with_capacity(count);
             collect_node_ids(std::slice::from_ref(node), &mut ids);
             for id in ids {
                 if !upserted.insert(id.clone()) {
                     return Err(Scene2DError::DuplicateNodeId { id });
                 }
-                if removed.contains(id.as_str()) {
+                if removed.contains(id.as_str()) || removed_tree_ids.contains(id.as_str()) {
                     return Err(Scene2DError::RemoveAndUpsert { id });
                 }
-                if current_ids.contains_key(&id) {
+                if self.node_indices.contains_key(&id) {
                     updated.push(id);
                 } else {
                     inserted.push(id);
@@ -946,57 +987,157 @@ impl Scene2DCache {
             }
         }
 
-        // Removing a group also removes its descendants. Do not make the
-        // same transaction implicitly resurrect one of those descendants.
-        let removed_tree_ids = removed_subtree_ids(&current.nodes, &removed);
-        if let Some(id) = upserted
-            .iter()
-            .find(|id| removed_tree_ids.contains(id.as_str()))
-        {
-            return Err(Scene2DError::RemoveAndUpsert { id: id.clone() });
+        // Fast path: O(M) in-place leaf upserts without cloning or rescanning
+        // the scene. Every validation invariant (metadata, per-node bounds and
+        // composed ancestor transforms, ID uniqueness, and total node limit)
+        // is verified before mutating `self.scene`.
+        if removed.is_empty() && !touches_group {
+            let new_total = self.node_indices.len().saturating_add(inserted.len());
+            if new_total > MAX_NODES {
+                return Err(Scene2DError::LimitExceeded {
+                    field: "nodes",
+                    count: MAX_NODES + 1,
+                    limit: MAX_NODES,
+                });
+            }
+            let scene = self
+                .scene
+                .as_mut()
+                .expect("snapshot presence checked at start of apply_patch");
+            apply_patch_metadata(scene, patch);
+            for node in &patch.upsert {
+                if let Some(path) = self.node_paths.get(&node.id) {
+                    if let Some(existing) = node_at_path_mut(&mut scene.nodes, path) {
+                        *existing = node.clone();
+                    }
+                } else {
+                    let top_index = scene.nodes.len();
+                    let display_index = self.node_indices.len();
+                    scene.nodes.push(node.clone());
+                    self.node_indices.insert(node.id.clone(), display_index);
+                    self.node_paths
+                        .insert(node.id.clone(), NodePath::Top(top_index));
+                }
+            }
+            return Ok(Scene2DCacheUpdate {
+                revision: patch.revision,
+                inserted,
+                updated,
+                removed: Vec::new(),
+            });
         }
 
+        // Flat-scene removal path: no groups exist or are introduced, so
+        // removals cannot empty a group or affect descendant IDs. Mutate in
+        // place without cloning the full scene.
+        if self.group_count == 0 && !touches_group {
+            let new_total = self
+                .node_indices
+                .len()
+                .saturating_sub(removed.len())
+                .saturating_add(inserted.len());
+            if new_total > MAX_NODES {
+                return Err(Scene2DError::LimitExceeded {
+                    field: "nodes",
+                    count: MAX_NODES + 1,
+                    limit: MAX_NODES,
+                });
+            }
+            let scene = self
+                .scene
+                .as_mut()
+                .expect("snapshot presence checked at start of apply_patch");
+            apply_patch_metadata(scene, patch);
+            let mut appended = Vec::with_capacity(inserted.len());
+            for node in &patch.upsert {
+                if let Some(path) = self.node_paths.get(&node.id) {
+                    if let Some(existing) = node_at_path_mut(&mut scene.nodes, path) {
+                        *existing = node.clone();
+                    }
+                } else {
+                    appended.push(node.clone());
+                }
+            }
+            scene
+                .nodes
+                .retain(|node| !removed.contains(node.id.as_str()));
+            scene.nodes.extend(appended);
+            let removed_ids = patch.remove.clone();
+            self.node_indices.clear();
+            self.node_paths.clear();
+            for (index, node) in scene.nodes.iter().enumerate() {
+                self.node_indices.insert(node.id.clone(), index);
+                self.node_paths
+                    .insert(node.id.clone(), NodePath::Top(index));
+            }
+            return Ok(Scene2DCacheUpdate {
+                revision: patch.revision,
+                inserted,
+                updated,
+                removed: removed_ids,
+            });
+        }
+
+        // Structural group path: stage a clone so group invariants (such as
+        // non-empty groups and cross-subtree ID uniqueness) commit atomically,
+        // while still using O(1) path lookups instead of O(M * N) tree scans.
         let mut next = current.clone();
-        next.revision = patch.revision;
-        if let Some(value) = patch.view_box {
-            next.view_box = value;
-        }
-        if let Some(value) = &patch.grid {
-            next.grid.clone_from(value);
-        }
-        if let Some(value) = patch.input {
-            next.input = value;
-        }
-        if let Some(value) = &patch.semantic {
-            next.semantic.clone_from(value);
-        }
-        if let Some(value) = patch.background {
-            next.background = value;
-        }
-        remove_node_ids(&mut next.nodes, &removed);
+        apply_patch_metadata(&mut next, patch);
+        let staged_paths;
+        let upsert_paths = if removed.is_empty() {
+            &self.node_paths
+        } else {
+            remove_node_ids(&mut next.nodes, &removed);
+            staged_paths = build_node_paths(&next.nodes);
+            &staged_paths
+        };
         for node in &patch.upsert {
-            if let Some(existing) = find_node_mut(&mut next.nodes, &node.id) {
+            if let Some(path) = upsert_paths.get(&node.id)
+                && let Some(existing) =
+                    node_at_path_mut(&mut next.nodes, path).filter(|target| target.id == node.id)
+            {
                 *existing = node.clone();
             } else {
                 next.nodes.push(node.clone());
             }
         }
         next.validate()?;
-        let indices = node_indices(&next.nodes);
-        let next_ids: HashSet<_> = indices.keys().map(String::as_str).collect();
-        let removed_ids = current_ids
+        let (indices, paths, group_count) = build_node_index_maps(&next.nodes);
+        let removed_ids = self
+            .node_indices
             .keys()
-            .filter(|id| !next_ids.contains(id.as_str()))
+            .filter(|id| !indices.contains_key(id.as_str()))
             .cloned()
             .collect();
         self.scene = Some(next);
         self.node_indices = indices;
+        self.node_paths = paths;
+        self.group_count = group_count;
         Ok(Scene2DCacheUpdate {
             revision: patch.revision,
             inserted,
             updated,
             removed: removed_ids,
         })
+    }
+}
+
+fn apply_patch_metadata(scene: &mut Scene2DScene, patch: &Scene2DPatch) {
+    scene.revision = patch.revision;
+    if let Some(value) = patch.view_box {
+        scene.view_box = value;
+    }
+    if let Some(value) = &patch.grid {
+        scene.grid.clone_from(value);
+    }
+    if let Some(value) = patch.input {
+        scene.input = value;
+    }
+    if let Some(value) = &patch.semantic {
+        scene.semantic.clone_from(value);
+    }
+    if let Some(value) = patch.background {
+        scene.background = value;
     }
 }
 
@@ -1383,19 +1524,146 @@ fn validate_node(
     Ok(())
 }
 
-fn node_indices(nodes: &[Scene2DNode]) -> HashMap<String, usize> {
-    fn visit(nodes: &[Scene2DNode], next: &mut usize, result: &mut HashMap<String, usize>) {
-        for node in nodes {
-            result.insert(node.id.clone(), *next);
+fn build_node_index_maps(
+    nodes: &[Scene2DNode],
+) -> (HashMap<String, usize>, HashMap<String, NodePath>, usize) {
+    fn visit(
+        nodes: &[Scene2DNode],
+        prefix: &mut Vec<usize>,
+        next: &mut usize,
+        indices: &mut HashMap<String, usize>,
+        paths: &mut HashMap<String, NodePath>,
+        group_count: &mut usize,
+    ) {
+        for (idx, node) in nodes.iter().enumerate() {
+            indices.insert(node.id.clone(), *next);
             *next += 1;
+            let path = if prefix.is_empty() {
+                NodePath::Top(idx)
+            } else {
+                let mut full = Vec::with_capacity(prefix.len() + 1);
+                full.extend_from_slice(prefix);
+                full.push(idx);
+                NodePath::Nested(full)
+            };
+            paths.insert(node.id.clone(), path);
             if let Scene2DNodeKind::Group { children } = &node.kind {
-                visit(children, next, result);
+                *group_count += 1;
+                prefix.push(idx);
+                visit(children, prefix, next, indices, paths, group_count);
+                prefix.pop();
             }
         }
     }
-    let mut result = HashMap::new();
-    visit(nodes, &mut 0, &mut result);
-    result
+    let mut indices = HashMap::with_capacity(nodes.len());
+    let mut paths = HashMap::with_capacity(nodes.len());
+    let mut prefix = Vec::new();
+    let mut group_count = 0;
+    visit(
+        nodes,
+        &mut prefix,
+        &mut 0,
+        &mut indices,
+        &mut paths,
+        &mut group_count,
+    );
+    (indices, paths, group_count)
+}
+
+fn build_node_paths(nodes: &[Scene2DNode]) -> HashMap<String, NodePath> {
+    fn visit(
+        nodes: &[Scene2DNode],
+        prefix: &mut Vec<usize>,
+        paths: &mut HashMap<String, NodePath>,
+    ) {
+        for (idx, node) in nodes.iter().enumerate() {
+            let path = if prefix.is_empty() {
+                NodePath::Top(idx)
+            } else {
+                let mut full = Vec::with_capacity(prefix.len() + 1);
+                full.extend_from_slice(prefix);
+                full.push(idx);
+                NodePath::Nested(full)
+            };
+            paths.insert(node.id.clone(), path);
+            if let Scene2DNodeKind::Group { children } = &node.kind {
+                prefix.push(idx);
+                visit(children, prefix, paths);
+                prefix.pop();
+            }
+        }
+    }
+    let mut paths = HashMap::with_capacity(nodes.len());
+    let mut prefix = Vec::new();
+    visit(nodes, &mut prefix, &mut paths);
+    paths
+}
+
+fn node_at_path<'a>(nodes: &'a [Scene2DNode], path: &NodePath) -> Option<&'a Scene2DNode> {
+    match path {
+        NodePath::Top(index) => nodes.get(*index),
+        NodePath::Nested(indices) => {
+            let (&first, rest) = indices.split_first()?;
+            let mut current = nodes.get(first)?;
+            for &child_index in rest {
+                let Scene2DNodeKind::Group { children } = &current.kind else {
+                    return None;
+                };
+                current = children.get(child_index)?;
+            }
+            Some(current)
+        }
+    }
+}
+
+fn node_at_path_mut<'a>(
+    nodes: &'a mut [Scene2DNode],
+    path: &NodePath,
+) -> Option<&'a mut Scene2DNode> {
+    match path {
+        NodePath::Top(index) => nodes.get_mut(*index),
+        NodePath::Nested(indices) => {
+            let (&first, rest) = indices.split_first()?;
+            let mut current = nodes.get_mut(first)?;
+            for &child_index in rest {
+                let Scene2DNodeKind::Group { children } = &mut current.kind else {
+                    return None;
+                };
+                current = children.get_mut(child_index)?;
+            }
+            Some(current)
+        }
+    }
+}
+
+fn ancestor_context(nodes: &[Scene2DNode], path: &NodePath) -> (usize, Scene2DTransform) {
+    let NodePath::Nested(indices) = path else {
+        return (0, Scene2DTransform::identity());
+    };
+    let mut depth = 0;
+    let mut transform = Scene2DTransform::identity();
+    let mut slice = nodes;
+    for &idx in &indices[..indices.len().saturating_sub(1)] {
+        let Some(ancestor) = slice.get(idx) else {
+            break;
+        };
+        transform = Scene2DTransform::compose(transform, ancestor.transform);
+        depth += 1;
+        let Scene2DNodeKind::Group { children } = &ancestor.kind else {
+            break;
+        };
+        slice = children;
+    }
+    (depth, transform)
+}
+
+fn collect_subtree_ids(node: &Scene2DNode, ids: &mut HashSet<String>) {
+    ids.insert(node.id.clone());
+    if let Scene2DNodeKind::Group { children } = &node.kind {
+        for child in children {
+            collect_subtree_ids(child, ids);
+        }
+    }
 }
 
 fn collect_node_ids(nodes: &[Scene2DNode], result: &mut Vec<String>) {
@@ -1405,20 +1673,6 @@ fn collect_node_ids(nodes: &[Scene2DNode], result: &mut Vec<String>) {
             collect_node_ids(children, result);
         }
     }
-}
-
-fn find_node_mut<'a>(nodes: &'a mut [Scene2DNode], id: &str) -> Option<&'a mut Scene2DNode> {
-    for node in nodes {
-        if node.id == id {
-            return Some(node);
-        }
-        if let Scene2DNodeKind::Group { children } = &mut node.kind
-            && let Some(found) = find_node_mut(children, id)
-        {
-            return Some(found);
-        }
-    }
-    None
 }
 
 fn remove_node_ids(nodes: &mut Vec<Scene2DNode>, remove: &HashSet<&str>) {
@@ -1431,29 +1685,6 @@ fn remove_node_ids(nodes: &mut Vec<Scene2DNode>, remove: &HashSet<&str>) {
         }
         true
     });
-}
-
-fn removed_subtree_ids(nodes: &[Scene2DNode], remove: &HashSet<&str>) -> HashSet<String> {
-    fn collect(node: &Scene2DNode, ids: &mut HashSet<String>) {
-        ids.insert(node.id.clone());
-        if let Scene2DNodeKind::Group { children } = &node.kind {
-            for child in children {
-                collect(child, ids);
-            }
-        }
-    }
-    fn visit(nodes: &[Scene2DNode], remove: &HashSet<&str>, ids: &mut HashSet<String>) {
-        for node in nodes {
-            if remove.contains(node.id.as_str()) {
-                collect(node, ids);
-            } else if let Scene2DNodeKind::Group { children } = &node.kind {
-                visit(children, remove, ids);
-            }
-        }
-    }
-    let mut ids = HashSet::new();
-    visit(nodes, remove, &mut ids);
-    ids
 }
 
 fn validate_id(id: &str, field: &'static str) -> Result<(), Scene2DError> {
@@ -2698,6 +2929,156 @@ print(json.dumps(app.to_spec(), separators=(",", ":")))
             scene2d_to_ui_kit(&bad_version)
                 .unwrap_err()
                 .contains("unsupported Scene2D schema version")
+        );
+    }
+
+    #[test]
+    fn indexed_patch_handles_in_place_updates_removals_and_atomic_rollbacks() {
+        let mut base = scene();
+        base.nodes = (0..256).map(|idx| node(&format!("n-{idx}"))).collect();
+        let mut cache = Scene2DCache::default();
+        cache.replace(base).expect("install 256-node snapshot");
+        assert_eq!(cache.node_index("n-0"), Some(0));
+        assert_eq!(cache.node_index("n-255"), Some(255));
+
+        // Fast path: in-place leaf update + append with no removals or groups.
+        let mut updated_node = node("n-128");
+        updated_node.opacity = 0.5;
+        let update = cache
+            .apply_patch(&Scene2DPatch {
+                base_revision: 1,
+                revision: 2,
+                upsert: vec![updated_node, node("n-256")],
+                remove: vec![],
+                view_box: None,
+                grid: None,
+                input: None,
+                semantic: None,
+                background: None,
+            })
+            .expect("fast-path in-place patch succeeds");
+        assert_eq!(update.updated, ["n-128"]);
+        assert_eq!(update.inserted, ["n-256"]);
+        assert!(update.removed.is_empty());
+        assert_eq!(cache.node_index("n-128"), Some(128));
+        assert_eq!(cache.node_index("n-256"), Some(256));
+        assert!((cache.scene().unwrap().nodes[128].opacity - 0.5).abs() < f32::EPSILON);
+
+        // Flat-scene removal path: remove + update + append preserves indices.
+        let mut updated_tail = node("n-255");
+        updated_tail.opacity = 0.25;
+        let removal = cache
+            .apply_patch(&Scene2DPatch {
+                base_revision: 2,
+                revision: 3,
+                upsert: vec![updated_tail, node("n-257")],
+                remove: vec!["n-0".into(), "n-1".into()],
+                view_box: None,
+                grid: None,
+                input: None,
+                semantic: None,
+                background: None,
+            })
+            .expect("flat removal patch succeeds");
+        assert_eq!(removal.removed, ["n-0", "n-1"]);
+        assert_eq!(cache.node_index("n-0"), None);
+        assert_eq!(cache.node_index("n-2"), Some(0));
+        assert_eq!(cache.node_index("n-255"), Some(253));
+        assert_eq!(cache.node_index("n-256"), Some(254));
+        assert_eq!(cache.node_index("n-257"), Some(255));
+        assert!((cache.scene().unwrap().nodes[253].opacity - 0.25).abs() < f32::EPSILON);
+
+        // Atomic rollback when metadata is invalid on fast path.
+        let snapshot_before_error = cache.scene().cloned().unwrap();
+        let bad_meta = Scene2DPatch {
+            base_revision: 3,
+            revision: 4,
+            upsert: vec![node("n-258")],
+            remove: vec![],
+            view_box: Some(SceneRect {
+                x: 0.0,
+                y: 0.0,
+                width: 0.0,
+                height: 10.0,
+            }),
+            grid: None,
+            input: None,
+            semantic: None,
+            background: None,
+        };
+        assert!(cache.apply_patch(&bad_meta).is_err());
+        assert_eq!(cache.scene(), Some(&snapshot_before_error));
+        assert_eq!(cache.node_index("n-258"), None);
+
+        // Removing the sole child of a group must fail atomically without
+        // mutating the committed scene.
+        let mut group_scene = scene();
+        group_scene.revision = 5;
+        group_scene.nodes = vec![Scene2DNode {
+            kind: Scene2DNodeKind::Group {
+                children: vec![node("only-child")],
+            },
+            ..node("parent-group")
+        }];
+        cache.replace(group_scene.clone()).expect("install group");
+        let empty_group_patch = Scene2DPatch {
+            base_revision: 5,
+            revision: 6,
+            upsert: vec![],
+            remove: vec!["only-child".into()],
+            view_box: None,
+            grid: None,
+            input: None,
+            semantic: None,
+            background: None,
+        };
+        assert!(matches!(
+            cache.apply_patch(&empty_group_patch),
+            Err(Scene2DError::InvalidValue {
+                field: "empty group"
+            })
+        ));
+        assert_eq!(cache.scene(), Some(&group_scene));
+        assert_eq!(cache.node_index("only-child"), Some(1));
+    }
+
+    #[test]
+    fn python_scene2d_patch_between_serializes_each_node_once() {
+        let python_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("python");
+        let source = r##"
+from gpui_toolkit.scene2d import Scene2D, Scene2DPatch, SceneRect
+
+class CountingNode:
+    def __init__(self, inner):
+        self.inner = inner
+        self.calls = 0
+
+    def to_spec(self):
+        self.calls += 1
+        return self.inner.to_spec()
+
+prev_nodes = [CountingNode(SceneRect(f"r{i}", float(i), 0.0, 2.0, 2.0, fill="#fff")) for i in range(10)]
+curr_nodes = [CountingNode(SceneRect(f"r{i}", float(i), 1.0 if i == 3 else 0.0, 2.0, 2.0, fill="#fff")) for i in range(1, 11)]
+previous = Scene2D("s", 100.0, 100.0, prev_nodes, revision=1)
+current = Scene2D("s", 100.0, 100.0, curr_nodes, revision=2)
+for n in prev_nodes + curr_nodes:
+    n.calls = 0
+patch = Scene2DPatch.between(previous, current)
+assert all(n.calls == 1 for n in prev_nodes), [n.calls for n in prev_nodes]
+assert all(n.calls == 1 for n in curr_nodes), [n.calls for n in curr_nodes]
+assert patch.remove == ["r0"], patch.remove
+assert [node["id"] for node in patch.upsert] == ["r3", "r10"], [node["id"] for node in patch.upsert]
+"##;
+        let output = std::process::Command::new("python3")
+            .arg("-c")
+            .arg(source)
+            .env("PYTHONPATH", python_root)
+            .output()
+            .expect("run Python Scene2DPatch.between single-pass test");
+        assert!(
+            output.status.success(),
+            "Python Scene2DPatch.between test failed: {}",
+            String::from_utf8_lossy(&output.stderr)
         );
     }
 }

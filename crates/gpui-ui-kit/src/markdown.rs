@@ -20,7 +20,28 @@ use gpui::prelude::{
 };
 use gpui::{App, Div, ElementId, FontWeight, Rgba, SharedString, Stateful, Window, div, px};
 use gpui_design::DesignSystem;
+use rustc_hash::FxHasher;
+use std::hash::{Hash, Hasher};
 use std::sync::Arc;
+
+/// Build a zero-allocation `ElementId::NamedInteger` scoped to `parent` and `index`.
+#[inline]
+fn indexed_md_id(parent: &ElementId, tag: &'static str, index: usize) -> ElementId {
+    let mut hasher = FxHasher::default();
+    parent.hash(&mut hasher);
+    index.hash(&mut hasher);
+    ElementId::NamedInteger(SharedString::new_static(tag), hasher.finish())
+}
+
+/// Build a zero-allocation `ElementId::NamedInteger` scoped to `parent` and a 2D `(row, col)` index.
+#[inline]
+fn indexed_md_id2(parent: &ElementId, tag: &'static str, row: usize, col: usize) -> ElementId {
+    let mut hasher = FxHasher::default();
+    parent.hash(&mut hasher);
+    row.hash(&mut hasher);
+    col.hash(&mut hasher);
+    ElementId::NamedInteger(SharedString::new_static(tag), hasher.finish())
+}
 
 pub mod code_block;
 pub mod inline;

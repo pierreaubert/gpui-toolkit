@@ -16,6 +16,7 @@
 //! [`samples_to_chrome_trace`].
 
 use std::collections::HashMap;
+use std::fmt::Write as _;
 use std::sync::{Mutex, MutexGuard};
 use std::thread::ThreadId;
 
@@ -175,18 +176,19 @@ pub struct LabeledAllocSample {
 /// empty series renders as the header line alone.
 #[must_use]
 pub fn samples_to_csv(samples: &[LabeledAllocSample]) -> String {
-    let mut out = String::from("label,bytes,count,allocs,reallocs\n");
+    const HEADER: &str = "label,bytes,count,allocs,reallocs\n";
+    let mut out = String::with_capacity(HEADER.len() + samples.len().saturating_mul(48));
+    out.push_str(HEADER);
     for sample in samples {
-        out.push_str(&escape_csv_field(sample.label));
-        out.push(',');
-        push_number(&mut out, sample.snapshot.bytes);
-        out.push(',');
-        push_number(&mut out, sample.snapshot.count);
-        out.push(',');
-        push_number(&mut out, sample.snapshot.allocs());
-        out.push(',');
-        push_number(&mut out, sample.snapshot.reallocs);
-        out.push('\n');
+        write_csv_field(&mut out, sample.label);
+        let _ = writeln!(
+            out,
+            ",{},{},{},{}",
+            sample.snapshot.bytes,
+            sample.snapshot.count,
+            sample.snapshot.allocs(),
+            sample.snapshot.reallocs
+        );
     }
     out
 }
@@ -200,67 +202,70 @@ pub fn samples_to_csv(samples: &[LabeledAllocSample]) -> String {
 /// empty series renders as `[]`.
 #[must_use]
 pub fn samples_to_chrome_trace(samples: &[LabeledAllocSample]) -> String {
-    let mut out = String::from("[");
+    let mut out = String::with_capacity(2 + samples.len().saturating_mul(128));
+    out.push('[');
     for (index, sample) in samples.iter().enumerate() {
         if index > 0 {
             out.push(',');
         }
         out.push_str("{\"name\":\"");
-        out.push_str(&escape_json_string(sample.label));
-        out.push_str("\",\"cat\":\"alloc\",\"ph\":\"X\",\"pid\":1,\"tid\":0,\"ts\":");
-        push_number(&mut out, index);
-        out.push_str(",\"dur\":0,\"args\":{\"bytes\":");
-        push_number(&mut out, sample.snapshot.bytes);
-        out.push_str(",\"count\":");
-        push_number(&mut out, sample.snapshot.count);
-        out.push_str(",\"allocs\":");
-        push_number(&mut out, sample.snapshot.allocs());
-        out.push_str(",\"reallocs\":");
-        push_number(&mut out, sample.snapshot.reallocs);
-        out.push_str("}}");
+        write_json_escaped(&mut out, sample.label);
+        let _ = write!(
+            out,
+            "\",\"cat\":\"alloc\",\"ph\":\"X\",\"pid\":1,\"tid\":0,\"ts\":{index},\
+             \"dur\":0,\"args\":{{\"bytes\":{},\"count\":{},\"allocs\":{},\"reallocs\":{}}}}}",
+            sample.snapshot.bytes,
+            sample.snapshot.count,
+            sample.snapshot.allocs(),
+            sample.snapshot.reallocs
+        );
     }
     out.push(']');
     out
 }
 
-fn push_number(out: &mut String, value: usize) {
-    // `usize::to_string` never fails; one shared push path for CSV and JSON.
-    out.push_str(&value.to_string());
-}
-
-fn escape_csv_field(field: &str) -> String {
-    if field.contains([',', '"', '\n', '\r']) {
-        let mut quoted = String::with_capacity(field.len() + 2);
-        quoted.push('"');
-        for ch in field.chars() {
-            if ch == '"' {
-                quoted.push('"');
-            }
-            quoted.push(ch);
-        }
-        quoted.push('"');
-        quoted
-    } else {
-        field.to_owned()
+fn write_csv_field(out: &mut String, field: &str) {
+    if !field
+        .bytes()
+        .any(|b| matches!(b, b',' | b'"' | b'\n' | b'\r'))
+    {
+        out.push_str(field);
+        return;
     }
+    out.push('"');
+    let mut chunk_start = 0usize;
+    for (idx, &byte) in field.as_bytes().iter().enumerate() {
+        if byte == b'"' {
+            out.push_str(&field[chunk_start..=idx]);
+            out.push('"');
+            chunk_start = idx + 1;
+        }
+    }
+    out.push_str(&field[chunk_start..]);
+    out.push('"');
 }
 
-fn escape_json_string(value: &str) -> String {
-    let mut escaped = String::with_capacity(value.len());
+fn write_json_escaped(out: &mut String, value: &str) {
+    if !value
+        .bytes()
+        .any(|b| b == b'"' || b == b'\\' || b < 0x20)
+    {
+        out.push_str(value);
+        return;
+    }
     for ch in value.chars() {
         match ch {
-            '"' => escaped.push_str("\\\""),
-            '\\' => escaped.push_str("\\\\"),
-            '\n' => escaped.push_str("\\n"),
-            '\r' => escaped.push_str("\\r"),
-            '\t' => escaped.push_str("\\t"),
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
             ch if (ch as u32) < 0x20 => {
-                escaped.push_str(&format!("\\u{:04x}", ch as u32));
+                let _ = write!(out, "\\u{:04x}", ch as u32);
             }
-            ch => escaped.push(ch),
+            ch => out.push(ch),
         }
     }
-    escaped
 }
 
 /// Helper for measuring allocations around a block of work.
@@ -366,6 +371,15 @@ fn lock_probe<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().expect("allocation probe lock is poisoned")
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+struct ThreadProbeState {
+    #[cfg(feature = "global-allocator")]
+    baseline: Option<AllocSnapshot>,
+    label: Option<&'static str>,
+    #[cfg(feature = "global-allocator")]
+    peak_bytes: usize,
+}
+
 /// Per-thread allocation probe.
 ///
 /// An `AllocProbe` baseline is per instance: sharing one across threads mixes
@@ -382,13 +396,11 @@ fn lock_probe<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 ///
 /// Per-thread state is retained until [`ThreadAllocProbe::forget_current_thread`]
 /// is called: a probe shared with short-lived threads (task executors,
-/// per-request workers) otherwise grows its maps by one entry per thread
+/// per-request workers) otherwise grows its map by one entry per thread
 /// that ever sampled it, for the probe's whole lifetime.
 #[derive(Debug, Default)]
 pub struct ThreadAllocProbe {
-    baselines: Mutex<HashMap<ThreadId, AllocSnapshot>>,
-    labels: Mutex<HashMap<ThreadId, &'static str>>,
-    peaks: Mutex<HashMap<ThreadId, usize>>,
+    state: Mutex<HashMap<ThreadId, ThreadProbeState>>,
 }
 
 impl ThreadAllocProbe {
@@ -401,38 +413,45 @@ impl ThreadAllocProbe {
     pub fn reset(&self) {
         #[cfg(feature = "global-allocator")]
         {
-            lock_probe(&self.baselines).insert(std::thread::current().id(), AllocSnapshot::now());
+            let thread = std::thread::current().id();
+            let mut state = lock_probe(&self.state);
+            let entry = state.entry(thread).or_default();
+            // Capture the baseline after inserting into the map so first-call
+            // map growth does not pollute the measured interval.
+            entry.baseline = Some(AllocSnapshot::now());
         }
     }
 
     /// Return the calling thread's allocation delta since its last sample or
     /// reset, recording `label` for [`ThreadAllocProbe::last_label`].
     pub fn sample(&self, label: &'static str) -> AllocSnapshot {
-        let thread = std::thread::current().id();
-        // Warm-up note: the first sample/reset on a thread grows these maps
-        // (one bookkeeping allocation); sample once before measuring, exactly
-        // like any other cache warm-up, and steady-state samples stay clean.
-        lock_probe(&self.labels).insert(thread, label);
-        // Baseline bookkeeping runs in both configurations so label and peak
-        // plumbing can be exercised without the counting allocator; without
-        // `global-allocator` every snapshot is zero, so deltas stay zero.
-        let now = AllocSnapshot::now();
-        #[cfg(feature = "global-allocator")]
-        let baseline = lock_probe(&self.baselines)
-            .get(&thread)
-            .copied()
-            .unwrap_or(now);
-        lock_probe(&self.baselines).insert(thread, now);
         #[cfg(feature = "global-allocator")]
         {
-            let delta = AllocSnapshot::delta_between(now, baseline);
-            let mut peaks = lock_probe(&self.peaks);
-            let peak = peaks.entry(thread).or_insert(0);
-            *peak = (*peak).max(delta.bytes);
-            delta
+            // Snapshot counters before acquiring the probe lock so no internal
+            // bookkeeping can pollute the delta being measured.
+            let now = AllocSnapshot::now();
+            let thread = std::thread::current().id();
+            let mut state = lock_probe(&self.state);
+            let entry = state.entry(thread).or_default();
+            entry.label = Some(label);
+            if let Some(baseline) = entry.baseline {
+                let delta = AllocSnapshot::delta_between(now, baseline);
+                entry.peak_bytes = entry.peak_bytes.max(delta.bytes);
+                entry.baseline = Some(now);
+                delta
+            } else {
+                // First sample on this thread: behave like reset + sample (zero
+                // delta) and capture the baseline after map insertion so map
+                // growth does not pollute the next sample.
+                entry.baseline = Some(AllocSnapshot::now());
+                AllocSnapshot::default()
+            }
         }
         #[cfg(not(feature = "global-allocator"))]
         {
+            let thread = std::thread::current().id();
+            let mut state = lock_probe(&self.state);
+            state.entry(thread).or_default().label = Some(label);
             AllocSnapshot::default()
         }
     }
@@ -446,23 +465,34 @@ impl ThreadAllocProbe {
     /// Label of the calling thread's most recent sample, if any.
     #[must_use]
     pub fn last_label(&self) -> Option<&'static str> {
-        lock_probe(&self.labels)
+        lock_probe(&self.state)
             .get(&std::thread::current().id())
-            .copied()
+            .and_then(|entry| entry.label)
     }
 
     /// High-water mark of the calling thread's per-sample `bytes` deltas.
     #[must_use]
     pub fn peak_bytes(&self) -> usize {
-        lock_probe(&self.peaks)
-            .get(&std::thread::current().id())
-            .copied()
-            .unwrap_or(0)
+        #[cfg(feature = "global-allocator")]
+        {
+            lock_probe(&self.state)
+                .get(&std::thread::current().id())
+                .map_or(0, |entry| entry.peak_bytes)
+        }
+        #[cfg(not(feature = "global-allocator"))]
+        {
+            0
+        }
     }
 
     /// Clear the calling thread's high-water mark.
     pub fn reset_peak(&self) {
-        lock_probe(&self.peaks).remove(&std::thread::current().id());
+        #[cfg(feature = "global-allocator")]
+        {
+            if let Some(entry) = lock_probe(&self.state).get_mut(&std::thread::current().id()) {
+                entry.peak_bytes = 0;
+            }
+        }
     }
 
     /// Drop every trace of the calling thread (baseline, label, peak).
@@ -473,10 +503,7 @@ impl ThreadAllocProbe {
     /// with a later thread -- they only leak. The next `sample` on this
     /// thread starts over as a first sample (zero delta).
     pub fn forget_current_thread(&self) {
-        let thread = std::thread::current().id();
-        lock_probe(&self.baselines).remove(&thread);
-        lock_probe(&self.labels).remove(&thread);
-        lock_probe(&self.peaks).remove(&thread);
+        lock_probe(&self.state).remove(&std::thread::current().id());
     }
 
     /// Number of threads with retained state in this probe.
@@ -486,7 +513,7 @@ impl ThreadAllocProbe {
     /// long-lived probes can be monitored for exactly that growth.
     #[must_use]
     pub fn tracked_thread_count(&self) -> usize {
-        lock_probe(&self.baselines).len()
+        lock_probe(&self.state).len()
     }
 }
 
@@ -844,5 +871,54 @@ mod tests {
         assert_eq!(probe.last_label(), None);
         assert_eq!(probe.peak_bytes(), 0);
         probe.reset_peak();
+    }
+
+    #[test]
+    fn exporters_escape_control_chars_and_multiple_samples() {
+        let _guard = test_lock();
+        let samples = vec![
+            labeled("line1\nline2", 10, 1, 0),
+            labeled("ctrl\x07\t\r", 20, 2, 1),
+        ];
+        assert_eq!(
+            samples_to_csv(&samples),
+            "label,bytes,count,allocs,reallocs\n\
+             \"line1\nline2\",10,1,1,0\n\
+             \"ctrl\x07\t\r\",20,2,1,1\n"
+        );
+        assert_eq!(
+            samples_to_chrome_trace(&samples),
+            "[{\"name\":\"line1\\nline2\",\"cat\":\"alloc\",\"ph\":\"X\",\"pid\":1,\"tid\":0,\
+             \"ts\":0,\"dur\":0,\"args\":{\"bytes\":10,\"count\":1,\"allocs\":1,\"reallocs\":0}},\
+             {\"name\":\"ctrl\\u0007\\t\\r\",\"cat\":\"alloc\",\"ph\":\"X\",\"pid\":1,\"tid\":0,\
+             \"ts\":1,\"dur\":0,\"args\":{\"bytes\":20,\"count\":2,\"allocs\":1,\"reallocs\":1}}]"
+        );
+    }
+
+    #[cfg(feature = "global-allocator")]
+    #[test]
+    fn thread_probe_reset_and_first_sample_do_not_self_pollute() {
+        let _guard = test_lock();
+        if std::env::var_os("CARGO_LLVM_COV").is_some() {
+            return;
+        }
+        let probe = ThreadAllocProbe::new();
+        probe.reset();
+        let delta = probe.sample("after-reset");
+        assert_eq!(
+            delta,
+            AllocSnapshot::default(),
+            "reset() + zero-alloc work + sample() must not self-pollute"
+        );
+
+        let fresh = ThreadAllocProbe::new();
+        let first = fresh.sample("first");
+        assert_eq!(first, AllocSnapshot::default());
+        let second = fresh.sample("second");
+        assert_eq!(
+            second,
+            AllocSnapshot::default(),
+            "first sample map growth must not pollute the following sample"
+        );
     }
 }

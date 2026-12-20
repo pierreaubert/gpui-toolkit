@@ -22,13 +22,13 @@ use gpui::{
     div, px,
 };
 use gpui_design::DesignSystem;
+use rustc_hash::FxHashMap;
 use std::cell::RefCell;
-use std::collections::HashMap;
 use std::sync::Arc;
 
 thread_local! {
-    static RADIO_GROUP_FOCUS_HANDLES: RefCell<HashMap<ElementId, FocusHandle>> =
-        RefCell::new(HashMap::new());
+    static RADIO_GROUP_FOCUS_HANDLES: RefCell<FxHashMap<ElementId, FocusHandle>> =
+        RefCell::new(FxHashMap::default());
 }
 
 const MAX_RADIO_GROUP_FOCUS_HANDLES: usize = 1024;

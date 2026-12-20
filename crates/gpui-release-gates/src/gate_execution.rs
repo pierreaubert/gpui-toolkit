@@ -72,6 +72,16 @@ fn split_argv(command: &str) -> Vec<String> {
     argv
 }
 
+/// Convert captured process output bytes into a `String`, taking ownership
+/// without copying when the buffer is already valid UTF-8 and falling back to
+/// lossy conversion otherwise.
+fn bytes_to_string_lossy(bytes: Vec<u8>) -> String {
+    match String::from_utf8(bytes) {
+        Ok(valid) => valid,
+        Err(err) => String::from_utf8_lossy(err.as_bytes()).into_owned(),
+    }
+}
+
 /// Parse a recorded `command_or_action` into executable argv when it matches
 /// the allowlisted `cargo publish --dry-run -p <crate>` shape.
 /// Returns `None` for manual actions, so callers fail closed instead of
@@ -82,21 +92,21 @@ pub fn parse_executable_gate_command(command: &str) -> Option<ExecutableGateComm
     if program != "cargo" {
         return None;
     }
-    if !args.contains(&"--dry-run".to_string()) {
+    if !args.iter().any(|arg| arg == "--dry-run") {
         return None;
     }
     let mut crate_name = None;
-    let mut iter = args.iter().peekable();
+    let mut iter = args.iter();
     while let Some(arg) = iter.next() {
         if arg == "-p" || arg == "--package" {
-            crate_name = iter.next().cloned();
+            crate_name = iter.next().map(String::as_str);
         }
     }
     crate_name?;
-    Some(ExecutableGateCommand {
-        program: program.clone(),
-        args: args.to_vec(),
-    })
+    let mut iter = argv.into_iter();
+    let program = iter.next()?;
+    let args = iter.collect();
+    Some(ExecutableGateCommand { program, args })
 }
 
 /// Run previously parsed argv without a shell, capturing output.
@@ -104,16 +114,24 @@ pub fn execute_gate_argv(command: &ExecutableGateCommand) -> io::Result<GateExec
     let output = Command::new(&command.program)
         .args(&command.args)
         .output()?;
-    let rendered = std::iter::once(command.program.clone())
-        .chain(command.args.iter().cloned())
-        .collect::<Vec<_>>()
-        .join(" ");
+    let total_len = command.program.len()
+        + command
+            .args
+            .iter()
+            .map(|arg| arg.len() + 1)
+            .sum::<usize>();
+    let mut rendered = String::with_capacity(total_len);
+    rendered.push_str(&command.program);
+    for arg in &command.args {
+        rendered.push(' ');
+        rendered.push_str(arg);
+    }
     Ok(GateExecutionOutput {
         command: rendered,
         success: output.status.success(),
         code: output.status.code(),
-        stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
-        stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+        stdout: bytes_to_string_lossy(output.stdout),
+        stderr: bytes_to_string_lossy(output.stderr),
     })
 }
 
@@ -207,5 +225,21 @@ mod tests {
         let output =
             execute_packaging_entry("platform-installers").expect("manual row is not an io error");
         assert!(output.is_none());
+    }
+
+    #[test]
+    fn bytes_to_string_lossy_reuses_valid_utf8_buffer_and_handles_invalid() {
+        let valid = b"hello release gates".to_vec();
+        let ptr = valid.as_ptr();
+        let converted = bytes_to_string_lossy(valid);
+        assert_eq!(converted, "hello release gates");
+        assert_eq!(
+            converted.as_ptr(),
+            ptr,
+            "valid UTF-8 buffer must be moved without copying"
+        );
+
+        let invalid = vec![b'a', 0xff, b'b'];
+        assert_eq!(bytes_to_string_lossy(invalid), "a\u{FFFD}b");
     }
 }

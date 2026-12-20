@@ -3,6 +3,7 @@ use gpui::{FontRun, px};
 
 fn test_state() -> IosTextSystemState {
     IosTextSystemState {
+        instance_id: next_ios_text_system_id(),
         memory_source: MemSource::empty(),
         system_source: SystemSource::new(),
         fonts: Vec::new(),
@@ -10,6 +11,7 @@ fn test_state() -> IosTextSystemState {
         font_ids_by_postscript_name: HashMap::default(),
         font_ids_by_font_key: HashMap::default(),
         postscript_names_by_font_id: HashMap::default(),
+        is_emoji: Vec::new(),
         layout_cache: Default::default(),
     }
 }
@@ -209,4 +211,29 @@ fn layout_line_promotes_previous_generation_entries() {
 
     let after_second_swap = system.layout_line(hot_text, px(14.0), &hot_runs);
     assert!(Arc::ptr_eq(&initial, &after_second_swap));
+}
+
+#[test]
+fn unpremultiply_bgra_matches_reference_rgba_swizzle() {
+    // Representative premultiplied RGBA pixels: transparent, opaque, and
+    // semi-transparent edge pixels.
+    let rgba_samples: [[u8; 4]; 5] = [
+        [0, 0, 0, 0],
+        [200, 100, 50, 255],
+        [64, 32, 16, 128],
+        [10, 20, 30, 64],
+        [250, 125, 0, 250],
+    ];
+    let mut reference = Vec::new();
+    let mut bgra = Vec::new();
+    for [r, g, b, a] in rgba_samples {
+        let mut ref_px = [r, g, b, a];
+        gpui::swap_rgba_pa_to_bgra(&mut ref_px);
+        reference.extend_from_slice(&ref_px);
+        // CoreGraphics kCGImageAlphaPremultipliedFirst | kCGBitmapByteOrder32Little
+        // writes [B, G, R, A] premultiplied directly.
+        bgra.extend_from_slice(&[b, g, r, a]);
+    }
+    unpremultiply_bgra_in_place(&mut bgra);
+    assert_eq!(bgra, reference);
 }

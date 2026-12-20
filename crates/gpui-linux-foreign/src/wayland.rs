@@ -17,10 +17,10 @@ use std::ffi::c_void;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use crate::lifecycle::AttachGuard;
+use crate::lifecycle::{AttachGuard, SharedContextMap};
 use gpui::{
     App, AppContext as _, Context, Entity, IntoElement, KeyDownEvent, KeyUpEvent, Keystroke,
-    Modifiers, MouseDownEvent, MouseMoveEvent, PlatformInput, Render, ScrollDelta,
+    Modifiers, MouseDownEvent, MouseMoveEvent, PlatformInput, QuitMode, Render, ScrollDelta,
     ScrollWheelEvent, Styled as _, TouchPhase, Window, WindowOptions, div, point, px,
 };
 use gpui_foreign_parent::{FrameDecision, FrameScheduler, TransitionCell, ffi_boundary};
@@ -30,8 +30,9 @@ use gpui_linux::foreign_parent::{
 };
 
 use crate::editor::{
-    ForeignBackend, LinuxForeignContext, LinuxForeignEditor, PendingAttach, claim_ui_thread,
-    forward_input, register_editor, unregister_editor, with_editor,
+    ForeignBackend, LinuxForeignContext, LinuxForeignEditor, PendingAttach, SharedLinuxContext,
+    claim_ui_thread, dispatch_input, forward_input, permits_create, register_editor,
+    unregister_editor, with_editor,
 };
 use crate::geometry::ForeignBounds;
 use crate::input::{
@@ -49,6 +50,40 @@ impl Render for PlaceholderRootView {
     fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
         div().size_full()
     }
+}
+
+thread_local! {
+    /// Process-wide (UI-thread) `Weak`-held shared Wayland platform, GPU
+    /// context, text system, and `AppCell`, keyed by
+    /// `(wl_display_addr, parent_wl_surface_addr)`.
+    ///
+    /// Upstream `gpui_linux::WaylandForeignClient` binds a single host display
+    /// and adopts a single `parent_surface` at creation time, so contexts are
+    /// shared across concurrent editors targeting the same host display and
+    /// parent surface without mis-parenting subsurfaces on distinct parents.
+    static SHARED_WAYLAND_CONTEXTS: SharedContextMap<(usize, usize), SharedLinuxContext> =
+        const { SharedContextMap::new() };
+}
+
+fn shared_wayland_context(host: &WaylandForeignParent) -> Option<Rc<SharedLinuxContext>> {
+    let key = (host.display_ptr().addr(), host.parent_surface_ptr().addr());
+    let Ok(result) = SHARED_WAYLAND_CONTEXTS.try_with(|map| {
+        map.get_or_try_init(key, || {
+            ForeignParentPlatform::new_wayland(host).map(|platform| {
+                let platform = Rc::new(platform);
+                let app = gpui::Application::with_platform(platform.clone())
+                    .with_quit_mode(QuitMode::Explicit);
+                // The foreign `run()` invokes the launch callback synchronously,
+                // syncing displays once without starting an event loop.
+                let app_cell = app.clone_app_cell();
+                app.run(|_| {});
+                SharedLinuxContext { app_cell, platform }
+            })
+        })
+    }) else {
+        return None;
+    };
+    result.ok()
 }
 
 /// Create a GPUI context embedded in a host Wayland surface, with content.
@@ -74,6 +109,9 @@ pub unsafe fn linux_wayland_create_with<V: Render + 'static>(
     build_root_view: impl FnOnce(&mut Window, &mut App) -> Entity<V> + 'static,
 ) -> *mut LinuxForeignContext {
     ffi_boundary(std::ptr::null_mut(), || {
+        if !permits_create() {
+            return std::ptr::null_mut();
+        }
         // SAFETY: null-checked here; the caller guarantees the liveness documented above.
         let (Some(host), Some(bounds)) = (
             unsafe { WaylandForeignParent::new(display, parent_surface, width, height, scale) },
@@ -85,9 +123,8 @@ pub unsafe fn linux_wayland_create_with<V: Render + 'static>(
             return std::ptr::null_mut();
         };
         let mut pending = PendingAttach::new();
-        let platform = match ForeignParentPlatform::new_wayland(&host) {
-            Ok(platform) => Rc::new(platform),
-            Err(_) => return std::ptr::null_mut(),
+        let Some(shared) = shared_wayland_context(&host) else {
+            return std::ptr::null_mut();
         };
 
         // Claim the UI thread only now that this create's own
@@ -97,21 +134,14 @@ pub unsafe fn linux_wayland_create_with<V: Render + 'static>(
             return std::ptr::null_mut();
         }
 
-        // Stash the host record so `open_window` takes it one-shot during
-        // `app.run()`.
+        // Stash the host record so `open_window` takes it one-shot.
         stash_pending_wayland_foreign_parent(host);
-        let app = gpui::Application::with_platform(platform.clone());
-        // The foreign `run()` invokes the launch callback synchronously, so
-        // pin the app cell for the lifetime of the editor.
-        let app_cell = app.clone_app_cell();
-        pending.pin = Some(app_cell.clone());
+        pending.pin = Some(Rc::clone(&shared));
 
-        let opened = Rc::new(Cell::new(None));
-        let opened_capture = Rc::clone(&opened);
         let guest_dirty = Rc::new(Cell::new(true));
         let guest_dirty_capture = Rc::clone(&guest_dirty);
-        let create_label = label.to_owned();
-        app.run(move |cx: &mut App| {
+        let opened_window = {
+            let mut cx = shared.app_cell.borrow_mut();
             match cx.open_window(
                 WindowOptions {
                     window_bounds: None,
@@ -134,20 +164,22 @@ pub unsafe fn linux_wayland_create_with<V: Render + 'static>(
                 },
             ) {
                 // `WindowHandle` derefs to its `AnyWindowHandle`.
-                Ok(handle) => opened_capture.set(Some(*handle)),
+                Ok(handle) => Some(*handle),
                 Err(err) => {
                     eprintln!(
-                        "gpui-linux-foreign: Wayland open_window failed for {create_label}: {err:#}"
+                        "gpui-linux-foreign: Wayland open_window failed for {label}: {err:#}"
                     );
+                    None
                 }
             }
-        });
+        };
 
-        let Some(window) = opened.get() else {
+        let Some(window) = opened_window else {
             clear_pending_wayland_foreign_parent();
             return std::ptr::null_mut();
         };
 
+        let platform = Rc::clone(&shared.platform);
         let active = TransitionCell::new(false);
         let hovered = TransitionCell::new(false);
         let platform_capture = Rc::clone(&platform);
@@ -165,6 +197,7 @@ pub unsafe fn linux_wayland_create_with<V: Render + 'static>(
 
         let editor = LinuxForeignEditor {
             platform,
+            app_cell: Rc::downgrade(&shared.app_cell),
             window,
             bounds: Cell::new(bounds),
             scheduler: FrameScheduler::new(),
@@ -178,7 +211,7 @@ pub unsafe fn linux_wayland_create_with<V: Render + 'static>(
             last_click_at: Cell::new((0.0, 0.0)),
             click_count: Cell::new(0),
         };
-        register_editor(ForeignBackend::Wayland, editor, app_cell)
+        register_editor(ForeignBackend::Wayland, editor, shared)
     })
 }
 
@@ -270,9 +303,8 @@ pub fn linux_wayland_mouse_move(editor_id: u64, x: f32, y: f32, modifiers: Modif
     }
     with_editor(editor_id, ForeignBackend::Wayland, |editor| {
         let pressed_button = editor.pressed_button.get();
-        editor.scheduler.invalidate();
-        editor.platform.input_foreign(
-            editor.window,
+        dispatch_input(
+            editor,
             PlatformInput::MouseMove(MouseMoveEvent {
                 position: point(px(x), px(y)),
                 pressed_button,
@@ -314,9 +346,8 @@ pub fn linux_wayland_mouse_button(
             editor.last_click_button.set(Some(button));
             editor.last_click_ms.set(now_ms);
             editor.last_click_at.set((x, y));
-            forward_input(
-                editor_id,
-                ForeignBackend::Wayland,
+            dispatch_input(
+                editor,
                 PlatformInput::MouseDown(MouseDownEvent {
                     button,
                     position,
@@ -329,9 +360,8 @@ pub fn linux_wayland_mouse_button(
             if editor.pressed_button.get() == Some(button) {
                 editor.pressed_button.set(None);
             }
-            forward_input(
-                editor_id,
-                ForeignBackend::Wayland,
+            dispatch_input(
+                editor,
                 PlatformInput::MouseUp(gpui::MouseUpEvent {
                     button,
                     position,
@@ -367,6 +397,39 @@ pub fn linux_wayland_scroll(
     );
 }
 
+/// Dispatches a forwarded Wayland key event to an already-borrowed editor
+/// without re-entering the thread-local registry.
+pub(crate) fn dispatch_wayland_key(
+    editor: &LinuxForeignEditor,
+    keysym: u32,
+    pressed: bool,
+    is_repeat: bool,
+    text: Option<&str>,
+    modifiers: Modifiers,
+) {
+    let key = resolve_key_name(keysym, text);
+    let input = if pressed {
+        PlatformInput::KeyDown(KeyDownEvent {
+            keystroke: Keystroke {
+                modifiers,
+                key,
+                key_char: text.map(str::to_owned),
+            },
+            is_held: is_repeat,
+            prefer_character_input: false,
+        })
+    } else {
+        PlatformInput::KeyUp(KeyUpEvent {
+            keystroke: Keystroke {
+                modifiers,
+                key,
+                key_char: None,
+            },
+        })
+    };
+    dispatch_input(editor, input);
+}
+
 /// Forwarded key press/release: XKB keysym, optional commit text, and
 /// modifier bits. Repeats are held presses (`is_repeat`).
 pub fn linux_wayland_key(
@@ -377,39 +440,9 @@ pub fn linux_wayland_key(
     text: Option<&str>,
     modifiers: Modifiers,
 ) {
-    let key = resolve_key_name(keysym, text);
-    let key_char = if pressed {
-        text.map(str::to_owned)
-    } else {
-        None
-    };
-    if pressed {
-        forward_input(
-            editor_id,
-            ForeignBackend::Wayland,
-            PlatformInput::KeyDown(KeyDownEvent {
-                keystroke: Keystroke {
-                    modifiers,
-                    key,
-                    key_char,
-                },
-                is_held: is_repeat,
-                prefer_character_input: false,
-            }),
-        );
-    } else {
-        forward_input(
-            editor_id,
-            ForeignBackend::Wayland,
-            PlatformInput::KeyUp(KeyUpEvent {
-                keystroke: Keystroke {
-                    modifiers,
-                    key,
-                    key_char: None,
-                },
-            }),
-        );
-    }
+    with_editor(editor_id, ForeignBackend::Wayland, |editor| {
+        dispatch_wayland_key(editor, keysym, pressed, is_repeat, text, modifiers);
+    });
 }
 
 /// Decode C-ABI modifier bits for the forwarded-input entries.

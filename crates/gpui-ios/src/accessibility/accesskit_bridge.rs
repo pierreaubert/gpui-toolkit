@@ -19,12 +19,23 @@ struct AccessibilityTree {
     nodes: HashMap<NodeId, Node>,
     #[cfg_attr(not(test), allow(dead_code))]
     root: Option<NodeId>,
+    #[cfg_attr(not(test), allow(dead_code))]
+    reachable_scratch: HashSet<NodeId>,
+    #[cfg_attr(not(test), allow(dead_code))]
+    pending_scratch: Vec<NodeId>,
 }
 
-// `apply`, `retain_reachable_nodes`, and `snapshot` are only reached from the
-// iOS/tvOS entry points and the host unit tests below.
+// `apply`, `retain_reachable_nodes`, `clear`, and `snapshot` are only reached
+// from the iOS/tvOS entry points and the host unit tests below.
 #[cfg_attr(not(test), allow(dead_code))]
 impl AccessibilityTree {
+    fn clear(&mut self) {
+        self.nodes.clear();
+        self.root = None;
+        self.reachable_scratch.clear();
+        self.pending_scratch.clear();
+    }
+
     fn apply(&mut self, update: TreeUpdate) {
         if update.tree_id != TreeId::ROOT {
             return;
@@ -40,22 +51,25 @@ impl AccessibilityTree {
         let Some(root) = self.root else {
             return;
         };
-        let mut reachable = HashSet::new();
-        let mut pending = vec![root];
-        while let Some(id) = pending.pop() {
-            if !reachable.insert(id) {
+        self.reachable_scratch.clear();
+        self.pending_scratch.clear();
+        self.pending_scratch.push(root);
+        while let Some(id) = self.pending_scratch.pop() {
+            if !self.reachable_scratch.insert(id) {
                 continue;
             }
             if let Some(node) = self.nodes.get(&id) {
-                pending.extend(node.children().iter().copied());
+                self.pending_scratch
+                    .extend(node.children().iter().copied());
             }
         }
+        let reachable = &self.reachable_scratch;
         self.nodes.retain(|id, _| reachable.contains(id));
     }
 
     fn snapshot(&self, scale_factor: f32) -> Option<IosAccessibilitySnapshot> {
         let root = self.root?;
-        let mut visited = HashSet::new();
+        let mut visited = HashSet::with_capacity(self.nodes.len());
         let root = build_node(
             root,
             &self.nodes,
@@ -94,12 +108,16 @@ impl AccessibilityTree {
 struct AccessibilityState {
     tree: AccessibilityTree,
     callbacks: Option<A11yCallbacks>,
-    #[cfg(any(target_os = "ios", target_os = "tvos"))]
+    #[cfg(any(target_os = "ios", target_os = "tvos", test))]
     scale_factor: f32,
+    #[cfg(any(target_os = "ios", target_os = "tvos", test))]
+    activated: bool,
 }
 
 static STATE: OnceLock<Mutex<AccessibilityState>> = OnceLock::new();
 static CALLBACK_GENERATION: AtomicU64 = AtomicU64::new(0);
+#[cfg(any(target_os = "ios", target_os = "tvos", test))]
+static ACTIVATED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 fn state() -> &'static Mutex<AccessibilityState> {
     STATE.get_or_init(|| Mutex::new(AccessibilityState::default()))
@@ -111,14 +129,61 @@ fn lock_state() -> std::sync::MutexGuard<'static, AccessibilityState> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-#[cfg(any(target_os = "ios", target_os = "tvos"))]
+#[cfg(any(target_os = "ios", target_os = "tvos", test))]
+fn invoke_activation(callbacks: A11yCallbacks) -> (A11yCallbacks, Option<TreeUpdate>) {
+    let A11yCallbacks {
+        activation,
+        action,
+        deactivation,
+    } = callbacks;
+    let update = activation();
+    (
+        A11yCallbacks {
+            activation,
+            action,
+            deactivation,
+        },
+        update,
+    )
+}
+
+#[cfg(any(target_os = "ios", target_os = "tvos", test))]
+fn invoke_deactivation(callbacks: A11yCallbacks) -> A11yCallbacks {
+    let A11yCallbacks {
+        activation,
+        action,
+        deactivation,
+    } = callbacks;
+    deactivation();
+    A11yCallbacks {
+        activation,
+        action,
+        deactivation,
+    }
+}
+
+#[cfg(any(target_os = "ios", target_os = "tvos", test))]
 pub(crate) fn init_accesskit(callbacks: A11yCallbacks, scale_factor: f32) {
-    let initial_update = (callbacks.activation)();
     CALLBACK_GENERATION.fetch_add(1, Ordering::AcqRel);
+    let scale_factor = normalized_scale_factor(scale_factor);
+    if !super::is_assistive_technology_active() {
+        let mut state = lock_state();
+        state.callbacks = Some(callbacks);
+        state.scale_factor = scale_factor;
+        state.tree.clear();
+        state.activated = false;
+        ACTIVATED.store(false, Ordering::Release);
+        return;
+    }
+
+    let (callbacks, initial_update) = invoke_activation(callbacks);
     let snapshot = {
         let mut state = lock_state();
         state.callbacks = Some(callbacks);
-        state.scale_factor = normalized_scale_factor(scale_factor);
+        state.scale_factor = scale_factor;
+        state.activated = true;
+        ACTIVATED.store(true, Ordering::Release);
+        state.tree.clear();
         if let Some(update) = initial_update {
             state.tree.apply(update);
         }
@@ -127,8 +192,78 @@ pub(crate) fn init_accesskit(callbacks: A11yCallbacks, scale_factor: f32) {
     publish(snapshot);
 }
 
-#[cfg(any(target_os = "ios", target_os = "tvos"))]
+#[cfg(any(target_os = "ios", target_os = "tvos", test))]
+pub(crate) fn sync_assistive_technology_state() {
+    let active = super::is_assistive_technology_active();
+    if active {
+        let (generation, callbacks) = {
+            let mut state = lock_state();
+            if state.activated {
+                return;
+            }
+            let Some(callbacks) = state.callbacks.take() else {
+                return;
+            };
+            (CALLBACK_GENERATION.load(Ordering::Acquire), callbacks)
+        };
+        let (callbacks, initial_update) = invoke_activation(callbacks);
+        let snapshot = {
+            let mut state = lock_state();
+            if CALLBACK_GENERATION.load(Ordering::Acquire) != generation {
+                return;
+            }
+            if state.callbacks.is_none() {
+                state.callbacks = Some(callbacks);
+            }
+            state.activated = true;
+            ACTIVATED.store(true, Ordering::Release);
+            state.tree.clear();
+            if let Some(update) = initial_update {
+                state.tree.apply(update);
+            }
+            state.tree.snapshot(state.scale_factor)
+        };
+        publish(snapshot);
+    } else {
+        if !ACTIVATED.load(Ordering::Acquire) {
+            return;
+        }
+        let (generation, callbacks) = {
+            let mut state = lock_state();
+            if !state.activated {
+                ACTIVATED.store(false, Ordering::Release);
+                return;
+            }
+            state.activated = false;
+            ACTIVATED.store(false, Ordering::Release);
+            state.tree.clear();
+            let callbacks = state.callbacks.take();
+            (CALLBACK_GENERATION.load(Ordering::Acquire), callbacks)
+        };
+        super::clear_accessibility_snapshot();
+        if let Some(callbacks) = callbacks {
+            let callbacks = invoke_deactivation(callbacks);
+            let mut state = lock_state();
+            if CALLBACK_GENERATION.load(Ordering::Acquire) == generation
+                && state.callbacks.is_none()
+            {
+                state.callbacks = Some(callbacks);
+            }
+        }
+    }
+}
+
+#[cfg(any(target_os = "ios", target_os = "tvos", test))]
 pub(crate) fn update_accesskit_tree(update: TreeUpdate, scale_factor: f32) {
+    if !super::is_assistive_technology_active() {
+        if ACTIVATED.load(Ordering::Acquire) {
+            sync_assistive_technology_state();
+        }
+        return;
+    }
+    if !ACTIVATED.load(Ordering::Acquire) {
+        sync_assistive_technology_state();
+    }
     let snapshot = {
         let mut state = lock_state();
         state.scale_factor = normalized_scale_factor(scale_factor);
@@ -138,11 +273,16 @@ pub(crate) fn update_accesskit_tree(update: TreeUpdate, scale_factor: f32) {
     publish(snapshot);
 }
 
-#[cfg(any(target_os = "ios", target_os = "tvos"))]
+#[cfg(any(target_os = "ios", target_os = "tvos", test))]
 pub(crate) fn update_accesskit_scale_factor(scale_factor: f32) -> bool {
+    let scale_factor = normalized_scale_factor(scale_factor);
+    if !super::is_assistive_technology_active() {
+        let mut state = lock_state();
+        state.scale_factor = scale_factor;
+        return false;
+    }
     let snapshot = {
         let mut state = lock_state();
-        let scale_factor = normalized_scale_factor(scale_factor);
         if state.scale_factor.to_bits() == scale_factor.to_bits() {
             return false;
         }
@@ -153,12 +293,12 @@ pub(crate) fn update_accesskit_scale_factor(scale_factor: f32) -> bool {
     true
 }
 
-#[cfg(any(target_os = "ios", target_os = "tvos"))]
+#[cfg(any(target_os = "ios", target_os = "tvos", test))]
 fn publish(snapshot: Option<IosAccessibilitySnapshot>) {
-    if let Some(snapshot) = snapshot {
-        if let Err(error) = super::set_accessibility_snapshot(snapshot) {
-            log::warn!("could not publish the GPUI iOS accessibility tree: {error}");
-        }
+    if let Some(snapshot) = snapshot
+        && let Err(error) = super::set_accessibility_snapshot(snapshot)
+    {
+        log::warn!("could not publish the GPUI iOS accessibility tree: {error}");
     }
 }
 
@@ -418,5 +558,89 @@ mod tests {
         assert_eq!(requests[0].action, Action::Click);
         assert_eq!(requests[0].target_tree, TreeId::ROOT);
         assert_eq!(requests[0].target_node, NodeId(2));
+    }
+
+    fn sample_tree_update(label: &str) -> TreeUpdate {
+        let root_id = NodeId(1);
+        let button_id = NodeId(2);
+        let mut root = Node::new(Role::Window);
+        root.set_children(vec![button_id]);
+        let mut button = Node::new(Role::Button);
+        button.set_label(label);
+        button.add_action(Action::Click);
+        TreeUpdate {
+            nodes: vec![(root_id, root), (button_id, button)],
+            tree: Some(TreeInfo::new(root_id)),
+            tree_id: TreeId::ROOT,
+            focus: button_id,
+        }
+    }
+
+    #[test]
+    fn accesskit_tree_rebuilds_are_gated_behind_assistive_technology_status() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        static BRIDGE_TEST_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+        let _guard = BRIDGE_TEST_LOCK
+            .get_or_init(|| Mutex::new(()))
+            .lock()
+            .unwrap();
+
+        struct ResetOverrideGuard;
+        impl Drop for ResetOverrideGuard {
+            fn drop(&mut self) {
+                super::super::set_assistive_technology_override(None);
+                sync_assistive_technology_state();
+                super::super::clear_accessibility_snapshot();
+            }
+        }
+        let _reset = ResetOverrideGuard;
+
+        super::super::clear_accessibility_snapshot();
+        super::super::set_assistive_technology_override(Some(false));
+
+        let activations = Arc::new(AtomicUsize::new(0));
+        let deactivations = Arc::new(AtomicUsize::new(0));
+        let act_count = Arc::clone(&activations);
+        let deact_count = Arc::clone(&deactivations);
+        let callbacks = A11yCallbacks {
+            activation: Box::new(move || {
+                act_count.fetch_add(1, Ordering::Relaxed);
+                Some(sample_tree_update("Initial"))
+            }),
+            action: Box::new(|_| {}),
+            deactivation: Box::new(move || {
+                deact_count.fetch_add(1, Ordering::Relaxed);
+            }),
+        };
+
+        // Inactive: init and updates do NOT activate or build/publish any tree.
+        init_accesskit(callbacks, 2.0);
+        assert_eq!(activations.load(Ordering::Relaxed), 0);
+        assert!(super::super::accessibility_snapshot().is_none());
+
+        update_accesskit_tree(sample_tree_update("Skipped"), 2.0);
+        assert_eq!(activations.load(Ordering::Relaxed), 0);
+        assert!(super::super::accessibility_snapshot().is_none());
+        assert!(!update_accesskit_scale_factor(3.0));
+        assert!(super::super::accessibility_snapshot().is_none());
+
+        // Assistive technology activates mid-session: lazily invokes activation
+        // and publishes the tree, then applies subsequent updates normally.
+        super::super::set_assistive_technology_override(Some(true));
+        sync_assistive_technology_state();
+        assert_eq!(activations.load(Ordering::Relaxed), 1);
+        let snapshot = super::super::accessibility_snapshot().expect("snapshot after activation");
+        assert_eq!(snapshot.root.children[0].label.as_deref(), Some("Initial"));
+
+        update_accesskit_tree(sample_tree_update("Updated"), 3.0);
+        let snapshot = super::super::accessibility_snapshot().expect("snapshot after update");
+        assert_eq!(snapshot.root.children[0].label.as_deref(), Some("Updated"));
+
+        // Assistive technology deactivates: invokes deactivation and clears tree/snapshot.
+        super::super::set_assistive_technology_override(Some(false));
+        sync_assistive_technology_state();
+        assert_eq!(deactivations.load(Ordering::Relaxed), 1);
+        assert!(super::super::accessibility_snapshot().is_none());
     }
 }

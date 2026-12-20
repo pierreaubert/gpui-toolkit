@@ -81,6 +81,31 @@ impl IosWindow {
     pub fn refresh_accessibility(&self) {
         use crate::accessibility::compute_accessibility_diff_into;
 
+        if !crate::accessibility::is_assistive_technology_active() {
+            crate::accessibility::sync_assistive_technology_state();
+            let had_cached = self.prev_accessibility_snapshot.borrow_mut().take().is_some()
+                || !self.accessibility_elements.borrow().is_empty();
+            if had_cached {
+                self.accessibility_diff_scratch.borrow_mut().clear();
+                #[cfg(any(target_os = "ios", target_os = "tvos"))]
+                if !self.view.is_null() {
+                    self.clear_accessibility_elements();
+                    // SAFETY: `self.view` is non-null and owned by this window
+                    // on the main thread; clearing `accessibilityElements` with
+                    // nil detaches stale elements when assistive tech turns off.
+                    unsafe {
+                        let _: () = msg_send![
+                            self.view,
+                            setAccessibilityElements: std::ptr::null_mut::<Object>()
+                        ];
+                    }
+                }
+            }
+            return;
+        }
+
+        crate::accessibility::sync_assistive_technology_state();
+
         let snapshot = crate::accessibility::accessibility_snapshot();
         crate::instrumentation::emit_signpost_with(
             crate::instrumentation::IosSignpostCategory::Accessibility,

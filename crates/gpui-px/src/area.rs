@@ -24,8 +24,7 @@ use d3rs::text::{GlyphTextConfig, render_glyph_text};
 use gpui::prelude::*;
 use gpui::{AnyElement, ElementId, IntoElement, PathBuilder, Rgba, canvas, div, px, rgb};
 use gpui_design::DesignSystem;
-#[cfg(feature = "vello")]
-use std::hash::{DefaultHasher, Hash, Hasher};
+use std::panic::Location;
 use std::sync::Arc;
 
 #[derive(Clone, Debug)]
@@ -56,6 +55,8 @@ impl AxisTheme for AreaAxisTheme {
 /// Area chart builder.
 #[derive(Clone)]
 pub struct AreaChart {
+    id: Option<ElementId>,
+    caller: &'static Location<'static>,
     x: Arc<[f64]>,
     y: Arc<[f64]>,
     y0: Option<Arc<[f64]>>,
@@ -92,14 +93,31 @@ pub struct AreaChart {
 
 #[derive(Clone)]
 struct PreparedAreaLayer {
-    fill_points: Arc<Vec<gpui::Point<gpui::Pixels>>>,
-    stroke_points: Arc<Vec<gpui::Point<gpui::Pixels>>>,
+    fill_points: Vec<gpui::Point<gpui::Pixels>>,
+    stroke_points: Vec<gpui::Point<gpui::Pixels>>,
     fill_color: Rgba,
     opacity: f32,
     stroke_width: f32,
 }
 
 impl AreaChart {
+    /// Set an explicit GPUI element ID for stable retained rendering across sibling charts.
+    pub fn id(mut self, id: impl Into<ElementId>) -> Self {
+        self.id = Some(id.into());
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn resolved_vello_id(&self) -> ElementId {
+        crate::resolved_chart_element_id(
+            self.id.as_ref(),
+            self.caller,
+            self.title.as_deref(),
+            "px-area",
+            0,
+        )
+    }
+
     /// Select the high-level 2D renderer. Vello is the default when enabled.
     pub fn renderer_2d(mut self, renderer: Renderer2D) -> Self {
         self.renderer_2d = renderer;
@@ -777,6 +795,26 @@ impl AreaChart {
         }
 
         let curve = self.curve;
+        let x_viewport = self.x_range;
+        let shared_stacked_indices: Option<Vec<usize>> = if self.mode != AreaMode::Overlay
+            && (self.x.len() > crate::decimation::DECIMATION_THRESHOLD || x_viewport.is_some())
+        {
+            if let Some((_, top_bounds)) = stacked_bounds.last() {
+                let top_y1: Vec<f64> = top_bounds.iter().map(|pair| pair[1]).collect();
+                select_area_indices(
+                    &self.x,
+                    &top_y1,
+                    x_viewport,
+                    crate::decimation::DECIMATION_THRESHOLD,
+                    crate::decimation::DECIMATION_BUDGET,
+                )
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
         let mut prepared_layers = Vec::with_capacity(stacked_bounds.len());
         for (orig_idx, bounds) in &stacked_bounds {
             let (xs, color_hex, opacity, stroke_w) = if *orig_idx == 0 {
@@ -791,11 +829,44 @@ impl AreaChart {
                 )
             };
 
-            let data: Vec<AreaDatum> = xs
-                .iter()
-                .zip(bounds.iter())
-                .map(|(&x, &[y0, y1])| AreaDatum { x, y0, y1 })
-                .collect();
+            let overlay_indices = if self.mode == AreaMode::Overlay
+                && (xs.len() > crate::decimation::DECIMATION_THRESHOLD || x_viewport.is_some())
+            {
+                let y1_vals: Vec<f64> = bounds.iter().map(|pair| pair[1]).collect();
+                select_area_indices(
+                    xs,
+                    &y1_vals,
+                    x_viewport,
+                    crate::decimation::DECIMATION_THRESHOLD,
+                    crate::decimation::DECIMATION_BUDGET,
+                )
+            } else {
+                None
+            };
+            let active_indices = if self.mode == AreaMode::Overlay {
+                overlay_indices.as_deref()
+            } else {
+                shared_stacked_indices.as_deref()
+            };
+
+            let data: Vec<AreaDatum> = if let Some(indices) = active_indices {
+                indices
+                    .iter()
+                    .map(|&idx| {
+                        let [y0, y1] = bounds[idx];
+                        AreaDatum {
+                            x: xs[idx],
+                            y0,
+                            y1,
+                        }
+                    })
+                    .collect()
+            } else {
+                xs.iter()
+                    .zip(bounds.iter())
+                    .map(|(&x, &[y0, y1])| AreaDatum { x, y0, y1 })
+                    .collect()
+            };
 
             let xs_a = x_scale;
             let ys_a0 = y_scale;
@@ -805,26 +876,26 @@ impl AreaChart {
                 .y0(move |d: &AreaDatum| ys_a0.scale(d.y0))
                 .y1(move |d: &AreaDatum| ys_a1.scale(d.y1))
                 .curve(curve);
-            let fill_points = Arc::new(
-                area_gen
-                    .generate(&data)
-                    .flatten(0.5)
-                    .into_iter()
-                    .map(|p| gpui::point(px(p.x as f32), px(p.y as f32)))
-                    .collect::<Vec<_>>(),
-            );
-
-            let top_raw: Vec<D3Point> = data
-                .iter()
-                .map(|d| D3Point::new(x_scale.scale(d.x), y_scale.scale(d.y1)))
+            let fill_points: Vec<_> = area_gen
+                .generate(&data)
+                .flatten(0.5)
+                .into_iter()
+                .map(|p| gpui::point(px(p.x as f32), px(p.y as f32)))
                 .collect();
-            let stroke_points = Arc::new(
+
+            let stroke_points: Vec<_> = if stroke_w > 0.0 {
+                let top_raw: Vec<D3Point> = data
+                    .iter()
+                    .map(|d| D3Point::new(x_scale.scale(d.x), y_scale.scale(d.y1)))
+                    .collect();
                 curve
                     .interpolate(&top_raw)
                     .into_iter()
                     .map(|p| gpui::point(px(p.x as f32), px(p.y as f32)))
-                    .collect::<Vec<_>>(),
-            );
+                    .collect()
+            } else {
+                Vec::new()
+            };
 
             prepared_layers.push(PreparedAreaLayer {
                 fill_points,
@@ -874,16 +945,21 @@ impl AreaChart {
         let vello_backend = self.vello_backend;
         let pw = plot_width as f32;
         let ph = plot_height as f32;
-        for (layer_idx, layer) in prepared_layers.into_iter().enumerate() {
-            plot_area = plot_area.child(render_area_layer(
-                layer,
-                layer_idx,
-                pw,
-                ph,
-                renderer_2d,
-                vello_backend,
-            ));
-        }
+        let area_elem_id = crate::resolved_chart_element_id(
+            self.id.as_ref(),
+            self.caller,
+            self.title.as_deref(),
+            "px-area",
+            0,
+        );
+        plot_area = plot_area.child(render_area_layers(
+            prepared_layers,
+            pw,
+            ph,
+            renderer_2d,
+            vello_backend,
+            area_elem_id,
+        ));
 
         if let Some(ann_el) = render_annotations_gpui(
             &self.annotations,
@@ -1056,113 +1132,187 @@ impl AreaChart {
     }
 }
 
-fn render_area_layer(
-    layer: PreparedAreaLayer,
-    layer_idx: usize,
+/// Select viewport-clipped and LTTB-decimated indices for an area series.
+///
+/// Returns `None` when the full slice can be used untouched (no allocation).
+fn select_area_indices(
+    xs: &[f64],
+    ys: &[f64],
+    x_viewport: Option<[f64; 2]>,
+    threshold: usize,
+    budget: usize,
+) -> Option<Vec<usize>> {
+    let n = xs.len().min(ys.len());
+    if n == 0 || budget == 0 {
+        return (n > 0).then(Vec::new);
+    }
+
+    if let Some([v0, v1]) = x_viewport {
+        let (x_min, x_max) = (v0.min(v1), v0.max(v1));
+        let is_monotonic = xs.windows(2).all(|w| w[0] <= w[1]);
+        if is_monotonic {
+            let first_in = xs.partition_point(|&x| x < x_min);
+            let start = first_in.saturating_sub(1);
+            let after_in = xs.partition_point(|&x| x <= x_max);
+            let end = (after_in + 1).min(n);
+            if start >= end {
+                return Some(Vec::new());
+            }
+            let slice_len = end - start;
+            if start == 0 && end == n && n <= threshold {
+                return None;
+            }
+            if slice_len <= budget {
+                return Some((start..end).collect());
+            }
+            let mut selected =
+                crate::decimation::lttb_indices(&xs[start..end], &ys[start..end], budget);
+            for idx in &mut selected {
+                *idx += start;
+            }
+            return Some(selected);
+        }
+
+        let mut keep = vec![false; n];
+        let mut kept_count = 0usize;
+        for (i, &x) in xs.iter().enumerate() {
+            if x >= x_min && x <= x_max {
+                for idx in [i.saturating_sub(1), i, (i + 1).min(n - 1)] {
+                    if !keep[idx] {
+                        keep[idx] = true;
+                        kept_count += 1;
+                    }
+                }
+            }
+        }
+        if kept_count == n && n <= threshold {
+            return None;
+        }
+        let mut kept = Vec::with_capacity(kept_count);
+        for (i, &flag) in keep.iter().enumerate() {
+            if flag {
+                kept.push(i);
+            }
+        }
+        if kept.len() <= budget {
+            return Some(kept);
+        }
+        let fx: Vec<f64> = kept.iter().map(|&i| xs[i]).collect();
+        let fy: Vec<f64> = kept.iter().map(|&i| ys[i]).collect();
+        let local = crate::decimation::lttb_indices(&fx, &fy, budget);
+        return Some(local.into_iter().map(|i| kept[i]).collect());
+    }
+
+    if n <= threshold {
+        return None;
+    }
+    Some(crate::decimation::lttb_indices(xs, ys, budget))
+}
+
+fn render_area_layers(
+    layers: Vec<PreparedAreaLayer>,
     source_width: f32,
     source_height: f32,
     renderer_2d: Renderer2D,
     vello_backend: VelloBackend,
+    elem_id: ElementId,
 ) -> AnyElement {
     #[cfg(feature = "vello")]
     if renderer_2d == Renderer2D::Vello {
-        let mut cache_key = DefaultHasher::new();
-        for p in layer.fill_points.iter() {
-            f32::from(p.x).to_bits().hash(&mut cache_key);
-            f32::from(p.y).to_bits().hash(&mut cache_key);
+        let mut cache_key = d3rs::vello2d::SceneCacheKey::new();
+        cache_key
+            .add_f32(source_width)
+            .add_f32(source_height)
+            .add(layers.len());
+        for layer in &layers {
+            cache_key
+                .add(layer.fill_points.len())
+                .add(layer.stroke_points.len())
+                .add_f32(layer.fill_color.r)
+                .add_f32(layer.fill_color.g)
+                .add_f32(layer.fill_color.b)
+                .add_f32(layer.fill_color.a)
+                .add_f32(layer.opacity)
+                .add_f32(layer.stroke_width);
+            for p in &layer.fill_points {
+                cache_key.add_f32(f32::from(p.x)).add_f32(f32::from(p.y));
+            }
+            for p in &layer.stroke_points {
+                cache_key.add_f32(f32::from(p.x)).add_f32(f32::from(p.y));
+            }
         }
-        source_width.to_bits().hash(&mut cache_key);
-        source_height.to_bits().hash(&mut cache_key);
-        layer.fill_color.r.to_bits().hash(&mut cache_key);
-        layer.fill_color.g.to_bits().hash(&mut cache_key);
-        layer.fill_color.b.to_bits().hash(&mut cache_key);
-        layer.fill_color.a.to_bits().hash(&mut cache_key);
-        layer.opacity.to_bits().hash(&mut cache_key);
-        layer.stroke_width.to_bits().hash(&mut cache_key);
         let cache_key = cache_key.finish();
-        let fill_pts = Arc::clone(&layer.fill_points);
-        let stroke_pts = Arc::clone(&layer.stroke_points);
-        let fill_color = layer.fill_color;
-        let opacity = layer.opacity;
-        let stroke_width = layer.stroke_width;
         return d3rs::vello2d::VelloChartElement::with_builder(move |width, height| {
-            area_layer_scene(
-                &fill_pts,
-                &stroke_pts,
-                source_width,
-                source_height,
-                width,
-                height,
-                fill_color,
-                opacity,
-                stroke_width,
-            )
+            area_layers_scene(&layers, source_width, source_height, width, height)
         })
-        .id(ElementId::NamedInteger("px-area-layer".into(), layer_idx as u64))
+        .id(elem_id)
         .cache_key(cache_key)
         .backend(vello_backend)
         .absolute()
         .into_any_element();
     }
-    let _ = (layer_idx, source_width, source_height, renderer_2d, vello_backend);
+    let _ = (source_width, source_height, renderer_2d, vello_backend, elem_id);
 
+    let layers: Arc<[PreparedAreaLayer]> = layers.into();
     canvas(
-        move |bounds, _, _| (layer.clone(), bounds),
-        move |_, (layer, bounds), window, _| {
+        move |bounds, _, _| (Arc::clone(&layers), bounds),
+        move |_, (layers, bounds), window, _| {
             let origin_x: f32 = bounds.origin.x.into();
             let origin_y: f32 = bounds.origin.y.into();
 
-            if let Some(first) = layer.fill_points.first() {
-                let mut path_builder = PathBuilder::fill();
-                path_builder.move_to(gpui::point(
-                    px(origin_x + f32::from(first.x)),
-                    px(origin_y + f32::from(first.y)),
-                ));
-                for p in layer.fill_points.iter().skip(1) {
-                    path_builder.line_to(gpui::point(
-                        px(origin_x + f32::from(p.x)),
-                        px(origin_y + f32::from(p.y)),
+            for layer in layers.iter() {
+                if let Some(first) = layer.fill_points.first() {
+                    let mut path_builder = PathBuilder::fill();
+                    path_builder.move_to(gpui::point(
+                        px(origin_x + f32::from(first.x)),
+                        px(origin_y + f32::from(first.y)),
                     ));
+                    for p in layer.fill_points.iter().skip(1) {
+                        path_builder.line_to(gpui::point(
+                            px(origin_x + f32::from(p.x)),
+                            px(origin_y + f32::from(p.y)),
+                        ));
+                    }
+                    path_builder.close();
+                    if let Ok(gpui_path) = path_builder.build() {
+                        window.paint_path(
+                            gpui_path,
+                            Rgba {
+                                r: layer.fill_color.r,
+                                g: layer.fill_color.g,
+                                b: layer.fill_color.b,
+                                a: layer.fill_color.a * layer.opacity,
+                            },
+                        );
+                    }
                 }
-                path_builder.close();
-                if let Ok(gpui_path) = path_builder.build() {
-                    window.paint_path(
-                        gpui_path,
-                        Rgba {
-                            r: layer.fill_color.r,
-                            g: layer.fill_color.g,
-                            b: layer.fill_color.b,
-                            a: layer.fill_color.a * layer.opacity,
-                        },
-                    );
-                }
-            }
 
-            if layer.stroke_width > 0.0
-                && let Some(first) = layer.stroke_points.first()
-                && layer.stroke_points.len() >= 2
-            {
-                let mut stroke_builder = PathBuilder::stroke(px(layer.stroke_width));
-                stroke_builder.move_to(gpui::point(
-                    px(origin_x + f32::from(first.x)),
-                    px(origin_y + f32::from(first.y)),
-                ));
-                for p in layer.stroke_points.iter().skip(1) {
-                    stroke_builder.line_to(gpui::point(
-                        px(origin_x + f32::from(p.x)),
-                        px(origin_y + f32::from(p.y)),
+                if layer.stroke_width > 0.0
+                    && let Some(first) = layer.stroke_points.first()
+                    && layer.stroke_points.len() >= 2
+                {
+                    let mut stroke_builder = PathBuilder::stroke(px(layer.stroke_width));
+                    stroke_builder.move_to(gpui::point(
+                        px(origin_x + f32::from(first.x)),
+                        px(origin_y + f32::from(first.y)),
                     ));
-                }
-                if let Ok(stroke_path) = stroke_builder.build() {
-                    window.paint_path(
-                        stroke_path,
-                        Rgba {
-                            r: layer.fill_color.r,
-                            g: layer.fill_color.g,
-                            b: layer.fill_color.b,
-                            a: (layer.fill_color.a * (layer.opacity + 0.25)).clamp(0.0, 1.0),
-                        },
-                    );
+                    for p in layer.stroke_points.iter().skip(1) {
+                        stroke_builder.line_to(gpui::point(
+                            px(origin_x + f32::from(p.x)),
+                            px(origin_y + f32::from(p.y)),
+                        ));
+                    }
+                    if let Ok(stroke_path) = stroke_builder.build() {
+                        window.paint_path(
+                            stroke_path,
+                            Rgba {
+                                r: layer.fill_color.r,
+                                g: layer.fill_color.g,
+                                b: layer.fill_color.b,
+                                a: (layer.fill_color.a * (layer.opacity + 0.25)).clamp(0.0, 1.0),
+                            },
+                        );
+                    }
                 }
             }
         },
@@ -1175,6 +1325,7 @@ fn render_area_layer(
 
 /// Build the backend-neutral Vello scene for a prepared area polygon.
 #[cfg(feature = "vello")]
+#[allow(dead_code)]
 pub fn area_chart_scene(
     points: &[gpui::Point<gpui::Pixels>],
     source_width: f32,
@@ -1184,9 +1335,6 @@ pub fn area_chart_scene(
     fill: gpui::Rgba,
     opacity: f32,
 ) -> d3rs::vello2d::ChartScene {
-    use d3rs::vello2d::kurbo::{BezPath, PathEl};
-    use d3rs::vello2d::peniko::{Brush, Color};
-
     let sx = if source_width > 0.0 {
         f64::from(width) / f64::from(source_width)
     } else {
@@ -1198,59 +1346,18 @@ pub fn area_chart_scene(
         1.0
     };
     let mut scene = d3rs::vello2d::ChartScene::new();
-    let Some(first) = points.first() else {
-        return scene;
-    };
-    let mut path = BezPath::new();
-    path.push(PathEl::MoveTo(
-        (
-            f64::from(f32::from(first.x)) * sx,
-            f64::from(f32::from(first.y)) * sy,
-        )
-            .into(),
-    ));
-    for point in points.iter().skip(1) {
-        path.push(PathEl::LineTo(
-            (
-                f64::from(f32::from(point.x)) * sx,
-                f64::from(f32::from(point.y)) * sy,
-            )
-                .into(),
-        ));
-    }
-    path.push(PathEl::ClosePath);
-    scene.fill_path(
-        path,
-        Brush::Solid(Color::new([fill.r, fill.g, fill.b, fill.a * opacity])),
-    );
+    append_area_layer_to_scene(&mut scene, points, &[], sx, sy, fill, opacity, 0.0);
     scene
 }
 
 #[cfg(feature = "vello")]
-#[allow(clippy::too_many_arguments)]
-fn area_layer_scene(
-    fill_points: &[gpui::Point<gpui::Pixels>],
-    stroke_points: &[gpui::Point<gpui::Pixels>],
+fn area_layers_scene(
+    layers: &[PreparedAreaLayer],
     source_width: f32,
     source_height: f32,
     width: f32,
     height: f32,
-    fill: gpui::Rgba,
-    opacity: f32,
-    stroke_width: f32,
 ) -> d3rs::vello2d::ChartScene {
-    use d3rs::vello2d::kurbo::{BezPath, PathEl, Stroke};
-    use d3rs::vello2d::peniko::{Brush, Color};
-
-    let mut scene = area_chart_scene(
-        fill_points,
-        source_width,
-        source_height,
-        width,
-        height,
-        fill,
-        opacity,
-    );
     let sx = if source_width > 0.0 {
         f64::from(width) / f64::from(source_width)
     } else {
@@ -1261,6 +1368,61 @@ fn area_layer_scene(
     } else {
         1.0
     };
+    let mut scene = d3rs::vello2d::ChartScene::new();
+    for layer in layers {
+        append_area_layer_to_scene(
+            &mut scene,
+            &layer.fill_points,
+            &layer.stroke_points,
+            sx,
+            sy,
+            layer.fill_color,
+            layer.opacity,
+            layer.stroke_width,
+        );
+    }
+    scene
+}
+
+#[cfg(feature = "vello")]
+#[allow(clippy::too_many_arguments)]
+fn append_area_layer_to_scene(
+    scene: &mut d3rs::vello2d::ChartScene,
+    fill_points: &[gpui::Point<gpui::Pixels>],
+    stroke_points: &[gpui::Point<gpui::Pixels>],
+    sx: f64,
+    sy: f64,
+    fill: gpui::Rgba,
+    opacity: f32,
+    stroke_width: f32,
+) {
+    use d3rs::vello2d::kurbo::{BezPath, PathEl, Stroke};
+    use d3rs::vello2d::peniko::{Brush, Color};
+
+    if let Some(first) = fill_points.first() {
+        let mut path = BezPath::new();
+        path.push(PathEl::MoveTo(
+            (
+                f64::from(f32::from(first.x)) * sx,
+                f64::from(f32::from(first.y)) * sy,
+            )
+                .into(),
+        ));
+        for point in fill_points.iter().skip(1) {
+            path.push(PathEl::LineTo(
+                (
+                    f64::from(f32::from(point.x)) * sx,
+                    f64::from(f32::from(point.y)) * sy,
+                )
+                    .into(),
+            ));
+        }
+        path.push(PathEl::ClosePath);
+        scene.fill_path(
+            path,
+            Brush::Solid(Color::new([fill.r, fill.g, fill.b, fill.a * opacity])),
+        );
+    }
 
     if stroke_width > 0.0
         && stroke_points.len() >= 2
@@ -1290,8 +1452,6 @@ fn area_layer_scene(
             Brush::Solid(Color::new([fill.r, fill.g, fill.b, stroke_alpha])),
         );
     }
-
-    scene
 }
 
 /// Create an area chart from x and y data.
@@ -1311,8 +1471,11 @@ fn area_layer_scene(
 ///     .build()?;
 /// # Ok::<(), gpui_px::ChartError>(())
 /// ```
+#[track_caller]
 pub fn area(x: &[f64], y: &[f64]) -> AreaChart {
     AreaChart {
+        id: None,
+        caller: Location::caller(),
         x: Arc::from(x),
         y: Arc::from(y),
         y0: None,
@@ -1569,5 +1732,124 @@ mod tests {
         let y0 = vec![1.0, 1.0, 1.0];
         let result = area(&x, &y).y0(&y0).y_scale(ScaleType::Log).build();
         result.unwrap();
+    }
+
+    #[test]
+    fn area_sibling_element_ids_do_not_collide_and_explicit_id_overrides() {
+        let x = [1.0, 2.0, 3.0];
+        let y = [2.0, 3.0, 4.0];
+        let a = area(&x, &y);
+        let b = area(&x, &y);
+        assert_ne!(a.resolved_vello_id(), b.resolved_vello_id());
+
+        let make = |title: &str| area(&x, &y).title(title);
+        assert_ne!(make("A1").resolved_vello_id(), make("A2").resolved_vello_id());
+
+        let explicit = area(&x, &y).id("custom-area");
+        assert_eq!(
+            explicit.resolved_vello_id(),
+            ElementId::Name("custom-area".into())
+        );
+    }
+
+    #[test]
+    fn area_decimation_is_identity_below_threshold_and_viewport_lttb_above() {
+        let small_x: Vec<f64> = (0..100).map(f64::from).collect();
+        let small_y: Vec<f64> = small_x.iter().map(|v| v.sin()).collect();
+        assert!(
+            select_area_indices(
+                &small_x,
+                &small_y,
+                None,
+                crate::decimation::DECIMATION_THRESHOLD,
+                crate::decimation::DECIMATION_BUDGET,
+            )
+            .is_none()
+        );
+
+        let n = 20_000usize;
+        let big_x: Vec<f64> = (0..n).map(|i| i as f64).collect();
+        let mut big_y: Vec<f64> = big_x.iter().map(|v| (v * 0.01).sin()).collect();
+        big_y[n / 2] = 500.0;
+
+        let decimated = select_area_indices(
+            &big_x,
+            &big_y,
+            None,
+            crate::decimation::DECIMATION_THRESHOLD,
+            crate::decimation::DECIMATION_BUDGET,
+        )
+        .expect("above threshold should decimate");
+        assert_eq!(decimated.len(), crate::decimation::DECIMATION_BUDGET);
+        assert_eq!(decimated[0], 0);
+        assert_eq!(*decimated.last().unwrap(), n - 1);
+        assert!(decimated.contains(&(n / 2)));
+
+        // Viewport clipping keeps 1 neighbor outside each edge.
+        let zoomed = select_area_indices(
+            &big_x,
+            &big_y,
+            Some([1_000.0, 1_050.0]),
+            crate::decimation::DECIMATION_THRESHOLD,
+            crate::decimation::DECIMATION_BUDGET,
+        )
+        .expect("viewport clip returns sliced indices");
+        assert_eq!(zoomed.len(), 53);
+        assert_eq!(zoomed[0], 999);
+        assert_eq!(*zoomed.last().unwrap(), 1_051);
+    }
+
+    #[cfg(feature = "vello")]
+    #[test]
+    fn area_vello_scene_combines_multiple_layers_into_single_scene() {
+        let pts = vec![
+            gpui::point(px(0.0), px(100.0)),
+            gpui::point(px(50.0), px(40.0)),
+            gpui::point(px(100.0), px(100.0)),
+        ];
+        let stroke = vec![
+            gpui::point(px(0.0), px(50.0)),
+            gpui::point(px(100.0), px(40.0)),
+        ];
+        let layers = vec![
+            PreparedAreaLayer {
+                fill_points: pts.clone(),
+                stroke_points: stroke.clone(),
+                fill_color: D3Color::from_hex(0x1f77b4).to_rgba(),
+                opacity: 0.6,
+                stroke_width: 1.5,
+            },
+            PreparedAreaLayer {
+                fill_points: pts,
+                stroke_points: stroke,
+                fill_color: D3Color::from_hex(0xff7f0e).to_rgba(),
+                opacity: 0.6,
+                stroke_width: 1.5,
+            },
+        ];
+        let scene = area_layers_scene(&layers, 100.0, 100.0, 100.0, 100.0);
+        // 2 layers * (1 fill + 1 stroke) = 4 commands in ONE shared ChartScene.
+        assert_eq!(scene.commands().len(), 4);
+    }
+
+    #[test]
+    fn area_high_cardinality_stacked_and_overlay_build_cleanly() {
+        let n = 12_000usize;
+        let x: Vec<f64> = (0..n).map(|i| i as f64).collect();
+        let y1: Vec<f64> = x.iter().map(|v| (v * 0.01).sin() + 2.0).collect();
+        let y2: Vec<f64> = x.iter().map(|v| (v * 0.02).cos() + 2.0).collect();
+
+        area(&x, &y1)
+            .mode(AreaMode::Stacked)
+            .add_series(&y2, Some("S2"), 0xff7f0e, 0.5)
+            .build()
+            .expect("12k stacked area should build");
+
+        area(&x, &y1)
+            .mode(AreaMode::Overlay)
+            .x_range(2_000.0, 4_000.0)
+            .add_series(&y2, Some("S2"), 0xff7f0e, 0.5)
+            .build()
+            .expect("12k zoomed overlay area should build");
     }
 }

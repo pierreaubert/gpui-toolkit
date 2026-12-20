@@ -25,13 +25,13 @@ use gpui::{
     AnyElement, App, Div, ElementId, FocusHandle, Rgba, SharedString, Stateful, Window, div, px,
 };
 use gpui_design::DesignSystem;
+use rustc_hash::FxHashMap;
 use std::cell::RefCell;
-use std::collections::HashMap;
 use std::sync::Arc;
 
 thread_local! {
-    static VISUALLY_HIDDEN_FOCUS_HANDLES: RefCell<HashMap<ElementId, FocusHandle>> =
-        RefCell::new(HashMap::new());
+    static VISUALLY_HIDDEN_FOCUS_HANDLES: RefCell<FxHashMap<ElementId, FocusHandle>> =
+        RefCell::new(FxHashMap::default());
 }
 
 /// Cap for retained focus handles; guards against unbounded growth.

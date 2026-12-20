@@ -10,18 +10,29 @@ use crate::geometry::ForeignBounds;
 use crate::lifecycle::{EditorState, LocalEditors, ThreadAffinity, context_from_handle, id_handle};
 #[doc(inline)]
 pub use crate::lifecycle::{ForeignBackend, LinuxForeignContext};
-use gpui::{AnyWindowHandle, AppCell, PlatformInput};
+use gpui::{AnyWindowHandle, AppCell, AppContext as _, PlatformInput};
 use gpui_foreign_parent::{FrameScheduler, TransitionCell};
 use gpui_linux::foreign_parent::{
     ForeignParentPlatform, clear_pending_wayland_foreign_parent, clear_pending_x11_foreign_parent,
 };
 use std::cell::Cell;
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 use std::sync::atomic::{AtomicUsize, Ordering};
+
+/// Shared platform/GPU/text/`AppCell` context reused across concurrent Linux
+/// foreign editors on the host UI thread.
+///
+/// Field declaration order drops `app_cell` before `platform` so GPUI state
+/// tears down while the platform handle is still live.
+pub(crate) struct SharedLinuxContext {
+    pub app_cell: Rc<AppCell>,
+    pub platform: Rc<ForeignParentPlatform>,
+}
 
 /// One live foreign editor, borrowed through a typed UI-thread lease.
 pub(crate) struct LinuxForeignEditor {
     pub platform: Rc<ForeignParentPlatform>,
+    pub app_cell: Weak<AppCell>,
     pub window: AnyWindowHandle,
     /// Newest host geometry; updated synchronously on every resize while
     /// the surface reconfigure is debounced.
@@ -43,10 +54,25 @@ pub(crate) struct LinuxForeignEditor {
     pub click_count: Cell<usize>,
 }
 
-type LinuxEditorState = EditorState<LinuxForeignEditor, Rc<AppCell>>;
+impl Drop for LinuxForeignEditor {
+    fn drop(&mut self) {
+        // Remove this editor's window from the shared `App` immediately so its
+        // native child/subsurface and GPU surface tear down even while sibling
+        // editors keep the shared platform and `AppCell` alive.
+        if let Some(app_cell) = self.app_cell.upgrade()
+            && let Ok(mut cx) = app_cell.try_borrow_mut()
+        {
+            let _ = cx.update_window(self.window, |_, window, _| {
+                window.remove_window();
+            });
+        }
+    }
+}
+
+type LinuxEditorState = EditorState<LinuxForeignEditor, Rc<SharedLinuxContext>>;
 static UI_THREAD: ThreadAffinity = ThreadAffinity::new();
 thread_local! {
-    static EDITORS: LocalEditors<LinuxForeignEditor, Rc<AppCell>> = LocalEditors::new();
+    static EDITORS: LocalEditors<LinuxForeignEditor, Rc<SharedLinuxContext>> = LocalEditors::new();
 }
 
 pub(crate) fn permits_create() -> bool {
@@ -56,9 +82,9 @@ pub(crate) fn claim_ui_thread() -> bool {
     UI_THREAD.claim()
 }
 
-/// Clears pending parent records before releasing a failed attach's app pin.
+/// Clears pending parent records before releasing a failed attach's context pin.
 pub(crate) struct PendingAttach {
-    pub pin: Option<Rc<AppCell>>,
+    pub pin: Option<Rc<SharedLinuxContext>>,
 }
 impl PendingAttach {
     pub(crate) fn new() -> Self {
@@ -72,11 +98,11 @@ impl Drop for PendingAttach {
     }
 }
 
-/// Registers the editor and pin as one owned lifetime.
+/// Registers the editor and shared context pin as one owned lifetime.
 pub(crate) fn register_editor(
     backend: ForeignBackend,
     editor: LinuxForeignEditor,
-    pin: Rc<AppCell>,
+    pin: Rc<SharedLinuxContext>,
 ) -> *mut LinuxForeignContext {
     if !UI_THREAD.is_current() {
         return std::ptr::null_mut();
@@ -120,11 +146,17 @@ pub(crate) fn with_editor<R>(
         .flatten()
 }
 
+/// Forwards normalized input to an already-borrowed editor without re-entering
+/// the thread-local registry.
+pub(crate) fn dispatch_input(editor: &LinuxForeignEditor, input: PlatformInput) {
+    editor.scheduler.invalidate();
+    editor.platform.input_foreign(editor.window, input);
+}
+
 /// Forwards normalized input while retaining its editor and app state.
 pub(crate) fn forward_input(id: u64, backend: ForeignBackend, input: PlatformInput) {
     with_editor(id, backend, |editor| {
-        editor.scheduler.invalidate();
-        editor.platform.input_foreign(editor.window, input);
+        dispatch_input(editor, input);
     });
 }
 

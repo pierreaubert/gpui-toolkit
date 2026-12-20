@@ -6,7 +6,7 @@
 
 use std::sync::{
     Arc, Mutex, OnceLock,
-    atomic::{AtomicU64, Ordering},
+    atomic::{AtomicU8, AtomicU64, Ordering},
 };
 #[cfg(any(target_os = "ios", target_os = "tvos"))]
 use std::sync::atomic::AtomicBool;
@@ -20,6 +20,75 @@ mod accesskit_bridge;
 pub(crate) use accesskit_bridge::{
     init_accesskit, update_accesskit_scale_factor, update_accesskit_tree,
 };
+
+const ASSISTIVE_TECH_AUTO: u8 = 0;
+const ASSISTIVE_TECH_DISABLED: u8 = 1;
+const ASSISTIVE_TECH_ENABLED: u8 = 2;
+
+static ASSISTIVE_TECH_OVERRIDE: AtomicU8 = AtomicU8::new(ASSISTIVE_TECH_AUTO);
+
+#[cfg(any(target_os = "ios", target_os = "tvos"))]
+#[link(name = "UIKit", kind = "framework")]
+unsafe extern "C" {
+    fn UIAccessibilityIsVoiceOverRunning() -> objc::runtime::BOOL;
+    fn UIAccessibilityIsSwitchControlRunning() -> objc::runtime::BOOL;
+}
+
+#[cfg(any(target_os = "ios", target_os = "tvos"))]
+fn platform_assistive_technology_active() -> bool {
+    // SAFETY: `UIAccessibilityIsVoiceOverRunning` and
+    // `UIAccessibilityIsSwitchControlRunning` are thread-safe UIKit C queries
+    // taking no arguments and returning `BOOL`.
+    unsafe {
+        UIAccessibilityIsVoiceOverRunning() == objc::runtime::YES
+            || UIAccessibilityIsSwitchControlRunning() == objc::runtime::YES
+    }
+}
+
+#[cfg(not(any(target_os = "ios", target_os = "tvos")))]
+fn platform_assistive_technology_active() -> bool {
+    false
+}
+
+/// Override assistive-technology detection (`VoiceOver` / Switch Control).
+///
+/// - `None`: auto-detect from `UIKit` (`UIAccessibilityIsVoiceOverRunning()` /
+///   `UIAccessibilityIsSwitchControlRunning()`) on iOS/tvOS (and `false` on
+///   non-iOS host builds).
+/// - `Some(true)`: force full `AccessKit`/`UIKit` accessibility mirroring on
+///   (useful for host tests or apps enabling accessibility unconditionally).
+/// - `Some(false)`: force full `AccessKit`/`UIKit` accessibility mirroring off.
+pub fn set_assistive_technology_override(enabled: Option<bool>) {
+    let encoded = match enabled {
+        None => ASSISTIVE_TECH_AUTO,
+        Some(false) => ASSISTIVE_TECH_DISABLED,
+        Some(true) => ASSISTIVE_TECH_ENABLED,
+    };
+    ASSISTIVE_TECH_OVERRIDE.store(encoded, Ordering::Release);
+}
+
+/// Returns `true` when `VoiceOver`, Switch Control, or an explicit enable
+/// override is active and accessibility tree mirroring should run.
+#[inline]
+#[must_use]
+pub fn is_assistive_technology_active() -> bool {
+    match ASSISTIVE_TECH_OVERRIDE.load(Ordering::Acquire) {
+        ASSISTIVE_TECH_ENABLED => true,
+        ASSISTIVE_TECH_DISABLED => false,
+        _ => platform_assistive_technology_active(),
+    }
+}
+
+/// Synchronize `AccessKit` activation/deactivation with the current
+/// [`is_assistive_technology_active`] state.
+///
+/// Called by `UIKit` notification observers when `VoiceOver` or Switch Control
+/// toggles mid-session, or by callers after changing
+/// [`set_assistive_technology_override`].
+pub fn sync_assistive_technology_state() {
+    #[cfg(any(target_os = "ios", target_os = "tvos", test))]
+    accesskit_bridge::sync_assistive_technology_state();
+}
 
 type AccessibilityActionCallback =
     Box<dyn FnMut(&str, IosAccessibilityAction) -> bool + Send + 'static>;
@@ -546,11 +615,13 @@ pub fn set_accessibility_snapshot(snapshot: IosAccessibilitySnapshot) -> Result<
 
     #[cfg(any(target_os = "ios", target_os = "tvos"))]
     {
-        if is_main_thread() {
-            ACCESSIBILITY_SNAPSHOT_DIRTY.store(false, Ordering::Release);
-            crate::ios::ffi::gpui_ios_refresh_accessibility();
-        } else {
-            ACCESSIBILITY_SNAPSHOT_DIRTY.store(true, Ordering::Release);
+        if is_assistive_technology_active() {
+            if is_main_thread() {
+                ACCESSIBILITY_SNAPSHOT_DIRTY.store(false, Ordering::Release);
+                crate::ios::ffi::gpui_ios_refresh_accessibility();
+            } else {
+                ACCESSIBILITY_SNAPSHOT_DIRTY.store(true, Ordering::Release);
+            }
         }
     }
 

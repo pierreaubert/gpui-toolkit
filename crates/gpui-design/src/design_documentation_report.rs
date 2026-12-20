@@ -1,8 +1,9 @@
 use super::DesignLanguage;
 use super::design_conformance_matrix::DesignConformanceMatrix;
-use super::design_system::all_design_presets;
+use super::design_system::all_design_presets_ref;
 use super::types::CornerRadiusStyle;
 use serde::Serialize;
+use std::fmt::Write as _;
 
 pub const DESIGN_DOCUMENTATION_REPORT_SCHEMA_VERSION: u32 = 1;
 pub const DESIGN_DOCUMENTATION_REPORT_TYPE: &str = "gpui-design-documentation";
@@ -19,13 +20,13 @@ pub struct DesignDocumentationReport {
 
 impl DesignDocumentationReport {
     pub fn for_all_presets() -> Self {
-        let presets = all_design_presets()
-            .into_iter()
+        let presets = all_design_presets_ref()
+            .iter()
             .map(|(preset_id, system)| DesignPresetDocumentation {
                 preset_id,
                 label: system.language.label(),
                 language: system.language,
-                token_count: system.style_dictionary_tokens().len(),
+                token_count: system.style_dictionary_token_count(),
                 grid_unit: system.spacing.grid_unit,
                 min_touch_target: system.interaction.min_touch_target,
                 base_size: system.typography.base_size,
@@ -70,7 +71,8 @@ fn render_markdown(
     presets: &[DesignPresetDocumentation],
     conformance: &DesignConformanceMatrix,
 ) -> String {
-    let mut output = String::from(
+    let mut output = String::with_capacity(256 + presets.len() * 80);
+    output.push_str(
         "# GPUI Design Preset Report\n\n\
          ## Presets\n\n\
          | preset | language | tokens | grid | touch target | base type | corners | motion |\n\
@@ -78,8 +80,9 @@ fn render_markdown(
     );
 
     for preset in presets {
-        output.push_str(&format!(
-            "| {} | {} | {} | {:.1} | {:.1} | {:.1} | {:?} | {} ms |\n",
+        let _ = writeln!(
+            output,
+            "| {} | {} | {} | {:.1} | {:.1} | {:.1} | {:?} | {} ms |",
             preset.preset_id,
             preset.label,
             preset.token_count,
@@ -88,7 +91,7 @@ fn render_markdown(
             preset.base_size,
             preset.corner_style,
             preset.motion_duration_ms,
-        ));
+        );
     }
 
     output.push_str("\n## Conformance\n\n");

@@ -4,22 +4,32 @@
 //! `gpui_audio_kit::spectrum::SpectrumElement`.
 
 use super::engine::OrbFrame;
-use d3rs::vello2d::kurbo::Stroke;
+use d3rs::vello2d::kurbo::{BezPath, Circle, PathEl, Shape as _, Stroke};
 use d3rs::vello2d::peniko::{Brush, Color};
 use d3rs::vello2d::{ChartScene, VelloScenePainter};
 use gpui::{
     App, Bounds, Element, ElementId, GlobalElementId, InspectorElementId, IntoElement, LayoutId,
     Pixels, Rgba, Style, Window, size,
 };
+use std::cell::RefCell;
 use std::panic::Location;
+use std::rc::Rc;
 
-/// Solid grayscale brush for one ink value. `white` is paper-theme ink
-/// (0 = darkest on paper); dark substrates mirror it (`1 - white`).
-fn ink_brush(white: f64, a: Option<f64>, dark: bool) -> Brush {
+#[inline]
+fn ink_rgba(white: f64, a: Option<f64>, dark: bool) -> [f32; 4] {
     let white = if dark { 1.0 - white } else { white };
     let gray = white.clamp(0.0, 1.0) as f32;
     let alpha = a.unwrap_or(1.0).clamp(0.0, 1.0) as f32;
-    Brush::Solid(Color::new([gray, gray, gray, alpha]))
+    [gray, gray, gray, alpha]
+}
+
+#[inline]
+fn tint_rgba(tint: Rgba, white: f64, a: Option<f64>, dark: bool) -> [f32; 4] {
+    let strength = (1.0 - white).clamp(0.0, 1.0) as f32;
+    let background = if dark { 0.0 } else { 1.0 };
+    let mix = |component: f32| background + (component - background) * strength;
+    let alpha = tint.a * a.unwrap_or(1.0).clamp(0.0, 1.0) as f32;
+    [mix(tint.r), mix(tint.g), mix(tint.b), alpha]
 }
 
 /// Tint preset ink while retaining its light/dark depth fade and alpha.
@@ -28,12 +38,19 @@ fn ink_brush(white: f64, a: Option<f64>, dark: bool) -> Brush {
 /// tint strength is the ink amount `1 - white`: near/large dots render
 /// near-full tint and far/small dots fade toward the theme background,
 /// mirroring [`ink_brush`].
+#[cfg_attr(not(test), allow(dead_code))]
 fn tint_brush(tint: Rgba, white: f64, a: Option<f64>, dark: bool) -> Brush {
-    let strength = (1.0 - white).clamp(0.0, 1.0) as f32;
-    let background = if dark { 0.0 } else { 1.0 };
-    let mix = |component: f32| background + (component - background) * strength;
-    let alpha = tint.a * a.unwrap_or(1.0).clamp(0.0, 1.0) as f32;
-    Brush::Solid(Color::new([mix(tint.r), mix(tint.g), mix(tint.b), alpha]))
+    Brush::Solid(Color::new(tint_rgba(tint, white, a, dark)))
+}
+
+#[inline]
+fn rgba_key(rgba: [f32; 4]) -> [u32; 4] {
+    [
+        rgba[0].to_bits(),
+        rgba[1].to_bits(),
+        rgba[2].to_bits(),
+        rgba[3].to_bits(),
+    ]
 }
 
 /// Vello-painted element for a single finished [`OrbFrame`], laid out as a
@@ -73,6 +90,13 @@ impl ThinkingOrbElement {
     }
 }
 
+thread_local! {
+    /// Reusable scratch `Vec<PathEl>` for accumulating batched line/dot path
+    /// commands before committing each batch to `ChartScene`, eliminating
+    /// incremental `BezPath::new()` growth allocations on 60fps animation frames.
+    static ORB_PATH_SCRATCH: RefCell<Vec<PathEl>> = RefCell::new(Vec::with_capacity(64));
+}
+
 fn scene_for_frame(
     frame: &OrbFrame,
     dark: bool,
@@ -80,21 +104,66 @@ fn scene_for_frame(
     dot_scale: f64,
 ) -> ChartScene {
     let mut scene = ChartScene::new();
-    // Lines first, then the z-sorted (far→near) dots.
-    for line in &frame.lines {
-        scene.stroke_polyline(
-            &[(line.x1, line.y1), (line.x2, line.y2)],
-            Stroke::new(line.w),
-            ink_brush(line.white, line.a, dark),
-        );
-    }
-    for dot in &frame.dots {
-        let brush = dot_color.map_or_else(
-            || ink_brush(dot.white, dot.a, dark),
-            |color| tint_brush(color, dot.white, dot.a, dark),
-        );
-        scene.fill_circle(dot.x, dot.y, dot.r * dot_scale, brush);
-    }
+    ORB_PATH_SCRATCH.with(|scratch_cell| {
+        let mut scratch = scratch_cell.borrow_mut();
+
+        // Lines first: batch consecutive segments with identical stroke width & brush.
+        let mut active_line_style: Option<(u64, [u32; 4], f64, [f32; 4])> = None;
+        scratch.clear();
+        for line in &frame.lines {
+            let rgba = ink_rgba(line.white, line.a, dark);
+            let style_key = (line.w.to_bits(), rgba_key(rgba));
+            if let Some((prev_w_bits, prev_rgba_bits, prev_w, prev_rgba)) = active_line_style
+                && (prev_w_bits, prev_rgba_bits) != style_key
+                && !scratch.is_empty()
+            {
+                let path = BezPath::from_vec(scratch.clone());
+                scene.stroke_path(path, Stroke::new(prev_w), Brush::Solid(Color::new(prev_rgba)));
+                scratch.clear();
+            }
+            active_line_style = Some((style_key.0, style_key.1, line.w, rgba));
+            scratch.push(PathEl::MoveTo((line.x1, line.y1).into()));
+            scratch.push(PathEl::LineTo((line.x2, line.y2).into()));
+        }
+        if let Some((_, _, w, rgba)) = active_line_style
+            && !scratch.is_empty()
+        {
+            let path = BezPath::from_vec(scratch.clone());
+            scene.stroke_path(path, Stroke::new(w), Brush::Solid(Color::new(rgba)));
+            scratch.clear();
+        }
+
+        // Z-sorted (far→near) dots: batch consecutive circles with identical solid brush.
+        let mut active_dot_brush: Option<([u32; 4], [f32; 4])> = None;
+        for dot in &frame.dots {
+            let radius = dot.r * dot_scale;
+            if radius <= 0.0 {
+                continue;
+            }
+            let rgba = dot_color.map_or_else(
+                || ink_rgba(dot.white, dot.a, dark),
+                |color| tint_rgba(color, dot.white, dot.a, dark),
+            );
+            let key = rgba_key(rgba);
+            if let Some((prev_key, prev_rgba)) = active_dot_brush
+                && prev_key != key
+                && !scratch.is_empty()
+            {
+                let path = BezPath::from_vec(scratch.clone());
+                scene.fill_path(path, Brush::Solid(Color::new(prev_rgba)));
+                scratch.clear();
+            }
+            active_dot_brush = Some((key, rgba));
+            scratch.extend(Circle::new((dot.x, dot.y), radius).path_elements(0.1));
+        }
+        if let Some((_, rgba)) = active_dot_brush
+            && !scratch.is_empty()
+        {
+            let path = BezPath::from_vec(scratch.clone());
+            scene.fill_path(path, Brush::Solid(Color::new(rgba)));
+            scratch.clear();
+        }
+    });
     scene
 }
 
@@ -158,7 +227,23 @@ impl Element for ThinkingOrbElement {
         _cx: &mut App,
     ) {
         let scene = scene_for_frame(&self.frame, self.dark, self.dot_color, self.dot_scale);
-        self.painter.paint_retained(id, &scene, bounds, window);
+        if let Some(id) = id {
+            // Retain the painter in GPUI element state across reconstructions
+            // (so WGPU custom-draw registrations and CPU rasterizers survive
+            // frames) while submitting the owned `ChartScene` via `paint_owned`
+            // to avoid the WGPU borrow-clone.
+            let retained = window.with_element_state::<Rc<RefCell<VelloScenePainter>>, _>(
+                id,
+                |state, _window| {
+                    let state =
+                        state.unwrap_or_else(|| Rc::new(RefCell::new(VelloScenePainter::new())));
+                    (Rc::clone(&state), state)
+                },
+            );
+            retained.borrow_mut().paint_owned(scene, bounds, window);
+        } else {
+            self.painter.paint_owned(scene, bounds, window);
+        }
     }
 }
 

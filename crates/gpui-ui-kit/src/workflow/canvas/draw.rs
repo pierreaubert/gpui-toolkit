@@ -1,9 +1,10 @@
 use super::super::bezier::{ObstacleRect, connection_path, connection_path_avoiding};
 use super::super::state::{Position, ViewportState};
 use gpui::{PathBuilder, Rgba, Window, point, px};
+use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::VecDeque;
 use std::sync::Arc;
 
 const CONNECTION_PATH_CACHE_CAPACITY: usize = 512;
@@ -79,13 +80,21 @@ impl CachedConnectionPath {
     }
 }
 
+#[derive(Default)]
+struct ConnectionPathCache {
+    entries: FxHashMap<ConnectionPathCacheKey, Arc<CachedConnectionPath>>,
+    order: VecDeque<ConnectionPathCacheKey>,
+    #[cfg(test)]
+    misses: usize,
+}
+
 thread_local! {
     /// Bounded per-UI-thread cache: paths normally stay identical across drag
     /// repaint frames and only change with endpoints or routing obstacles.
     /// Each entry carries its exact bounding box so hit testing can reject
     /// far-away points without flattening or walking any segments.
-    static CONNECTION_PATH_CACHE: RefCell<HashMap<ConnectionPathCacheKey, Arc<CachedConnectionPath>>> =
-        RefCell::new(HashMap::new());
+    static CONNECTION_PATH_CACHE: RefCell<ConnectionPathCache> =
+        RefCell::new(ConnectionPathCache::default());
 }
 
 fn obstacle_signature(obstacles: &[ObstacleRect]) -> u64 {
@@ -99,18 +108,27 @@ fn obstacle_signature(obstacles: &[ObstacleRect]) -> u64 {
     hash
 }
 
-/// Filter obstacles to the horizontal corridor of `(from, to)` so unrelated
-/// node drags elsewhere on the canvas never invalidate cached connection paths.
+/// Filter obstacles to the expanded 2D AABB of `(from, to)` so unrelated
+/// node drags elsewhere on the canvas (horizontally or vertically) never
+/// trigger obstacle tests or invalidate cached connection paths.
 fn filter_corridor_obstacles(
     from: Position,
     to: Position,
     obstacles: impl Iterator<Item = ObstacleRect>,
     margin: f32,
 ) -> SmallVec<[ObstacleRect; 8]> {
-    let min_x = from.x.min(to.x) - margin * 2.0;
-    let max_x = from.x.max(to.x) + margin * 2.0;
+    let pad = margin * 2.0;
+    let min_x = from.x.min(to.x) - pad;
+    let max_x = from.x.max(to.x) + pad;
+    let min_y = from.y.min(to.y) - pad;
+    let max_y = from.y.max(to.y) + pad;
     obstacles
-        .filter(|obs| obs.x + obs.w >= min_x && obs.x <= max_x)
+        .filter(|obs| {
+            obs.x + obs.w >= min_x
+                && obs.x <= max_x
+                && obs.y + obs.h >= min_y
+                && obs.y <= max_y
+        })
         .collect()
 }
 
@@ -137,16 +155,22 @@ pub(crate) fn cached_connection_path_with_bounds(
     };
     CONNECTION_PATH_CACHE.with(|cache| {
         let mut cache = cache.borrow_mut();
-        if let Some(entry) = cache.get(&key) {
+        if let Some(entry) = cache.entries.get(&key) {
             return Arc::clone(entry);
         }
-        if cache.len() >= CONNECTION_PATH_CACHE_CAPACITY {
-            cache.clear();
+        #[cfg(test)]
+        let () = { cache.misses += 1 };
+        while cache.entries.len() >= CONNECTION_PATH_CACHE_CAPACITY {
+            let Some(evict) = cache.order.pop_front() else {
+                break;
+            };
+            cache.entries.remove(&evict);
         }
         let path: Arc<[Position]> =
             connection_path_avoiding(from, to, &relevant, margin, tolerance).into();
         let entry = Arc::new(CachedConnectionPath::new(Arc::clone(&path)));
-        cache.insert(key, Arc::clone(&entry));
+        cache.order.push_back(key);
+        cache.entries.insert(key, Arc::clone(&entry));
         entry
     })
 }
@@ -154,13 +178,12 @@ pub(crate) fn cached_connection_path_with_bounds(
 fn cached_connection_path(
     from: Position,
     to: Position,
-    obstacles: &[ObstacleRect],
+    obstacles: impl Iterator<Item = ObstacleRect>,
     margin: f32,
     tolerance: f32,
 ) -> Arc<[Position]> {
     Arc::clone(
-        cached_connection_path_with_bounds(from, to, obstacles.iter().copied(), margin, tolerance)
-            .path(),
+        cached_connection_path_with_bounds(from, to, obstacles, margin, tolerance).path(),
     )
 }
 
@@ -178,7 +201,7 @@ pub(super) fn draw_connection(
     color: Rgba,
     width: f32,
     world_port_radius: f32,
-    world_obstacles: &[ObstacleRect],
+    world_obstacles: impl Iterator<Item = ObstacleRect>,
     viewport: ViewportState,
     origin_x: f32,
     origin_y: f32,
@@ -301,5 +324,28 @@ pub(super) fn draw_connection_preview(
 
     if let Ok(path) = builder.build() {
         window.paint_path(path, color);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn corridor_filter_early_rejects_vertically_distant_obstacles() {
+        let from = Position::new(0.0, 100.0);
+        let to = Position::new(400.0, 100.0);
+        let blocking = ObstacleRect::new(150.0, 80.0, 80.0, 60.0);
+        let far_below = ObstacleRect::new(150.0, 500.0, 80.0, 60.0);
+        let far_right = ObstacleRect::new(600.0, 80.0, 80.0, 60.0);
+
+        let filtered = filter_corridor_obstacles(
+            from,
+            to,
+            [blocking, far_below, far_right].into_iter(),
+            CONNECTION_ROUTING_MARGIN,
+        );
+        assert_eq!(filtered.len(), 1);
+        assert!((filtered[0].y - 80.0).abs() < f32::EPSILON);
     }
 }

@@ -3,6 +3,7 @@
 // Rust guideline compliant 2026-02-21
 
 use crate::{CellType, Cells, DataSet, MeshError};
+use std::mem::MaybeUninit;
 use std::sync::Arc;
 
 /// Bounds planned simultaneous array storage during grid construction.
@@ -71,15 +72,6 @@ fn array_bytes<T>(length: usize) -> Result<u64, MeshError> {
         return Err(limit("grid array bytes", bytes, address_limit));
     }
     Ok(bytes)
-}
-
-fn reserve<T>(length: usize) -> Result<Vec<T>, MeshError> {
-    let bytes = array_bytes::<T>(length)?;
-    let mut result = Vec::new();
-    result
-        .try_reserve_exact(length)
-        .map_err(|_| MeshError::Allocation { bytes })?;
-    Ok(result)
 }
 
 impl GridPlan {
@@ -180,57 +172,143 @@ impl GridPlan {
     }
 
     fn cells(&self) -> Result<Cells, MeshError> {
-        let mut types = reserve::<CellType>(self.count)?;
-        types.resize(self.count, self.kind);
-        let mut offsets = reserve::<u64>(self.count + 1)?;
-        let arity = self.kind.node_count();
-        offsets.extend((0..=self.count).map(|i| (i * arity) as u64));
-        let mut connectivity = reserve::<u32>(self.entries)?;
-        for k in 0..self.cell_dims[2] {
-            for j in 0..self.cell_dims[1] {
-                for i in 0..self.cell_dims[0] {
-                    let p = k * self.strides[2] + j * self.strides[1] + i;
-                    let (nodes, len) = match self.kind {
-                        CellType::Vertex => ([p; 8], 1),
-                        CellType::Line => {
-                            let a = self.strides[self.active[0]];
-                            ([p, p + a, 0, 0, 0, 0, 0, 0], 2)
-                        }
-                        CellType::Quad => {
-                            let a = self.strides[self.active[0]];
-                            let b = self.strides[self.active[1]];
-                            ([p, p + a, p + a + b, p + b, 0, 0, 0, 0], 4)
-                        }
-                        CellType::Hexahedron => {
-                            let row = self.strides[1];
-                            let plane = self.strides[2];
-                            (
-                                [
-                                    p,
-                                    p + 1,
-                                    p + row + 1,
-                                    p + row,
-                                    p + plane,
-                                    p + plane + 1,
-                                    p + plane + row + 1,
-                                    p + plane + row,
-                                ],
-                                8,
-                            )
-                        }
-                        _ => unreachable!("grid cell dimension"),
-                    };
-                    // Point count and every stride were checked before allocation.
-                    connectivity.extend(nodes[..len].iter().map(|&node| node as u32));
-                }
-            }
+        let _ = array_bytes::<CellType>(self.count)?;
+        let mut types = Arc::<[CellType]>::new_uninit_slice(self.count);
+        Arc::get_mut(&mut types)
+            .expect("freshly allocated Arc is uniquely owned")
+            .fill(MaybeUninit::new(self.kind));
+        // SAFETY: `fill` initializes every element in `0..self.count`.
+        let types = unsafe { types.assume_init() };
+
+        let _ = array_bytes::<u64>(self.count + 1)?;
+        let mut offsets = Arc::<[u64]>::new_uninit_slice(self.count + 1);
+        let arity = self.kind.node_count() as u64;
+        let mut offset = 0u64;
+        for slot in Arc::get_mut(&mut offsets).expect("freshly allocated Arc is uniquely owned") {
+            slot.write(offset);
+            offset += arity;
         }
-        debug_assert_eq!(connectivity.len(), self.entries);
+        // SAFETY: The loop visits and writes every element in `0..=self.count`.
+        let offsets = unsafe { offsets.assume_init() };
+
+        let _ = array_bytes::<u32>(self.entries)?;
+        let mut connectivity = Arc::<[u32]>::new_uninit_slice(self.entries);
+        let dst = Arc::get_mut(&mut connectivity).expect("freshly allocated Arc is uniquely owned");
+        match self.kind {
+            CellType::Vertex => {
+                let mut out = dst.iter_mut();
+                for k in 0..self.cell_dims[2] {
+                    let base_k = k * self.strides[2];
+                    for j in 0..self.cell_dims[1] {
+                        let base_kj = base_k + j * self.strides[1];
+                        for i in 0..self.cell_dims[0] {
+                            out.next()
+                                .expect("exact vertex count")
+                                .write((base_kj + i) as u32);
+                        }
+                    }
+                }
+                assert!(
+                    out.next().is_none(),
+                    "every connectivity slot must be initialized"
+                );
+            }
+            CellType::Line => {
+                let a = self.strides[self.active[0]];
+                let (chunks, rem) = dst.as_chunks_mut::<2>();
+                assert!(rem.is_empty());
+                let mut out = chunks.iter_mut();
+                for k in 0..self.cell_dims[2] {
+                    let base_k = k * self.strides[2];
+                    for j in 0..self.cell_dims[1] {
+                        let base_kj = base_k + j * self.strides[1];
+                        for i in 0..self.cell_dims[0] {
+                            let p = base_kj + i;
+                            let cell = out.next().expect("exact line count");
+                            cell[0].write(p as u32);
+                            cell[1].write((p + a) as u32);
+                        }
+                    }
+                }
+                assert!(
+                    out.next().is_none(),
+                    "every connectivity slot must be initialized"
+                );
+            }
+            CellType::Quad => {
+                let a = self.strides[self.active[0]];
+                let b = self.strides[self.active[1]];
+                let (chunks, rem) = dst.as_chunks_mut::<4>();
+                assert!(rem.is_empty());
+                let mut out = chunks.iter_mut();
+                for k in 0..self.cell_dims[2] {
+                    let base_k = k * self.strides[2];
+                    for j in 0..self.cell_dims[1] {
+                        let base_kj = base_k + j * self.strides[1];
+                        for i in 0..self.cell_dims[0] {
+                            let p = base_kj + i;
+                            let cell = out.next().expect("exact quad count");
+                            cell[0].write(p as u32);
+                            cell[1].write((p + a) as u32);
+                            cell[2].write((p + a + b) as u32);
+                            cell[3].write((p + b) as u32);
+                        }
+                    }
+                }
+                assert!(
+                    out.next().is_none(),
+                    "every connectivity slot must be initialized"
+                );
+            }
+            CellType::Hexahedron => {
+                let row = self.strides[1];
+                let plane = self.strides[2];
+                let (chunks, rem) = dst.as_chunks_mut::<8>();
+                assert!(rem.is_empty());
+                let mut out = chunks.iter_mut();
+                for k in 0..self.cell_dims[2] {
+                    let base_k = k * plane;
+                    for j in 0..self.cell_dims[1] {
+                        let base_kj = base_k + j * row;
+                        for i in 0..self.cell_dims[0] {
+                            let p = base_kj + i;
+                            let cell = out.next().expect("exact hex count");
+                            cell[0].write(p as u32);
+                            cell[1].write((p + 1) as u32);
+                            cell[2].write((p + row + 1) as u32);
+                            cell[3].write((p + row) as u32);
+                            cell[4].write((p + plane) as u32);
+                            cell[5].write((p + plane + 1) as u32);
+                            cell[6].write((p + plane + row + 1) as u32);
+                            cell[7].write((p + plane + row) as u32);
+                        }
+                    }
+                }
+                assert!(
+                    out.next().is_none(),
+                    "every connectivity slot must be initialized"
+                );
+            }
+            _ => unreachable!("grid cell dimension"),
+        }
+        // SAFETY: Every branch asserts zero remainder and exhausts `out`,
+        // proving every element in `0..self.entries` has been written.
+        let connectivity = unsafe { connectivity.assume_init() };
+
         Ok(Cells {
-            types: types.into(),
-            offsets: offsets.into(),
-            connectivity: connectivity.into(),
+            types,
+            offsets,
+            connectivity,
         })
+    }
+
+    fn dataset_from_arc(
+        &self,
+        id: impl Into<Arc<str>>,
+        positions: Arc<[[f64; 3]]>,
+    ) -> Result<DataSet, MeshError> {
+        let cells = self.cells()?;
+        Ok(DataSet::new(id, positions, cells))
     }
 
     fn dataset(
@@ -239,11 +317,10 @@ impl GridPlan {
         positions: Vec<[f64; 3]>,
     ) -> Result<DataSet, MeshError> {
         self.check_position_capacity(positions.capacity())?;
-        // Convert positions before constructing cells so those two conversion
-        // working sets cannot overlap. Each cell array is converted once.
+        // Convert positions before constructing cells so those two working
+        // sets cannot overlap.
         let positions: Arc<[[f64; 3]]> = positions.into();
-        let cells = self.cells()?;
-        Ok(DataSet::new(id, positions, cells))
+        self.dataset_from_arc(id, positions)
     }
 }
 
@@ -289,19 +366,31 @@ impl DataSet {
                 });
             }
         }
-        let mut positions = reserve(plan.points)?;
+        let _ = array_bytes::<[f64; 3]>(plan.points)?;
+        let mut positions = Arc::<[[f64; 3]]>::new_uninit_slice(plan.points);
+        let dst = Arc::get_mut(&mut positions).expect("freshly allocated Arc is uniquely owned");
+        let mut out = dst.iter_mut();
         for k in 0..dims[2] {
+            let z = origin[2] + k as f64 * spacing[2];
             for j in 0..dims[1] {
+                let y = origin[1] + j as f64 * spacing[1];
                 for i in 0..dims[0] {
-                    positions.push([
+                    out.next().expect("exact grid point count").write([
                         origin[0] + i as f64 * spacing[0],
-                        origin[1] + j as f64 * spacing[1],
-                        origin[2] + k as f64 * spacing[2],
+                        y,
+                        z,
                     ]);
                 }
             }
         }
-        plan.dataset(id, positions)
+        assert!(
+            out.next().is_none(),
+            "every position slot must be initialized"
+        );
+        // SAFETY: `out` is exhausted after writing `dims[0] * dims[1] * dims[2] == plan.points`
+        // elements, so every slot in `0..plan.points` is initialized.
+        let positions = unsafe { positions.assume_init() };
+        plan.dataset_from_arc(id, positions)
     }
 
     /// Creates a rectilinear grid with the default construction budget.
@@ -341,15 +430,25 @@ impl DataSet {
                 });
             }
         }
-        let mut positions = reserve(plan.points)?;
+        let _ = array_bytes::<[f64; 3]>(plan.points)?;
+        let mut positions = Arc::<[[f64; 3]]>::new_uninit_slice(plan.points);
+        let dst = Arc::get_mut(&mut positions).expect("freshly allocated Arc is uniquely owned");
+        let mut out = dst.iter_mut();
         for &z in zs {
             for &y in ys {
                 for &x in xs {
-                    positions.push([x, y, z]);
+                    out.next().expect("exact grid point count").write([x, y, z]);
                 }
             }
         }
-        plan.dataset(id, positions)
+        assert!(
+            out.next().is_none(),
+            "every position slot must be initialized"
+        );
+        // SAFETY: `out` is exhausted after writing `xs.len() * ys.len() * zs.len() == plan.points`
+        // elements, so every slot in `0..plan.points` is initialized.
+        let positions = unsafe { positions.assume_init() };
+        plan.dataset_from_arc(id, positions)
     }
 
     /// Creates a curvilinear grid with the default construction budget.
