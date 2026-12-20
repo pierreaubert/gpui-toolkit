@@ -2623,7 +2623,7 @@ dependencies = [
  "ndk-sys",
  "parking_lot 0.13.0",
  "raw-window-handle",
- "rustc-hash 2.1.4",
+ "rustc-hash 2.1.5",
  "serde_json",
  "smallvec",
  "sotf-gpui-toolkit-gpui",
@@ -3274,7 +3274,7 @@ dependencies = [
  "qrcode",
  "regex",
  "rqrr",
- "rustc-hash 2.1.4",
+ "rustc-hash 2.1.5",
  "serde",
  "serde_json",
  "smallvec",
@@ -5923,7 +5923,7 @@ dependencies = [
  "pin-project-lite",
  "quinn-proto",
  "quinn-udp",
- "rustc-hash 2.1.4",
+ "rustc-hash 2.1.5",
  "rustls",
  "socket2",
  "thiserror 2.0.21",
@@ -5945,7 +5945,7 @@ dependencies = [
  "rand 0.10.5",
  "rand_pcg",
  "ring",
- "rustc-hash 2.1.4",
+ "rustc-hash 2.1.5",
  "rustls",
  "rustls-pki-types",
  "slab",
@@ -6460,9 +6460,9 @@ checksum = "08d43f7aa6b08d49f382cde6a7982047c3426db949b1424bc4b7ec9ae12c6ce2"
 
 [[package]]
 name = "rustc-hash"
-version = "2.1.4"
+version = "2.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ca420ddf5554e546a707e0ecb8bd311d505ee00b40982a7064b8bdc48aa59336"
+checksum = "2af34bff64b5830c0d8e220b4e63492bc310b6abc7a97cd7dd4e28899b98ffbf"
 
 [[package]]
 name = "rustc_version"
@@ -6998,7 +6998,7 @@ version = "0.1.0"
 source = "git+https://github.com/pierreaubert/sotf-3rdparties?rev=e2bd32ed1594103ad31a77b79ae078ff0cf8f395#e2bd32ed1594103ad31a77b79ae078ff0cf8f395"
 dependencies = [
  "indexmap",
- "rustc-hash 2.1.4",
+ "rustc-hash 2.1.5",
  "sotf-gpui_util",
 ]
 
@@ -7013,7 +7013,7 @@ dependencies = [
  "linebender_resource_handle",
  "log",
  "rangemap",
- "rustc-hash 2.1.4",
+ "rustc-hash 2.1.5",
  "self_cell",
  "skrifa 0.40.0",
  "smol_str",
