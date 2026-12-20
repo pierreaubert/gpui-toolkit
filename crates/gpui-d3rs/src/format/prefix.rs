@@ -1,7 +1,7 @@
 //! SI prefix formatting utilities
 
 use super::locale::DEFAULT_LOCALE;
-use super::specifier::parse_specifier;
+use super::specifier::{FormatType, parse_specifier};
 
 /// SI prefix symbols (quecto 10^-30 through quetta 10^30)
 const SI_PREFIXES: &[(&str, i32)] = &[
@@ -124,7 +124,9 @@ pub fn precision_round(step: f64, max: f64) -> usize {
 /// assert_eq!(fmt(2_500_000.0), "2.50M");
 /// ```
 pub fn format_prefix(specifier: &str, value: f64) -> impl Fn(f64) -> String {
-    let spec = parse_specifier(specifier);
+    let mut spec = parse_specifier(specifier);
+    // Match D3's `formatPrefix`, which always formats the scaled value in fixed-point (`"f"`).
+    spec.format_type = FormatType::Fixed;
     let exp = prefix_exponent(value);
     let prefix = prefix_symbol(exp).to_string();
     let scale = 10_f64.powi(-exp);

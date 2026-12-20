@@ -2914,6 +2914,34 @@ mod tests {
         }
         manifest = manifest.replace(&generated_gpui, &local_gpui);
 
+        #[cfg(target_os = "macos")]
+        {
+            let has_metal_compiler = Command::new("xcrun")
+                .args(["metal", "--version"])
+                .output()
+                .is_ok_and(|out| out.status.success());
+            if !has_metal_compiler
+                && let Some(workspace_gpui_apple) = workspace_manifest
+                    .get("workspace")
+                    .and_then(|workspace| workspace.get("dependencies"))
+                    .and_then(|dependencies| dependencies.get("gpui_apple"))
+                    .and_then(toml::Value::as_table)
+            {
+                let mut apple_dep = local_gpui_dependency(&toolkit_root, workspace_gpui_apple)?;
+                apple_dep = apple_dep.replacen("gpui = {", "gpui_apple = {", 1);
+                let apple_dep = apple_dep
+                    .strip_suffix(" }")
+                    .map_or(apple_dep.clone(), |prefix| {
+                        format!(r#"{prefix}, features = ["runtime_shaders"] }}"#)
+                    });
+                manifest = manifest.replacen(
+                    "[dependencies]\n",
+                    &format!("[dependencies]\n{apple_dep}\n"),
+                    1,
+                );
+            }
+        }
+
         let inherited: Vec<(&String, &toml::Value)> =
             crates_io_patches.map_or_default(|table| table.iter().collect());
         if inherited.is_empty() {

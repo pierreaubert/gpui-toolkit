@@ -339,34 +339,10 @@ async fn touch_events_claim_drag_inside_captured_scene_and_ignore_letterbox(
         )
     });
 
-    // Touch drag starting in letterbox must not claim the surface.
-    cx.simulate_event(TouchEvent {
-        id: TouchId(1),
-        phase: TouchPhase::Started,
-        position: letterbox_pos,
-        predicted_position: None,
-        force: None,
-    });
-    cx.simulate_event(TouchEvent {
-        id: TouchId(1),
-        phase: TouchPhase::Moved,
-        position: end_pos,
-        predicted_position: None,
-        force: None,
-    });
-    cx.simulate_event(TouchEvent {
-        id: TouchId(1),
-        phase: TouchPhase::Ended,
-        position: end_pos,
-        predicted_position: None,
-        force: None,
-    });
-    assert!(
-        events.borrow().is_empty(),
-        "letterbox touch must not be claimed by GameSurface"
-    );
-
     // Touch drag starting inside the fitted scene must deliver Down -> Move -> Up.
+    // Run this before the letterbox drag so the letterbox drag's synthetic
+    // instant-velocity scroll fling does not remain active and intercept the
+    // next touch as a fling-catch pan.
     cx.simulate_event(TouchEvent {
         id: TouchId(2),
         phase: TouchPhase::Started,
@@ -408,5 +384,34 @@ async fn touch_events_claim_drag_inside_captured_scene_and_ignore_letterbox(
             gpui_ui_kit::scene2d::Scene2DPointerPhase::Move,
             gpui_ui_kit::scene2d::Scene2DPointerPhase::Up,
         ]
+    );
+
+    events.borrow_mut().clear();
+
+    // Touch drag starting in letterbox must not claim the surface.
+    cx.simulate_event(TouchEvent {
+        id: TouchId(1),
+        phase: TouchPhase::Started,
+        position: letterbox_pos,
+        predicted_position: None,
+        force: None,
+    });
+    cx.simulate_event(TouchEvent {
+        id: TouchId(1),
+        phase: TouchPhase::Moved,
+        position: end_pos,
+        predicted_position: None,
+        force: None,
+    });
+    cx.simulate_event(TouchEvent {
+        id: TouchId(1),
+        phase: TouchPhase::Ended,
+        position: end_pos,
+        predicted_position: None,
+        force: None,
+    });
+    assert!(
+        events.borrow().is_empty(),
+        "letterbox touch must not be claimed by GameSurface"
     );
 }
