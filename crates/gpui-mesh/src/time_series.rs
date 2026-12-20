@@ -512,15 +512,11 @@ fn mask_plan(a: &Field, b: &Field) -> MaskPlan {
             } else if b_subset {
                 MaskPlan::B
             } else {
-                let len = a.len().min(b.len());
-                let mut arc = Arc::<[bool]>::new_uninit_slice(len);
-                let dst = Arc::get_mut(&mut arc).expect("freshly allocated Arc is uniquely owned");
-                for ((slot, &va), &vb) in dst.iter_mut().zip(a.iter()).zip(b.iter()) {
-                    slot.write(va && vb);
-                }
-                // SAFETY: `dst` has length `min(a.len(), b.len())`, so the zipped
-                // iterator writes every element in `0..len`.
-                let intersected = unsafe { arc.assume_init() };
+                let intersected: Arc<[bool]> = a
+                    .iter()
+                    .zip(b.iter())
+                    .map(|(&va, &vb)| va && vb)
+                    .collect();
                 MaskPlan::Intersection(intersected)
             }
         }
@@ -665,28 +661,15 @@ fn blend_scalars_into_arc(
     mask: Option<&[bool]>,
     blend: impl Fn(f64, f64) -> f64,
 ) -> Arc<[f64]> {
-    let len = a.len().min(b.len());
-    let len = match mask {
-        Some(mask) => len.min(mask.len()),
-        None => len,
-    };
-    let mut arc = Arc::<[f64]>::new_uninit_slice(len);
-    let dst = Arc::get_mut(&mut arc).expect("freshly allocated Arc is uniquely owned");
     match mask {
-        None => {
-            for ((slot, &va), &vb) in dst.iter_mut().zip(a).zip(b) {
-                slot.write(blend(va, vb));
-            }
-        }
-        Some(mask) => {
-            for (((slot, &va), &vb), &valid) in dst.iter_mut().zip(a).zip(b).zip(mask) {
-                slot.write(if valid { blend(va, vb) } else { f64::NAN });
-            }
-        }
+        None => a.iter().zip(b).map(|(&va, &vb)| blend(va, vb)).collect(),
+        Some(mask) => a
+            .iter()
+            .zip(b)
+            .zip(mask)
+            .map(|((&va, &vb), &valid)| if valid { blend(va, vb) } else { f64::NAN })
+            .collect(),
     }
-    // SAFETY: `dst` has length `len = min(a.len(), b.len(), mask.len())`, so
-    // the zipped loop visits and writes every slot in `0..len`.
-    unsafe { arc.assume_init() }
 }
 
 fn blend_rows_arc<const N: usize>(
@@ -722,28 +705,15 @@ fn blend_rows_into_arc<const N: usize>(
     mask: Option<&[bool]>,
     row: impl Fn(&[f64; N], &[f64; N]) -> [f64; N],
 ) -> Arc<[[f64; N]]> {
-    let len = a.len().min(b.len());
-    let len = match mask {
-        Some(mask) => len.min(mask.len()),
-        None => len,
-    };
-    let mut arc = Arc::<[[f64; N]]>::new_uninit_slice(len);
-    let dst = Arc::get_mut(&mut arc).expect("freshly allocated Arc is uniquely owned");
     match mask {
-        None => {
-            for ((slot, va), vb) in dst.iter_mut().zip(a).zip(b) {
-                slot.write(row(va, vb));
-            }
-        }
-        Some(mask) => {
-            for (((slot, va), vb), &valid) in dst.iter_mut().zip(a).zip(b).zip(mask) {
-                slot.write(if valid { row(va, vb) } else { [f64::NAN; N] });
-            }
-        }
+        None => a.iter().zip(b).map(|(va, vb)| row(va, vb)).collect(),
+        Some(mask) => a
+            .iter()
+            .zip(b)
+            .zip(mask)
+            .map(|((va, vb), &valid)| if valid { row(va, vb) } else { [f64::NAN; N] })
+            .collect(),
     }
-    // SAFETY: `dst` has length `len = min(a.len(), b.len(), mask.len())`, so
-    // the zipped loop visits and writes every slot in `0..len`.
-    unsafe { arc.assume_init() }
 }
 
 fn lerp(a: f64, b: f64, t: f64) -> f64 {

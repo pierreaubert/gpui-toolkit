@@ -174,7 +174,7 @@ BENCHMARKS: list[BenchSpec] = [
         ["bench"],
         groups=["insert_char", "backspace", "delete_selection", "kill_word_backward"],
     ),
-    BenchSpec("gpui-ios", "accessibility_diff", [], groups=["accessibility_diff"]),
+    BenchSpec("gpui-ios", "accessibility_diff", [], groups=["accessibility_diff*"]),
     BenchSpec(
         "gpui-ui-kit",
         "table",

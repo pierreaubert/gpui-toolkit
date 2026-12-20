@@ -980,22 +980,49 @@ fn resolved_value_range(plot: &MeshPlot) -> Result<Option<[f64; 2]>, ChartError>
 pub(super) fn finite_field_range(field: &ScalarField) -> Option<[f64; 2]> {
     let mut min = f64::INFINITY;
     let mut max = f64::NEG_INFINITY;
-    let mut seen = false;
-    for (index, value) in field.values.iter().enumerate() {
-        if field
-            .valid
-            .as_ref()
-            .is_some_and(|valid| valid.get(index) != Some(&true))
-        {
-            continue;
+    match field.valid.as_deref() {
+        None => {
+            for &value in field.values.iter() {
+                if value.is_finite() {
+                    min = min.min(value);
+                    max = max.max(value);
+                }
+            }
         }
-        if value.is_finite() {
-            min = min.min(*value);
-            max = max.max(*value);
-            seen = true;
+        Some(valid) => {
+            for (&value, &is_valid) in field.values.iter().zip(valid.iter()) {
+                if is_valid && value.is_finite() {
+                    min = min.min(value);
+                    max = max.max(value);
+                }
+            }
         }
     }
-    seen.then_some([min, max])
+    (min.is_finite() && max.is_finite()).then_some([min, max])
+}
+
+/// Faster finite range for a `ScalarField` whose unmasked values have already
+/// been validated as finite by `ScalarField::validate`.
+pub(super) fn validated_finite_field_range(field: &ScalarField) -> Option<[f64; 2]> {
+    let mut min = f64::INFINITY;
+    let mut max = f64::NEG_INFINITY;
+    match field.valid.as_deref() {
+        None => {
+            for &value in field.values.iter() {
+                min = min.min(value);
+                max = max.max(value);
+            }
+        }
+        Some(valid) => {
+            for (&value, &is_valid) in field.values.iter().zip(valid.iter()) {
+                if is_valid {
+                    min = min.min(value);
+                    max = max.max(value);
+                }
+            }
+        }
+    }
+    (min.is_finite() && max.is_finite()).then_some([min, max])
 }
 
 fn view_axes(view: &MeshPlotView) -> (CoordinateAxis, CoordinateAxis) {

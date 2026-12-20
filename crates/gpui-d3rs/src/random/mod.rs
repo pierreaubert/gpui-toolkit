@@ -1016,8 +1016,8 @@ mod distribution_tests {
 
     /// Seed whose first LCG transition lands on state 0, so the first
     /// `next_f64()` is exactly `0.0`. It solves `seed * A + C == 0 (mod 2^64)`
-    /// for the generator constants (qa/numeric/wolfram_cross_checks.wls:
-    /// wolfram_lcg_zero_seed, wolfram_lcg_seed_derivation).
+    /// for the generator constants (`qa/numeric/wolfram_cross_checks.wls`:
+    /// `wolfram_lcg_zero_seed`, `wolfram_lcg_seed_derivation`).
     const ZERO_DRAW_SEED: u64 = 11066951453180645397;
 
     #[test]
@@ -1070,8 +1070,8 @@ mod distribution_tests {
         let poi = RandomPoisson::with_seed(1000.0, 42);
         let n = 512;
         let samples: Vec<f64> = (0..n).map(|_| poi.sample() as f64).collect();
-        let mean = samples.iter().sum::<f64>() / n as f64;
-        let variance = samples.iter().map(|x| (x - mean).powi(2)).sum::<f64>() / (n - 1) as f64;
+        let mean = samples.iter().sum::<f64>() / f64::from(n);
+        let variance = samples.iter().map(|x| (x - mean).powi(2)).sum::<f64>() / f64::from(n - 1);
         assert!((mean - 1000.0).abs() < 12.0, "mean {mean}");
         assert!((variance - 1000.0).abs() < 250.0, "variance {variance}");
         // Small and moderate rates keep their means.

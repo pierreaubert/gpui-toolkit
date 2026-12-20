@@ -2,31 +2,18 @@
 //!
 //! On native targets, work is split into fine-grained chunks claimed
 //! dynamically through an `AtomicUsize` cursor across scoped threads.
-//! Outputs are written directly into their target slots in a single
-//! pre-allocated buffer (zero per-thread `Vec` copies), preserving exact
-//! index order so parallel output is deterministic and bit-for-bit
-//! identical to sequential execution. On wasm the same calls run
-//! sequentially (no thread spawning without shared-memory atomics).
+//! Chunk results are reassembled in exact ascending index order so parallel
+//! output is deterministic and bit-for-bit identical to sequential execution.
+//! On wasm the same calls run sequentially (no thread spawning without
+//! shared-memory atomics).
 
 // Rust guideline compliant 2026-02-21
 
-#[cfg(not(target_family = "wasm"))]
-use std::mem::{ManuallyDrop, MaybeUninit};
 #[cfg(not(target_family = "wasm"))]
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// Default minimum item count before spawning worker threads.
 const DEFAULT_MIN_PARALLEL: usize = 4096;
-
-#[cfg(not(target_family = "wasm"))]
-struct UninitSlicePtr<T>(*mut MaybeUninit<T>);
-
-// SAFETY: Workers claim disjoint chunk indices via an `AtomicUsize` cursor
-// before writing to `ptr.add(index)`, so no two threads ever access the same
-// slot. `T: Send` allows transferring initialized values back to the calling
-// thread after `std::thread::scope` joins all workers.
-#[cfg(not(target_family = "wasm"))]
-unsafe impl<T: Send> Sync for UninitSlicePtr<T> {}
 
 #[cfg(not(target_family = "wasm"))]
 fn worker_count(len: usize, min_parallel: usize) -> usize {
@@ -53,8 +40,7 @@ where
 
 /// Maps `f` over `0..len` using dynamic work-stealing once `len >= min_parallel`.
 ///
-/// Writes directly into a single pre-sized output buffer in index order
-/// without intermediate per-thread allocations or double copying.
+/// Preserves exact ascending index order across stolen chunks.
 ///
 /// # Panics
 ///
@@ -80,19 +66,13 @@ where
         let target_chunks = threads.saturating_mul(8).min(len);
         let chunk_size = len.div_ceil(target_chunks).max(1);
         let num_chunks = len.div_ceil(chunk_size);
-
-        let mut buf: Vec<MaybeUninit<T>> = Vec::with_capacity(len);
-        buf.resize_with(len, MaybeUninit::uninit);
-        let out_ptr = UninitSlicePtr(buf.as_mut_ptr());
         let next_chunk = AtomicUsize::new(0);
-        let completed = AtomicUsize::new(0);
 
-        std::thread::scope(|scope| {
+        let worker_results: Vec<Vec<(usize, Vec<T>)>> = std::thread::scope(|scope| {
             let f_ref = &f;
-            let out_ref = &out_ptr;
             let cursor = &next_chunk;
-            let done = &completed;
             let run_worker = move || {
+                let mut local = Vec::new();
                 loop {
                     let chunk = cursor.fetch_add(1, Ordering::Relaxed);
                     if chunk >= num_chunks {
@@ -100,36 +80,39 @@ where
                     }
                     let start = chunk * chunk_size;
                     let end = (start + chunk_size).min(len);
+                    let mut values = Vec::with_capacity(end - start);
                     for index in start..end {
-                        let value = f_ref(index);
-                        // SAFETY: `chunk` is uniquely claimed from the monotonic
-                        // `AtomicUsize` cursor, so `start..end` is disjoint across
-                        // all workers and strictly within `0..len == buf.len()`.
-                        let slot = unsafe { &mut *out_ref.0.add(index) };
-                        slot.write(value);
+                        values.push(f_ref(index));
                     }
-                    done.fetch_add(end - start, Ordering::Relaxed);
+                    local.push((chunk, values));
                 }
+                local
             };
 
             let mut handles = Vec::with_capacity(threads - 1);
             for _ in 1..threads {
                 handles.push(scope.spawn(run_worker));
             }
-            run_worker();
+            let main_local = run_worker();
+            let mut all = Vec::with_capacity(threads);
+            all.push(main_local);
             for handle in handles {
-                handle.join().expect("parallel worker panicked");
+                all.push(handle.join().expect("parallel worker panicked"));
             }
+            all
         });
 
-        debug_assert_eq!(completed.load(Ordering::Relaxed), len);
-        let mut buf = ManuallyDrop::new(buf);
-        let ptr = buf.as_mut_ptr().cast::<T>();
-        let cap = buf.capacity();
-        // SAFETY: All workers joined without panicking and initialized every
-        // slot in `0..len` exactly once (`completed == len`). `ManuallyDrop`
-        // prevents double-free, and `MaybeUninit<T>` has identical layout to `T`.
-        unsafe { Vec::from_raw_parts(ptr, len, cap) }
+        let mut ordered: Vec<Option<Vec<T>>> = (0..num_chunks).map(|_| None).collect();
+        for batch in worker_results {
+            for (chunk, values) in batch {
+                ordered[chunk] = Some(values);
+            }
+        }
+        let mut out = Vec::with_capacity(len);
+        for chunk in ordered {
+            out.extend(chunk.expect("every chunk computed"));
+        }
+        out
     }
 }
 
@@ -157,19 +140,13 @@ where
         let target_chunks = threads.saturating_mul(4).min(len);
         let chunk_size = len.div_ceil(target_chunks).max(1);
         let num_chunks = len.div_ceil(chunk_size);
-
-        let mut buf: Vec<MaybeUninit<T>> = Vec::with_capacity(num_chunks);
-        buf.resize_with(num_chunks, MaybeUninit::uninit);
-        let out_ptr = UninitSlicePtr(buf.as_mut_ptr());
         let next_chunk = AtomicUsize::new(0);
-        let completed = AtomicUsize::new(0);
 
-        std::thread::scope(|scope| {
+        let worker_results: Vec<Vec<(usize, T)>> = std::thread::scope(|scope| {
             let f_ref = &f;
-            let out_ref = &out_ptr;
             let cursor = &next_chunk;
-            let done = &completed;
             let run_worker = move || {
+                let mut local = Vec::new();
                 loop {
                     let chunk = cursor.fetch_add(1, Ordering::Relaxed);
                     if chunk >= num_chunks {
@@ -177,33 +154,34 @@ where
                     }
                     let start = chunk * chunk_size;
                     let end = (start + chunk_size).min(len);
-                    let value = f_ref(start..end);
-                    // SAFETY: `chunk` is uniquely claimed from the monotonic
-                    // `AtomicUsize` cursor and `chunk < num_chunks == buf.len()`.
-                    let slot = unsafe { &mut *out_ref.0.add(chunk) };
-                    slot.write(value);
-                    done.fetch_add(1, Ordering::Relaxed);
+                    local.push((chunk, f_ref(start..end)));
                 }
+                local
             };
 
             let mut handles = Vec::with_capacity(threads - 1);
             for _ in 1..threads {
                 handles.push(scope.spawn(run_worker));
             }
-            run_worker();
+            let main_local = run_worker();
+            let mut all = Vec::with_capacity(threads);
+            all.push(main_local);
             for handle in handles {
-                handle.join().expect("parallel worker panicked");
+                all.push(handle.join().expect("parallel worker panicked"));
             }
+            all
         });
 
-        debug_assert_eq!(completed.load(Ordering::Relaxed), num_chunks);
-        let mut buf = ManuallyDrop::new(buf);
-        let ptr = buf.as_mut_ptr().cast::<T>();
-        let cap = buf.capacity();
-        // SAFETY: All workers joined without panicking and initialized every
-        // slot in `0..num_chunks` exactly once. `ManuallyDrop` prevents
-        // double-free, and `MaybeUninit<T>` has identical layout to `T`.
-        unsafe { Vec::from_raw_parts(ptr, num_chunks, cap) }
+        let mut ordered: Vec<Option<T>> = (0..num_chunks).map(|_| None).collect();
+        for batch in worker_results {
+            for (chunk, value) in batch {
+                ordered[chunk] = Some(value);
+            }
+        }
+        ordered
+            .into_iter()
+            .map(|slot| slot.expect("every chunk computed"))
+            .collect()
     }
 }
 

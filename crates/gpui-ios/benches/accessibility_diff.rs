@@ -113,8 +113,9 @@ fn bench_diff_cold(c: &mut Criterion) {
 
 /// Warm diffing: `OnceLock` flatten and ID-index caches are pre-populated once
 /// before timing, isolating pure snapshot comparison and scratch reuse cost.
+/// Keeps the canonical `"accessibility_diff"` group name for baseline parity.
 fn bench_diff_warm(c: &mut Criterion) {
-    let mut group = c.benchmark_group("accessibility_diff_warm");
+    let mut group = c.benchmark_group("accessibility_diff");
 
     for &size in &[100usize, 1_000, 5_000] {
         for &churn in &[0usize, 1, 5] {

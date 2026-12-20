@@ -43,6 +43,9 @@ FFI_BOUNDARY_DIRS = (
 # the crate (throttle, debounce, slots) remains safe Rust.
 FFI_BOUNDARY_FILES = {
     "crates/gpui-d3rs/src/mesh/gpu/metal_backend.rs",
+    # Metal HAL / Objective-C interop (MTLDevice, MTLTexture, MTLCommandBuffer)
+    # for zero-copy Vello2D compositing into GPUI's Metal layer.
+    "crates/gpui-d3rs/src/vello2d/metal_draw.rs",
     "crates/gpui-foreign-parent/src/ffi.rs",
     "crates/gpui-foreign-parent/src/registry.rs",
     # AppKit view handles and the C ABI bridge are native ownership boundaries.

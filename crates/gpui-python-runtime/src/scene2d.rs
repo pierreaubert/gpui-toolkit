@@ -3006,7 +3006,7 @@ print(json.dumps(app.to_spec(), separators=(",", ":")))
             semantic: None,
             background: None,
         };
-        assert!(cache.apply_patch(&bad_meta).is_err());
+        cache.apply_patch(&bad_meta).unwrap_err();
         assert_eq!(cache.scene(), Some(&snapshot_before_error));
         assert_eq!(cache.node_index("n-258"), None);
 
@@ -3080,5 +3080,135 @@ assert [node["id"] for node in patch.upsert] == ["r3", "r10"], [node["id"] for n
             "Python Scene2DPatch.between test failed: {}",
             String::from_utf8_lossy(&output.stderr)
         );
+    }
+
+    #[test]
+    fn kind_bounds_and_validation_cover_all_primitives_and_error_paths() {
+        let stroke = Scene2DStroke {
+            color: Scene2DColor {
+                r: 0.2,
+                g: 0.4,
+                b: 0.6,
+                a: 1.0,
+            },
+            width: 2.0,
+        };
+        let fill = Scene2DColor {
+            r: 0.1,
+            g: 0.2,
+            b: 0.3,
+            a: 1.0,
+        };
+        let circle = Scene2DNodeKind::Circle {
+            center: ScenePoint { x: 10.0, y: 20.0 },
+            radius: 5.0,
+            fill: Some(Scene2DBrush::Solid { color: fill }),
+            stroke: None,
+        };
+        assert_eq!(
+            kind_bounds(&circle),
+            Some(SceneRect {
+                x: 5.0,
+                y: 15.0,
+                width: 10.0,
+                height: 10.0,
+            })
+        );
+
+        let line = Scene2DNodeKind::Line {
+            start: ScenePoint { x: 2.0, y: 4.0 },
+            end: ScenePoint { x: 10.0, y: 8.0 },
+            stroke,
+        };
+        let line_bounds = kind_bounds(&line).expect("line bounds");
+        assert!((line_bounds.width - 10.0).abs() < 1e-5);
+
+        let path = Scene2DNodeKind::Path {
+            commands: vec![
+                Scene2DPathCommand::MoveTo {
+                    point: ScenePoint { x: 0.0, y: 0.0 },
+                },
+                Scene2DPathCommand::LineTo {
+                    point: ScenePoint { x: 10.0, y: 5.0 },
+                },
+                Scene2DPathCommand::QuadraticTo {
+                    control: ScenePoint { x: 12.0, y: 15.0 },
+                    point: ScenePoint { x: 20.0, y: 10.0 },
+                },
+                Scene2DPathCommand::CubicTo {
+                    control_a: ScenePoint { x: 25.0, y: 5.0 },
+                    control_b: ScenePoint { x: 30.0, y: 0.0 },
+                    point: ScenePoint { x: 15.0, y: -5.0 },
+                },
+                Scene2DPathCommand::Close,
+            ],
+            fill: None,
+            stroke: Some(stroke),
+        };
+        let path_bounds = kind_bounds(&path).expect("path bounds");
+        assert!(path_bounds.width > 30.0 && path_bounds.height > 20.0);
+
+        let text = Scene2DNodeKind::Text {
+            origin: ScenePoint { x: 4.0, y: 6.0 },
+            content: "hello".to_owned(),
+            color: fill,
+            size: 12.0,
+            align: Scene2DTextAlign::Left,
+            font: None,
+        };
+        let text_bounds = kind_bounds(&text).expect("text bounds");
+        assert!(text_bounds.width > 0.0 && text_bounds.height > 0.0);
+
+        // Semantic validation rejects whitespace-only labels.
+        validate_semantic(Some(&Scene2DSemantic {
+            role: Scene2DSemanticRole::Button,
+            label: "   ".to_owned(),
+            description: None,
+            value_text: None,
+            selected: Some(false),
+            disabled: Some(false),
+        }))
+        .unwrap_err();
+
+        // Transform validation rejects zero scale.
+        let bad_transform = Scene2DTransform {
+            scale_x: 0.0,
+            ..Default::default()
+        };
+        validate_transform(&bad_transform).unwrap_err();
+
+        // Grid validation rejects zero rows, excess labels, non-finite origin/size/gap.
+        let base_grid = GridSpec {
+            x: 0.0,
+            y: 0.0,
+            rows: 2,
+            columns: 2,
+            cell_width: 10.0,
+            cell_height: 10.0,
+            gap: 1.0,
+            row_labels: Vec::new(),
+            column_labels: Vec::new(),
+        };
+        validate_grid(Some(&base_grid)).unwrap();
+
+        let mut zero_rows = base_grid.clone();
+        zero_rows.rows = 0;
+        validate_grid(Some(&zero_rows)).unwrap_err();
+
+        let mut bad_labels = base_grid.clone();
+        bad_labels.row_labels = vec!["a".into(), "b".into(), "c".into()];
+        validate_grid(Some(&bad_labels)).unwrap_err();
+
+        let mut bad_origin = base_grid.clone();
+        bad_origin.x = f32::NAN;
+        validate_grid(Some(&bad_origin)).unwrap_err();
+
+        let mut bad_cell = base_grid.clone();
+        bad_cell.cell_width = 0.0;
+        validate_grid(Some(&bad_cell)).unwrap_err();
+
+        let mut bad_gap = base_grid;
+        bad_gap.gap = -1.0;
+        validate_grid(Some(&bad_gap)).unwrap_err();
     }
 }

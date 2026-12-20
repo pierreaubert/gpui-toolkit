@@ -1126,7 +1126,7 @@ impl MeshPlot {
             return Ok(cached.finite_range);
         }
         field.validate(&self.mesh)?;
-        let finite_range = super::export::finite_field_range(field);
+        let finite_range = super::export::validated_finite_field_range(field);
         self.cached_field_range = Some(CachedFieldRange {
             values: Arc::clone(&field.values),
             valid: field.valid.as_ref().map(Arc::clone),
@@ -3565,7 +3565,7 @@ impl MeshPlot {
                 CachedFieldRangeLookup::Hit(cached) => cached,
                 CachedFieldRangeLookup::Miss => {
                     field.validate(&self.mesh)?;
-                    super::export::finite_field_range(field)
+                    super::export::validated_finite_field_range(field)
                 }
             }
         } else {

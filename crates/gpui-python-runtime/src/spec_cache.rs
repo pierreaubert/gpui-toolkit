@@ -771,12 +771,12 @@ mod tests {
         );
         match updated_surface.camera.as_ref().expect("camera present") {
             CameraSpec::Orbit(orbit) => assert!((orbit.azimuth_deg - 120.0).abs() < 1e-6),
-            other => panic!("expected orbit camera, got {other:?}"),
+            other @ CameraSpec::Perspective(_) => panic!("expected orbit camera, got {other:?}"),
         }
 
         // Invalid camera update must fail without evicting retained surface
         surface["camera"]["distance"] = serde_json::json!(-5.0);
-        assert!(cache.parse_surface("surface", &surface).is_err());
+        cache.parse_surface("surface", &surface).unwrap_err();
         surface["camera"]["distance"] = serde_json::json!(3.0);
         assert_eq!(
             cache
@@ -817,7 +817,77 @@ mod tests {
         );
         match &updated_scene.camera {
             CameraSpec::Orbit(orbit) => assert!((orbit.azimuth_deg - 75.0).abs() < 1e-6),
-            other => panic!("expected orbit camera, got {other:?}"),
+            other @ CameraSpec::Perspective(_) => panic!("expected orbit camera, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn lines_camera_update_interactions_and_type_mismatch_errors() {
+        let mut cache = TypedSpecCache::new();
+        let mut lines = serde_json::json!({
+            "id": "lines",
+            "strips": [{
+                "id": "s1",
+                "points": [{ "x": 0.0, "y": 0.0, "z": 0.0 }, { "x": 1.0, "y": 1.0, "z": 1.0 }]
+            }],
+            "camera": {
+                "kind": "orbit",
+                "distance": 4.0,
+                "azimuth_deg": 10.0,
+                "elevation_deg": 15.0,
+                "target": { "x": 0.0, "y": 0.0, "z": 0.0 },
+                "fov_y_deg": 45.0,
+                "near": 0.1,
+                "far": 100.0
+            },
+            "interactions": ["orbit"]
+        });
+        let pts_ptr = cache.parse_lines("lines", &lines).unwrap().strips[0]
+            .points
+            .as_ptr();
+
+        // Camera and interactions update reuses cached lines geometry allocation.
+        lines["camera"]["azimuth_deg"] = serde_json::json!(90.0);
+        lines["interactions"] = serde_json::json!(["orbit", "zoom"]);
+        let updated = cache.parse_lines("lines", &lines).unwrap();
+        assert_eq!(updated.strips[0].points.as_ptr(), pts_ptr);
+        assert_eq!(updated.interactions.len(), 2);
+
+        // Removing camera clears optional camera on lines spec.
+        lines["camera"] = serde_json::Value::Null;
+        let cleared = cache.parse_lines("lines", &lines).unwrap();
+        assert!(cleared.camera.is_none());
+
+        // Type mismatch on cached id reports a clear error for each typed parser.
+        cache.parse_surface("lines", &lines).unwrap_err();
+
+        // Scene camera-only update with omitted camera falls back to default camera.
+        let mut scene = serde_json::json!({
+            "id": "scene_default_cam",
+            "camera": {
+                "kind": "orbit",
+                "distance": 3.0,
+                "azimuth_deg": 30.0,
+                "elevation_deg": 20.0,
+                "target": { "x": 0.0, "y": 0.0, "z": 0.0 },
+                "fov_y_deg": 45.0,
+                "near": 0.1,
+                "far": 100.0
+            },
+            "children": [{
+                "kind": "surface",
+                "id": "child_s",
+                "z": { "values": [1.0, 2.0, 3.0, 4.0], "width": 2, "height": 2 }
+            }]
+        });
+        let _ = cache.parse_scene("scene_default_cam", &scene).unwrap();
+        scene.as_object_mut().unwrap().remove("camera");
+        scene["interactions"] = serde_json::json!(["pan"]);
+        let updated_scene = cache.parse_scene("scene_default_cam", &scene).unwrap();
+        assert_eq!(updated_scene.interactions.len(), 1);
+
+        // Non-object JSON value exercises the non-object fingerprint path.
+        let fp = spec_fingerprints(&serde_json::json!(42));
+        assert_eq!(fp.camera, 0);
     }
 }
