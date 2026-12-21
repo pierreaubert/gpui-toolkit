@@ -20,6 +20,7 @@ struct DupCoordSlot {
 /// coordinate detection without per-tick sorting or clearing.
 struct DupCoordTable {
     slots: Vec<DupCoordSlot>,
+    mask: usize,
     generation: u32,
 }
 
@@ -27,12 +28,14 @@ impl DupCoordTable {
     const fn new() -> Self {
         Self {
             slots: Vec::new(),
+            mask: 0,
             generation: 0,
         }
     }
 
     fn begin(&mut self, count: usize) {
         let needed = count.saturating_mul(2).max(16).next_power_of_two();
+        self.mask = needed - 1;
         if self.slots.len() < needed {
             self.slots.resize(
                 needed,
@@ -60,7 +63,7 @@ impl DupCoordTable {
     fn insert_or_increment(&mut self, bx: u64, by: u64) -> u32 {
         let h = (bx.wrapping_mul(0x517c_c1b7_2722_0a95) ^ by.rotate_left(17))
             .wrapping_mul(0x9e37_79b9_7f4a_7c15);
-        let mask = self.slots.len() - 1;
+        let mask = self.mask;
         let mut idx = (h as usize) & mask;
         let generation = self.generation;
         loop {
@@ -85,18 +88,31 @@ impl DupCoordTable {
     fn trim(&mut self, max_entries: usize) {
         if self.slots.len() > max_entries.saturating_mul(2) {
             self.slots = Vec::new();
+            self.mask = 0;
             self.generation = 0;
         }
     }
 }
 
+struct ManyBodyScratch {
+    positions: Vec<(f64, f64)>,
+    dup_table: DupCoordTable,
+    tree: QuadTree<usize>,
+}
+
+impl ManyBodyScratch {
+    fn new() -> Self {
+        Self {
+            positions: Vec::new(),
+            dup_table: DupCoordTable::new(),
+            tree: QuadTree::new(),
+        }
+    }
+}
+
 thread_local! {
-    /// Reusable effective `(x, y)` positions buffer for the Barnes-Hut many-body force.
-    static MANY_BODY_POSITIONS: RefCell<Vec<(f64, f64)>> = const { RefCell::new(Vec::new()) };
-    /// Reusable generation-stamped hash table for O(n) duplicate-coordinate symmetry breaking.
-    static MANY_BODY_DUP_TABLE: RefCell<DupCoordTable> = const { RefCell::new(DupCoordTable::new()) };
-    /// Reusable arena-backed QuadTree for `ForceManyBody` (eliminates per-tick heap churn).
-    static MANY_BODY_TREE: RefCell<QuadTree<usize>> = RefCell::new(QuadTree::new());
+    /// Reusable scratch state (positions, duplicate table, arena QuadTree) for `ForceManyBody`.
+    static MANY_BODY_SCRATCH: RefCell<ManyBodyScratch> = RefCell::new(ManyBodyScratch::new());
     /// Reusable `(node_index, px, py, radius)` buffer for QuadTree-accelerated `ForceCollide`.
     static COLLIDE_ENTRIES: RefCell<Vec<(usize, f64, f64, f64)>> = const { RefCell::new(Vec::new()) };
     /// Reusable arena-backed QuadTree for `ForceCollide`.
@@ -1153,25 +1169,74 @@ impl Force for ForceManyBody {
         let distance_min2 = distance_min * distance_min;
         let distance_max2 = self.distance_max * self.distance_max;
 
-        MANY_BODY_POSITIONS.with(|positions| {
-            let mut positions = positions.borrow_mut();
-            MANY_BODY_DUP_TABLE.with(|dup_cell| {
-                let mut dup_table = dup_cell.borrow_mut();
-                let (x0, y0, x1, y1) =
-                    Self::prepare_effective_positions(nodes, &mut positions, &mut dup_table);
+        MANY_BODY_SCRATCH.with(|scratch_cell| {
+            let mut scratch = scratch_cell.borrow_mut();
+            let ManyBodyScratch {
+                positions,
+                dup_table,
+                tree,
+            } = &mut *scratch;
+            let (x0, y0, x1, y1) = Self::prepare_effective_positions(nodes, positions, dup_table);
 
-                // The infinite opening angle keeps the exact all-pairs behavior.
-                if self.theta.is_infinite() {
-                    for i in 0..n {
-                        let (xi, yi) = positions[i];
-                        let mut sum_fx = 0.0;
-                        let mut sum_fy = 0.0;
-                        for j in (i + 1)..n {
-                            let (xj, yj) = positions[j];
-                            let mut fx = 0.0;
-                            let mut fy = 0.0;
-                            let dx = xj - xi;
-                            let dy = yj - yi;
+            // The infinite opening angle keeps the exact all-pairs behavior.
+            if self.theta.is_infinite() {
+                for i in 0..n {
+                    let (xi, yi) = positions[i];
+                    let mut sum_fx = 0.0;
+                    let mut sum_fy = 0.0;
+                    for j in (i + 1)..n {
+                        let (xj, yj) = positions[j];
+                        let mut fx = 0.0;
+                        let mut fy = 0.0;
+                        let dx = xj - xi;
+                        let dy = yj - yi;
+                        Self::apply_force_kernel(
+                            alpha_strength,
+                            distance_min,
+                            distance_min2,
+                            distance_max2,
+                            dx,
+                            dy,
+                            dx * dx + dy * dy,
+                            1.0,
+                            &mut fx,
+                            &mut fy,
+                        );
+                        sum_fx += fx;
+                        sum_fy += fy;
+                        let mut node_j = nodes[j].borrow_mut();
+                        node_j.vx -= fx;
+                        node_j.vy -= fy;
+                    }
+                    let mut node_i = nodes[i].borrow_mut();
+                    node_i.vx += sum_fx;
+                    node_i.vy += sum_fy;
+                }
+            } else {
+                // Barnes-Hut approximation using a reusable arena QuadTree.
+                let theta2 = self.theta * self.theta;
+
+                tree.reset_from_points(
+                    positions.iter().enumerate().map(|(i, &(px, py))| (px, py, i)),
+                    x0,
+                    y0,
+                    x1,
+                    y1,
+                    n,
+                );
+                tree.compute_aggregates();
+
+                for (i, node_rc) in nodes.iter().enumerate().take(n) {
+                    let (target_x, target_y) = positions[i];
+                    let mut fx = 0.0_f64;
+                    let mut fy = 0.0_f64;
+
+                    tree.visit_barnes_hut(
+                        target_x,
+                        target_y,
+                        theta2,
+                        |&idx| idx == i,
+                        |dx, dy, dist2, mass| {
                             Self::apply_force_kernel(
                                 alpha_strength,
                                 distance_min,
@@ -1179,120 +1244,24 @@ impl Force for ForceManyBody {
                                 distance_max2,
                                 dx,
                                 dy,
-                                dx * dx + dy * dy,
-                                1.0,
+                                dist2,
+                                mass,
                                 &mut fx,
                                 &mut fy,
                             );
-                            sum_fx += fx;
-                            sum_fy += fy;
-                            let mut node_j = nodes[j].borrow_mut();
-                            node_j.vx -= fx;
-                            node_j.vy -= fy;
-                        }
-                        let mut node_i = nodes[i].borrow_mut();
-                        node_i.vx += sum_fx;
-                        node_i.vy += sum_fy;
-                    }
-                } else {
-                    // Barnes-Hut approximation using a reusable arena QuadTree.
-                    let theta2 = self.theta * self.theta;
+                        },
+                    );
 
-                    MANY_BODY_TREE.with(|tree_cell| {
-                        let mut tree = tree_cell.borrow_mut();
-                        tree.reset_from_points(
-                            positions.iter().enumerate().map(|(i, &(px, py))| (px, py, i)),
-                            x0,
-                            y0,
-                            x1,
-                            y1,
-                            n,
-                        );
-                        tree.compute_aggregates();
-
-                        for (i, node_rc) in nodes.iter().enumerate().take(n) {
-                            let (target_x, target_y) = positions[i];
-
-                            let mut force = (0.0_f64, 0.0_f64);
-
-                            tree.visit_points_with(
-                                &mut force,
-                                |(fx, fy), bx0, by0, bx1, by1, aggregate| {
-                                    let Some(agg) = aggregate else {
-                                        return true;
-                                    };
-                                    if agg.mass == 0.0 {
-                                        return false;
-                                    }
-
-                                    // Never approximate a node that contains the target point,
-                                    // because the aggregate includes the target itself.
-                                    if target_x >= bx0
-                                        && target_x <= bx1
-                                        && target_y >= by0
-                                        && target_y <= by1
-                                    {
-                                        return true;
-                                    }
-
-                                    let width = bx1 - bx0;
-                                    let width2 = width * width;
-                                    let dx = agg.x - target_x;
-                                    let dy = agg.y - target_y;
-                                    let dist2 = dx * dx + dy * dy;
-
-                                    // Approximate this internal node as a single body when it appears
-                                    // small relative to its distance from the target.
-                                    if width2 < theta2 * dist2 {
-                                        Self::apply_force_kernel(
-                                            alpha_strength,
-                                            distance_min,
-                                            distance_min2,
-                                            distance_max2,
-                                            dx,
-                                            dy,
-                                            dist2,
-                                            agg.mass,
-                                            fx,
-                                            fy,
-                                        );
-                                        false
-                                    } else {
-                                        true
-                                    }
-                                },
-                                |(fx, fy), _bx0, _by0, _bx1, _by1, px, py, &idx| {
-                                    if idx != i {
-                                        let dx = px - target_x;
-                                        let dy = py - target_y;
-                                        Self::apply_force_kernel(
-                                            alpha_strength,
-                                            distance_min,
-                                            distance_min2,
-                                            distance_max2,
-                                            dx,
-                                            dy,
-                                            dx * dx + dy * dy,
-                                            1.0,
-                                            fx,
-                                            fy,
-                                        );
-                                    }
-                                },
-                            );
-
-                            let mut node = node_rc.borrow_mut();
-                            node.vx += force.0;
-                            node.vy += force.1;
-                        }
-
-                        tree.clear();
-                        tree.shrink_arena_to(MAX_RETAINED_FORCE_SCRATCH);
-                    });
+                    let mut node = node_rc.borrow_mut();
+                    node.vx += fx;
+                    node.vy += fy;
                 }
 
-                dup_table.trim(MAX_RETAINED_FORCE_SCRATCH);
-            });
+                tree.clear();
+                tree.shrink_arena_to(MAX_RETAINED_FORCE_SCRATCH);
+            }
+
+            dup_table.trim(MAX_RETAINED_FORCE_SCRATCH);
             positions.clear();
             if positions.capacity() > MAX_RETAINED_FORCE_SCRATCH {
                 positions.shrink_to(MAX_RETAINED_FORCE_SCRATCH);

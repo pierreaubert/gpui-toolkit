@@ -5,6 +5,13 @@ use std::fmt;
 
 const NONE_IDX: u32 = u32::MAX;
 
+#[inline]
+fn fast_midpoint(a: f64, b: f64) -> f64 {
+    // Overflow-safe, branchless midpoint for finite quadtree bounds.
+    // Exact for the power-of-two extents produced by `QuadTree::cover`.
+    a.mul_add(0.5, b * 0.5)
+}
+
 #[derive(Debug, Clone)]
 pub(super) enum ArenaNode {
     /// Leaf pointing to the head index in `points` (`next == NONE_IDX` terminates the chain).
@@ -343,30 +350,28 @@ impl<T: Clone> QuadTree<T> {
         let mut depth: u8 = 0;
 
         loop {
-            match self.nodes[cur_idx as usize] {
-                ArenaNode::Internal { children, .. } => {
-                    let xm = f64::midpoint(x0, x1);
-                    let ym = f64::midpoint(y0, y1);
+            match &mut self.nodes[cur_idx as usize] {
+                ArenaNode::Internal {
+                    children,
+                    aggregate,
+                } => {
+                    let xm = fast_midpoint(x0, x1);
+                    let ym = fast_midpoint(y0, y1);
                     let q = Self::quadrant(px, py, xm, ym);
                     let child = children[q];
+                    if aggregate.is_some() {
+                        *aggregate = None;
+                    }
                     if child == NONE_IDX {
                         let leaf_idx = self.nodes.len() as u32;
                         self.nodes.push(ArenaNode::Leaf { head: point_idx });
                         if let ArenaNode::Internal {
-                            ref mut children,
-                            ref mut aggregate,
+                            ref mut children, ..
                         } = self.nodes[cur_idx as usize]
                         {
                             children[q] = leaf_idx;
-                            *aggregate = None;
                         }
                         return;
-                    }
-                    if let ArenaNode::Internal {
-                        ref mut aggregate, ..
-                    } = self.nodes[cur_idx as usize]
-                    {
-                        *aggregate = None;
                     }
                     let (nx0, ny0, nx1, ny1) = Self::child_extent(q, x0, y0, x1, y1, xm, ym);
                     cur_idx = child;
@@ -377,10 +382,11 @@ impl<T: Clone> QuadTree<T> {
                     depth = depth.saturating_add(1);
                 }
                 ArenaNode::Leaf { head } => {
+                    let head = *head;
                     let ex = self.points[head as usize].x;
                     let ey = self.points[head as usize].y;
-                    let xm = f64::midpoint(x0, x1);
-                    let ym = f64::midpoint(y0, y1);
+                    let xm = fast_midpoint(x0, x1);
+                    let ym = fast_midpoint(y0, y1);
                     let cannot_subdivide = depth >= MAX_QUADTREE_DEPTH
                         || ((xm == x0 || xm == x1) && (ym == y0 || ym == y1));
                     // Chain only exact coincident coordinates (or when MAX_QUADTREE_DEPTH / f64 ULP limit is reached)
@@ -856,9 +862,9 @@ impl<T: Clone> QuadTree<T> {
         FI: FnMut(&mut S, f64, f64, f64, f64, Option<Aggregate>) -> bool,
         FL: FnMut(&mut S, f64, f64, f64, f64, f64, f64, &T),
     {
-        match self.nodes[node_idx as usize] {
+        match &self.nodes[node_idx as usize] {
             ArenaNode::Leaf { head } => {
-                let mut cur = head;
+                let mut cur = *head;
                 while cur != NONE_IDX {
                     let p = &self.points[cur as usize];
                     on_leaf(state, x0, y0, x1, y1, p.x, p.y, &p.data);
@@ -869,23 +875,236 @@ impl<T: Clone> QuadTree<T> {
                 children,
                 aggregate,
             } => {
-                if !on_internal(state, x0, y0, x1, y1, aggregate) {
+                if !on_internal(state, x0, y0, x1, y1, *aggregate) {
                     return;
                 }
-                let xm = f64::midpoint(x0, x1);
-                let ym = f64::midpoint(y0, y1);
-                for (i, &child) in children.iter().enumerate() {
-                    if child != NONE_IDX {
-                        let (cx0, cy0, cx1, cy1) = Self::child_extent(i, x0, y0, x1, y1, xm, ym);
-                        self.visit_points_recursive(
-                            child,
-                            cx0,
-                            cy0,
-                            cx1,
-                            cy1,
-                            state,
-                            on_internal,
-                            on_leaf,
+                let xm = fast_midpoint(x0, x1);
+                let ym = fast_midpoint(y0, y1);
+                let [c0, c1, c2, c3] = *children;
+                if c0 != NONE_IDX {
+                    self.visit_points_recursive(c0, x0, y0, xm, ym, state, on_internal, on_leaf);
+                }
+                if c1 != NONE_IDX {
+                    self.visit_points_recursive(c1, xm, y0, x1, ym, state, on_internal, on_leaf);
+                }
+                if c2 != NONE_IDX {
+                    self.visit_points_recursive(c2, x0, ym, xm, y1, state, on_internal, on_leaf);
+                }
+                if c3 != NONE_IDX {
+                    self.visit_points_recursive(c3, xm, ym, x1, y1, state, on_internal, on_leaf);
+                }
+            }
+        }
+    }
+
+    /// Specialized Barnes-Hut center-of-mass traversal for many-body forces.
+    ///
+    /// Expects `compute_aggregates()` to have been called. Invokes `on_body(dx, dy, dist2, mass)`
+    /// for each accepted internal aggregate and each leaf point where `is_self(&data)` is `false`.
+    pub(crate) fn visit_barnes_hut<FS, FB>(
+        &self,
+        target_x: f64,
+        target_y: f64,
+        theta2: f64,
+        is_self: FS,
+        mut on_body: FB,
+    ) where
+        FS: Fn(&T) -> bool,
+        FB: FnMut(f64, f64, f64, f64),
+    {
+        if self.root == NONE_IDX {
+            return;
+        }
+        let Some(ext) = self.extent else {
+            return;
+        };
+        let width = ext.x1 - ext.x0;
+        let height = ext.y1 - ext.y0;
+        if width == height && width.is_finite() {
+            let contains = target_x >= ext.x0
+                && target_x <= ext.x1
+                && target_y >= ext.y0
+                && target_y <= ext.y1;
+            self.visit_barnes_hut_square(
+                self.root,
+                ext.x0,
+                ext.y0,
+                width,
+                contains,
+                target_x,
+                target_y,
+                theta2,
+                &is_self,
+                &mut on_body,
+            );
+        } else {
+            self.visit_points_with(
+                &mut on_body,
+                |on_body, bx0, by0, bx1, by1, aggregate| {
+                    let Some(agg) = aggregate else {
+                        return true;
+                    };
+                    if agg.mass == 0.0 {
+                        return false;
+                    }
+                    if target_x >= bx0 && target_x <= bx1 && target_y >= by0 && target_y <= by1 {
+                        return true;
+                    }
+                    let w = bx1 - bx0;
+                    let dx = agg.x - target_x;
+                    let dy = agg.y - target_y;
+                    let dist2 = dx * dx + dy * dy;
+                    if w * w < theta2 * dist2 {
+                        on_body(dx, dy, dist2, agg.mass);
+                        false
+                    } else {
+                        true
+                    }
+                },
+                |on_body, _bx0, _by0, _bx1, _by1, px, py, data| {
+                    if !is_self(data) {
+                        let dx = px - target_x;
+                        let dy = py - target_y;
+                        on_body(dx, dy, dx * dx + dy * dy, 1.0);
+                    }
+                },
+            );
+        }
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "square-cell Barnes-Hut traversal keeps bounds and target parameters in registers"
+    )]
+    fn visit_barnes_hut_square<FS, FB>(
+        &self,
+        node_idx: u32,
+        x0: f64,
+        y0: f64,
+        size: f64,
+        contains_target: bool,
+        target_x: f64,
+        target_y: f64,
+        theta2: f64,
+        is_self: &FS,
+        on_body: &mut FB,
+    ) where
+        FS: Fn(&T) -> bool,
+        FB: FnMut(f64, f64, f64, f64),
+    {
+        match &self.nodes[node_idx as usize] {
+            ArenaNode::Leaf { head } => {
+                let mut cur = *head;
+                while cur != NONE_IDX {
+                    let p = &self.points[cur as usize];
+                    if !is_self(&p.data) {
+                        let dx = p.x - target_x;
+                        let dy = p.y - target_y;
+                        on_body(dx, dy, dx * dx + dy * dy, 1.0);
+                    }
+                    cur = p.next;
+                }
+            }
+            ArenaNode::Internal {
+                children,
+                aggregate,
+            } => {
+                if !contains_target && let Some(agg) = *aggregate {
+                    if agg.mass == 0.0 {
+                        return;
+                    }
+                    let dx = agg.x - target_x;
+                    let dy = agg.y - target_y;
+                    let dist2 = dx * dx + dy * dy;
+                    if size * size < theta2 * dist2 {
+                        on_body(dx, dy, dist2, agg.mass);
+                        return;
+                    }
+                }
+                let half = size * 0.5;
+                let xm = x0 + half;
+                let ym = y0 + half;
+                let [c0, c1, c2, c3] = *children;
+                if contains_target {
+                    let in_left = target_x <= xm;
+                    let in_right = target_x >= xm;
+                    let in_top = target_y <= ym;
+                    let in_bottom = target_y >= ym;
+                    if c0 != NONE_IDX {
+                        self.visit_barnes_hut_square(
+                            c0,
+                            x0,
+                            y0,
+                            half,
+                            in_left && in_top,
+                            target_x,
+                            target_y,
+                            theta2,
+                            is_self,
+                            on_body,
+                        );
+                    }
+                    if c1 != NONE_IDX {
+                        self.visit_barnes_hut_square(
+                            c1,
+                            xm,
+                            y0,
+                            half,
+                            in_right && in_top,
+                            target_x,
+                            target_y,
+                            theta2,
+                            is_self,
+                            on_body,
+                        );
+                    }
+                    if c2 != NONE_IDX {
+                        self.visit_barnes_hut_square(
+                            c2,
+                            x0,
+                            ym,
+                            half,
+                            in_left && in_bottom,
+                            target_x,
+                            target_y,
+                            theta2,
+                            is_self,
+                            on_body,
+                        );
+                    }
+                    if c3 != NONE_IDX {
+                        self.visit_barnes_hut_square(
+                            c3,
+                            xm,
+                            ym,
+                            half,
+                            in_right && in_bottom,
+                            target_x,
+                            target_y,
+                            theta2,
+                            is_self,
+                            on_body,
+                        );
+                    }
+                } else {
+                    if c0 != NONE_IDX {
+                        self.visit_barnes_hut_square(
+                            c0, x0, y0, half, false, target_x, target_y, theta2, is_self, on_body,
+                        );
+                    }
+                    if c1 != NONE_IDX {
+                        self.visit_barnes_hut_square(
+                            c1, xm, y0, half, false, target_x, target_y, theta2, is_self, on_body,
+                        );
+                    }
+                    if c2 != NONE_IDX {
+                        self.visit_barnes_hut_square(
+                            c2, x0, ym, half, false, target_x, target_y, theta2, is_self, on_body,
+                        );
+                    }
+                    if c3 != NONE_IDX {
+                        self.visit_barnes_hut_square(
+                            c3, xm, ym, half, false, target_x, target_y, theta2, is_self, on_body,
                         );
                     }
                 }
@@ -910,11 +1129,19 @@ impl<T: Clone> QuadTree<T> {
         QuadNode::Leaf(root_pt)
     }
 
+    #[inline]
     fn leaf_aggregate(&self, head: u32) -> Aggregate {
-        let mut mass = 0.0;
-        let mut x = 0.0;
-        let mut y = 0.0;
-        let mut cur = head;
+        if head == NONE_IDX {
+            return Aggregate::new(0.0, 0.0, 0.0);
+        }
+        let first = &self.points[head as usize];
+        if first.next == NONE_IDX {
+            return Aggregate::new(1.0, first.x, first.y);
+        }
+        let mut mass = 1.0;
+        let mut x = first.x;
+        let mut y = first.y;
+        let mut cur = first.next;
         while cur != NONE_IDX {
             let p = &self.points[cur as usize];
             mass += 1.0;
@@ -922,11 +1149,7 @@ impl<T: Clone> QuadTree<T> {
             y += p.y;
             cur = p.next;
         }
-        if mass == 0.0 {
-            Aggregate::new(0.0, 0.0, 0.0)
-        } else {
-            Aggregate::new(mass, x / mass, y / mass)
-        }
+        Aggregate::new(mass, x / mass, y / mass)
     }
 
     /// Visit each node in pre-order (node before children)
