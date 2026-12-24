@@ -355,3 +355,53 @@ async fn test_button_tab_navigation_skips_disabled(cx: &mut TestAppContext) {
     cx.simulate_keystrokes("shift-tab space");
     assert_eq!(count.load(Ordering::SeqCst), 12);
 }
+
+#[gpui::test]
+async fn test_button_caller_focus_handle_and_sizing_builders(cx: &mut TestAppContext) {
+    struct FocusHandleButtonView {
+        handle: gpui::FocusHandle,
+        clicks: Arc<AtomicUsize>,
+    }
+
+    impl Render for FocusHandleButtonView {
+        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            let clicks = self.clicks.clone();
+            div().size_full().child(
+                Button::new("caller-focus-btn", "Run")
+                    .focus_handle(self.handle.clone())
+                    .width(gpui::rems(10.0))
+                    .min_width(gpui::rems(6.0))
+                    .custom_icon_right(div().child("->"))
+                    .on_click(move |_, _| {
+                        clicks.fetch_add(1, Ordering::SeqCst);
+                    }),
+            )
+        }
+    }
+
+    let handle = cx.update(|cx| cx.focus_handle());
+    let clicks = Arc::new(AtomicUsize::new(0));
+    let window = cx.add_window({
+        let handle = handle.clone();
+        let clicks = clicks.clone();
+        move |_, _| FocusHandleButtonView { handle, clicks }
+    });
+    let mut cx = VisualTestContext::from_window(window.into(), cx);
+    cx.run_until_parked();
+
+    cx.update(|window, cx| {
+        window.focus(&handle, cx);
+    });
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        window.refresh();
+        window.draw(cx).clear(cx);
+        assert_eq!(
+            window.focused_element_id(cx),
+            Some(gpui::ElementId::from("caller-focus-btn"))
+        );
+    });
+
+    cx.simulate_keystrokes("enter");
+    assert_eq!(clicks.load(Ordering::SeqCst), 1);
+}

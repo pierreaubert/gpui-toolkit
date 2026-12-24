@@ -231,3 +231,79 @@ async fn test_icon_button_rounded_full(cx: &mut TestAppContext) {
 
     let _window = cx.add_window(|_window, _cx| RoundedFullView);
 }
+
+// ============================================================================
+// Focus Handle & Disabled Tab Stop Tests
+// ============================================================================
+
+#[gpui::test]
+async fn test_icon_button_caller_focus_handle_and_disabled_tab_stop(cx: &mut TestAppContext) {
+    struct FocusIconButtonView {
+        enabled_handle: gpui::FocusHandle,
+        disabled_handle: gpui::FocusHandle,
+        clicks: Arc<AtomicUsize>,
+    }
+
+    impl Render for FocusIconButtonView {
+        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            let clicks = self.clicks.clone();
+            div()
+                .size_full()
+                .child(
+                    IconButton::new("caller-focus-icon-btn", "✓")
+                        .focus_handle(self.enabled_handle.clone())
+                        .on_click(move |_, _| {
+                            clicks.fetch_add(1, Ordering::SeqCst);
+                        }),
+                )
+                .child(
+                    IconButton::new("disabled-focus-icon-btn", "×")
+                        .focus_handle(self.disabled_handle.clone())
+                        .disabled(true),
+                )
+        }
+    }
+
+    let (enabled_handle, disabled_handle) = cx.update(|cx| (cx.focus_handle(), cx.focus_handle()));
+    let clicks = Arc::new(AtomicUsize::new(0));
+    let window = cx.add_window({
+        let enabled_handle = enabled_handle.clone();
+        let disabled_handle = disabled_handle.clone();
+        let clicks = clicks.clone();
+        move |_, _| FocusIconButtonView {
+            enabled_handle,
+            disabled_handle,
+            clicks,
+        }
+    });
+    let mut cx = VisualTestContext::from_window(window.into(), cx);
+    cx.run_until_parked();
+
+    cx.update(|window, cx| {
+        window.focus(&enabled_handle, cx);
+    });
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        window.refresh();
+        window.draw(cx).clear(cx);
+        assert_eq!(
+            window.focused_element_id(cx),
+            Some(gpui::ElementId::from("caller-focus-icon-btn"))
+        );
+    });
+
+    cx.simulate_keystrokes("enter");
+    assert_eq!(clicks.load(Ordering::SeqCst), 1);
+
+    // Disabled IconButton must not be a Tab stop.
+    cx.update(gpui::Window::focus_next);
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        window.refresh();
+        window.draw(cx).clear(cx);
+        assert_ne!(
+            window.focused_element_id(cx),
+            Some(gpui::ElementId::from("disabled-focus-icon-btn"))
+        );
+    });
+}

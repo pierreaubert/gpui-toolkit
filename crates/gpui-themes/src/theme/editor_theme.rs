@@ -1417,6 +1417,29 @@ pub fn {}() -> EditorTheme {{
         }
     }
 
+    /// Create a GPUI-compatible icon button theme
+    pub fn to_icon_button_theme(&self) -> gpui_ui_kit::IconButtonTheme {
+        gpui_ui_kit::IconButtonTheme {
+            ghost_bg: gpui::Rgba {
+                r: 0.0,
+                g: 0.0,
+                b: 0.0,
+                a: 0.0,
+            },
+            ghost_hover_bg: self.surface_hover.to_rgba(),
+            selected_bg: self.surface_selected.to_rgba(),
+            selected_hover_bg: self.surface_hover.to_rgba(),
+            filled_bg: self.surface.to_rgba(),
+            filled_hover_bg: self.surface_hover.to_rgba(),
+            accent: self.accent.to_rgba(),
+            accent_hover: self.accent_hover.to_rgba(),
+            focus_ring: self.text_on_accent.to_rgba(),
+            text: self.text_secondary.to_rgba(),
+            text_on_accent: self.text_on_accent.to_rgba(),
+            border: self.border.to_rgba(),
+        }
+    }
+
     /// Create a GPUI-compatible slider theme
     pub fn to_slider_theme(&self) -> gpui_ui_kit::SliderTheme {
         let mut disabled_label = self.text_disabled.to_rgba();

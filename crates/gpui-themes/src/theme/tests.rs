@@ -529,6 +529,9 @@ fn test_editor_theme_appearance_and_accessibility() {
 fn test_editor_theme_conversions() {
     let theme = EditorTheme::dark();
     let _ = theme.to_button_theme();
+    let icon_theme = theme.to_icon_button_theme();
+    assert_eq!(icon_theme.text, theme.text_secondary.to_rgba());
+    assert_eq!(icon_theme.border, theme.border.to_rgba());
     let _ = theme.to_slider_theme();
     let _ = theme.to_tabs_theme();
     let _ = theme.to_accordion_theme();

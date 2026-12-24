@@ -1,5 +1,19 @@
 # Unreleased
 
+# 0.12.1
+
+## Added
+
+- Added `ControlHeights { xs, sm, md, lg, xl }` (`24 / 28 / 34 / 40 / 48`
+  logical px defaults at a `16 px` rem baseline) with a validated
+  `ControlHeights::new(...)` constructor (`0 < xs <= sm <= md <= lg <= xl`).
+- Added `#[serde(default)] pub control_heights: ControlHeights` to
+  `DesignSystem` across all 8 presets (`Neutral`, `Macos`, `AppleHig`,
+  `Material3`, `Fluent`, `Adwaita`, `Breeze`, `Carbon`), exported
+  `control.height.{xs,sm,md,lg,xl}` in Style Dictionary / CSS / Tailwind
+  token outputs (`STYLE_DICTIONARY_TOKEN_COUNT = 65`), and wired conformance
+  validation for control height tiers.
+
 # 0.11.1
 
 ## Performance

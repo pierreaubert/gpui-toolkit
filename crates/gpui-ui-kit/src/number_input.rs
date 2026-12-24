@@ -56,9 +56,11 @@ use gpui::{
     MouseButton, MouseDownEvent, MouseUpEvent, Pixels, Render, ScrollDelta, ScrollWheelEvent,
     SharedString, Subscription, WeakEntity, Window, WindowId, div, px,
 };
+use gpui_design::DesignSystem;
 use rustc_hash::FxHashMap;
 use std::cell::RefCell;
 use std::rc::Rc;
+use std::sync::Arc;
 
 thread_local! {
     static NUMBER_INPUT_FOCUS_HANDLES: RefCell<FxHashMap<ElementId, FocusHandle>> = RefCell::new(FxHashMap::default());
@@ -109,6 +111,7 @@ pub struct NumberInput {
     width: Option<f32>,
     disabled: bool,
     theme: Option<NumberInputTheme>,
+    design: Option<Arc<DesignSystem>>,
     on_change: Option<Rc<dyn Fn(f64, &mut Window, &mut App) + 'static>>,
     focus_handle: Option<FocusHandle>,
     aria_label: Option<SharedString>,
@@ -132,6 +135,7 @@ impl NumberInput {
             width: None,
             disabled: false,
             theme: None,
+            design: None,
             on_change: None,
             focus_handle: None,
             aria_label: None,
@@ -253,6 +257,12 @@ impl NumberInput {
     /// Set the theme
     pub fn theme(mut self, theme: NumberInputTheme) -> Self {
         self.theme = Some(theme);
+        self
+    }
+
+    /// Override the design system used for control height tokens.
+    pub fn design(mut self, design: impl Into<Arc<DesignSystem>>) -> Self {
+        self.design = Some(design.into());
         self
     }
 
@@ -693,8 +703,9 @@ impl Render for NumberInputEntity {
         let theme = props.theme.as_ref().unwrap_or(&default_theme);
 
         // Rem-based so numerals, row height, and padding scale with font
-        // zoom identically to surrounding labels.
-        let height = props.size.height_rems();
+        // zoom identically to surrounding labels and match DesignSystem control heights.
+        let design = crate::design::resolve_design(props.design.clone(), cx);
+        let height = props.size.height_rems_with_design(&design);
         let button_width = props.size.button_width_rems();
         let padding = props.size.padding_rems();
         let disabled = props.disabled;

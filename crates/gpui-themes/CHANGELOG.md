@@ -1,5 +1,23 @@
 # Unreleased
 
+# 0.12.1
+
+## Added
+
+- Added `EditorTheme::to_icon_button_theme()` so theme-managed views can style
+  `IconButton` controls against the active `EditorTheme` without global
+  `ThemeState`.
+
+## Changed
+
+- Replaced raw `px(...)` layout and swatch sizes in `ThemeEditor`,
+  `ComponentShowcase`, and `theme_showcase` with rem-based and `DesignSystem`
+  sizing.
+- Migrated `ThemeEditor`, `ComponentShowcase`, and `theme_showcase` buttons
+  from `.build()` to `RenderOnce` `Button` (`ButtonSize::Sm` / `ButtonSize::Md`)
+  and `IconButton` (`IconButtonSize::Sm`) so theme previews honor active
+  `DesignSystem::control_heights`.
+
 # 0.11.1
 
 ## Fixed

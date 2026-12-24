@@ -286,6 +286,22 @@ impl PreparedPipelines {
     }
 }
 
+/// Reusable grow-only buffers for [`GpuFlow::point_jacobians`] so repeated
+/// calls avoid per-call Metal/wgpu buffer creation and bind-group churn.
+#[derive(Debug)]
+struct KernelScratch {
+    point_cap: usize,
+    tet_cap: usize,
+    positions_buffer: wgpu::Buffer,
+    velocities_buffer: wgpu::Buffer,
+    tets_buffer: wgpu::Buffer,
+    jacobians_buffer: wgpu::Buffer,
+    volumes_buffer: wgpu::Buffer,
+    uniforms_buffer: wgpu::Buffer,
+    readback_buffer: wgpu::Buffer,
+    bind_group: wgpu::BindGroup,
+}
+
 /// A retained wgpu compute context for flow diagnostics.
 #[derive(Debug)]
 pub struct GpuFlow {
@@ -295,6 +311,7 @@ pub struct GpuFlow {
     layout: wgpu::BindGroupLayout,
     pub(crate) threshold: crate::gpu_threshold::ThresholdPipelines,
     prepared: std::sync::OnceLock<PreparedPipelines>,
+    scratch: std::sync::Mutex<Option<KernelScratch>>,
     /// Backend name reported by the adapter (for diagnostics).
     pub backend: String,
 }
@@ -420,6 +437,7 @@ impl GpuFlow {
             layout,
             threshold,
             prepared: std::sync::OnceLock::new(),
+            scratch: std::sync::Mutex::new(None),
             backend,
         }
     }
@@ -465,7 +483,24 @@ impl GpuFlow {
                 field: field_name.to_string(),
                 reason: "GPU flow diagnostics require a 3-vector field".into(),
             })?;
-        let mut tets: Vec<[u32; 4]> = Vec::new();
+        let tet_capacity: usize = dataset
+            .cells
+            .types
+            .iter()
+            .map(|kind| match kind {
+                gpui_mesh::CellType::Tetra => 1,
+                gpui_mesh::CellType::Pyramid => 2,
+                gpui_mesh::CellType::Wedge => 3,
+                gpui_mesh::CellType::Hexahedron => 5,
+                _ => 0,
+            })
+            .sum();
+        if tet_capacity == 0 {
+            return Err(TransformError::Degenerate(
+                "dataset holds no volume cells".into(),
+            ));
+        }
+        let mut tets: Vec<[u32; 4]> = Vec::with_capacity(tet_capacity);
         for cell in 0..dataset.cell_count() {
             let kind = dataset.cells.types[cell];
             if kind.is_volume() {
@@ -479,45 +514,59 @@ impl GpuFlow {
             ));
         }
         let centre = dataset.bounds().map_or([0.0; 3], |b| b.center());
-        let positions: Vec<[f32; 4]> = dataset
-            .positions
-            .iter()
-            .map(|p| {
-                [
-                    (p[0] - centre[0]) as f32,
-                    (p[1] - centre[1]) as f32,
-                    (p[2] - centre[2]) as f32,
-                    0.0,
-                ]
-            })
-            .collect();
-        if positions.iter().flatten().any(|v| !v.is_finite()) {
-            return Err(TransformError::Degenerate(
-                "local positions cannot be represented by GPU f32; use CPU diagnostics".into(),
-            ));
+        let mut positions: Vec<[f32; 4]> = Vec::with_capacity(dataset.point_count());
+        for p in dataset.positions.iter() {
+            let local = [
+                (p[0] - centre[0]) as f32,
+                (p[1] - centre[1]) as f32,
+                (p[2] - centre[2]) as f32,
+                0.0,
+            ];
+            if !local[0].is_finite() || !local[1].is_finite() || !local[2].is_finite() {
+                return Err(TransformError::Degenerate(
+                    "local positions cannot be represented by GPU f32; use CPU diagnostics".into(),
+                ));
+            }
+            positions.push(local);
         }
         let velocities = packed_velocities(field, vectors)?;
-        let (jacobians, volumes) = self
-            .run_kernel(&positions, &velocities, &tets)
-            .map_err(|e| TransformError::Degenerate(e.to_string()))?;
-
-        // Volume-weighted point averaging in f64 on the host.
-        let mut acc = vec![([[0.0f64; 3]; 3], 0.0f64); dataset.point_count()];
-        for (index, tet) in tets.iter().enumerate() {
-            let volume = f64::from(volumes[index]);
-            if !volume.is_finite() || volume <= 0.0 {
-                continue;
-            }
-            for &node in tet {
-                let entry = &mut acc[node as usize];
-                for (component, row) in entry.0.iter_mut().enumerate() {
-                    for (axis, value) in row.iter_mut().enumerate() {
-                        *value += f64::from(jacobians[index * 9 + component * 3 + axis]) * volume;
+        let point_count = dataset.point_count();
+        let acc = self
+            .run_kernel_into(&positions, &velocities, &tets, |jacobians, volumes| {
+                // Volume-weighted point averaging in f64 directly from the mapped readback buffer.
+                let mut acc = vec![([[0.0f64; 3]; 3], 0.0f64); point_count];
+                for (index, tet) in tets.iter().enumerate() {
+                    let volume = f64::from(volumes[index]);
+                    if !volume.is_finite() || volume <= 0.0 {
+                        continue;
+                    }
+                    let base = index * 9;
+                    let j00 = f64::from(jacobians[base]) * volume;
+                    let j01 = f64::from(jacobians[base + 1]) * volume;
+                    let j02 = f64::from(jacobians[base + 2]) * volume;
+                    let j10 = f64::from(jacobians[base + 3]) * volume;
+                    let j11 = f64::from(jacobians[base + 4]) * volume;
+                    let j12 = f64::from(jacobians[base + 5]) * volume;
+                    let j20 = f64::from(jacobians[base + 6]) * volume;
+                    let j21 = f64::from(jacobians[base + 7]) * volume;
+                    let j22 = f64::from(jacobians[base + 8]) * volume;
+                    for &node in tet {
+                        let entry = &mut acc[node as usize];
+                        entry.0[0][0] += j00;
+                        entry.0[0][1] += j01;
+                        entry.0[0][2] += j02;
+                        entry.0[1][0] += j10;
+                        entry.0[1][1] += j11;
+                        entry.0[1][2] += j12;
+                        entry.0[2][0] += j20;
+                        entry.0[2][1] += j21;
+                        entry.0[2][2] += j22;
+                        entry.1 += volume;
                     }
                 }
-                entry.1 += volume;
-            }
-        }
+                acc
+            })
+            .map_err(|e| TransformError::Degenerate(e.to_string()))?;
         Ok(acc
             .into_iter()
             .map(|(mut jac, volume)| {
@@ -581,23 +630,14 @@ impl GpuFlow {
         ))
     }
 
-    fn run_kernel(
+    fn run_kernel_into<T>(
         &self,
         positions: &[[f32; 4]],
         velocities: &[[f32; 4]],
         tets: &[[u32; 4]],
-    ) -> Result<(Vec<f32>, Vec<f32>), GpuError> {
+        consume: impl FnOnce(&[f32], &[f32]) -> T,
+    ) -> Result<T, GpuError> {
         let device = &self.device;
-        let make_buffer = |label: &str, bytes: &[u8], usage: wgpu::BufferUsages| {
-            let buffer = device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some(label),
-                size: bytes.len().max(4) as u64,
-                usage,
-                mapped_at_creation: false,
-            });
-            self.queue.write_buffer(&buffer, 0, bytes);
-            buffer
-        };
         for (label, elements) in [
             ("positions", positions.len() * 4),
             ("velocities", velocities.len() * 4),
@@ -606,48 +646,8 @@ impl GpuFlow {
             checked_storage_bytes(elements, 4, device, label)?;
         }
         let (workgroups_x, workgroups_y, grid_stride) = dispatch_plan(tets.len(), device)?;
-        let storage = wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST;
-        let positions_buffer = make_buffer("positions", bytemuck::cast_slice(positions), storage);
-        let velocities_buffer =
-            make_buffer("velocities", bytemuck::cast_slice(velocities), storage);
-        let tets_buffer = make_buffer("tets", bytemuck::cast_slice(tets), storage);
         let jacobian_bytes = checked_storage_bytes(tets.len(), 9 * 4, device, "jacobians")?;
-        let jacobians_buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("jacobians"),
-            size: jacobian_bytes,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
-            mapped_at_creation: false,
-        });
         let volume_bytes = checked_storage_bytes(tets.len(), 4, device, "volumes")?;
-        let volumes_buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("volumes"),
-            size: volume_bytes,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
-            mapped_at_creation: false,
-        });
-        let uniforms_buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("uniforms"),
-            size: 16,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let mut uniform_bytes = Vec::with_capacity(8);
-        uniform_bytes.extend_from_slice(&(tets.len() as u32).to_le_bytes());
-        uniform_bytes.extend_from_slice(&grid_stride.to_le_bytes());
-        self.queue.write_buffer(&uniforms_buffer, 0, &uniform_bytes);
-
-        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("gradient bind group"),
-            layout: &self.layout,
-            entries: &[
-                bind(0, &uniforms_buffer),
-                bind(1, &positions_buffer),
-                bind(2, &velocities_buffer),
-                bind(3, &tets_buffer),
-                bind(4, &jacobians_buffer),
-                bind(5, &volumes_buffer),
-            ],
-        });
         let total_readback_bytes = jacobian_bytes
             .checked_add(volume_bytes)
             .ok_or_else(|| GpuError::TooLarge("gradient readback size overflow".into()))?;
@@ -657,12 +657,109 @@ impl GpuFlow {
                 device.limits().max_buffer_size
             )));
         }
-        let readback = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("gradient readback"),
-            size: total_readback_bytes,
-            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-            mapped_at_creation: false,
-        });
+
+        let mut guard = self
+            .scratch
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let need_alloc = guard
+            .as_ref()
+            .is_none_or(|s| s.point_cap < positions.len() || s.tet_cap < tets.len());
+        if need_alloc {
+            let point_cap = positions.len().max(1);
+            let tet_cap = tets.len().max(1);
+            let point_bytes = (point_cap * 16) as u64;
+            let tet_bytes = (tet_cap * 16) as u64;
+            let jac_cap_bytes = checked_storage_bytes(tet_cap, 9 * 4, device, "jacobians")?;
+            let vol_cap_bytes = checked_storage_bytes(tet_cap, 4, device, "volumes")?;
+            let rb_cap_bytes = jac_cap_bytes
+                .checked_add(vol_cap_bytes)
+                .ok_or_else(|| GpuError::TooLarge("gradient readback size overflow".into()))?;
+            let storage = wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST;
+            let positions_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("positions"),
+                size: point_bytes,
+                usage: storage,
+                mapped_at_creation: false,
+            });
+            let velocities_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("velocities"),
+                size: point_bytes,
+                usage: storage,
+                mapped_at_creation: false,
+            });
+            let tets_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("tets"),
+                size: tet_bytes,
+                usage: storage,
+                mapped_at_creation: false,
+            });
+            let jacobians_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("jacobians"),
+                size: jac_cap_bytes,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+                mapped_at_creation: false,
+            });
+            let volumes_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("volumes"),
+                size: vol_cap_bytes,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+                mapped_at_creation: false,
+            });
+            let uniforms_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("uniforms"),
+                size: 16,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            let readback_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("gradient readback"),
+                size: rb_cap_bytes,
+                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                mapped_at_creation: false,
+            });
+            let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("gradient bind group"),
+                layout: &self.layout,
+                entries: &[
+                    bind(0, &uniforms_buffer),
+                    bind(1, &positions_buffer),
+                    bind(2, &velocities_buffer),
+                    bind(3, &tets_buffer),
+                    bind(4, &jacobians_buffer),
+                    bind(5, &volumes_buffer),
+                ],
+            });
+            *guard = Some(KernelScratch {
+                point_cap,
+                tet_cap,
+                positions_buffer,
+                velocities_buffer,
+                tets_buffer,
+                jacobians_buffer,
+                volumes_buffer,
+                uniforms_buffer,
+                readback_buffer,
+                bind_group,
+            });
+        }
+
+        let scratch = guard.as_ref().expect("scratch initialized");
+        let mut uniform_bytes = [0u8; 8];
+        uniform_bytes[0..4].copy_from_slice(&(tets.len() as u32).to_le_bytes());
+        uniform_bytes[4..8].copy_from_slice(&grid_stride.to_le_bytes());
+        self.queue
+            .write_buffer(&scratch.positions_buffer, 0, bytemuck::cast_slice(positions));
+        self.queue.write_buffer(
+            &scratch.velocities_buffer,
+            0,
+            bytemuck::cast_slice(velocities),
+        );
+        self.queue
+            .write_buffer(&scratch.tets_buffer, 0, bytemuck::cast_slice(tets));
+        self.queue
+            .write_buffer(&scratch.uniforms_buffer, 0, &uniform_bytes);
+
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("gradient encoder"),
         });
@@ -671,21 +768,39 @@ impl GpuFlow {
             timestamp_writes: None,
         });
         pass.set_pipeline(&self.pipeline);
-        pass.set_bind_group(0, &bind_group, &[]);
+        pass.set_bind_group(0, &scratch.bind_group, &[]);
         pass.dispatch_workgroups(workgroups_x, workgroups_y, 1);
         drop(pass);
-        encoder.copy_buffer_to_buffer(&jacobians_buffer, 0, &readback, 0, jacobian_bytes);
-        encoder.copy_buffer_to_buffer(&volumes_buffer, 0, &readback, jacobian_bytes, volume_bytes);
-        self.queue.submit([encoder.finish()]);
+        encoder.copy_buffer_to_buffer(
+            &scratch.jacobians_buffer,
+            0,
+            &scratch.readback_buffer,
+            0,
+            jacobian_bytes,
+        );
+        encoder.copy_buffer_to_buffer(
+            &scratch.volumes_buffer,
+            0,
+            &scratch.readback_buffer,
+            jacobian_bytes,
+            volume_bytes,
+        );
+        let submission = self.queue.submit([encoder.finish()]);
         let jac_len = tets.len() * 9 * 4;
         let vol_start = jacobian_bytes as usize;
         let vol_len = tets.len() * 4;
-        map_buffer_sync(device, &readback, total_readback_bytes, |data| {
-            let jacobians: Vec<f32> = bytemuck::cast_slice(&data[..jac_len]).to_vec();
-            let volumes: Vec<f32> =
-                bytemuck::cast_slice(&data[vol_start..vol_start + vol_len]).to_vec();
-            (jacobians, volumes)
-        })
+        map_buffer_sync(
+            device,
+            &scratch.readback_buffer,
+            total_readback_bytes,
+            Some(submission),
+            |data| {
+                let jacobians: &[f32] = bytemuck::cast_slice(&data[..jac_len]);
+                let volumes: &[f32] =
+                    bytemuck::cast_slice(&data[vol_start..vol_start + vol_len]);
+                consume(jacobians, volumes)
+            },
+        )
     }
 }
 
@@ -730,6 +845,7 @@ fn map_buffer_sync<T>(
     device: &wgpu::Device,
     buffer: &wgpu::Buffer,
     byte_len: u64,
+    submission_index: Option<wgpu::SubmissionIndex>,
     read: impl FnOnce(&[u8]) -> T,
 ) -> Result<T, GpuError> {
     // Synchronous readback (`poll(Wait)` + blocking channel recv)
@@ -737,7 +853,7 @@ fn map_buffer_sync<T>(
     // `read_f32_buffer_async` through their executor.
     #[cfg(target_family = "wasm")]
     {
-        let _ = (device, buffer, byte_len, read);
+        let _ = (device, buffer, byte_len, submission_index, read);
         return Err(GpuError::Readback(
             "blocking GPU readback unsupported on wasm; use read_f32_buffer_async".to_string(),
         ));
@@ -750,7 +866,7 @@ fn map_buffer_sync<T>(
             let _ = sender.send(result);
         });
         let _ = device.poll(wgpu::PollType::Wait {
-            submission_index: None,
+            submission_index,
             timeout: Some(std::time::Duration::from_secs(10)),
         });
         match receiver.recv_timeout(std::time::Duration::from_secs(10)) {
@@ -909,21 +1025,29 @@ struct PointUniforms {
 
 fn tet_jacobian(tet_index: u32, nodes: vec4<u32>, volume_out: ptr<function, f32>) -> mat3x3<f32> {
     let base = tet_index * 3u;
-    let volume = tet_geo[base].w;
+    let geo0 = tet_geo[base];
+    let volume = geo0.w;
     *volume_out = 0.0;
+    let v0_full = velocities[nodes.x];
+    let v1_full = velocities[nodes.y];
+    let v2_full = velocities[nodes.z];
+    let v3_full = velocities[nodes.w];
     if (volume == 0.0 ||
-        velocities[nodes.x].w == 0.0 || velocities[nodes.y].w == 0.0 ||
-        velocities[nodes.z].w == 0.0 || velocities[nodes.w].w == 0.0) {
+        v0_full.w == 0.0 || v1_full.w == 0.0 ||
+        v2_full.w == 0.0 || v3_full.w == 0.0) {
         return mat3x3<f32>(vec3<f32>(0.0), vec3<f32>(0.0), vec3<f32>(0.0));
     }
-    let inv_t = mat3x3<f32>(tet_geo[base].xyz, tet_geo[base + 1u].xyz, tet_geo[base + 2u].xyz);
-    let v0 = velocities[nodes.x].xyz;
+    let inv_t = mat3x3<f32>(geo0.xyz, tet_geo[base + 1u].xyz, tet_geo[base + 2u].xyz);
+    let v0 = v0_full.xyz;
+    let v1 = v1_full.xyz;
+    let v2 = v2_full.xyz;
+    let v3 = v3_full.xyz;
     var jac = mat3x3<f32>(vec3<f32>(0.0), vec3<f32>(0.0), vec3<f32>(0.0));
     for (var component: u32 = 0u; component < 3u; component = component + 1u) {
         let dv = vec3<f32>(
-            velocities[nodes.y][component] - v0[component],
-            velocities[nodes.z][component] - v0[component],
-            velocities[nodes.w][component] - v0[component],
+            v1[component] - v0[component],
+            v2[component] - v0[component],
+            v3[component] - v0[component],
         );
         let g = inv_t * dv;
         if (!all(abs(g) <= vec3<f32>(3.402823e38))) {
@@ -1652,51 +1776,84 @@ impl PreparedFlow {
         plan
     }
 
-    fn finish_readback(&mut self, plan: ReadbackPlan) -> Result<DataSet, TransformError> {
-        let (fields, vorticity_valid) =
-            map_buffer_sync(&self.device, &self.readback_buffer, plan.total_bytes, |data| {
-                let mut fields: Vec<(Field, &str, &str)> = Vec::new();
+    fn finish_readback(
+        &mut self,
+        plan: ReadbackPlan,
+        submission: wgpu::SubmissionIndex,
+    ) -> Result<DataSet, TransformError> {
+        let (fields, vorticity_valid, all_valid) = map_buffer_sync(
+            &self.device,
+            &self.readback_buffer,
+            plan.total_bytes,
+            Some(submission),
+            |data| {
+                let mut fields: Vec<(Field, &str, &str)> = Vec::with_capacity(3);
                 let mut vorticity_valid: Option<Vec<bool>> = None;
+                let mut all_valid = true;
                 if let Some((start, end)) = plan.vorticity {
                     let flat: &[f32] = bytemuck::cast_slice(&data[start..end]);
                     let chunks = flat.as_chunks::<4>().0;
                     let mut vecs = Vec::with_capacity(chunks.len());
-                    let mut valid = Vec::with_capacity(chunks.len());
+                    let mut any_invalid = false;
                     for c in chunks {
-                        vecs.push([f64::from(c[0]), f64::from(c[1]), f64::from(c[2])]);
-                        valid.push(c[3] > 0.0);
+                        let v0 = f64::from(c[0]);
+                        let v1 = f64::from(c[1]);
+                        let v2 = f64::from(c[2]);
+                        vecs.push([v0, v1, v2]);
+                        if !(c[3] > 0.0 && v0.is_finite() && v1.is_finite() && v2.is_finite()) {
+                            any_invalid = true;
+                        }
+                    }
+                    if any_invalid {
+                        all_valid = false;
+                        vorticity_valid = Some(chunks.iter().map(|c| c[3] > 0.0).collect());
                     }
                     fields.push((Field::vector("vorticity", vecs), "Vorticity", "1/s"));
-                    vorticity_valid = Some(valid);
                 }
                 // Unsupported points carry quiet NaN directly in `q_values` and `divergence`,
                 // so `validity::finish` recovers exact validity masks without reading `vorticity_buffer`.
                 if let Some((start, end)) = plan.q {
-                    let q: &[f32] = bytemuck::cast_slice(&data[start..end]);
-                    fields.push((
-                        Field::scalar(
-                            "q_criterion",
-                            q.iter().map(|v| f64::from(*v)).collect::<Vec<_>>(),
-                        ),
-                        "Q-criterion",
-                        "1/s^2",
-                    ));
+                    let q_slice: &[f32] = bytemuck::cast_slice(&data[start..end]);
+                    let mut q_vals = Vec::with_capacity(q_slice.len());
+                    for &v in q_slice {
+                        let f = f64::from(v);
+                        if !f.is_finite() {
+                            all_valid = false;
+                        }
+                        q_vals.push(f);
+                    }
+                    fields.push((Field::scalar("q_criterion", q_vals), "Q-criterion", "1/s^2"));
                 }
                 if let Some((start, end)) = plan.divergence {
-                    let divergence: &[f32] = bytemuck::cast_slice(&data[start..end]);
-                    fields.push((
-                        Field::scalar(
-                            "divergence",
-                            divergence.iter().map(|v| f64::from(*v)).collect::<Vec<_>>(),
-                        ),
-                        "Divergence",
-                        "1/s",
-                    ));
+                    let div_slice: &[f32] = bytemuck::cast_slice(&data[start..end]);
+                    let mut div_vals = Vec::with_capacity(div_slice.len());
+                    for &v in div_slice {
+                        let f = f64::from(v);
+                        if !f.is_finite() {
+                            all_valid = false;
+                        }
+                        div_vals.push(f);
+                    }
+                    fields.push((Field::scalar("divergence", div_vals), "Divergence", "1/s"));
                 }
-                (fields, vorticity_valid)
-            })
-            .map_err(|e| TransformError::Degenerate(e.to_string()))?;
+                (fields, vorticity_valid, all_valid)
+            },
+        )
+        .map_err(|e| TransformError::Degenerate(e.to_string()))?;
         self.readback_bytes = self.readback_bytes.saturating_add(plan.total_bytes);
+        if all_valid {
+            let mut result = self.base.clone();
+            for (mut field, label, unit) in fields {
+                field.label = label.into();
+                field.unit = Some(unit.into());
+                field.valid = None;
+                result
+                    .point_data
+                    .retain(|existing| existing.name != field.name);
+                result.point_data.push(field);
+            }
+            return Ok(result);
+        }
         Ok(append_diagnostics(&self.base, fields, |point| {
             vorticity_valid.as_ref().is_none_or(|valid| valid[point])
         }))
@@ -1743,8 +1900,8 @@ impl PreparedFlow {
                 label: Some("point diagnostics readback encoder"),
             });
         let plan = self.encode_readback_copies(&mut encoder, outputs);
-        self.queue.submit([encoder.finish()]);
-        self.finish_readback(plan)
+        let submission = self.queue.submit([encoder.finish()]);
+        self.finish_readback(plan, submission)
     }
 
     /// Recomputes diagnostics, optionally with a new velocity field.
@@ -1787,9 +1944,9 @@ impl PreparedFlow {
             });
         self.encode_compute(&mut encoder);
         let plan = self.encode_readback_copies(&mut encoder, outputs);
-        self.queue.submit([encoder.finish()]);
+        let submission = self.queue.submit([encoder.finish()]);
         self.dispatches = self.dispatches.saturating_add(1);
-        self.finish_readback(plan)
+        self.finish_readback(plan, submission)
     }
 }
 

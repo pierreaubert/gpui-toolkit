@@ -61,29 +61,25 @@ impl ComponentShowcase {
                         Button::new("btn-primary", "Primary")
                             .variant(ButtonVariant::Primary)
                             .size(ButtonSize::Md)
-                            .theme(button_theme.clone())
-                            .build(),
+                            .theme(button_theme.clone()),
                     )
                     .child(
                         Button::new("btn-secondary", "Secondary")
                             .variant(ButtonVariant::Secondary)
                             .size(ButtonSize::Md)
-                            .theme(button_theme.clone())
-                            .build(),
+                            .theme(button_theme.clone()),
                     )
                     .child(
                         Button::new("btn-ghost", "Ghost")
                             .variant(ButtonVariant::Ghost)
                             .size(ButtonSize::Md)
-                            .theme(button_theme.clone())
-                            .build(),
+                            .theme(button_theme.clone()),
                     )
                     .child(
                         Button::new("btn-destructive", "Destructive")
                             .variant(ButtonVariant::Destructive)
                             .size(ButtonSize::Md)
-                            .theme(button_theme.clone())
-                            .build(),
+                            .theme(button_theme.clone()),
                     )
                     .build(),
             )
@@ -95,29 +91,25 @@ impl ComponentShowcase {
                         Button::new("btn-xs", "XS")
                             .variant(ButtonVariant::Primary)
                             .size(ButtonSize::Xs)
-                            .theme(button_theme.clone())
-                            .build(),
+                            .theme(button_theme.clone()),
                     )
                     .child(
                         Button::new("btn-sm", "Small")
                             .variant(ButtonVariant::Primary)
                             .size(ButtonSize::Sm)
-                            .theme(button_theme.clone())
-                            .build(),
+                            .theme(button_theme.clone()),
                     )
                     .child(
                         Button::new("btn-md", "Medium")
                             .variant(ButtonVariant::Primary)
                             .size(ButtonSize::Md)
-                            .theme(button_theme.clone())
-                            .build(),
+                            .theme(button_theme.clone()),
                     )
                     .child(
                         Button::new("btn-lg", "Large")
                             .variant(ButtonVariant::Primary)
                             .size(ButtonSize::Lg)
-                            .theme(button_theme)
-                            .build(),
+                            .theme(button_theme.clone()),
                     )
                     .build(),
             )
@@ -129,7 +121,7 @@ impl ComponentShowcase {
                         Button::new("btn-disabled", "Disabled")
                             .variant(ButtonVariant::Primary)
                             .disabled(true)
-                            .build(),
+                            .theme(button_theme),
                     )
                     .build(),
             )
@@ -222,7 +214,7 @@ impl ComponentShowcase {
                                     ))
                                     .build(),
                             )
-                            .style(|card| card.w(px(200.0)).p_4()),
+                            .style(|card| card.w(rems(12.5)).p_4()),
                     )
                     .child(
                         Card::new()
@@ -235,11 +227,11 @@ impl ComponentShowcase {
                                         Button::new("card-btn", "Action")
                                             .variant(ButtonVariant::Primary)
                                             .size(ButtonSize::Sm)
-                                            .build(),
+                                            .theme(self.button_theme.clone()),
                                     )
                                     .build(),
                             )
-                            .style(|card| card.w(px(200.0)).p_4()),
+                            .style(|card| card.w(rems(12.5)).p_4()),
                     )
                     .build(),
             )
@@ -318,8 +310,8 @@ impl ComponentShowcase {
             .spacing(StackSpacing::Xs)
             .child(
                 div()
-                    .w(px(60.0))
-                    .h(px(40.0))
+                    .w(rems(3.75))
+                    .h(rems(2.5))
                     .rounded_md()
                     .bg(color.to_rgba())
                     .border_1()
@@ -384,11 +376,11 @@ impl ComponentShowcase {
                     .child(
                         HStack::new()
                             .spacing(StackSpacing::Sm)
-                            .child(div().w(px(250.0)).child(
+                            .child(div().w(rems(15.625)).child(
                                 SearchBar::new("search-demo").placeholder("Search albums..."),
                             ))
                             .child(
-                                div().w(px(200.0)).child(
+                                div().w(rems(12.5)).child(
                                     SearchBar::new("search-filled")
                                         .value("Beethoven")
                                         .size(SearchBarSize::Sm),
@@ -430,7 +422,7 @@ impl Render for ComponentShowcase {
         let border = self.theme.border.to_rgba();
 
         div().size_full().bg(bg).p_4().child(
-            div().max_w(px(1200.0)).mx_auto().child(
+            div().max_w(rems(75.0)).mx_auto().child(
                 VStack::new()
                     .spacing(StackSpacing::Xl)
                     // Color swatches first

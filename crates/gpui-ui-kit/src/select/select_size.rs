@@ -12,6 +12,17 @@ pub enum SelectSize {
     Lg,
 }
 
+impl From<SelectSize> for crate::ComponentSize {
+    fn from(size: SelectSize) -> Self {
+        match size {
+            SelectSize::Xs => Self::Xs,
+            SelectSize::Sm => Self::Sm,
+            SelectSize::Md => Self::Md,
+            SelectSize::Lg => Self::Lg,
+        }
+    }
+}
+
 impl From<crate::ComponentSize> for SelectSize {
     fn from(size: crate::ComponentSize) -> Self {
         match size {

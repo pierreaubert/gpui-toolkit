@@ -49,8 +49,8 @@ impl ThemeShowcase {
 
         div()
             .w_full()
-            .px(px(ds.spacing.card_padding * 1.5))
-            .py(px(ds.spacing.card_padding))
+            .px(rems(ds.spacing.card_padding * 1.5 / 16.0))
+            .py(rems(ds.spacing.card_padding / 16.0))
             .bg(theme.background_secondary.to_rgba())
             .border_b_1()
             .border_color(theme.border.to_rgba())
@@ -79,10 +79,9 @@ impl ThemeShowcase {
                                     } else {
                                         ButtonVariant::Ghost
                                     })
-                                    .size(ButtonSize::Md)
+                                    .size(ButtonSize::Sm)
                                     .theme(button_theme.clone())
-                                    .build()
-                                    .on_click(cx.listener({
+                                    .on_click_event(cx.listener({
                                         let preset = *preset;
                                         move |this, _: &ClickEvent, _window, cx| {
                                             this.set_theme(preset, cx);

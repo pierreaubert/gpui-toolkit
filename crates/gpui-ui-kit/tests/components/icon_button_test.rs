@@ -35,19 +35,23 @@ fn test_icon_button_all_sizes() {
 
 #[test]
 fn test_icon_button_size_values() {
-    // Sizes are in rems so the click target scales with window.set_rem_size
-    // (font zoom). Sm/Md/Lg/Xl all meet WCAG 2.5.8 24×24 at 1× zoom; Xs is
-    // intentionally below that floor for dense / chart-internal use.
-    // If you change the rem mapping, audit every IconButton call site in
-    // app-gpui — Sm and Md are visually identical at 1× zoom on purpose,
-    // so changes propagate to footer-transport, dialog-close, and other
-    // IconButton::Sm sites.
-    assert_eq!(IconButtonSize::Xs.size(), gpui::rems(1.0));
-    assert_eq!(IconButtonSize::Sm.size(), gpui::rems(1.5));
-    assert_eq!(IconButtonSize::Md.size(), gpui::rems(1.5));
-    assert_eq!(IconButtonSize::Lg.size(), gpui::rems(2.0));
-    assert_eq!(IconButtonSize::Xl.size(), gpui::rems(3.0));
+    // Sizes are in rems derived from DesignSystem::control_heights so the
+    // click target scales with window.set_rem_size (font zoom) and matches
+    // Button/Select/Input/NumberInput/ButtonSet at every tier.
+    assert_eq!(IconButtonSize::Xs.size(), gpui::rems(24.0 / 16.0));
+    assert_eq!(IconButtonSize::Sm.size(), gpui::rems(28.0 / 16.0));
+    assert_eq!(IconButtonSize::Md.size(), gpui::rems(34.0 / 16.0));
+    assert_eq!(IconButtonSize::Lg.size(), gpui::rems(40.0 / 16.0));
+    assert_eq!(IconButtonSize::Xl.size(), gpui::rems(48.0 / 16.0));
     assert_eq!(IconButtonSize::Custom(40).size(), gpui::rems(2.5));
+
+    // Parameterized via DesignSystem::control_heights so presets can tune them.
+    let mut custom = gpui_design::DesignSystem::neutral();
+    custom.control_heights.sm = 30.0;
+    assert_eq!(
+        IconButtonSize::Sm.size_with_design(&custom),
+        gpui::rems(30.0 / 16.0)
+    );
 }
 
 #[test]

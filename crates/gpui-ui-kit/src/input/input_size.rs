@@ -12,6 +12,17 @@ pub enum InputSize {
     Lg,
 }
 
+impl From<InputSize> for crate::ComponentSize {
+    fn from(size: InputSize) -> Self {
+        match size {
+            InputSize::Xs => Self::Xs,
+            InputSize::Sm => Self::Sm,
+            InputSize::Md => Self::Md,
+            InputSize::Lg => Self::Lg,
+        }
+    }
+}
+
 impl From<crate::ComponentSize> for InputSize {
     fn from(size: crate::ComponentSize) -> Self {
         match size {

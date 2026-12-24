@@ -88,47 +88,44 @@ pub struct IconButtonTheme {
     pub border: Rgba,
 }
 
-/// `IconButton` size variants. Sizes are returned as `Rems` so the click
-/// target scales with `window.set_rem_size` (font zoom). The `Sm`, `Md`,
-/// `Lg`, and `Xl` variants all meet the WCAG 2.5.8 24×24 minimum target
-/// size at 1× zoom; `Xs` (1.0 rem ≈ 16 px) is intentionally below the
-/// floor and reserved for dense chrome / chart-internal use where the
-/// WCAG target rule is informational at small viewports. Prefer `Sm`
-/// (or `Md`) anywhere a user can reasonably hit the button with a mouse
-/// or touch.
+/// `IconButton` size variants. Sizes are returned as `Rems` derived from
+/// `DesignSystem::control_heights` so the click target scales with
+/// `window.set_rem_size` (font zoom) and aligns with `Button`, `Select`,
+/// `Input`, `NumberInput`, and `ButtonSet` at every size tier. All named
+/// variants (`Xs` through `Xl`) meet the WCAG 2.5.8 24×24 minimum target size
+/// at 1× zoom.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum IconButtonSize {
-    /// Extra small (1.0 rem ≈ 16 px) — dense chrome / chart internals.
-    /// Below the WCAG 24×24 floor; do not use for primary controls.
+    /// Extra small (1.5 rem = 24 px in the Neutral preset) — meets the WCAG 24×24 floor.
     Xs,
-    /// Small (1.5 rem ≈ 24 px) — meets the WCAG floor.
+    /// Small (1.75 rem = 28 px in the Neutral preset).
     Sm,
-    /// Medium (1.5 rem ≈ 24 px, default) — meets the WCAG floor.
+    /// Medium (2.125 rem = 34 px in the Neutral preset, default).
     #[default]
     Md,
-    /// Large (2.0 rem ≈ 32 px).
+    /// Large (2.5 rem = 40 px in the Neutral preset).
     Lg,
-    /// Extra large (3.0 rem ≈ 48 px).
+    /// Extra large (3.0 rem = 48 px in the Neutral preset).
     Xl,
     /// Custom size, expressed in rems × 16 (i.e. logical px at 1× zoom).
     Custom(u32),
 }
 
 impl IconButtonSize {
-    /// Get the click-target size in rems. The default GPUI rem is 16 px,
-    /// so the table maps to 16 / 24 / 24 / 32 / 48 logical px at 1× zoom
+    /// Get the click-target size in rems from `DesignSystem::control_heights`.
+    /// At the Neutral preset (16 px rem), this maps to 24 / 28 / 34 / 40 / 48 px
     /// and scales linearly with font zoom.
     pub fn size(&self) -> Rems {
         self.size_with_design(&DesignSystem::neutral())
     }
 
-    fn size_with_design(&self, design: &DesignSystem) -> Rems {
+    pub fn size_with_design(&self, design: &DesignSystem) -> Rems {
         match self {
-            IconButtonSize::Xs => rems(design.interaction.min_touch_target * 0.5 / 16.0),
-            IconButtonSize::Sm => rems(design.interaction.min_touch_target * 0.75 / 16.0),
-            IconButtonSize::Md => rems(design.interaction.min_touch_target * 0.75 / 16.0),
-            IconButtonSize::Lg => rems(design.interaction.min_touch_target / 16.0),
-            IconButtonSize::Xl => rems(design.interaction.min_touch_target * 1.5 / 16.0),
+            IconButtonSize::Xs => crate::ComponentSize::Xs.control_height_rems(design),
+            IconButtonSize::Sm => crate::ComponentSize::Sm.control_height_rems(design),
+            IconButtonSize::Md => crate::ComponentSize::Md.control_height_rems(design),
+            IconButtonSize::Lg => crate::ComponentSize::Lg.control_height_rems(design),
+            IconButtonSize::Xl => crate::ComponentSize::Xl.control_height_rems(design),
             IconButtonSize::Custom(size) => rems(*size as f32 / 16.0),
         }
     }
@@ -190,6 +187,7 @@ pub struct IconButton {
     selected: bool,
     rounded_full: bool,
     padding: Option<Pixels>,
+    focus_handle: Option<FocusHandle>,
     theme: Option<IconButtonTheme>,
     design: Option<Arc<DesignSystem>>,
     on_click: Option<Rc<dyn Fn(&ClickEvent, &mut Window, &mut App) + 'static>>,
@@ -209,6 +207,7 @@ impl IconButton {
             selected: false,
             rounded_full: false,
             padding: None,
+            focus_handle: None,
             theme: None,
             design: None,
             on_click: None,
@@ -228,6 +227,7 @@ impl IconButton {
             selected: false,
             rounded_full: false,
             padding: None,
+            focus_handle: None,
             theme: None,
             design: None,
             on_click: None,
@@ -294,6 +294,12 @@ impl IconButton {
     /// Set custom padding (overrides default size-based padding)
     pub fn padding(mut self, padding: Pixels) -> Self {
         self.padding = Some(padding);
+        self
+    }
+
+    /// Supply a caller-owned focus handle for keyboard focus coordination.
+    pub fn focus_handle(mut self, handle: FocusHandle) -> Self {
+        self.focus_handle = Some(handle);
         self
     }
 
@@ -465,22 +471,30 @@ impl RenderOnce for IconButton {
         });
 
         // Capture pieces needed for keyboard activation before `self` is
-        // moved into `build_with_theme`. Resolve design and focus handle
-        // first because they need `&mut App`; theme is borrowed afterwards.
-        // Same convention as button.rs: direct `build_with_theme` callers
-        // bypass focus registration just like they bypass accessibility
+        // moved into `build_with_theme_and_design`. Resolve design and focus
+        // handle first because they need `&mut App`; theme is borrowed
+        // afterwards. Same convention as button.rs: direct `build_with_theme`
+        // callers bypass focus registration just like they bypass accessibility
         // registration today (per gpui-ui-kit/CLAUDE.md).
-        let focus_handle = icon_button_focus_handle(&self.id, cx);
-        let disabled = self.disabled;
-        let on_click_for_kbd = self.on_click.clone();
-        let design = crate::design::resolve_design(self.design.clone(), cx);
+        let mut this = self;
+        let focus_handle = this
+            .focus_handle
+            .take()
+            .unwrap_or_else(|| icon_button_focus_handle(&this.id, cx))
+            .tab_stop(!this.disabled);
+        let disabled = this.disabled;
+        let on_click_for_kbd = this.on_click.clone();
+        let design = crate::design::resolve_design(this.design.clone(), cx);
 
         let global_theme = cx.theme();
         let icon_theme = IconButtonTheme::from(global_theme.as_ref());
-        let focus_ring_color = icon_theme.focus_ring;
-        let mut el = self
+        let focus_ring_color = this
+            .theme
+            .as_ref()
+            .map_or(icon_theme.focus_ring, |theme| theme.focus_ring);
+        let mut el = this
             .build_with_theme_and_design(global_theme.as_ref(), &icon_theme, &design)
-            .track_focus(&focus_handle)
+            .track_focus_element(&focus_handle)
             // CSS `:focus-visible` analogue — only renders when reached via
             // keyboard. Layered 2px focus border on top of the (optional)
             // 1px outline-variant border.

@@ -22,8 +22,10 @@ use gpui::prelude::{
 };
 use gpui::{
     App, Div, ElementId, FocusHandle, FontWeight, MouseButton, ScrollHandle, SharedString,
-    Subscription, Window, WindowId, deferred, div, px,
+    Subscription, Window, WindowId, deferred, div, px, rems,
 };
+use gpui_design::DesignSystem;
+use std::sync::Arc;
 use rustc_hash::FxHashMap;
 use std::cell::RefCell;
 use std::collections::VecDeque;
@@ -151,6 +153,7 @@ pub struct Select {
     dropdown_max_height: f32,
     width: Option<f32>,
     theme: Option<SelectTheme>,
+    design: Option<Arc<DesignSystem>>,
     on_change: Option<Box<dyn Fn(&SharedString, &mut Window, &mut App) + 'static>>,
     on_toggle: Option<Box<dyn Fn(bool, &mut Window, &mut App) + 'static>>,
     on_highlight: Option<Box<dyn Fn(Option<usize>, &mut Window, &mut App) + 'static>>,
@@ -177,6 +180,7 @@ impl Select {
             dropdown_max_height: 200.0,
             width: None,
             theme: None,
+            design: None,
             on_change: None,
             on_toggle: None,
             on_highlight: None,
@@ -294,6 +298,12 @@ impl Select {
         self
     }
 
+    /// Override the design system used for control height and spacing tokens.
+    pub fn design(mut self, design: impl Into<Arc<DesignSystem>>) -> Self {
+        self.design = Some(design.into());
+        self
+    }
+
     /// Set change handler
     pub fn on_change(
         mut self,
@@ -350,11 +360,13 @@ impl Select {
         let native_props = AriaProps::with_role(self.aria_role.unwrap_or(AriaRole::Combobox))
             .state(AriaState::Expanded(self.is_open))
             .maybe_state(self.disabled, AriaState::Disabled);
-        let (py, _text_size_class) = match self.size {
-            SelectSize::Xs => (px(2.0), "xs"),
-            SelectSize::Sm => (px(4.0), "sm"),
-            SelectSize::Md => (px(6.0), "md"),
-            SelectSize::Lg => (px(12.0), "lg"),
+        let design = crate::design::resolve_design(self.design.clone(), cx);
+        let min_height = crate::ComponentSize::from(self.size).control_height_rems(&design);
+        let py = match self.size {
+            SelectSize::Xs => rems(design.spacing.control_padding_y * 0.25 / 16.0),
+            SelectSize::Sm => rems(design.spacing.control_padding_y * 0.35 / 16.0),
+            SelectSize::Md => rems(design.spacing.control_padding_y * 0.5 / 16.0),
+            SelectSize::Lg => rems(design.spacing.control_padding_y * 0.75 / 16.0),
         };
 
         let mut container = div().relative().flex().flex_col().gap_1();
@@ -415,6 +427,7 @@ impl Select {
             .flex()
             .items_center()
             .justify_between()
+            .min_h(min_height)
             .px_3()
             .when(self.width.is_some(), gpui::Styled::px_1)
             .py(py)
@@ -432,7 +445,7 @@ impl Select {
             SelectSize::Xs => trigger.text_xs(),
             SelectSize::Sm => trigger.text_xs(),
             SelectSize::Md => trigger.text_sm(),
-            SelectSize::Lg => trigger,
+            SelectSize::Lg => trigger.text_base(),
         };
 
         // Convert handlers to Rc upfront so we can use them in closures

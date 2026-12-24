@@ -72,10 +72,12 @@ use gpui::{
     MouseUpEvent, Pixels, Render, Rgba, ShapedLine, SharedString, Subscription, UTF16Selection,
     WeakEntity, Window, WindowId, div, px,
 };
+use gpui_design::DesignSystem;
 use rustc_hash::FxHashMap;
 use std::cell::{Cell, RefCell};
 use std::ops::Range;
 use std::rc::Rc;
+use std::sync::Arc;
 
 thread_local! {
     static FOCUS_HANDLES: RefCell<FxHashMap<ElementId, FocusHandle>> = RefCell::new(FxHashMap::default());
@@ -157,6 +159,7 @@ pub struct Input {
     text_color: Option<Rgba>,
     border_color: Option<Rgba>,
     placeholder_color: Option<Rgba>,
+    design: Option<Arc<DesignSystem>>,
     /// Called when an edit commits a changed value (Enter or focus loss;
     /// multiline inputs only commit on Enter)
     on_change: Option<Rc<dyn Fn(&str, &mut Window, &mut App) + 'static>>,
@@ -224,6 +227,7 @@ impl Input {
             text_color: None,
             border_color: None,
             placeholder_color: None,
+            design: None,
             on_change: None,
             on_submit: None,
             on_edit_start: None,
@@ -444,6 +448,12 @@ impl Input {
         handler: impl Fn(InputSelection, &mut Window, &mut App) + 'static,
     ) -> Self {
         self.on_selection_change = Some(Rc::new(handler));
+        self
+    }
+
+    /// Override the design system used for control height and spacing tokens.
+    pub fn design(mut self, design: impl Into<Arc<DesignSystem>>) -> Self {
+        self.design = Some(design.into());
         self
     }
 
@@ -1675,11 +1685,13 @@ impl Render for InputEntity {
         let global_theme = cx.theme();
         let theme = InputTheme::from(global_theme.as_ref());
 
-        let (py, _text_size_class) = match props.size {
-            InputSize::Xs => (px(2.0), "text_xs"),
-            InputSize::Sm => (px(4.0), "text_xs"),
-            InputSize::Md => (px(8.0), "text_sm"),
-            InputSize::Lg => (px(12.0), "text_base"),
+        let design = crate::design::resolve_design(props.design.clone(), cx);
+        let min_height = crate::ComponentSize::from(props.size).control_height_rems(&design);
+        let py = match props.size {
+            InputSize::Xs => gpui::rems(design.spacing.control_padding_y * 0.25 / 16.0),
+            InputSize::Sm => gpui::rems(design.spacing.control_padding_y * 0.35 / 16.0),
+            InputSize::Md => gpui::rems(design.spacing.control_padding_y * 0.5 / 16.0),
+            InputSize::Lg => gpui::rems(design.spacing.control_padding_y * 0.75 / 16.0),
         };
 
         let effective_error = props.effective_error();
@@ -1737,6 +1749,7 @@ impl Render for InputEntity {
             .flex()
             .items_center()
             .gap_2()
+            .min_h(min_height)
             .px(props.horizontal_padding.unwrap_or(gpui::rems(0.75)))
             .py(py)
             .rounded_md()
@@ -1836,7 +1849,7 @@ impl Render for InputEntity {
             InputSize::Xs => text_el.text_xs(),
             InputSize::Sm => text_el.text_xs(),
             InputSize::Md => text_el.text_sm(),
-            InputSize::Lg => text_el,
+            InputSize::Lg => text_el.text_base(),
         };
 
         if props.multiline {

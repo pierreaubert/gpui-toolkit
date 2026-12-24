@@ -24,6 +24,7 @@ use crate::theme::{ThemeExt, glow_shadow};
 use gpui::prelude::{InteractiveElement, IntoElement, ParentElement, RenderOnce, Styled};
 use gpui::{
     AnyElement, App, Div, ElementId, MouseButton, Rgba, SharedString, Stateful, Window, div, px,
+    rems,
 };
 use gpui_design::DesignSystem;
 use std::sync::Arc;
@@ -66,6 +67,17 @@ pub enum ButtonSetSize {
     Md,
     /// Large
     Lg,
+}
+
+impl From<ButtonSetSize> for crate::ComponentSize {
+    fn from(size: ButtonSetSize) -> Self {
+        match size {
+            ButtonSetSize::Xs => Self::Xs,
+            ButtonSetSize::Sm => Self::Sm,
+            ButtonSetSize::Md => Self::Md,
+            ButtonSetSize::Lg => Self::Lg,
+        }
+    }
 }
 
 impl From<crate::ComponentSize> for ButtonSetSize {
@@ -205,26 +217,23 @@ impl ButtonSet {
 
     /// Build into element
     fn build(self, theme: &ButtonSetTheme, design: &DesignSystem, cx: &mut App) -> Stateful<Div> {
-        let (px_val, py_val, text_size) = match self.size {
+        let min_height = crate::ComponentSize::from(self.size).control_height_rems(design);
+        let (px_val, py_val) = match self.size {
             ButtonSetSize::Xs => (
-                px(design.spacing.grid_unit * 1.5),
-                px(design.spacing.grid_unit * 0.5),
-                px(design.typography.small_size),
+                rems(design.spacing.control_padding_x * 0.5 / 16.0),
+                rems(design.spacing.control_padding_y * 0.25 / 16.0),
             ),
             ButtonSetSize::Sm => (
-                px(design.spacing.control_gap),
-                px(design.spacing.grid_unit),
-                px(design.typography.base_size),
+                rems(design.spacing.control_padding_x * 0.7 / 16.0),
+                rems(design.spacing.control_padding_y * 0.35 / 16.0),
             ),
             ButtonSetSize::Md => (
-                px(design.spacing.control_padding_x),
-                px(design.spacing.grid_unit * 1.5),
-                px(design.typography.base_size),
+                rems(design.spacing.control_padding_x / 16.0),
+                rems(design.spacing.control_padding_y * 0.5 / 16.0),
             ),
             ButtonSetSize::Lg => (
-                px(design.spacing.section_gap),
-                px(design.spacing.control_padding_y),
-                px(design.typography.large_size),
+                rems(design.spacing.control_padding_x * 1.5 / 16.0),
+                rems(design.spacing.control_padding_y * 0.75 / 16.0),
             ),
         };
 
@@ -243,6 +252,8 @@ impl ButtonSet {
             .id(self.id)
             .flex()
             .flex_row()
+            .items_stretch()
+            .min_h(min_height)
             .border_1()
             .border_color(theme.border)
             .rounded(border_radius);
@@ -292,24 +303,30 @@ impl ButtonSet {
                 .flex()
                 .items_center()
                 .justify_center()
-                .gap(px(design.spacing.grid_unit))
+                .gap(rems(design.spacing.grid_unit / 16.0))
                 .px(px_val)
                 .py(py_val)
                 .bg(bg)
                 .text_color(text_color)
-                .text_size(text_size)
                 .cursor_pointer();
 
+            button = match self.size {
+                ButtonSetSize::Xs | ButtonSetSize::Sm => button.text_xs(),
+                ButtonSetSize::Md => button.text_sm(),
+                ButtonSetSize::Lg => button.text_base(),
+            };
+
             // Apply border radius only to first and last buttons
+            let inner_radius = (border_radius - px(1.0)).max(px(0.0));
             if is_first && is_last {
                 // Single button - round all corners (but slightly less due to container)
-                button = button.rounded(border_radius - px(1.0));
+                button = button.rounded(inner_radius);
             } else if is_first {
                 // First button - round left corners only
-                button = button.rounded_l(border_radius - px(1.0)).rounded_r_none();
+                button = button.rounded_l(inner_radius).rounded_r_none();
             } else if is_last {
                 // Last button - round right corners only
-                button = button.rounded_r(border_radius - px(1.0)).rounded_l_none();
+                button = button.rounded_r(inner_radius).rounded_l_none();
             } else {
                 // Middle buttons - no rounding
                 button = button.rounded_none();

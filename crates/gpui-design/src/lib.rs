@@ -11,6 +11,7 @@
 
 mod animation_rules;
 mod audio_control_rules;
+mod control_heights;
 mod corner_radii;
 mod design_conformance_case;
 mod design_conformance_matrix;
@@ -36,6 +37,7 @@ mod typography_rules;
 
 pub use animation_rules::*;
 pub use audio_control_rules::*;
+pub use control_heights::*;
 pub use corner_radii::*;
 pub use design_conformance_case::*;
 pub use design_conformance_matrix::*;

@@ -11,7 +11,7 @@ use gpui::prelude::{
 };
 use gpui::{
     AnyElement, App, ClickEvent, Div, ElementId, FocusHandle, KeyDownEvent, KeyboardClickEvent,
-    Pixels, Rgba, ScrollAnchor, SharedString, Stateful, Window, div, px,
+    Rems, Rgba, ScrollAnchor, SharedString, Stateful, Window, div, px, rems,
 };
 use gpui_design::DesignSystem;
 use rustc_hash::FxHashMap;
@@ -59,9 +59,13 @@ pub struct Button {
     /// semantics; set it for disclosure controls like accordion headers.
     expanded: Option<bool>,
     full_width: bool,
+    width: Option<Rems>,
+    min_width: Option<Rems>,
     icon_left: Option<SharedString>,
     custom_icon_left: Option<AnyElement>,
     icon_right: Option<SharedString>,
+    custom_icon_right: Option<AnyElement>,
+    focus_handle: Option<FocusHandle>,
     theme: Option<ButtonTheme>,
     design: Option<Arc<DesignSystem>>,
     on_click: Option<Rc<dyn Fn(&ClickEvent, &mut Window, &mut App) + 'static>>,
@@ -86,9 +90,13 @@ impl Button {
             selected: false,
             expanded: None,
             full_width: false,
+            width: None,
+            min_width: None,
             icon_left: None,
             custom_icon_left: None,
             icon_right: None,
+            custom_icon_right: None,
+            focus_handle: None,
             theme: None,
             design: None,
             on_click: None,
@@ -143,6 +151,24 @@ impl Button {
         self
     }
 
+    /// Set an explicit width in rems (scales with font zoom).
+    pub fn width(mut self, width: Rems) -> Self {
+        self.width = Some(width);
+        self
+    }
+
+    /// Set a minimum width in rems (scales with font zoom).
+    pub fn min_width(mut self, min_width: Rems) -> Self {
+        self.min_width = Some(min_width);
+        self
+    }
+
+    /// Supply a caller-owned focus handle for keyboard focus coordination.
+    pub fn focus_handle(mut self, handle: FocusHandle) -> Self {
+        self.focus_handle = Some(handle);
+        self
+    }
+
     /// Add an icon to the left of the label
     pub fn icon_left(mut self, icon: impl Into<SharedString>) -> Self {
         self.icon_left = Some(icon.into());
@@ -158,6 +184,12 @@ impl Button {
     /// Add an icon to the right of the label
     pub fn icon_right(mut self, icon: impl Into<SharedString>) -> Self {
         self.icon_right = Some(icon.into());
+        self
+    }
+
+    /// Add a custom element to the right of the label.
+    pub fn custom_icon_right(mut self, icon: impl IntoElement) -> Self {
+        self.custom_icon_right = Some(icon.into_any_element());
         self
     }
 
@@ -271,22 +303,23 @@ impl Button {
         }
     }
 
-    fn padding_for_size(size: ButtonSize, design: &DesignSystem) -> (Pixels, Pixels) {
+    fn padding_for_size(size: ButtonSize, design: &DesignSystem) -> (Rems, Rems) {
         let px_base = design.spacing.control_padding_x;
         let py_base = design.spacing.control_padding_y;
-        match size {
-            ButtonSize::Xs => (px(px_base * 0.5), px(py_base * 0.35)),
-            ButtonSize::Sm => (px(px_base * 0.7), px(py_base * 0.55)),
-            ButtonSize::Md => (px(px_base), px(py_base * 0.75)),
-            ButtonSize::Lg => (px(px_base * 2.0), px(py_base * 1.5)),
-        }
+        let (hx, hy) = match size {
+            ButtonSize::Xs => (px_base * 0.5, py_base * 0.25),
+            ButtonSize::Sm => (px_base * 0.7, py_base * 0.35),
+            ButtonSize::Md => (px_base, py_base * 0.5),
+            ButtonSize::Lg => (px_base * 1.5, py_base * 0.75),
+        };
+        (rems(hx / 16.0), rems(hy / 16.0))
     }
 
-    fn text_size_for_size(size: ButtonSize, design: &DesignSystem) -> Pixels {
+    fn apply_text_size(el: Stateful<Div>, size: ButtonSize) -> Stateful<Div> {
         match size {
-            ButtonSize::Xs | ButtonSize::Sm => px(design.typography.small_size),
-            ButtonSize::Md => px(design.typography.base_size),
-            ButtonSize::Lg => px(design.typography.large_size),
+            ButtonSize::Xs | ButtonSize::Sm => el.text_xs(),
+            ButtonSize::Md => el.text_sm(),
+            ButtonSize::Lg => el.text_base(),
         }
     }
 
@@ -325,7 +358,7 @@ impl Button {
             Self::compute_colors(self.variant, self.selected, theme);
 
         let (px_val, py_val) = Self::padding_for_size(self.size, design);
-        let text_size = Self::text_size_for_size(self.size, design);
+        let min_height = crate::ComponentSize::from(self.size).control_height_rems(design);
 
         let debug_id = self.id.clone();
         let mut el = div()
@@ -334,19 +367,27 @@ impl Button {
             .flex()
             .items_center()
             .justify_center()
-            .gap_2()
+            .gap(rems(design.spacing.grid_unit * 1.5 / 16.0))
+            .min_h(min_height)
             .px(px_val)
             .py(py_val)
             .rounded(px(design.corners.md))
-            .text_size(text_size)
             .bg(bg)
             .text_color(text_color)
             .border_1()
             .border_color(border_color);
 
-        // Apply full width
+        el = Self::apply_text_size(el, self.size);
+
+        // Apply full width / explicit widths
         if self.full_width {
             el = el.w_full();
+        }
+        if let Some(width) = self.width {
+            el = el.w(width);
+        }
+        if let Some(min_width) = self.min_width {
+            el = el.min_w(min_width);
         }
 
         if self.disabled {
@@ -366,7 +407,9 @@ impl Button {
         el = el.child(self.label);
 
         // Add icon right
-        if let Some(icon) = self.icon_right {
+        if let Some(icon) = self.custom_icon_right {
+            el = el.child(icon);
+        } else if let Some(icon) = self.icon_right {
             el = el.child(icon);
         }
 
@@ -396,7 +439,10 @@ impl RenderOnce for Button {
         // Resolve design and focus handle first, before borrowing the theme,
         // because those operations need `&mut App`.
         let design = crate::design::resolve_design(self.design.clone(), cx);
-        let focus_handle = button_focus_handle(&self.id, cx).tab_stop(!self.disabled);
+        let focus_handle = self
+            .focus_handle
+            .unwrap_or_else(|| button_focus_handle(&self.id, cx))
+            .tab_stop(!self.disabled);
         set_button_scroll_anchor(&self.id, self.scroll_anchor.as_ref());
 
         let global_theme = cx.theme();
@@ -407,7 +453,7 @@ impl RenderOnce for Button {
             Self::compute_colors(self.variant, self.selected, &theme);
 
         let (px_val, py_val) = Self::padding_for_size(self.size, &design);
-        let text_size = Self::text_size_for_size(self.size, &design);
+        let min_height = crate::ComponentSize::from(self.size).control_height_rems(&design);
 
         // Get/create persistent focus handle for this button id so the
         // element is Tab-reachable across re-renders. See module-level
@@ -443,11 +489,11 @@ impl RenderOnce for Button {
             .flex()
             .items_center()
             .justify_center()
-            .gap_2()
+            .gap(rems(design.spacing.grid_unit * 1.5 / 16.0))
+            .min_h(min_height)
             .px(px_val)
             .py(py_val)
             .rounded(px(design.corners.md))
-            .text_size(text_size)
             .bg(bg)
             .text_color(text_color)
             .border_1()
@@ -464,16 +510,17 @@ impl RenderOnce for Button {
         }
 
         // Apply text size based on button size
-        el = match self.size {
-            ButtonSize::Xs => el.text_xs(),
-            ButtonSize::Sm => el.text_xs(),
-            ButtonSize::Md => el.text_sm(),
-            ButtonSize::Lg => el.text_lg(),
-        };
+        el = Self::apply_text_size(el, self.size);
 
-        // Apply full width
+        // Apply full width / explicit widths
         if self.full_width {
             el = el.w_full();
+        }
+        if let Some(width) = self.width {
+            el = el.w(width);
+        }
+        if let Some(min_width) = self.min_width {
+            el = el.min_w(min_width);
         }
 
         if self.disabled {
@@ -511,7 +558,9 @@ impl RenderOnce for Button {
         el = el.child(self.label);
 
         // Add icon right
-        if let Some(icon) = self.icon_right {
+        if let Some(icon) = self.custom_icon_right {
+            el = el.child(icon);
+        } else if let Some(icon) = self.icon_right {
             el = el.child(icon);
         }
 

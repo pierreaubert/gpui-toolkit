@@ -146,3 +146,21 @@ fn test_button_size_from_component_size() {
         assert_eq!(button_size, expected);
     }
 }
+
+#[test]
+fn test_button_width_min_width_and_custom_icon_right() {
+    let button = Button::new("sized-btn", "Action")
+        .width(gpui::rems(10.0))
+        .min_width(gpui::rems(6.0))
+        .custom_icon_right(gpui::div())
+        .build();
+    drop(button);
+}
+
+#[test]
+fn test_button_size_into_component_size() {
+    assert_eq!(ComponentSize::from(ButtonSize::Xs), ComponentSize::Xs);
+    assert_eq!(ComponentSize::from(ButtonSize::Sm), ComponentSize::Sm);
+    assert_eq!(ComponentSize::from(ButtonSize::Md), ComponentSize::Md);
+    assert_eq!(ComponentSize::from(ButtonSize::Lg), ComponentSize::Lg);
+}

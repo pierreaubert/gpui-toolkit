@@ -9,8 +9,8 @@ use gpui::prelude::StatefulInteractiveElement;
 use gpui::prelude::*;
 use gpui::*;
 use gpui_ui_kit::{
-    Button, ButtonSize, ButtonVariant, ColorPickerView, HStack, StackSpacing, Text, TextSize,
-    TextWeight, VStack,
+    Button, ButtonSize, ButtonVariant, ColorPickerView, HStack, IconButton, IconButtonSize,
+    IconButtonVariant, StackSpacing, Text, TextSize, TextWeight, VStack,
 };
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -503,9 +503,9 @@ impl ThemeEditor {
                             .spacing(StackSpacing::Sm)
                             .child(
                                 div()
-                                    .w(px(24.0))
-                                    .h(px(24.0))
-                                    .rounded(px(4.0))
+                                    .w(rems(1.5))
+                                    .h(rems(1.5))
+                                    .rounded_sm()
                                     .bg(color.to_rgba())
                                     .border_1()
                                     .border_color(theme.border.to_rgba()),
@@ -566,7 +566,7 @@ impl ThemeEditor {
                         div()
                             .id("color-preview")
                             .w_full()
-                            .h(px(80.0))
+                            .h(rems(5.0))
                             .rounded_lg()
                             .bg(color.to_rgba())
                             .border_1()
@@ -614,8 +614,8 @@ impl ThemeEditor {
                         Button::new("edit-color-btn", "Edit Color")
                             .variant(ButtonVariant::Primary)
                             .size(ButtonSize::Md)
-                            .build()
-                            .on_click(cx.listener(|this, _: &ClickEvent, _window, cx| {
+                            .theme(theme.to_button_theme())
+                            .on_click_event(cx.listener(|this, _: &ClickEvent, _window, cx| {
                                 this.open_color_modal(cx);
                             })),
                     )
@@ -641,7 +641,7 @@ impl ThemeEditor {
             // Sidebar
             .child(
                 div()
-                    .w(px(180.0))
+                    .w(rems(11.25))
                     .h_full()
                     .bg(theme.background_secondary.to_rgba())
                     .border_r_1()
@@ -651,7 +651,7 @@ impl ThemeEditor {
             // Color list
             .child(
                 div()
-                    .w(px(280.0))
+                    .w(rems(17.5))
                     .h_full()
                     .bg(theme.background.to_rgba())
                     .border_r_1()
@@ -678,6 +678,7 @@ impl ThemeEditor {
         self.refresh_export_cache();
 
         let theme = &self.theme;
+        let button_theme = theme.to_button_theme();
         let export_format = self.export_format;
         let export_content = self.cached_export_content.clone();
         let export_status = self.export_status.clone();
@@ -725,8 +726,8 @@ impl ThemeEditor {
                                     ButtonVariant::Secondary
                                 })
                                 .size(ButtonSize::Sm)
-                                .build()
-                                .on_click(cx.listener(|this, _: &ClickEvent, _window, cx| {
+                                .theme(button_theme.clone())
+                                .on_click_event(cx.listener(|this, _: &ClickEvent, _window, cx| {
                                     this.export_format = ExportFormat::Json;
                                     this.refresh_export_cache();
                                     cx.notify();
@@ -740,8 +741,8 @@ impl ThemeEditor {
                                     ButtonVariant::Secondary
                                 })
                                 .size(ButtonSize::Sm)
-                                .build()
-                                .on_click(cx.listener(|this, _: &ClickEvent, _window, cx| {
+                                .theme(button_theme.clone())
+                                .on_click_event(cx.listener(|this, _: &ClickEvent, _window, cx| {
                                     this.export_format = ExportFormat::Rust;
                                     this.refresh_export_cache();
                                     cx.notify();
@@ -755,8 +756,8 @@ impl ThemeEditor {
                                     ButtonVariant::Secondary
                                 })
                                 .size(ButtonSize::Sm)
-                                .build()
-                                .on_click(cx.listener(|this, _: &ClickEvent, _window, cx| {
+                                .theme(button_theme.clone())
+                                .on_click_event(cx.listener(|this, _: &ClickEvent, _window, cx| {
                                     this.export_format = ExportFormat::Css;
                                     this.refresh_export_cache();
                                     cx.notify();
@@ -770,8 +771,8 @@ impl ThemeEditor {
                                     ButtonVariant::Secondary
                                 })
                                 .size(ButtonSize::Sm)
-                                .build()
-                                .on_click(cx.listener(|this, _: &ClickEvent, _window, cx| {
+                                .theme(button_theme.clone())
+                                .on_click_event(cx.listener(|this, _: &ClickEvent, _window, cx| {
                                     this.export_format = ExportFormat::Tokens;
                                     this.refresh_export_cache();
                                     cx.notify();
@@ -807,8 +808,8 @@ impl ThemeEditor {
                             Button::new("copy-btn", "Copy to Clipboard")
                                 .variant(ButtonVariant::Primary)
                                 .size(ButtonSize::Md)
-                                .build()
-                                .on_click(cx.listener(|this, _: &ClickEvent, _window, cx| {
+                                .theme(button_theme.clone())
+                                .on_click_event(cx.listener(|this, _: &ClickEvent, _window, cx| {
                                     this.refresh_export_cache();
                                     let content = this.cached_export_content.to_string();
                                     cx.write_to_clipboard(gpui::ClipboardItem::new_string(content));
@@ -818,8 +819,8 @@ impl ThemeEditor {
                             Button::new("save-btn", "Save to File")
                                 .variant(ButtonVariant::Secondary)
                                 .size(ButtonSize::Md)
-                                .build()
-                                .on_click(cx.listener(|this, _: &ClickEvent, _window, cx| {
+                                .theme(button_theme)
+                                .on_click_event(cx.listener(|this, _: &ClickEvent, _window, cx| {
                                     this.refresh_export_cache();
                                     let content = this.cached_export_content.to_string();
                                     let filename = this.cached_export_filename.to_string();
@@ -866,6 +867,7 @@ impl ThemeEditor {
     /// Render the header with presets and tabs
     pub(super) fn render_header(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = &self.theme;
+        let button_theme = theme.to_button_theme();
         let current_tab = self.current_tab;
 
         VStack::new()
@@ -898,8 +900,8 @@ impl ThemeEditor {
                                 Button::new(preset_element_id(preset.id()), preset.name())
                                     .variant(ButtonVariant::Ghost)
                                     .size(ButtonSize::Sm)
-                                    .build()
-                                    .on_click(cx.listener(
+                                    .theme(button_theme.clone())
+                                    .on_click_event(cx.listener(
                                         move |this, _: &ClickEvent, _window, cx| {
                                             this.load_preset(preset.id(), cx);
                                         },
@@ -1003,6 +1005,9 @@ impl ThemeEditor {
             a: 0.6,
         };
 
+        let button_theme = theme.to_button_theme();
+        let icon_button_theme = theme.to_icon_button_theme();
+
         // Backdrop clicks intentionally do nothing: an accidental click must
         // not discard an in-progress color selection. Cancel and Escape are
         // explicit close actions.
@@ -1017,8 +1022,8 @@ impl ThemeEditor {
             .child(
                 div()
                     .id("color-modal-dialog")
-                    .w(px(500.0))
-                    .max_h(px(700.0))
+                    .w(rems(31.25))
+                    .max_h(rems(43.75))
                     .bg(theme.surface.to_rgba())
                     .border_1()
                     .border_color(theme.accent.to_rgba())
@@ -1048,24 +1053,15 @@ impl ThemeEditor {
                                     .color(theme.text_primary.to_rgba()),
                             )
                             .child(
-                                div()
-                                    .id("close-modal-btn")
-                                    .px_2()
-                                    .py_1()
-                                    .rounded(px(3.0))
-                                    .cursor_pointer()
-                                    .text_color(theme.text_muted.to_rgba())
-                                    .hover(|s| {
-                                        s.bg(theme.surface_hover.to_rgba())
-                                            .text_color(theme.text_primary.to_rgba())
-                                    })
-                                    .on_mouse_up(
-                                        MouseButton::Left,
-                                        cx.listener(|this, _: &MouseUpEvent, _window, cx| {
+                                IconButton::new("close-modal-btn", "×")
+                                    .variant(IconButtonVariant::Ghost)
+                                    .size(IconButtonSize::Sm)
+                                    .theme(icon_button_theme)
+                                    .on_click_event(cx.listener(
+                                        |this, _: &ClickEvent, _window, cx| {
                                             this.close_color_modal(cx);
-                                        }),
-                                    )
-                                    .child("×"),
+                                        },
+                                    )),
                             ),
                     )
                     // Content
@@ -1085,8 +1081,8 @@ impl ThemeEditor {
                                         Button::new("cancel-btn", "Cancel")
                                             .variant(ButtonVariant::Ghost)
                                             .size(ButtonSize::Md)
-                                            .build()
-                                            .on_click(cx.listener(
+                                            .theme(button_theme.clone())
+                                            .on_click_event(cx.listener(
                                                 |this, _: &ClickEvent, _window, cx| {
                                                     this.close_color_modal(cx);
                                                 },
@@ -1096,8 +1092,8 @@ impl ThemeEditor {
                                         Button::new("apply-btn", "Apply")
                                             .variant(ButtonVariant::Primary)
                                             .size(ButtonSize::Md)
-                                            .build()
-                                            .on_click(cx.listener(
+                                            .theme(button_theme)
+                                            .on_click_event(cx.listener(
                                                 |this, _: &ClickEvent, _window, cx| {
                                                     this.apply_color_from_modal(cx);
                                                 },

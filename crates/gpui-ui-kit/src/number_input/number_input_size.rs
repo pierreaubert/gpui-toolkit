@@ -14,6 +14,17 @@ pub enum NumberInputSize {
     Lg,
 }
 
+impl From<NumberInputSize> for crate::ComponentSize {
+    fn from(size: NumberInputSize) -> Self {
+        match size {
+            NumberInputSize::Xs => Self::Xs,
+            NumberInputSize::Sm => Self::Sm,
+            NumberInputSize::Md => Self::Md,
+            NumberInputSize::Lg => Self::Lg,
+        }
+    }
+}
+
 impl From<crate::ComponentSize> for NumberInputSize {
     fn from(size: crate::ComponentSize) -> Self {
         match size {
@@ -26,13 +37,19 @@ impl From<crate::ComponentSize> for NumberInputSize {
 }
 
 impl NumberInputSize {
+    #[cfg(test)]
     pub(super) fn height(&self) -> f32 {
+        let ch = gpui_design::DesignSystem::neutral().control_heights;
         match self {
-            Self::Xs => 20.0,
-            Self::Sm => 24.0,
-            Self::Md => 32.0,
-            Self::Lg => 40.0,
+            Self::Xs => ch.xs,
+            Self::Sm => ch.sm,
+            Self::Md => ch.md,
+            Self::Lg => ch.lg,
         }
+    }
+
+    pub(super) fn height_rems_with_design(&self, design: &gpui_design::DesignSystem) -> Rems {
+        crate::ComponentSize::from(*self).control_height_rems(design)
     }
 
     pub(super) fn button_width(&self) -> f32 {
@@ -66,6 +83,7 @@ impl NumberInputSize {
     /// [`Self::font_size`], and [`Self::padding`] (divided by the default
     /// 16 px rem). Pixel-identical at 1x zoom and scaling with font zoom via
     /// `window.set_rem_size()`.
+    #[cfg(test)]
     pub(super) fn height_rems(&self) -> Rems {
         rems(self.height() / 16.0)
     }
@@ -114,7 +132,10 @@ mod tests {
 
     #[test]
     fn number_input_size_measurements() {
-        assert_eq!(NumberInputSize::Xs.height(), 20.0);
+        assert_eq!(NumberInputSize::Xs.height(), 24.0);
+        assert_eq!(NumberInputSize::Sm.height(), 28.0);
+        assert_eq!(NumberInputSize::Md.height(), 34.0);
+        assert_eq!(NumberInputSize::Lg.height(), 40.0);
         assert_eq!(NumberInputSize::Md.button_width(), 28.0);
         assert_eq!(NumberInputSize::Lg.font_size(), 15.0);
         assert_eq!(NumberInputSize::Sm.padding(), 4.0);
@@ -123,7 +144,7 @@ mod tests {
     #[test]
     fn number_input_size_rems_match_px_at_default_rem() {
         // Default GPUI rem is 16 px: rem values must reproduce the px table.
-        assert_eq!(NumberInputSize::Md.height_rems().0, 32.0 / 16.0);
+        assert_eq!(NumberInputSize::Md.height_rems().0, 34.0 / 16.0);
         assert_eq!(NumberInputSize::Md.button_width_rems().0, 28.0 / 16.0);
         assert_eq!(NumberInputSize::Md.font_size_rems().0, 13.0 / 16.0);
         assert_eq!(NumberInputSize::Md.padding_rems().0, 8.0 / 16.0);

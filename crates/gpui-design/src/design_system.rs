@@ -1,5 +1,6 @@
 use super::animation_rules::AnimationRules;
 use super::audio_control_rules::AudioControlRules;
+use super::control_heights::ControlHeights;
 use super::corner_radii::CornerRadii;
 use super::design_conformance_report::DesignConformanceReport;
 use super::design_language::DesignLanguage;
@@ -25,7 +26,7 @@ use std::sync::{Arc, OnceLock};
 
 /// Every public design rule currently represented in the Style Dictionary export.
 /// Keep this exact count so an accidental omission becomes a CI-visible finding.
-const STYLE_DICTIONARY_TOKEN_COUNT: usize = 60;
+const STYLE_DICTIONARY_TOKEN_COUNT: usize = 65;
 
 /// Complete design system — all shape, spacing, and interaction rules
 /// needed to render platform-appropriate UIs.
@@ -42,6 +43,9 @@ pub struct DesignSystem {
     pub spacing: SpacingRules,
     /// Touch targets and interaction sizing.
     pub interaction: InteractionRules,
+    /// Single-line interactive control height tiers (`xs`/`sm`/`md`/`lg`/`xl`).
+    #[serde(default)]
+    pub control_heights: ControlHeights,
     /// Shadow and elevation model.
     pub elevation: ElevationRules,
     /// Animation timing.
@@ -94,6 +98,7 @@ impl DesignSystem {
                 state_pressed_opacity: 0.12,
                 state_dragged_opacity: 0.16,
             },
+            control_heights: ControlHeights::default(),
             elevation: ElevationRules {
                 level_0_blur: 0.0,
                 level_1_blur: 4.0,
@@ -179,6 +184,13 @@ impl DesignSystem {
                 state_pressed_opacity: 0.12,
                 state_dragged_opacity: 0.16,
             },
+            control_heights: ControlHeights {
+                xs: 24.0,
+                sm: 26.0,
+                md: 32.0,
+                lg: 38.0,
+                xl: 44.0,
+            },
             elevation: ElevationRules {
                 level_0_blur: 0.0,
                 level_1_blur: 8.0,
@@ -258,6 +270,13 @@ impl DesignSystem {
                 state_focus_opacity: 0.12,
                 state_pressed_opacity: 0.12,
                 state_dragged_opacity: 0.16,
+            },
+            control_heights: ControlHeights {
+                xs: 28.0,
+                sm: 34.0,
+                md: 44.0,
+                lg: 50.0,
+                xl: 56.0,
             },
             elevation: ElevationRules {
                 level_0_blur: 0.0,
@@ -339,6 +358,13 @@ impl DesignSystem {
                 state_pressed_opacity: 0.12,
                 state_dragged_opacity: 0.16,
             },
+            control_heights: ControlHeights {
+                xs: 28.0,
+                sm: 36.0,
+                md: 44.0,
+                lg: 48.0,
+                xl: 56.0,
+            },
             elevation: ElevationRules {
                 level_0_blur: 0.0,
                 level_1_blur: 12.0,
@@ -418,6 +444,13 @@ impl DesignSystem {
                 state_focus_opacity: 0.12,
                 state_pressed_opacity: 0.12,
                 state_dragged_opacity: 0.16,
+            },
+            control_heights: ControlHeights {
+                xs: 24.0,
+                sm: 28.0,
+                md: 32.0,
+                lg: 40.0,
+                xl: 48.0,
             },
             elevation: ElevationRules {
                 level_0_blur: 0.0,
@@ -499,6 +532,13 @@ impl DesignSystem {
                 state_pressed_opacity: 0.12,
                 state_dragged_opacity: 0.16,
             },
+            control_heights: ControlHeights {
+                xs: 24.0,
+                sm: 30.0,
+                md: 36.0,
+                lg: 42.0,
+                xl: 48.0,
+            },
             elevation: ElevationRules {
                 level_0_blur: 0.0,
                 level_1_blur: 6.0,
@@ -579,6 +619,7 @@ impl DesignSystem {
                 state_pressed_opacity: 0.12,
                 state_dragged_opacity: 0.16,
             },
+            control_heights: ControlHeights::default(),
             elevation: ElevationRules {
                 level_0_blur: 0.0,
                 level_1_blur: 4.0,
@@ -658,6 +699,13 @@ impl DesignSystem {
                 state_focus_opacity: 0.12,
                 state_pressed_opacity: 0.12,
                 state_dragged_opacity: 0.16,
+            },
+            control_heights: ControlHeights {
+                xs: 24.0,
+                sm: 32.0,
+                md: 40.0,
+                lg: 48.0,
+                xl: 56.0,
             },
             elevation: ElevationRules {
                 level_0_blur: 0.0,
@@ -883,6 +931,11 @@ impl DesignSystem {
             &self.interaction.state_dragged_opacity,
             "number",
         );
+        emit("control.height.xs", &self.control_heights.xs, "dimension");
+        emit("control.height.sm", &self.control_heights.sm, "dimension");
+        emit("control.height.md", &self.control_heights.md, "dimension");
+        emit("control.height.lg", &self.control_heights.lg, "dimension");
+        emit("control.height.xl", &self.control_heights.xl, "dimension");
         emit(
             "elevation.level_0_blur",
             &self.elevation.level_0_blur,
@@ -1174,6 +1227,25 @@ impl DesignSystem {
             self.interaction.min_touch_target,
             "minimum touch target must be finite and positive",
         );
+        let ch = self.control_heights;
+        if !(ch.xs.is_finite()
+            && ch.sm.is_finite()
+            && ch.md.is_finite()
+            && ch.lg.is_finite()
+            && ch.xl.is_finite()
+            && ch.xs > 0.0
+            && ch.xs <= ch.sm
+            && ch.sm <= ch.md
+            && ch.md <= ch.lg
+            && ch.lg <= ch.xl)
+        {
+            findings.push(ConformanceFinding {
+                id: "control.heights.order",
+                message: Cow::Borrowed(
+                    "control heights must be finite, positive, and ordered xs <= sm <= md <= lg <= xl",
+                ),
+            });
+        }
         finite_non_negative(
             &mut findings,
             "interaction.focus_ring_width",

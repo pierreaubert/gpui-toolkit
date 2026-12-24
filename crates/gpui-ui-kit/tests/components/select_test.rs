@@ -124,3 +124,20 @@ fn test_select_complete_keyboard_support() {
 
     drop(select);
 }
+
+#[test]
+fn test_select_design_override_and_size_conversion() {
+    let select = Select::new("designed-select")
+        .size(SelectSize::Md)
+        .design(gpui_design::DesignSystem::material3());
+    drop(select);
+
+    assert_eq!(
+        gpui_ui_kit::ComponentSize::from(SelectSize::Xs),
+        gpui_ui_kit::ComponentSize::Xs
+    );
+    assert_eq!(
+        gpui_ui_kit::ComponentSize::from(SelectSize::Lg),
+        gpui_ui_kit::ComponentSize::Lg
+    );
+}

@@ -14,6 +14,17 @@ pub enum ButtonSize {
     Lg,
 }
 
+impl From<ButtonSize> for crate::ComponentSize {
+    fn from(size: ButtonSize) -> Self {
+        match size {
+            ButtonSize::Xs => Self::Xs,
+            ButtonSize::Sm => Self::Sm,
+            ButtonSize::Md => Self::Md,
+            ButtonSize::Lg => Self::Lg,
+        }
+    }
+}
+
 impl From<crate::ComponentSize> for ButtonSize {
     fn from(size: crate::ComponentSize) -> Self {
         match size {

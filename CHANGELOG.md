@@ -2,6 +2,29 @@
 
 ## Unreleased
 
+## 2026-12-23
+
+### Unified control heights and theme rem sizing
+
+Version bumps for the three crates updated for parameterized control heights,
+consistent mixed-control row alignment, `RenderOnce` button builders, and
+rem-based theme previews; see each crate's own CHANGELOG for details.
+
+- `gpui-design` 0.12.1: added validated `ControlHeights { xs, sm, md, lg, xl }`
+  on `DesignSystem` across all 8 presets with Style Dictionary / CSS / Tailwind
+  token exports (`control.height.xs`..`xl`, 65 tokens) and conformance checks.
+- `gpui-ui-kit` 0.12.1: unified `Button`, `IconButton`, `Select`, `Input`,
+  `NumberInput`, and `ButtonSet` on `ComponentSize::control_height_rems`,
+  resolved the `IconButtonSize::Sm == Md` collision, fixed the `2 px`
+  `ButtonSet` border-box height overshoot, and added `.focus_handle(...)`,
+  `.width(...)`, `.min_width(...)`, and `.custom_icon_right(...)` on `Button`,
+  `.focus_handle(...)` on `IconButton`, and `.design(...)` on `Select`,
+  `Input`, and `NumberInput`.
+- `gpui-themes` 0.12.1: migrated `ThemeEditor`, `ComponentShowcase`, and
+  `theme_showcase` off raw `px(...)` dimensions and `Button::build()` onto rem
+  sizing and `RenderOnce` `Button` (`Sm`/`Md`) and `IconButton` (`Sm`), and
+  added `EditorTheme::to_icon_button_theme()`.
+
 ## 0.11.8 (2026-12-10)
 
 ### Release hardening (no new features)

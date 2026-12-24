@@ -1,5 +1,32 @@
 # Unreleased
 
+# 0.12.1
+
+## Added
+
+- Added `ComponentSize::control_height_rems(self, design: &DesignSystem)`,
+  made `IconButtonSize::size_with_design(&self, design: &DesignSystem)` public,
+  and added `From<*Size> for ComponentSize` conversions for `ButtonSize`,
+  `SelectSize`, `InputSize`, `NumberInputSize`, and `ButtonSetSize` so
+  single-line controls share one parameterized height per size tier.
+- Added `.focus_handle(FocusHandle)`, `.width(Rems)`, `.min_width(Rems)`, and
+  `.custom_icon_right(impl IntoElement)` on `Button`, `.focus_handle(...)` on
+  `IconButton`, and `.design(Arc<DesignSystem>)` on `Select`, `Input`, and
+  `NumberInput`.
+
+## Fixed
+
+- Resolved the `IconButtonSize::Sm == IconButtonSize::Md` (`24 px`) height
+  collision by deriving all five `IconButtonSize::{Xs,Sm,Md,Lg,Xl}` tiers from
+  `DesignSystem::control_heights` in rems (`24 / 28 / 34 / 40 / 48 px` at
+  `16 px` rem, preserving WCAG 2.5.8 `>= 24 px` touch targets).
+- Converted `Button`, `Select`, `Input`, `NumberInput`, and `ButtonSet`
+  heights and padding to design-driven rem units so mixed-control toolbars
+  stay aligned at `1.0x` and zoomed rem scales.
+- Fixed a `2 px` border-box height mismatch in `ButtonSet` by applying
+  `.min_h(min_height)` and `.items_stretch()` to the bordered outer container
+  instead of each inner option cell.
+
 # 0.11.3
 
 ## Added

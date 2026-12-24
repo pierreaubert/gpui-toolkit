@@ -1,5 +1,6 @@
 use super::animation_rules::AnimationRules;
 use super::audio_control_rules::AudioControlRules;
+use super::control_heights::ControlHeights;
 use super::corner_radii::CornerRadii;
 use super::design_conformance_matrix::DesignConformanceMatrix;
 use super::design_documentation_report::{
@@ -477,11 +478,12 @@ fn style_dictionary_export_is_serializable_and_complete() {
     assert!(json.contains("\"layout.compact_slider_threshold\""));
     assert!(json.contains("\"radius.style\""));
     assert!(json.contains("\"motion.spring_damping\""));
+    assert!(json.contains("\"control.height.md\""));
     assert!(
         export
             .presets
             .iter()
-            .all(|preset| preset.tokens.len() == 60)
+            .all(|preset| preset.tokens.len() == 65)
     );
 }
 
@@ -719,11 +721,12 @@ fn token_export_json_round_trips_all_presets() {
     assert!(json.contains("\"spacing.density\""));
     assert!(json.contains("\"interaction.state_hover_opacity\""));
     assert!(json.contains("\"typography.fluid_min_size\""));
+    assert!(json.contains("\"control.height.sm\""));
     let value: serde_json::Value = serde_json::from_str(&json).unwrap();
     let presets = value["presets"].as_array().unwrap();
     assert_eq!(presets.len(), all_design_presets().len());
     for preset in presets {
-        assert_eq!(preset["tokens"].as_array().unwrap().len(), 60);
+        assert_eq!(preset["tokens"].as_array().unwrap().len(), 65);
     }
 }
 
@@ -785,4 +788,72 @@ fn shared_presets_reuse_arc_without_reallocation() {
     let p1 = DesignSystem::shared_platform_default();
     let p2 = DesignSystem::shared_platform_default();
     assert!(std::sync::Arc::ptr_eq(&p1, &p2));
+}
+
+#[test]
+fn test_control_heights_new_validates() {
+    let ch = ControlHeights::new(24.0, 28.0, 34.0, 40.0, 48.0);
+    assert_eq!(ch, ControlHeights::default());
+
+    let equal = ControlHeights::new(24.0, 24.0, 24.0, 24.0, 24.0);
+    assert_eq!(equal.xs, 24.0);
+    assert_eq!(equal.xl, 24.0);
+}
+
+#[test]
+#[should_panic(expected = "control_heights.xs must be finite and > 0")]
+fn test_control_heights_new_rejects_zero() {
+    ControlHeights::new(0.0, 28.0, 34.0, 40.0, 48.0);
+}
+
+#[test]
+#[should_panic(expected = "control_heights.md must be finite and > 0")]
+fn test_control_heights_new_rejects_nan() {
+    ControlHeights::new(24.0, 28.0, f32::NAN, 40.0, 48.0);
+}
+
+#[test]
+#[should_panic(expected = "control_heights must be ordered xs <= sm <= md <= lg <= xl")]
+fn test_control_heights_new_rejects_out_of_order() {
+    ControlHeights::new(24.0, 36.0, 34.0, 40.0, 48.0);
+}
+
+#[test]
+fn conformance_catches_invalid_control_heights() {
+    let mut ds = DesignSystem::neutral();
+    ds.control_heights.sm = 40.0;
+    ds.control_heights.md = 30.0;
+    let report = ds.conformance_report(false);
+    assert!(!report.passed());
+    let ids: Vec<_> = report.findings.iter().map(|finding| finding.id).collect();
+    assert!(ids.contains(&"control.heights.order"));
+
+    let mut non_positive = DesignSystem::neutral();
+    non_positive.control_heights.xs = 0.0;
+    let report = non_positive.conformance_report(false);
+    assert!(
+        report
+            .findings
+            .iter()
+            .any(|finding| finding.id == "control.heights.order")
+    );
+}
+
+#[test]
+fn design_system_serde_defaults_missing_control_heights() {
+    let mut value = serde_json::to_value(DesignSystem::neutral()).unwrap();
+    value.as_object_mut().unwrap().remove("control_heights");
+    let decoded: DesignSystem = serde_json::from_value(value).unwrap();
+    assert_eq!(decoded.control_heights, ControlHeights::default());
+}
+
+#[test]
+fn all_presets_meet_wcag_24px_control_height_floor() {
+    for (id, system) in all_design_presets() {
+        assert!(
+            system.control_heights.xs >= 24.0,
+            "{id} control_heights.xs ({}) must be >= 24px",
+            system.control_heights.xs
+        );
+    }
 }

@@ -103,3 +103,25 @@ fn test_input_supports_icons() {
 
     drop(input);
 }
+
+#[test]
+fn test_input_design_override_and_size_conversion() {
+    let input = Input::new("designed-input")
+        .size(gpui_ui_kit::input::InputSize::Lg)
+        .design(gpui_design::DesignSystem::apple_hig());
+    drop(input);
+
+    let number_input = gpui_ui_kit::number_input::NumberInput::new("designed-number")
+        .size(gpui_ui_kit::number_input::NumberInputSize::Md)
+        .design(gpui_design::DesignSystem::fluent());
+    drop(number_input);
+
+    assert_eq!(
+        gpui_ui_kit::ComponentSize::from(gpui_ui_kit::input::InputSize::Sm),
+        gpui_ui_kit::ComponentSize::Sm
+    );
+    assert_eq!(
+        gpui_ui_kit::ComponentSize::from(gpui_ui_kit::number_input::NumberInputSize::Lg),
+        gpui_ui_kit::ComponentSize::Lg
+    );
+}
