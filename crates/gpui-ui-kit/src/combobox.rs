@@ -525,11 +525,31 @@ impl Combobox {
             );
         }
 
+        let arrow_color = theme.arrow_color;
         let mut chevron = div()
             .id((self.id.clone(), "chevron"))
-            .text_xs()
-            .text_color(theme.arrow_color)
-            .child("▼");
+            .flex_shrink_0()
+            .w(px(8.0))
+            .h(px(6.0))
+            .child(
+                gpui::canvas(
+                    |_, _, _| {},
+                    move |bounds, (), window, _cx| {
+                        let mut path = gpui::PathBuilder::fill();
+                        path.move_to(gpui::point(bounds.left(), bounds.top() + px(0.5)));
+                        path.line_to(gpui::point(bounds.right(), bounds.top() + px(0.5)));
+                        path.line_to(gpui::point(
+                            bounds.left() + bounds.size.width * 0.5,
+                            bounds.bottom() - px(0.5),
+                        ));
+                        path.close();
+                        if let Ok(built) = path.build() {
+                            window.paint_path(built, arrow_color);
+                        }
+                    },
+                )
+                .size_full(),
+            );
         if !self.disabled
             && let Some(toggle) = on_toggle.clone()
         {

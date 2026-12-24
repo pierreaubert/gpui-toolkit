@@ -21,6 +21,9 @@
   icon-to-label gap from `grid_unit * 1.5` to `scaled_control_gap() * 0.75`.
 - Fixed `Theme::dark().icon_on_accent` to white (`0xffffff`) to match
   `text_on_accent` on dark accent fills.
+- Replaced Unicode `"▼"` dropdown arrows in `Select` and `Combobox` with
+  font-independent vector triangles (`PathBuilder::fill`) so `minimal-font`
+  WASM builds never render missing-glyph tofu boxes (`▯`).
 
 # 0.12.1
 

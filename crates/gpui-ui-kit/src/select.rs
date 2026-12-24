@@ -660,14 +660,33 @@ impl Select {
             .inset_0(),
         );
 
-        // Dropdown arrow
+        // Dropdown arrow (font-independent vector triangle so minimal-font WASM never renders tofu)
+        let arrow_color = theme.arrow_color;
         trigger = trigger.child(
             div()
                 .debug_selector(|| format!("{dropdown_id}-arrow"))
                 .flex_shrink_0()
-                .text_xs()
-                .text_color(theme.arrow_color)
-                .child("▼"),
+                .w(px(8.0))
+                .h(px(6.0))
+                .child(
+                    gpui::canvas(
+                        |_, _, _| {},
+                        move |bounds, (), window, _cx| {
+                            let mut path = gpui::PathBuilder::fill();
+                            path.move_to(gpui::point(bounds.left(), bounds.top() + px(0.5)));
+                            path.line_to(gpui::point(bounds.right(), bounds.top() + px(0.5)));
+                            path.line_to(gpui::point(
+                                bounds.left() + bounds.size.width * 0.5,
+                                bounds.bottom() - px(0.5),
+                            ));
+                            path.close();
+                            if let Ok(built) = path.build() {
+                                window.paint_path(built, arrow_color);
+                            }
+                        },
+                    )
+                    .size_full(),
+                ),
         );
 
         let trigger_debug_id = dropdown_id.clone();
