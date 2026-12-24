@@ -1,5 +1,27 @@
 # Unreleased
 
+# 0.12.2
+
+## Added
+
+- Added `TextSize::to_rems_for_design(&DesignSystem)`, `.align_left(bool)` on
+  `Button`, and `.design(...)` / `build_with_theme_and_design(...)` on `Text`,
+  `Heading`, `Dialog`, and `SettingsForm` (with default `48 rem` max-width cap
+  on `SettingsForm`).
+
+## Fixed
+
+- Fixed `Card` padding to use density-scaled `card_padding` and
+  `control_padding_y` in `rems` instead of raw `px(section_gap)` /
+  `px(control_padding_x)`, and gated card drop shadows on
+  `design.elevation.level_1_blur`.
+- Wired `Text`, `Heading`, and `Button` text sizing to `DesignSystem::typography`
+  when rendered via `RenderOnce`, eliminating dual type-scale drift.
+- Applied `DensityTier` scaling to `Button` padding and switched internal
+  icon-to-label gap from `grid_unit * 1.5` to `scaled_control_gap() * 0.75`.
+- Fixed `Theme::dark().icon_on_accent` to white (`0xffffff`) to match
+  `text_on_accent` on dark accent fills.
+
 # 0.12.1
 
 ## Added

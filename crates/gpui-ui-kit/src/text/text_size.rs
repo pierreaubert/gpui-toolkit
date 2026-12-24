@@ -35,4 +35,19 @@ impl TextSize {
             TextSize::Xxl => rems(1.5),
         }
     }
+
+    /// Resolve this variant to rems derived from the active
+    /// [`gpui_design::DesignSystem`] typography scale (at a `16 px` rem
+    /// baseline so font-zoom actions scale uniformly).
+    pub fn to_rems_for_design(self, design: &gpui_design::DesignSystem) -> Rems {
+        let px_value = match self {
+            TextSize::Xs => design.typography.xs_size(),
+            TextSize::Sm => design.typography.sm_size(),
+            TextSize::Md => design.typography.md_size(),
+            TextSize::Lg => design.typography.lg_size(),
+            TextSize::Xl => design.typography.xl_size(),
+            TextSize::Xxl => design.typography.xxl_size(),
+        };
+        rems(px_value / 16.0)
+    }
 }

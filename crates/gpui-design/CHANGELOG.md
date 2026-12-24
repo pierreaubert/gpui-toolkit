@@ -1,5 +1,24 @@
 # Unreleased
 
+# 0.12.2
+
+## Changed
+
+- Normalized `grid_unit` to `4.0` on `DesignSystem::macos()` and
+  `DesignSystem::apple_hig()` and tightened default `card_padding` /
+  `section_gap` (`12 / 14 px` on macOS, `16 / 20 px` on Apple HIG) so micro-grid
+  spacing and button icon gaps do not silently double on Apple platforms.
+- Expanded `DensityTier::scale()` from `0.9 / 1.0 / 1.1` to `0.75 / 1.0 / 1.2`
+  so `Compact`, `Medium`, and `Expanded` tiers produce a meaningful layout
+  density difference.
+
+## Added
+
+- Added `SpacingRules::scaled_{control_padding_x,control_padding_y,control_gap,section_gap,card_padding}()`
+  helpers applying the active `DensityTier` scale consistently.
+- Added monotonic step helpers `TypographyRules::{xs,sm,md,lg,xl,xxl}_size()`
+  derived from `small_size`, `base_size`, and `large_size`.
+
 # 0.12.1
 
 ## Added

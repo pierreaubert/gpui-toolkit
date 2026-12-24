@@ -35,9 +35,11 @@ use gpui::prelude::{
 };
 use gpui::{
     AnyElement, App, Div, ElementId, FocusHandle, FontWeight, KeyDownEvent, MouseButton,
-    MouseDownEvent, Rems, Rgba, ScrollWheelEvent, SharedString, Window, div, px,
+    MouseDownEvent, Rems, Rgba, ScrollWheelEvent, SharedString, Window, div, px, rems,
 };
+use gpui_design::DesignSystem;
 use std::rc::Rc;
+use std::sync::Arc;
 
 fn ignore_scroll_wheel(_event: &ScrollWheelEvent, _window: &mut Window, _cx: &mut App) {}
 
@@ -132,6 +134,7 @@ pub struct Dialog {
     /// Viewport-relative height cap, filled by `render()` from the
     /// actual window size (direct builders keep the fixed default).
     max_height_cap: Option<gpui::Pixels>,
+    design: Option<Arc<DesignSystem>>,
 }
 
 impl Dialog {
@@ -156,7 +159,14 @@ impl Dialog {
             aria_label: None,
             aria_role: None,
             max_height_cap: None,
+            design: None,
         }
+    }
+
+    /// Set the design system (falls back to the app-global design when unset)
+    pub fn design(mut self, design: impl Into<Arc<DesignSystem>>) -> Self {
+        self.design = Some(design.into());
+        self
     }
 
     /// Set the dialog title
@@ -308,9 +318,21 @@ impl Dialog {
         self
     }
 
-    /// Build the dialog into elements with theme
+    /// Build the dialog into elements with theme (uses neutral design fallback)
     pub fn build_with_theme(self, theme: &DialogTheme) -> Div {
+        let design = self
+            .design
+            .clone()
+            .unwrap_or_else(crate::design::neutral_design);
+        self.build_with_theme_and_design(theme, &design)
+    }
+
+    /// Build the dialog into elements with explicit theme and design system
+    pub fn build_with_theme_and_design(self, theme: &DialogTheme, design: &DesignSystem) -> Div {
         let width = self.size.width();
+        let pad_x = rems(design.spacing.scaled_card_padding() / 16.0);
+        let chrome_py = rems((design.spacing.scaled_control_padding_y() * 1.25).max(8.0) / 16.0);
+        let title_size = crate::text::TextSize::Lg.to_rems_for_design(design);
         let close_on_backdrop = self.close_on_backdrop;
         let focus_handle = self.focus_handle.clone();
         let restore_focus_to = self.restore_focus_to.clone();
@@ -355,7 +377,7 @@ impl Dialog {
             .bg(theme.background)
             .border_1()
             .border_color(theme.border)
-            .rounded_lg()
+            .rounded(px(design.corners.lg))
             .shadow_lg()
             .overflow_hidden()
             .flex()
@@ -438,15 +460,15 @@ impl Dialog {
                 .flex()
                 .items_center()
                 .justify_between()
-                .px_4()
-                .py_3()
+                .px(pad_x)
+                .py(chrome_py)
                 .border_b_1()
                 .border_color(theme.header_border);
 
             if let Some(title) = self.title {
                 header = header.child(
                     div()
-                        .text_lg()
+                        .text_size(title_size)
                         .font_weight(FontWeight::BOLD)
                         .text_color(theme.title)
                         .child(title),
@@ -465,9 +487,9 @@ impl Dialog {
                 header = header.child(
                     div()
                         .id((close_btn_id, "close"))
-                        .px_2()
-                        .py_1()
-                        .rounded(px(3.0))
+                        .px(rems(design.spacing.scaled_control_gap() / 16.0))
+                        .py(rems((design.spacing.grid_unit * 0.75) / 16.0))
+                        .rounded(px(design.corners.sm))
                         .cursor_pointer()
                         .text_color(close_color)
                         .hover(move |s| s.bg(close_hover_bg).text_color(close_hover))
@@ -490,7 +512,7 @@ impl Dialog {
             dialog = dialog.child(
                 crate::scroll_area::ScrollArea::new(
                     (content_id, "content"),
-                    div().px_4().py_4().child(content),
+                    div().px(pad_x).py(pad_x).child(content),
                 )
                 .flex_1(),
             );
@@ -501,8 +523,8 @@ impl Dialog {
         if let Some(footer) = footer_element {
             dialog = dialog.child(
                 div()
-                    .px_4()
-                    .py_3()
+                    .px(pad_x)
+                    .py(chrome_py)
                     .border_t_1()
                     .border_color(theme.header_border)
                     .child(footer),
@@ -543,9 +565,10 @@ impl RenderOnce for Dialog {
                 .maybe_state(modal, crate::accessibility::AriaState::Modal),
         });
 
+        let design = crate::design::resolve_design(self.design.clone(), cx);
         let global_theme = cx.theme();
         let dialog_theme = DialogTheme::from(global_theme);
-        self.build_with_theme(&dialog_theme)
+        self.build_with_theme_and_design(&dialog_theme, &design)
     }
 }
 

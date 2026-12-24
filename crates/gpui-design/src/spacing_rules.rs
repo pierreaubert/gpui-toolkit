@@ -56,4 +56,29 @@ impl SpacingRules {
     pub fn density_scale(&self) -> f32 {
         self.density.scale()
     }
+
+    /// Horizontal control padding scaled by the active density tier.
+    pub fn scaled_control_padding_x(&self) -> f32 {
+        self.control_padding_x * self.density_scale()
+    }
+
+    /// Vertical control padding scaled by the active density tier.
+    pub fn scaled_control_padding_y(&self) -> f32 {
+        self.control_padding_y * self.density_scale()
+    }
+
+    /// Gap between sibling controls scaled by the active density tier.
+    pub fn scaled_control_gap(&self) -> f32 {
+        self.control_gap * self.density_scale()
+    }
+
+    /// Gap between sections scaled by the active density tier.
+    pub fn scaled_section_gap(&self) -> f32 {
+        self.section_gap * self.density_scale()
+    }
+
+    /// Padding inside cards/panels scaled by the active density tier.
+    pub fn scaled_card_padding(&self) -> f32 {
+        self.card_padding * self.density_scale()
+    }
 }

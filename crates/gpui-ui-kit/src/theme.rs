@@ -246,7 +246,7 @@ impl Theme {
             text_secondary: rgb(0xcccccc),
             text_muted: rgb(0x9c9c9c),
             text_on_accent: rgb(0xffffff),
-            icon_on_accent: rgb(0x1e1e1e),
+            icon_on_accent: rgb(0xffffff),
             // Accent
             accent: rgb(0x007acc),
             accent_hover: rgb(0x0098ff),

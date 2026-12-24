@@ -48,4 +48,37 @@ impl TypographyRules {
             self.fluid_min_size, self.base_size, self.fluid_max_size
         )
     }
+
+    /// Extra-small / caption font size in px (`small_size`).
+    pub fn xs_size(&self) -> f32 {
+        self.small_size
+    }
+
+    /// Small / inline label font size in px, one step below `base_size`.
+    pub fn sm_size(&self) -> f32 {
+        (self.base_size - 1.0).max(self.small_size)
+    }
+
+    /// Default body font size in px (`base_size`).
+    pub fn md_size(&self) -> f32 {
+        self.base_size
+    }
+
+    /// Section / screen title font size in px, interpolated cleanly between
+    /// `base_size` and `large_size`.
+    pub fn lg_size(&self) -> f32 {
+        let span = (self.large_size - self.base_size).max(0.0);
+        ((self.base_size + span * 0.35) * 2.0).round() * 0.5
+    }
+
+    /// Secondary display heading font size in px.
+    pub fn xl_size(&self) -> f32 {
+        let span = (self.large_size - self.base_size).max(0.0);
+        ((self.base_size + span * 0.65) * 2.0).round() * 0.5
+    }
+
+    /// Primary display heading font size in px (`large_size`).
+    pub fn xxl_size(&self) -> f32 {
+        self.large_size
+    }
 }

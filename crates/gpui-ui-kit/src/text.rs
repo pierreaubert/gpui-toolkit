@@ -5,6 +5,8 @@
 use crate::theme::{Theme, ThemeExt};
 use gpui::prelude::{IntoElement, ParentElement, RenderOnce, Styled};
 use gpui::{App, Div, Rgba, SharedString, Window, div};
+use gpui_design::DesignSystem;
+use std::sync::Arc;
 
 mod code;
 mod heading;
@@ -29,6 +31,7 @@ pub struct Text {
     muted: bool,
     truncate: bool,
     theme: Option<Theme>,
+    design: Option<Arc<DesignSystem>>,
 }
 
 impl Text {
@@ -42,6 +45,7 @@ impl Text {
             muted: false,
             truncate: false,
             theme: None,
+            design: None,
         }
     }
 
@@ -127,6 +131,12 @@ impl Text {
         self
     }
 
+    /// Set design system override (falls back to the app-global design)
+    pub fn design(mut self, design: impl Into<Arc<DesignSystem>>) -> Self {
+        self.design = Some(design.into());
+        self
+    }
+
     /// Set size
     pub fn size(mut self, size: TextSize) -> Self {
         self.size = size;
@@ -167,18 +177,38 @@ impl Text {
         (self.size, self.weight, self.muted)
     }
 
-    /// Build into element with theme from App context
+    /// Build into element with theme and design system from App context
     pub fn build_with_cx(self, cx: &App) -> Div {
         let mut this = self;
         let global_theme = cx.theme();
+        let design = this
+            .design
+            .take()
+            .unwrap_or_else(|| gpui_design::DesignExt::design(cx));
         match this.theme.take() {
-            Some(ref theme) => this.build_with_theme(theme),
-            None => this.build_with_theme(global_theme.as_ref()),
+            Some(ref theme) => this.build_with_theme_and_design(theme, &design),
+            None => this.build_with_theme_and_design(global_theme.as_ref(), &design),
         }
     }
 
-    /// Build into element with explicit theme
+    /// Build into element with explicit theme (uses legacy Tailwind rem scale)
     pub fn build_with_theme(self, theme: &Theme) -> Div {
+        let design = self.design.clone();
+        if let Some(design) = design {
+            self.build_with_theme_and_design(theme, &design)
+        } else {
+            let size = self.size.to_rems();
+            self.build_with_theme_and_size(theme, size)
+        }
+    }
+
+    /// Build into element with explicit theme and design system
+    pub fn build_with_theme_and_design(self, theme: &Theme, design: &DesignSystem) -> Div {
+        let size = self.size.to_rems_for_design(design);
+        self.build_with_theme_and_size(theme, size)
+    }
+
+    fn build_with_theme_and_size(self, theme: &Theme, size: gpui::Rems) -> Div {
         let text_color = if let Some(color) = self.color {
             color
         } else if self.muted {
@@ -190,13 +220,8 @@ impl Text {
         let mut text = div()
             .font_family(theme.font_family.clone())
             .text_color(text_color)
-            .font_weight(self.weight.to_font_weight());
-
-        // Apply size via the canonical `TextSize::to_rems()` mapping. Keeping a
-        // single source of truth avoids the earlier bug where `Md` silently
-        // aliased `text_sm()` instead of `text_base()`, making default-sized
-        // text one step smaller than intended across the app.
-        text = text.text_size(self.size.to_rems());
+            .font_weight(self.weight.to_font_weight())
+            .text_size(size);
 
         if self.truncate {
             text = text.overflow_hidden().whitespace_nowrap();
@@ -217,9 +242,10 @@ impl RenderOnce for Text {
     fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
         let mut this = self;
         let global_theme = cx.theme();
+        let design = crate::design::resolve_design(this.design.take(), cx);
         match this.theme.take() {
-            Some(ref theme) => this.build_with_theme(theme),
-            None => this.build_with_theme(global_theme.as_ref()),
+            Some(ref theme) => this.build_with_theme_and_design(theme, &design),
+            None => this.build_with_theme_and_design(global_theme.as_ref(), &design),
         }
     }
 }

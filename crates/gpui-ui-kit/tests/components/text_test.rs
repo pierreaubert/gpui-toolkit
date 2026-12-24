@@ -142,3 +142,15 @@ fn test_text_selectable_when_not_selected_is_xs_normal() {
     let t = Text::selectable("Mid-field", false);
     assert_eq!(t.preset_style(), (TextSize::Xs, TextWeight::Normal, false));
 }
+
+#[test]
+fn test_text_size_to_rems_for_design_follows_preset_typography() {
+    let mac = gpui_design::DesignSystem::macos();
+    assert_eq!(TextSize::Xs.to_rems_for_design(&mac), rems(11.0 / 16.0));
+    assert_eq!(TextSize::Sm.to_rems_for_design(&mac), rems(12.0 / 16.0));
+    assert_eq!(TextSize::Md.to_rems_for_design(&mac), rems(13.0 / 16.0));
+    assert_eq!(TextSize::Xxl.to_rems_for_design(&mac), rems(22.0 / 16.0));
+
+    let ios = gpui_design::DesignSystem::apple_hig();
+    assert!(TextSize::Md.to_rems_for_design(&ios).0 > TextSize::Md.to_rems_for_design(&mac).0);
+}

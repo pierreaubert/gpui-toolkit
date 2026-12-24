@@ -2752,7 +2752,7 @@ dependencies = [
 
 [[package]]
 name = "gpui-design"
-version = "0.12.1"
+version = "0.12.2"
 dependencies = [
  "serde",
  "serde_json",
@@ -3233,7 +3233,7 @@ dependencies = [
 
 [[package]]
 name = "gpui-ui-kit"
-version = "0.12.1"
+version = "0.12.2"
 dependencies = [
  "block2 0.6.2",
  "criterion",

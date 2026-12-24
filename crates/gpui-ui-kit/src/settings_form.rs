@@ -16,12 +16,20 @@
 //! ```
 
 use crate::ComponentTheme;
+use crate::text::TextSize;
 use crate::theme::ThemeExt;
 use gpui::prelude::{InteractiveElement, IntoElement, ParentElement, RenderOnce, Styled};
 use gpui::{
-    AnyElement, App, Div, ElementId, FontWeight, Pixels, Rgba, SharedString, Stateful, Window, div,
-    px,
+    AnyElement, App, Div, ElementId, FontWeight, Pixels, Rems, Rgba, SharedString, Stateful,
+    Window, div, px, rems,
 };
+use gpui_design::DesignSystem;
+use std::sync::Arc;
+
+/// Default maximum width for a settings form so rows stay scannable on wide
+/// desktop monitors instead of stretching labels and controls across a wide
+/// empty gap.
+const DEFAULT_SETTINGS_FORM_MAX_WIDTH: Rems = Rems(48.0);
 
 /// Theme colors for settings form styling
 #[derive(Debug, Clone, ComponentTheme)]
@@ -93,6 +101,8 @@ pub struct SettingsForm {
     id: ElementId,
     entries: Vec<SettingsEntry>,
     label_width: Pixels,
+    max_width: Option<Rems>,
+    design: Option<Arc<DesignSystem>>,
 }
 
 impl SettingsForm {
@@ -102,6 +112,8 @@ impl SettingsForm {
             id: id.into(),
             entries: Vec::new(),
             label_width: px(200.0),
+            max_width: Some(DEFAULT_SETTINGS_FORM_MAX_WIDTH),
+            design: None,
         }
     }
 
@@ -123,23 +135,60 @@ impl SettingsForm {
         self
     }
 
-    /// Build the form with theme
+    /// Set or clear the maximum width cap (defaults to `48 rem` / `768 px`).
+    pub fn max_width(mut self, max_width: Option<Rems>) -> Self {
+        self.max_width = max_width;
+        self
+    }
+
+    /// Set the design system (falls back to the app-global design when unset)
+    pub fn design(mut self, design: impl Into<Arc<DesignSystem>>) -> Self {
+        self.design = Some(design.into());
+        self
+    }
+
+    /// Build the form with theme (uses neutral design fallback)
     pub fn build_with_theme(self, theme: &SettingsFormTheme) -> Stateful<Div> {
+        let design = self
+            .design
+            .clone()
+            .unwrap_or_else(crate::design::neutral_design);
+        self.build_with_theme_and_design(theme, &design)
+    }
+
+    /// Build the form with explicit theme and design system
+    pub fn build_with_theme_and_design(
+        self,
+        theme: &SettingsFormTheme,
+        design: &DesignSystem,
+    ) -> Stateful<Div> {
+        let pad_x = rems(design.spacing.scaled_card_padding() / 16.0);
+        let row_py = rems((design.spacing.scaled_control_padding_y() * 1.15).max(6.0) / 16.0);
+        let section_py = rems((design.spacing.scaled_control_padding_y() * 0.85).max(5.0) / 16.0);
+        let section_spacer = rems(design.spacing.scaled_control_gap() / 16.0);
+        let label_gap = rems((design.spacing.grid_unit * 0.5) / 16.0);
+        let row_gap = rems(design.spacing.scaled_section_gap() / 16.0);
+        let xs_text = TextSize::Xs.to_rems_for_design(design);
+        let sm_text = TextSize::Sm.to_rems_for_design(design);
+
         let mut container = div().id(self.id).flex().flex_col().w_full();
+        if let Some(max_w) = self.max_width {
+            container = container.max_w(max_w);
+        }
 
         for (i, entry) in self.entries.into_iter().enumerate() {
             match entry {
                 SettingsEntry::Section(title) => {
                     if i > 0 {
-                        container = container.child(div().h(px(8.0)));
+                        container = container.child(div().h(section_spacer));
                     }
                     container = container.child(
                         div()
                             .w_full()
-                            .px_4()
-                            .py_2()
+                            .px(pad_x)
+                            .py(section_py)
                             .bg(theme.section_bg)
-                            .text_xs()
+                            .text_size(xs_text)
                             .font_weight(FontWeight::BOLD)
                             .text_color(theme.section_text)
                             .child(title),
@@ -157,10 +206,10 @@ impl SettingsForm {
                         .flex_shrink_0()
                         .flex()
                         .flex_col()
-                        .gap(px(2.0))
+                        .gap(label_gap)
                         .child(
                             div()
-                                .text_sm()
+                                .text_size(sm_text)
                                 .text_color(theme.label_text)
                                 .child(row.label),
                         );
@@ -168,7 +217,7 @@ impl SettingsForm {
                     if let Some(desc) = row.description {
                         label_col = label_col.child(
                             div()
-                                .text_xs()
+                                .text_size(xs_text)
                                 .text_color(theme.description_text)
                                 .child(desc),
                         );
@@ -178,8 +227,9 @@ impl SettingsForm {
                         .w_full()
                         .flex()
                         .items_center()
-                        .px_4()
-                        .py_3()
+                        .gap(row_gap)
+                        .px(pad_x)
+                        .py(row_py)
                         .border_b_1()
                         .border_color(theme.separator)
                         .child(label_col);
@@ -199,8 +249,9 @@ impl SettingsForm {
 
 impl RenderOnce for SettingsForm {
     fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let design = crate::design::resolve_design(self.design.clone(), cx);
         let global_theme = cx.theme();
         let theme = SettingsFormTheme::from(global_theme);
-        self.build_with_theme(&theme)
+        self.build_with_theme_and_design(&theme, &design)
     }
 }

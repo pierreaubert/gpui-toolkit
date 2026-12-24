@@ -91,9 +91,9 @@ impl DensityTier {
     /// Multiplier applied to control padding/gaps at this density.
     pub fn scale(&self) -> f32 {
         match self {
-            Self::Compact => 0.9,
+            Self::Compact => 0.75,
             Self::Medium => 1.0,
-            Self::Expanded => 1.1,
+            Self::Expanded => 1.2,
         }
     }
 }

@@ -59,6 +59,7 @@ pub struct Button {
     /// semantics; set it for disclosure controls like accordion headers.
     expanded: Option<bool>,
     full_width: bool,
+    align_left: bool,
     width: Option<Rems>,
     min_width: Option<Rems>,
     icon_left: Option<SharedString>,
@@ -90,6 +91,7 @@ impl Button {
             selected: false,
             expanded: None,
             full_width: false,
+            align_left: false,
             width: None,
             min_width: None,
             icon_left: None,
@@ -148,6 +150,12 @@ impl Button {
     /// Make button full width
     pub fn full_width(mut self, full_width: bool) -> Self {
         self.full_width = full_width;
+        self
+    }
+
+    /// Left-align button content instead of centering it (useful for sidebar navigation items).
+    pub fn align_left(mut self, align_left: bool) -> Self {
+        self.align_left = align_left;
         self
     }
 
@@ -304,8 +312,8 @@ impl Button {
     }
 
     fn padding_for_size(size: ButtonSize, design: &DesignSystem) -> (Rems, Rems) {
-        let px_base = design.spacing.control_padding_x;
-        let py_base = design.spacing.control_padding_y;
+        let px_base = design.spacing.scaled_control_padding_x();
+        let py_base = design.spacing.scaled_control_padding_y();
         let (hx, hy) = match size {
             ButtonSize::Xs => (px_base * 0.5, py_base * 0.25),
             ButtonSize::Sm => (px_base * 0.7, py_base * 0.35),
@@ -315,12 +323,13 @@ impl Button {
         (rems(hx / 16.0), rems(hy / 16.0))
     }
 
-    fn apply_text_size(el: Stateful<Div>, size: ButtonSize) -> Stateful<Div> {
-        match size {
-            ButtonSize::Xs | ButtonSize::Sm => el.text_xs(),
-            ButtonSize::Md => el.text_sm(),
-            ButtonSize::Lg => el.text_base(),
-        }
+    fn apply_text_size(el: Stateful<Div>, size: ButtonSize, design: &DesignSystem) -> Stateful<Div> {
+        let text_size = match size {
+            ButtonSize::Xs | ButtonSize::Sm => crate::text::TextSize::Xs,
+            ButtonSize::Md => crate::text::TextSize::Sm,
+            ButtonSize::Lg => crate::text::TextSize::Md,
+        };
+        el.text_size(text_size.to_rems_for_design(design))
     }
 
     /// Build the button into a `Stateful<Div>` that can have additional handlers added.
@@ -360,14 +369,14 @@ impl Button {
         let (px_val, py_val) = Self::padding_for_size(self.size, design);
         let min_height = crate::ComponentSize::from(self.size).control_height_rems(design);
 
+        let icon_gap = rems((design.spacing.scaled_control_gap() * 0.75).max(4.0) / 16.0);
         let debug_id = self.id.clone();
         let mut el = div()
             .id(self.id)
             .debug_selector(move || debug_id.to_string())
             .flex()
             .items_center()
-            .justify_center()
-            .gap(rems(design.spacing.grid_unit * 1.5 / 16.0))
+            .gap(icon_gap)
             .min_h(min_height)
             .px(px_val)
             .py(py_val)
@@ -377,7 +386,12 @@ impl Button {
             .border_1()
             .border_color(border_color);
 
-        el = Self::apply_text_size(el, self.size);
+        el = if self.align_left {
+            el.justify_start()
+        } else {
+            el.justify_center()
+        };
+        el = Self::apply_text_size(el, self.size, design);
 
         // Apply full width / explicit widths
         if self.full_width {
@@ -488,8 +502,7 @@ impl RenderOnce for Button {
             .font_family(global_theme.font_family.clone())
             .flex()
             .items_center()
-            .justify_center()
-            .gap(rems(design.spacing.grid_unit * 1.5 / 16.0))
+            .gap(rems((design.spacing.scaled_control_gap() * 0.75).max(4.0) / 16.0))
             .min_h(min_height)
             .px(px_val)
             .py(py_val)
@@ -509,8 +522,13 @@ impl RenderOnce for Button {
             el = el.anchor_scroll(Some(anchor));
         }
 
+        el = if self.align_left {
+            el.justify_start()
+        } else {
+            el.justify_center()
+        };
         // Apply text size based on button size
-        el = Self::apply_text_size(el, self.size);
+        el = Self::apply_text_size(el, self.size, &design);
 
         // Apply full width / explicit widths
         if self.full_width {

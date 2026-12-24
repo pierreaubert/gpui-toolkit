@@ -29,7 +29,7 @@ use crate::theme::{Theme, ThemeExt};
 use gpui::prelude::{
     InteractiveElement, IntoElement, ParentElement, RenderOnce, StatefulInteractiveElement, Styled,
 };
-use gpui::{AnyElement, App, Div, ElementId, Rgba, Window, div, px};
+use gpui::{AnyElement, App, Div, ElementId, Rgba, Window, div, px, rems};
 use gpui_design::DesignSystem;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -225,6 +225,9 @@ impl Card {
         let border_color = self.border_color.unwrap_or(theme.border);
         let header_bg = self.header_background.unwrap_or(theme.muted);
 
+        let card_pad = rems(design.spacing.scaled_card_padding() / 16.0);
+        let chrome_py = rems((design.spacing.scaled_control_padding_y() * 1.15).max(6.0) / 16.0);
+
         let mut card = div()
             .flex()
             .flex_col()
@@ -233,8 +236,11 @@ impl Card {
             .border_1()
             .border_color(border_color)
             .rounded(px(design.corners.md))
-            .shadow_md()
             .overflow_hidden();
+
+        if design.elevation.level_1_blur > 0.0 {
+            card = card.shadow_sm();
+        }
 
         // Apply extra classes
         for class_fn in self.extra_classes {
@@ -246,8 +252,8 @@ impl Card {
         if let Some(header) = header_element {
             card = card.child(
                 div()
-                    .px(px(design.spacing.section_gap))
-                    .py(px(design.spacing.control_padding_x))
+                    .px(card_pad)
+                    .py(chrome_py)
                     .bg(header_bg)
                     .text_color(theme.text_primary)
                     .border_b_1()
@@ -263,8 +269,8 @@ impl Card {
                 div()
                     .flex_1()
                     .min_h_0()
-                    .px(px(design.spacing.section_gap))
-                    .py(px(design.spacing.section_gap))
+                    .px(card_pad)
+                    .py(card_pad)
                     .text_color(theme.text_secondary)
                     .id((id, "content"))
                     .overflow_y_scroll()
@@ -274,8 +280,8 @@ impl Card {
                 div()
                     .flex_1()
                     .min_h_0()
-                    .px(px(design.spacing.section_gap))
-                    .py(px(design.spacing.section_gap))
+                    .px(card_pad)
+                    .py(card_pad)
                     .text_color(theme.text_secondary)
                     .child(content)
                     .into_any_element()
@@ -288,8 +294,8 @@ impl Card {
         if let Some(footer) = footer_element {
             card = card.child(
                 div()
-                    .px(px(design.spacing.section_gap))
-                    .py(px(design.spacing.control_padding_x))
+                    .px(card_pad)
+                    .py(chrome_py)
                     .bg(header_bg)
                     .text_color(theme.text_muted)
                     .border_t_1()

@@ -601,9 +601,9 @@ fn density_tiers_round_trip_and_scale() {
         Some(DensityTier::Expanded)
     );
     assert_eq!(DensityTier::from_id("bogus"), None);
-    assert_eq!(DensityTier::Compact.scale(), 0.9);
+    assert_eq!(DensityTier::Compact.scale(), 0.75);
     assert_eq!(DensityTier::Medium.scale(), 1.0);
-    assert_eq!(DensityTier::Expanded.scale(), 1.1);
+    assert_eq!(DensityTier::Expanded.scale(), 1.2);
 
     assert_eq!(DesignSystem::fluent().spacing.density, DensityTier::Compact);
     assert_eq!(DesignSystem::breeze().spacing.density, DensityTier::Compact);
@@ -612,8 +612,28 @@ fn density_tiers_round_trip_and_scale() {
         DesignSystem::material3().spacing.density,
         DensityTier::Medium
     );
-    assert_eq!(DesignSystem::fluent().spacing.density_scale(), 0.9);
+    assert_eq!(DesignSystem::fluent().spacing.density_scale(), 0.75);
     assert_eq!(DesignSystem::neutral().spacing.density_scale(), 1.0);
+    assert_eq!(DesignSystem::fluent().spacing.scaled_card_padding(), 9.0);
+    assert_eq!(DesignSystem::macos().spacing.grid_unit, 4.0);
+    assert_eq!(DesignSystem::apple_hig().spacing.grid_unit, 4.0);
+}
+
+#[test]
+fn typography_step_sizes_are_monotonic_across_all_presets() {
+    for (preset_id, system) in all_design_presets() {
+        let t = &system.typography;
+        assert!(t.xs_size() <= t.sm_size(), "{preset_id}: xs <= sm");
+        assert!(t.sm_size() <= t.md_size(), "{preset_id}: sm <= md");
+        assert!(t.md_size() <= t.lg_size(), "{preset_id}: md <= lg");
+        assert!(t.lg_size() <= t.xl_size(), "{preset_id}: lg <= xl");
+        assert!(t.xl_size() <= t.xxl_size(), "{preset_id}: xl <= xxl");
+    }
+    let mac = DesignSystem::macos().typography;
+    assert_eq!(mac.xs_size(), 11.0);
+    assert_eq!(mac.sm_size(), 12.0);
+    assert_eq!(mac.md_size(), 13.0);
+    assert_eq!(mac.xxl_size(), 22.0);
 }
 
 #[test]
