@@ -86,8 +86,12 @@ fn mesh_colorbar(spec: &MeshPlotSpec) -> Result<Option<Colorbar>, String> {
         "inferno" => ColorScale::Inferno,
         "magma" => ColorScale::Magma,
         "heat" => ColorScale::Heat,
-        "coolwarm" => ColorScale::Coolwarm,
+        "coolwarm" | "cool_warm" => ColorScale::Coolwarm,
         "greys" => ColorScale::Greys,
+        "cividis" => ColorScale::Cividis,
+        "turbo" => ColorScale::Turbo,
+        "rdbu" | "rd_bu" => ColorScale::RdBu,
+        "twilight" => ColorScale::custom(twilight_d3_color),
         value => return Err(format!("unsupported mesh_plot colorbar scale {value:?}")),
     };
     let mut colorbar = Colorbar::new(
@@ -492,12 +496,10 @@ pub fn options(spec: &MeshPlotSpec, mesh_id: &str) -> Result<NativeMeshPlotOptio
         "heat" => ColorScale::Heat,
         "coolwarm" | "cool_warm" => ColorScale::Coolwarm,
         "greys" => ColorScale::Greys,
-        "cividis" | "turbo" => {
-            return Err(format!(
-                "mesh_plot color scale {:?} is not available in the native renderer",
-                spec.color_scale
-            ));
-        }
+        "cividis" => ColorScale::Cividis,
+        "turbo" => ColorScale::Turbo,
+        "rdbu" | "rd_bu" => ColorScale::RdBu,
+        "twilight" => ColorScale::custom(twilight_d3_color),
         scale => return Err(format!("unsupported mesh_plot color scale {scale:?}")),
     };
     Ok(NativeMeshPlotOptions {
@@ -1022,6 +1024,19 @@ pub fn build_prepared(
     if let Some(field) = prepared.field() {
         plot = plot.field((*field).clone());
     }
+    let has_z_span = {
+        let (z_min, z_max) = mesh
+            .positions
+            .iter()
+            .map(|p| p[2])
+            .filter(|z| z.is_finite())
+            .fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), z| {
+                (a.min(z), b.max(z))
+            });
+        z_min.is_finite() && z_max.is_finite() && (z_max - z_min) > 1.0e-9
+    };
+    let is_scene3d =
+        matches!(spec.view.as_str(), "3d" | "surface3d") || (spec.view == "auto" && has_z_span);
     let view = match spec.view.as_str() {
         "axisymmetric_section" => MeshPlotView::AxisymmetricSection {
             radial: CoordinateAxis::X,
@@ -1030,7 +1045,8 @@ pub fn build_prepared(
         "axisymmetric_revolve" => {
             MeshPlotView::AxisymmetricRevolve(revolve_spec(spec.revolve.as_ref())?)
         }
-        "surface3d" => MeshPlotView::Surface3d,
+        "3d" | "surface3d" => MeshPlotView::Surface3d,
+        "auto" if has_z_span => MeshPlotView::Surface3d,
         _ => MeshPlotView::Planar {
             horizontal: CoordinateAxis::X,
             vertical: CoordinateAxis::Y,
@@ -1042,7 +1058,7 @@ pub fn build_prepared(
     // malformed resource or render option and leave the last-valid state
     // untouched.
     #[cfg(feature = "gpu-3d")]
-    let parsed_camera = if matches!(spec.view.as_str(), "surface3d" | "axisymmetric_revolve") {
+    let parsed_camera = if is_scene3d || spec.view == "axisymmetric_revolve" {
         Some(parse_camera(spec.camera.as_ref())?)
     } else {
         None
@@ -1100,7 +1116,7 @@ pub fn build_prepared(
     if let Some(camera) = parsed_camera {
         apply_camera(&mut state.borrow_mut(), camera);
     }
-    if spec.view == "surface3d" {
+    if is_scene3d {
         let built = {
             let state_ref = state.borrow();
             build_scene3d_inner(spec, prepared, Some(&state_ref), &options)
@@ -1270,9 +1286,20 @@ fn build_scene3d_inner(
                 }
             }
         };
-        let transfer = match mesh_options.color_scale {
-            ColorScale::Coolwarm | ColorScale::Heat => gpui_scene3d::TransferFunction::coolwarm([lo, hi]),
-            _ => gpui_scene3d::TransferFunction::viridis([lo, hi]),
+        let transfer = match spec.color_scale.as_str() {
+            "cividis" => gpui_scene3d::TransferFunction::cividis([lo, hi]),
+            "turbo" => gpui_scene3d::TransferFunction::turbo([lo, hi]),
+            "rdbu" | "rd_bu" => gpui_scene3d::TransferFunction::rdbu([lo, hi]),
+            "twilight" => gpui_scene3d::TransferFunction::twilight([lo, hi]),
+            _ => match mesh_options.color_scale {
+                ColorScale::Cividis => gpui_scene3d::TransferFunction::cividis([lo, hi]),
+                ColorScale::Turbo => gpui_scene3d::TransferFunction::turbo([lo, hi]),
+                ColorScale::RdBu => gpui_scene3d::TransferFunction::rdbu([lo, hi]),
+                ColorScale::Coolwarm | ColorScale::Heat => {
+                    gpui_scene3d::TransferFunction::coolwarm([lo, hi])
+                }
+                _ => gpui_scene3d::TransferFunction::viridis([lo, hi]),
+            },
         };
         match association {
             gpui_mesh::Association::Point => {
@@ -1339,7 +1366,7 @@ pub fn accessibility_summary_prepared(
         "axisymmetric_revolve" => {
             MeshPlotView::AxisymmetricRevolve(revolve_spec(spec.revolve.as_ref())?)
         }
-        "surface3d" => MeshPlotView::Surface3d,
+        "3d" | "surface3d" => MeshPlotView::Surface3d,
         _ => MeshPlotView::Planar {
             horizontal: CoordinateAxis::X,
             vertical: CoordinateAxis::Y,
@@ -1383,7 +1410,7 @@ pub fn export_prepared_svg_with_options(
         "axisymmetric_revolve" => {
             MeshPlotView::AxisymmetricRevolve(revolve_spec(spec.revolve.as_ref())?)
         }
-        "surface3d" => MeshPlotView::Surface3d,
+        "3d" | "surface3d" => MeshPlotView::Surface3d,
         _ => MeshPlotView::Planar {
             horizontal: CoordinateAxis::X,
             vertical: CoordinateAxis::Y,
@@ -1941,5 +1968,25 @@ mod tests {
         let prepared = prepare(&plot, &MeshFrameStore::new()).unwrap();
         let (_elem, cam) = build_scene3d(&plot, &prepared).unwrap();
         assert!(cam.borrow().distance > 0.0);
+
+        for scale in ["cividis", "turbo", "rdbu", "twilight"] {
+            let mut p = spec(serde_json::json!("auto"));
+            p.view = "3d".into();
+            p.color_scale = scale.into();
+            let prep = prepare(&p, &MeshFrameStore::new()).unwrap();
+            let (_el, c) = build_scene3d(&p, &prep).unwrap();
+            assert!(c.borrow().distance > 0.0);
+        }
     }
+}
+
+fn twilight_d3_color(t: f64) -> d3rs::color::D3Color {
+    let tf = gpui_scene3d::TransferFunction::twilight([0.0, 1.0]);
+    let rgba = tf.map(t.clamp(0.0, 1.0));
+    d3rs::color::D3Color::rgba(
+        (rgba[0].clamp(0.0, 1.0) * 255.0).round() as u8,
+        (rgba[1].clamp(0.0, 1.0) * 255.0).round() as u8,
+        (rgba[2].clamp(0.0, 1.0) * 255.0).round() as u8,
+        rgba[3].clamp(0.0, 1.0),
+    )
 }

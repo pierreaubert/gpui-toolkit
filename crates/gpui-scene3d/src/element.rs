@@ -1,15 +1,23 @@
-//! Retained GPUI scene presentation with a DPI-aware software fallback.
+//! Retained GPUI scene presentation with a DPI-aware software fallback,
+//! interactive orbit/pan/zoom, `MeshBvh`/GPU picking, and draggable `ColorBarHandles`.
 
 // Rust guideline compliant 2026-02-21
 
 use crate::camera::Camera;
+use crate::legend::{ColorBarHandle, ColorBarHandles, Rect};
+use crate::picking::{MeshBvh, VirtualMicProbe};
 use crate::presentation::{RenderKey, physical_size};
 use crate::raster::render;
-use crate::scene::Scene;
+use crate::retained::SceneRevision;
+use crate::scene::{Actor, Scene};
+use crate::transfer::TransferFunction;
 use gpui::{
-    App, Bounds, Corners, Element, ElementId, GlobalElementId, InspectorElementId, IntoElement,
-    LayoutId, Pixels, RenderImage, Size, Style, Window, relative,
+    App, Bounds, Corners, DispatchPhase, Element, ElementId, GlobalElementId, Hitbox,
+    HitboxBehavior, InspectorElementId, IntoElement, LayoutId, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, Pixels, Point, RenderImage, Rgba, ScrollDelta, ScrollWheelEvent,
+    Size, Style, Window, fill, point, px, relative, size,
 };
+use gpui_mesh::CellType;
 use image::{Frame, RgbaImage};
 use std::cell::RefCell;
 use std::panic;
@@ -29,6 +37,24 @@ pub fn fitted_camera(scene: &Scene) -> SceneCamera {
     Rc::new(RefCell::new(camera))
 }
 
+/// Picked surface intersection and virtual probe emitted by [`SceneElement`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct ScenePick {
+    /// Index of the picked visible actor in `Scene::actors`.
+    pub actor_index: usize,
+    /// Zero-based hit triangle index inside the actor dataset.
+    pub triangle_index: usize,
+    /// Optional CAD / solver `LeafFaceId` associated with the hit triangle.
+    pub leaf_face_id: Option<u32>,
+    /// Exact 3D world-space intersection coordinates.
+    pub position: [f64; 3],
+    /// Virtual mic probe anchored at `position` with `leaf_face_id`.
+    pub probe: VirtualMicProbe,
+}
+
+type PickCallback = Rc<dyn Fn(ScenePick, &mut Window, &mut App)>;
+type RangeChangeCallback = Rc<dyn Fn([f64; 2], &mut Window, &mut App)>;
+
 /// A GPUI element that fills its layout bounds with the rendered scene.
 ///
 /// Give the element a stable [`Self::id`] to retain presentation resources.
@@ -39,6 +65,33 @@ pub struct SceneElement {
     scene: Scene,
     camera: SceneCamera,
     id: Option<ElementId>,
+    on_pick: Option<PickCallback>,
+    colorbar_handles: Option<Rc<RefCell<ColorBarHandles>>>,
+    on_range_change: Option<RangeChangeCallback>,
+    interactive: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum DragMode {
+    None,
+    ColorBar,
+    Orbit {
+        last_pos: Point<Pixels>,
+        moved: bool,
+        pan: bool,
+    },
+}
+
+struct InteractionState {
+    drag: DragMode,
+}
+
+impl Default for InteractionState {
+    fn default() -> Self {
+        Self {
+            drag: DragMode::None,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -46,6 +99,8 @@ struct ElementState {
     image: Option<(RenderKey, Arc<RenderImage>)>,
     #[cfg(feature = "gpui-gpu")]
     gpu: Option<crate::gpu_element::RegisteredSceneDraw>,
+    bvh_cache: Option<(SceneRevision, Vec<Option<MeshBvh>>)>,
+    interaction: Rc<RefCell<InteractionState>>,
 }
 
 enum PaintSource {
@@ -59,6 +114,21 @@ impl ElementState {
         if let Some((_, old_image)) = self.image.take() {
             evict(old_image);
         }
+    }
+
+    fn ensure_bvhs(&mut self, scene: &Scene) -> &[Option<MeshBvh>] {
+        let up_to_date = self
+            .bvh_cache
+            .as_ref()
+            .and_then(|(rev, _)| rev.matches(scene).ok())
+            .unwrap_or(false);
+        if !up_to_date && let Ok(rev) = SceneRevision::new(scene) {
+            let bvhs = scene.actors.iter().map(build_actor_bvh).collect();
+            self.bvh_cache = Some((rev, bvhs));
+        }
+        self.bvh_cache
+            .as_ref()
+            .map_or(&[], |(_, bvhs)| bvhs.as_slice())
     }
 
     #[cfg(test)]
@@ -159,6 +229,10 @@ impl SceneElement {
             scene,
             camera,
             id: None,
+            on_pick: None,
+            colorbar_handles: None,
+            on_range_change: None,
+            interactive: true,
         }
     }
 
@@ -170,6 +244,85 @@ impl SceneElement {
     pub fn id(mut self, id: impl Into<ElementId>) -> Self {
         self.id = Some(id.into());
         self
+    }
+
+    /// Registers a click-pick callback invoked with [`ScenePick`] and [`VirtualMicProbe`].
+    #[must_use]
+    pub fn on_pick(mut self, callback: impl Fn(ScenePick, &mut Window, &mut App) + 'static) -> Self {
+        self.on_pick = Some(Rc::new(callback));
+        self
+    }
+
+    /// Attaches interactive [`ColorBarHandles`] rendered and draggable on the right edge.
+    #[must_use]
+    pub fn colorbar_handles(mut self, handles: Rc<RefCell<ColorBarHandles>>) -> Self {
+        self.colorbar_handles = Some(handles);
+        self
+    }
+
+    /// Registers a callback invoked when [`ColorBarHandles`] min/max range changes via drag.
+    #[must_use]
+    pub fn on_range_change(
+        mut self,
+        callback: impl Fn([f64; 2], &mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.on_range_change = Some(Rc::new(callback));
+        self
+    }
+
+    /// Enables or disables built-in mouse orbit, zoom, picking, and colorbar interactions.
+    #[must_use]
+    pub fn interactive(mut self, enabled: bool) -> Self {
+        self.interactive = enabled;
+        self
+    }
+
+    /// Performs a raycast/ID pick at normalized viewport coordinates `(u_norm, v_norm)` in `[0, 1]`.
+    #[must_use]
+    pub fn pick_at_normalized(
+        &self,
+        bvhs: &[Option<MeshBvh>],
+        u_norm: f32,
+        v_norm: f32,
+        aspect: f32,
+        gpu_pick: Option<(usize, u32)>,
+    ) -> Option<ScenePick> {
+        let camera = *self.camera.borrow();
+        let (origin, dir) = camera.pick_ray(u_norm, v_norm, aspect);
+        let mut best: Option<(usize, crate::picking::RayHit)> = None;
+        for (actor_idx, (actor, bvh)) in self.scene.actors.iter().zip(bvhs.iter()).enumerate() {
+            if !actor.visible {
+                continue;
+            }
+            let Some(bvh) = bvh else {
+                continue;
+            };
+            if let Some(hit) = bvh.raycast(origin, dir)
+                && best.as_ref().is_none_or(|(_, b)| hit.distance < b.distance)
+            {
+                best = Some((actor_idx, hit));
+            }
+        }
+        if let Some((actor_idx, hit)) = best {
+            let tri_idx = gpu_pick
+                .filter(|&(ga, _)| ga == actor_idx)
+                .map_or(hit.triangle_index, |(_, gt)| gt as usize);
+            let probe = VirtualMicProbe {
+                label: format!("Probe {}", hit.leaf_face_id.unwrap_or(tri_idx as u32)),
+                position_m: hit.position,
+                leaf_face_id: hit.leaf_face_id,
+                spl_spectrum_db: Vec::new(),
+                phase_spectrum_rad: Vec::new(),
+            };
+            return Some(ScenePick {
+                actor_index: actor_idx,
+                triangle_index: tri_idx,
+                leaf_face_id: hit.leaf_face_id,
+                position: hit.position,
+                probe,
+            });
+        }
+        None
     }
 
     fn paint_retained(
@@ -209,6 +362,175 @@ impl SceneElement {
         }
     }
 
+    fn paint_interactive(
+        &self,
+        state: &mut ElementState,
+        bounds: Bounds<Pixels>,
+        hitbox: Option<&Hitbox>,
+        window: &mut Window,
+    ) {
+        let bvhs: Vec<Option<MeshBvh>> = state.ensure_bvhs(&self.scene).to_vec();
+        if let Some(handles) = &self.colorbar_handles {
+            let transfer = self
+                .scene
+                .actors
+                .iter()
+                .find_map(|a| a.visible.then(|| a.active_transfer()).flatten())
+                .cloned()
+                .unwrap_or_else(|| TransferFunction::viridis(handles.borrow().domain));
+            paint_colorbar_overlay(window, bounds, &transfer, &handles.borrow());
+        }
+        let Some(hb) = hitbox.cloned() else {
+            return;
+        };
+        if !self.interactive {
+            return;
+        }
+        let interaction = state.interaction.clone();
+        let handles_opt = self.colorbar_handles.clone();
+        let bar_rect = colorbar_rect_local(bounds);
+        window.on_mouse_event(move |event: &MouseDownEvent, phase, window, _cx| {
+            if phase != DispatchPhase::Bubble || event.button != MouseButton::Left {
+                return;
+            }
+            if !hb.is_hovered(window) && !bounds.contains(&event.position) {
+                return;
+            }
+            let local_x = f32::from(event.position.x - bounds.origin.x);
+            let local_y = f32::from(event.position.y - bounds.origin.y);
+            if let Some(handles) = &handles_opt
+                && local_x >= (bar_rect.x as f32 - 8.0)
+                && local_x <= ((bar_rect.x + bar_rect.width) as f32 + 8.0)
+                && let Some(hit_handle) = handles.borrow().hit_test(bar_rect, local_y, 10.0)
+            {
+                handles.borrow_mut().dragging = Some(hit_handle);
+                interaction.borrow_mut().drag = DragMode::ColorBar;
+                return;
+            }
+            interaction.borrow_mut().drag = DragMode::Orbit {
+                last_pos: event.position,
+                moved: false,
+                pan: event.modifiers.shift,
+            };
+        });
+
+        let interaction_move = state.interaction.clone();
+        let camera_move = self.camera.clone();
+        let handles_move = self.colorbar_handles.clone();
+        let on_range_move = self.on_range_change.clone();
+        window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
+            if phase != DispatchPhase::Bubble {
+                return;
+            }
+            let mode = interaction_move.borrow().drag;
+            match mode {
+                DragMode::None => {}
+                DragMode::ColorBar => {
+                    if let Some(handles) = &handles_move {
+                        let local_y = f32::from(event.position.y - bounds.origin.y);
+                        let new_range = {
+                            let mut h = handles.borrow_mut();
+                            h.drag_to_y(bar_rect, local_y);
+                            h.active_range
+                        };
+                        if let Some(cb) = &on_range_move {
+                            cb(new_range, window, cx);
+                        }
+                        window.refresh();
+                    }
+                }
+                DragMode::Orbit {
+                    last_pos,
+                    moved,
+                    pan,
+                } => {
+                    let dx = f32::from(event.position.x - last_pos.x);
+                    let dy = f32::from(event.position.y - last_pos.y);
+                    let did_move = moved || dx.hypot(dy) > 2.0;
+                    if pan {
+                        camera_move.borrow_mut().pan(dx, dy);
+                    } else {
+                        camera_move.borrow_mut().orbit(-dx * 0.008, dy * 0.008);
+                    }
+                    interaction_move.borrow_mut().drag = DragMode::Orbit {
+                        last_pos: event.position,
+                        moved: did_move,
+                        pan,
+                    };
+                    window.refresh();
+                }
+            }
+        });
+
+        let interaction_up = state.interaction.clone();
+        let handles_up = self.colorbar_handles.clone();
+        let on_pick_up = self.on_pick.clone();
+        let scene_elem_up = self.clone();
+        #[cfg(all(feature = "gpui-gpu", not(target_family = "wasm")))]
+        let gpu_pick_probe = {
+            let scale = window.scale_factor();
+            let w_px = (f32::from(bounds.size.width) * scale).round().max(1.0);
+            let h_px = (f32::from(bounds.size.height) * scale).round().max(1.0);
+            state.gpu.as_ref().map(|g| (g.pick_handle(), w_px, h_px))
+        };
+        let scale = window.scale_factor();
+        let _ = scale;
+        window.on_mouse_event(move |event: &MouseUpEvent, phase, window, cx| {
+            if phase != DispatchPhase::Capture && phase != DispatchPhase::Bubble {
+                return;
+            }
+            let prev = interaction_up.borrow().drag;
+            interaction_up.borrow_mut().drag = DragMode::None;
+            if let Some(handles) = &handles_up {
+                handles.borrow_mut().dragging = None;
+            }
+            if let DragMode::Orbit { moved: false, .. } = prev
+                && bounds.contains(&event.position)
+                && let Some(cb) = &on_pick_up
+            {
+                let w = f32::from(bounds.size.width).max(1.0);
+                let h = f32::from(bounds.size.height).max(1.0);
+                let u_norm = (f32::from(event.position.x - bounds.origin.x) / w).clamp(0.0, 1.0);
+                let v_norm = (f32::from(event.position.y - bounds.origin.y) / h).clamp(0.0, 1.0);
+                #[cfg(all(feature = "gpui-gpu", not(target_family = "wasm")))]
+                let gpu_pick = gpu_pick_probe.as_ref().and_then(|(handle, w_px, h_px)| {
+                    let px = ((u_norm * *w_px) as u32).min(*w_px as u32 - 1);
+                    let py = ((v_norm * *h_px) as u32).min(*h_px as u32 - 1);
+                    handle.pick_pixel([px, py])
+                });
+                #[cfg(not(all(feature = "gpui-gpu", not(target_family = "wasm"))))]
+                let gpu_pick = None;
+                if let Some(pick) =
+                    scene_elem_up.pick_at_normalized(&bvhs, u_norm, v_norm, w / h, gpu_pick)
+                {
+                    cb(pick, window, cx);
+                }
+            }
+        });
+
+        let camera_scroll = self.camera.clone();
+        let hb_scroll = hitbox.cloned();
+        window.on_mouse_event(move |event: &ScrollWheelEvent, phase, window, _cx| {
+            if phase != DispatchPhase::Bubble {
+                return;
+            }
+            let hovered = hb_scroll
+                .as_ref()
+                .is_some_and(|h| h.is_hovered(window))
+                || bounds.contains(&event.position);
+            if !hovered {
+                return;
+            }
+            let dy = match event.delta {
+                ScrollDelta::Lines(pt) => pt.y * 16.0,
+                ScrollDelta::Pixels(pt) => f32::from(pt.y),
+            };
+            let factor = if dy < 0.0 { 1.1 } else { 0.9 };
+            camera_scroll.borrow_mut().dolly(factor);
+            window.refresh();
+        });
+    }
+
     /// Orbits the shared camera and marks it changed for the next paint.
     pub fn orbit(&self, d_azimuth: f32, d_elevation: f32) {
         self.camera.borrow_mut().orbit(d_azimuth, d_elevation);
@@ -218,6 +540,137 @@ impl SceneElement {
     pub fn dolly(&self, factor: f32) {
         self.camera.borrow_mut().dolly(factor);
     }
+}
+
+fn colorbar_rect_local(bounds: Bounds<Pixels>) -> Rect {
+    let w = f32::from(bounds.size.width).max(1.0) as u32;
+    let h = f32::from(bounds.size.height).max(1.0) as u32;
+    let bar_w = 18u32.min(w.saturating_sub(4)).max(4);
+    let x = w.saturating_sub(bar_w + 14);
+    let y = 16u32.min(h / 4);
+    let height = h.saturating_sub(2 * y).max(24);
+    Rect {
+        x,
+        y,
+        width: bar_w,
+        height,
+    }
+}
+
+fn paint_colorbar_overlay(
+    window: &mut Window,
+    bounds: Bounds<Pixels>,
+    transfer: &TransferFunction,
+    handles: &ColorBarHandles,
+) {
+    let bar = colorbar_rect_local(bounds);
+    let steps = 24usize;
+    let step_h = bar.height as f32 / steps as f32;
+    for i in 0..steps {
+        let t = 1.0 - (i as f64 + 0.5) / steps as f64;
+        let val = transfer.range[0] + t * (transfer.range[1] - transfer.range[0]);
+        let c = transfer.map(val);
+        let q_bounds = Bounds {
+            origin: point(
+                bounds.origin.x + px(bar.x as f32),
+                bounds.origin.y + px(bar.y as f32 + i as f32 * step_h),
+            ),
+            size: size(px(bar.width as f32), px(step_h + 0.5)),
+        };
+        window.paint_quad(fill(
+            q_bounds,
+            Rgba {
+                r: c[0],
+                g: c[1],
+                b: c[2],
+                a: 0.95,
+            },
+        ));
+    }
+    let span = (handles.domain[1] - handles.domain[0]).max(1.0e-12);
+    for (handle, val) in [
+        (ColorBarHandle::Min, handles.active_range[0]),
+        (ColorBarHandle::Max, handles.active_range[1]),
+    ] {
+        let t = ((val - handles.domain[0]) / span).clamp(0.0, 1.0);
+        let y_local = bar.y as f32 + ((1.0 - t) as f32) * (bar.height.max(1) as f32);
+        let color = if handles.dragging == Some(handle) {
+            Rgba {
+                r: 1.0,
+                g: 0.85,
+                b: 0.15,
+                a: 1.0,
+            }
+        } else {
+            Rgba {
+                r: 0.95,
+                g: 0.95,
+                b: 0.95,
+                a: 1.0,
+            }
+        };
+        let marker = Bounds {
+            origin: point(
+                bounds.origin.x + px(bar.x as f32 - 3.0),
+                bounds.origin.y + px(y_local - 2.0),
+            ),
+            size: size(px(bar.width as f32 + 6.0), px(4.0)),
+        };
+        window.paint_quad(fill(marker, color));
+    }
+}
+
+fn build_actor_bvh(actor: &Actor) -> Option<MeshBvh> {
+    if !actor.visible {
+        return None;
+    }
+    let mut tris = Vec::new();
+    let mut leaf_ids = Vec::new();
+    let explicit_leaf_ids = actor
+        .dataset
+        .cell_data
+        .iter()
+        .find(|f| f.name.as_ref() == "leaf_face_id")
+        .and_then(|f| f.as_scalar());
+    for (cell_idx, &cell_type) in actor.dataset.cells.types.iter().enumerate() {
+        let start = actor.dataset.cells.offsets[cell_idx] as usize;
+        let end = actor.dataset.cells.offsets[cell_idx + 1] as usize;
+        let nodes = &actor.dataset.cells.connectivity[start..end];
+        let lid = explicit_leaf_ids
+            .and_then(|s| s.get(cell_idx).copied())
+            .filter(|v| v.is_finite() && *v >= 0.0)
+            .map_or(cell_idx as u32, |v| v as u32);
+        match cell_type {
+            CellType::Triangle | CellType::Tri6 if nodes.len() >= 3 => {
+                tris.push([nodes[0], nodes[1], nodes[2]]);
+                leaf_ids.push(lid);
+            }
+            CellType::Quad | CellType::Quad8 | CellType::Quad9 | CellType::Polygon
+                if nodes.len() >= 4 =>
+            {
+                for k in 1..(nodes.len() - 1) {
+                    tris.push([nodes[0], nodes[k], nodes[k + 1]]);
+                    leaf_ids.push(lid);
+                }
+            }
+            CellType::Tetra if nodes.len() >= 4 => {
+                for f in [
+                    [nodes[0], nodes[2], nodes[1]],
+                    [nodes[0], nodes[1], nodes[3]],
+                    [nodes[1], nodes[2], nodes[3]],
+                    [nodes[2], nodes[0], nodes[3]],
+                ] {
+                    tris.push(f);
+                    leaf_ids.push(lid);
+                }
+            }
+            _ => {}
+        }
+    }
+    if tris.is_empty() {
+        return None;
+    }
+    Some(MeshBvh::build(&actor.dataset.positions, &tris, &leaf_ids))
 }
 
 impl IntoElement for SceneElement {
@@ -230,7 +683,7 @@ impl IntoElement for SceneElement {
 
 impl Element for SceneElement {
     type RequestLayoutState = ();
-    type PrepaintState = ();
+    type PrepaintState = Option<Hitbox>;
 
     fn id(&self) -> Option<ElementId> {
         self.id.clone()
@@ -267,11 +720,13 @@ impl Element for SceneElement {
         &mut self,
         _: Option<&GlobalElementId>,
         _: Option<&InspectorElementId>,
-        _: Bounds<Pixels>,
+        bounds: Bounds<Pixels>,
         (): &mut Self::RequestLayoutState,
-        _: &mut Window,
+        window: &mut Window,
         _: &mut App,
-    ) {
+    ) -> Self::PrepaintState {
+        self.interactive
+            .then(|| window.insert_hitbox(bounds, HitboxBehavior::Normal))
     }
 
     fn paint(
@@ -280,7 +735,7 @@ impl Element for SceneElement {
         _: Option<&InspectorElementId>,
         bounds: Bounds<Pixels>,
         (): &mut Self::RequestLayoutState,
-        (): &mut Self::PrepaintState,
+        prepaint: &mut Self::PrepaintState,
         window: &mut Window,
         _: &mut App,
     ) {
@@ -288,10 +743,13 @@ impl Element for SceneElement {
             window.with_element_state(id, |state: Option<ElementState>, window| {
                 let mut state = state.unwrap_or_default();
                 self.paint_retained(&mut state, bounds, window, true);
+                self.paint_interactive(&mut state, bounds, prepaint.as_ref(), window);
                 ((), state)
             });
         } else {
-            self.paint_retained(&mut ElementState::default(), bounds, window, false);
+            let mut state = ElementState::default();
+            self.paint_retained(&mut state, bounds, window, false);
+            self.paint_interactive(&mut state, bounds, prepaint.as_ref(), window);
         }
     }
 }
@@ -516,5 +974,33 @@ mod tests {
         ));
         assert!(state.image.is_none());
         assert_eq!(scene.preparation_stats().geometry_builds, 0);
+    }
+
+    #[test]
+    fn scene_element_picking_resolves_mesh_bvh_and_virtual_probe() {
+        let data = DataSet::surface(
+            "panel",
+            vec![[-1.0, -1.0, 0.0], [1.0, -1.0, 0.0], [0.0, 1.0, 0.0]],
+            &[[0, 1, 2]],
+        )
+        .with_field(gpui_mesh::Field::scalar("leaf_face_id", vec![42.0]).on_cells());
+        let scene = Scene::new().with_actor(Actor::new(data));
+        let cam = Rc::new(RefCell::new(Camera {
+            target: [0.0, 0.0, 0.0],
+            azimuth: 0.0,
+            elevation: 0.0,
+            distance: 4.0,
+            ..Camera::default()
+        }));
+        let elem = SceneElement::new(scene.clone(), cam);
+        let mut state = ElementState::default();
+        let bvhs = state.ensure_bvhs(&scene).to_vec();
+        let pick = elem
+            .pick_at_normalized(&bvhs, 0.5, 0.5, 1.0, None)
+            .expect("center ray hits triangle");
+        assert_eq!(pick.actor_index, 0);
+        assert_eq!(pick.triangle_index, 0);
+        assert_eq!(pick.leaf_face_id, Some(42));
+        assert!(pick.position[2].abs() < 1e-6);
     }
 }

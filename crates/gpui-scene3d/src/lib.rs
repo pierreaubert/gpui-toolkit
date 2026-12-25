@@ -17,6 +17,8 @@ pub mod camera;
 mod clipping;
 #[cfg(feature = "gpui")]
 pub mod element;
+#[cfg(feature = "gpui")]
+pub use element::{SceneCamera, SceneElement, ScenePick, fitted_camera};
 #[cfg(feature = "gpui-gpu")]
 mod gpu_element;
 #[cfg(feature = "gpu")]

@@ -1,4 +1,4 @@
-//! MeshBvh raycast picking, 1x1 GPU ID-buffer picking shader, and Virtual Mic Probes (Layer B10).
+//! `MeshBvh` raycast picking, 1x1 GPU ID-buffer picking shader, and Virtual Mic Probes (Layer B10).
 
 // Rust guideline compliant 2026-10-09
 

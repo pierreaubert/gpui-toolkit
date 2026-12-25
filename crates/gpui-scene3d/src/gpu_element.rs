@@ -33,6 +33,28 @@ fn same_positions(left: &Scene, right: &Scene) -> bool {
     }
 }
 
+#[cfg(not(target_family = "wasm"))]
+#[derive(Clone)]
+pub(crate) struct ScenePickHandle(std::rc::Weak<SceneDraw>);
+
+#[cfg(not(target_family = "wasm"))]
+impl ScenePickHandle {
+    pub(crate) fn pick_pixel(&self, pixel: [u32; 2]) -> Option<(usize, u32)> {
+        let draw = self.0.upgrade()?;
+        let state = draw.state.borrow();
+        let input = state.input.as_ref()?;
+        let resources = state.resources.as_ref()?;
+        if !input.gpu_supported {
+            return None;
+        }
+        resources
+            .renderer
+            .pick_pixel(&resources.scene, &input.camera, input.size, pixel)
+            .ok()
+            .flatten()
+    }
+}
+
 pub(crate) struct RegisteredSceneDraw {
     id: gpui::CustomDrawId,
     draw: Rc<SceneDraw>,
@@ -49,6 +71,11 @@ impl RegisteredSceneDraw {
 
     pub(crate) fn id(&self) -> gpui::CustomDrawId {
         self.id
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) fn pick_handle(&self) -> ScenePickHandle {
+        ScenePickHandle(Rc::downgrade(&self.draw))
     }
 
     pub(crate) fn update(

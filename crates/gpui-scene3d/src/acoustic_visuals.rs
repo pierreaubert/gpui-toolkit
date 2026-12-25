@@ -1,4 +1,4 @@
-//! RadiationBalloon3D, instanced oscillating intensity glyphs, and 2D GPU LIC (Layer B9).
+//! `RadiationBalloon3D`, instanced oscillating intensity glyphs, and 2D GPU LIC (Layer B9).
 
 // Rust guideline compliant 2026-10-09
 

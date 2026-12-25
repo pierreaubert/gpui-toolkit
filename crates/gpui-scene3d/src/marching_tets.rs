@@ -176,7 +176,7 @@ pub fn extract_marching_tets_surface(
             FieldData::Scalar(v) => Some(v.as_ref()),
             _ => None,
         })
-        .ok_or_else(|| MeshError::EmptyPositions)?;
+        .ok_or(MeshError::EmptyPositions)?;
 
     let mut positions = Vec::new();
     let mut out_scalars = Vec::new();
