@@ -16,6 +16,8 @@ struct GeometryIdentity {
     connectivity: usize,
     scalar: Option<(Association, usize, Option<usize>)>,
     wireframe: bool,
+    curvilinear_subdivisions: Option<usize>,
+    phasor_id: Option<(usize, Option<(usize, usize)>)>,
     scalar_transport: crate::scalar::ScalarIdentity,
 }
 
@@ -65,6 +67,8 @@ impl GeometryIdentity {
             && self.offsets == other.offsets
             && self.connectivity == other.connectivity
             && self.wireframe == other.wireframe
+            && self.curvilinear_subdivisions == other.curvilinear_subdivisions
+            && self.phasor_id == other.phasor_id
     }
 
     pub(crate) fn scalar_association(self) -> Option<Association> {
@@ -96,6 +100,54 @@ impl GeometryIdentity {
                 field.valid.as_ref().map(arc_id),
             )
         });
+        let curvilinear_subdivisions = actor
+            .dataset
+            .cells
+            .types
+            .iter()
+            .any(|kind| {
+                matches!(
+                    kind,
+                    gpui_mesh::CellType::Tri6
+                        | gpui_mesh::CellType::Quad8
+                        | gpui_mesh::CellType::Quad9
+                )
+            })
+            .then_some(actor.curvilinear_subdivisions.max(1));
+        let phasor_id = if let Some(name) = &actor.phasor_field {
+            let FieldData::Complex(vals) = &actor
+                .dataset
+                .field(Association::Point, name)
+                .ok_or_else(|| SceneError::FieldNotFound(name.clone()))?
+                .data
+            else {
+                return Err(SceneError::FieldNotFound(name.clone()));
+            };
+            let disp = if let Some((re_n, im_n)) = &actor.harmonic_displacement_fields {
+                let FieldData::Vector(re_v) = &actor
+                    .dataset
+                    .field(Association::Point, re_n)
+                    .ok_or_else(|| SceneError::FieldNotFound(re_n.clone()))?
+                    .data
+                else {
+                    return Err(SceneError::FieldNotFound(re_n.clone()));
+                };
+                let FieldData::Vector(im_v) = &actor
+                    .dataset
+                    .field(Association::Point, im_n)
+                    .ok_or_else(|| SceneError::FieldNotFound(im_n.clone()))?
+                    .data
+                else {
+                    return Err(SceneError::FieldNotFound(im_n.clone()));
+                };
+                Some((arc_id(re_v), arc_id(im_v)))
+            } else {
+                None
+            };
+            Some((arc_id(vals), disp))
+        } else {
+            None
+        };
         Ok(Self {
             positions: arc_id(&actor.dataset.positions),
             cell_types: arc_id(&actor.dataset.cells.types),
@@ -103,6 +155,8 @@ impl GeometryIdentity {
             connectivity: arc_id(&actor.dataset.cells.connectivity),
             scalar,
             wireframe: actor.wireframe,
+            curvilinear_subdivisions,
+            phasor_id,
             scalar_transport: crate::scalar::ScalarTransport::of(actor)?.identity(),
         })
     }
@@ -199,6 +253,8 @@ impl SceneRevision {
                 (None, None) => {}
                 (Some((identity, _, pattern)), Some(geometry)) => {
                     if !identity.same_topology(geometry.identity)
+                        || identity.curvilinear_subdivisions.is_some()
+                        || identity.phasor_id.is_some()
                         || identity.scalar_transport != geometry.identity.scalar_transport
                         || identity.scalar_association() != Some(Association::Point)
                         || *pattern != geometry.scalar_pattern
@@ -288,6 +344,9 @@ impl PreparedGeometry {
                 scalar_domain: transport.domain(),
                 indices: chunk.indices.clone(),
                 edges: chunk.edges.clone(),
+                phasors: Vec::new(),
+                disp_re: Vec::new(),
+                disp_im: Vec::new(),
             });
         }
         let primitives = crate::primitives::PrimitiveCells::prepare(
@@ -436,6 +495,8 @@ impl PreparationCache {
                 .then(|| {
                     reusable.values().flatten().find(|geometry| {
                         geometry.identity.same_topology(identity)
+                            && identity.curvilinear_subdivisions.is_none()
+                            && identity.phasor_id.is_none()
                             && geometry.identity.scalar_transport == identity.scalar_transport
                             && identity.scalar_association() == Some(Association::Point)
                             && selected_field(actor).is_ok_and(|selected| {

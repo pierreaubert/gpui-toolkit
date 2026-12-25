@@ -133,6 +133,14 @@ impl ColorBarHandles {
         }
     }
 
+    /// Return a copy of `transfer` clamped to this handle state's active display range.
+    #[must_use]
+    pub fn apply_to(&self, transfer: &TransferFunction) -> TransferFunction {
+        let mut updated = transfer.clone();
+        updated.range = self.active_range;
+        updated
+    }
+
     #[must_use]
     fn value_to_y(&self, bar: Rect, value: f64) -> f32 {
         let span = (self.domain[1] - self.domain[0]).max(1.0e-12);
@@ -218,6 +226,38 @@ pub fn draw_colorbar(frame: &mut Frame, transfer: &TransferFunction, layout: &Co
     for row in 0..bar.height {
         set_pixel(frame, bar.x, bar.y + row, border);
         set_pixel(frame, bar.x + bar.width - 1, bar.y + row, border);
+    }
+}
+
+/// Paints the colour bar plus interactive min/max [`ColorBarHandles`] indicators into `frame`.
+pub fn draw_colorbar_with_handles(
+    frame: &mut Frame,
+    transfer: &TransferFunction,
+    layout: &ColorBarLayout,
+    handles: &ColorBarHandles,
+) {
+    draw_colorbar(frame, transfer, layout);
+    let bar = layout.bar;
+    if bar.width == 0 || bar.height == 0 {
+        return;
+    }
+    let y_lo = handles
+        .value_to_y(bar, handles.active_range[0])
+        .round()
+        .clamp(bar.y as f32, (bar.y + bar.height.saturating_sub(1)) as f32) as u32;
+    let y_hi = handles
+        .value_to_y(bar, handles.active_range[1])
+        .round()
+        .clamp(bar.y as f32, (bar.y + bar.height.saturating_sub(1)) as f32) as u32;
+    for (handle, y) in [(ColorBarHandle::Min, y_lo), (ColorBarHandle::Max, y_hi)] {
+        let color = if handles.dragging == Some(handle) {
+            [1.0, 0.85, 0.15, 1.0]
+        } else {
+            [0.95, 0.95, 0.95, 1.0]
+        };
+        for col in 0..bar.width {
+            set_pixel(frame, bar.x + col, y, color);
+        }
     }
 }
 
@@ -427,5 +467,37 @@ mod tests {
         }
         // At least the red X axis painted something.
         assert!(frame.rgba.chunks(4).any(|px| px[0] > 100 && px[3] == 255));
+    }
+
+    #[test]
+    fn colorbar_handles_drag_updates_transfer_range_and_paints() {
+        let transfer = TransferFunction::viridis([0.0, 100.0]);
+        let bar = ColorBar::new(&transfer, "SPL", Some("dB".into()));
+        let layout = layout_colorbar(
+            &bar,
+            &transfer,
+            Rect {
+                x: 4,
+                y: 4,
+                width: 40,
+                height: 100,
+            },
+        );
+        let mut handles = ColorBarHandles::new([0.0, 100.0]);
+        let min_hit = handles.hit_test(layout.bar, 103.0, 6.0);
+        assert_eq!(min_hit, Some(ColorBarHandle::Min));
+        handles.dragging = min_hit;
+        handles.drag_to_y(layout.bar, 54.0);
+        assert!(handles.active_range[0] > 40.0 && handles.active_range[0] < 60.0);
+        let updated = handles.apply_to(&transfer);
+        assert_eq!(updated.range, handles.active_range);
+
+        let mut frame = Frame {
+            width: 60,
+            height: 120,
+            rgba: vec![0; 60 * 120 * 4],
+        };
+        draw_colorbar_with_handles(&mut frame, &updated, &layout, &handles);
+        assert!(frame.rgba.chunks(4).any(|px| px[0] > 200 && px[3] == 255));
     }
 }

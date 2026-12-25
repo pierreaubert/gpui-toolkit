@@ -39,14 +39,19 @@ pub mod transfer;
 pub mod volume;
 
 #[doc(inline)]
-pub use acoustic_visuals::{GLYPH_WGSL, LIC_WGSL, RadiationBalloon3D, compute_lic_2d};
+pub use acoustic_visuals::{
+    BALLOON_WGSL, GLYPH_WGSL, LIC_WGSL, RadiationBalloon3D, compute_lic_2d,
+};
 pub use animate::Player;
 pub use camera::{Camera, Projection};
 #[cfg(feature = "gpu")]
-pub use gpu_render::{GpuAttachments, GpuRenderError, GpuRenderer, GpuScene, GpuTarget};
+pub use gpu_render::{
+    GlyphInstanceData, GpuAttachments, GpuGlyphSet, GpuRadiationBalloon, GpuRenderError,
+    GpuRenderer, GpuScene, GpuTarget, GpuVolumeSlice,
+};
 pub use legend::{
     Annotation, ColorBar, ColorBarHandle, ColorBarHandles, ColorBarLayout, Rect, draw_axis_triad,
-    draw_colorbar, layout_colorbar, nice_ticks,
+    draw_colorbar, draw_colorbar_with_handles, layout_colorbar, nice_ticks,
 };
 #[doc(inline)]
 pub use limits::{GpuUploadLimits, RenderLimits};

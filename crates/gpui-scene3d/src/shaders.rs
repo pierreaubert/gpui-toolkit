@@ -115,6 +115,22 @@ fn vs_main(input: VertexInput) -> VertexOutput {
     return out;
 }
 
+struct InterleavedInput {
+    @location(0) position: vec3<f32>,
+    @location(1) scalar: f32,
+    @location(2) normal: vec3<f32>,
+};
+
+@vertex
+fn vs_interleaved(input: InterleavedInput) -> VertexOutput {
+    var out: VertexOutput;
+    out.clip_position = scene.view_proj * vec4<f32>(input.position, 1.0);
+    out.local_position = input.position;
+    out.normal = input.normal;
+    out.scalar = input.scalar;
+    return out;
+}
+
 struct PrimitiveInput {
     @location(0) position: vec3<f32>,
     @location(2) scalar: f32,

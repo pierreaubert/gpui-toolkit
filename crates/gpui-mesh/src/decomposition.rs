@@ -8,8 +8,8 @@ use crate::{CellType, Cells, DataSet, Field, FieldData, MeshError};
 ///
 /// Linear hexahedra use six tetrahedra around the local 0–6 diagonal, wedges use
 /// three, pyramids use two. `Tet10` uses an 8-sub-tetrahedron Bey refinement over
-/// its 4 corners and 6 edge midpoints; `Pri18` splits into its 6 corner/midpoint
-/// wedges (18 sub-tetrahedra) or falls back cleanly when node arity differs.
+/// its 4 corners and 6 edge midpoints; `Pri18` splits into its 8 corner/midpoint
+/// sub-wedges (24 conforming sub-tetrahedra) or falls back cleanly when node arity differs.
 /// Neighboring cells need consistent face orientation for conforming shared diagonals.
 ///
 /// # Examples
@@ -43,14 +43,34 @@ pub fn tetrahedra(kind: CellType, nodes: &[u32]) -> impl ExactSizeIterator<Item 
         [6, 5, 9, 8],
         [6, 7, 8, 9],
     ];
-    // Pri18 sub-wedges decomposition (bottom/top halves along mid-plane, corners only for topological sub-tets).
-    const PRI18: [[usize; 4]; 6] = [
+    // Pri18 8-sub-wedge conforming 24-tet decomposition covering bottom+top halves and central cores.
+    // VTK ordering: 0..3 bottom corners, 3..6 top corners, 6..9 bottom edges, 9..12 top edges,
+    // 12..15 vertical edges, 15..18 quad face centers.
+    const PRI18: [[usize; 4]; 24] = [
         [0, 6, 8, 12],
-        [6, 1, 7, 13],
-        [8, 7, 2, 14],
-        [12, 13, 14, 3],
-        [13, 14, 4, 3],
-        [14, 5, 3, 4],
+        [6, 8, 12, 17],
+        [6, 12, 15, 17],
+        [1, 7, 6, 13],
+        [7, 6, 13, 16],
+        [6, 13, 16, 15],
+        [2, 8, 7, 14],
+        [8, 7, 14, 17],
+        [7, 14, 17, 16],
+        [6, 7, 8, 15],
+        [7, 8, 15, 17],
+        [7, 15, 16, 17],
+        [12, 15, 17, 3],
+        [15, 17, 3, 9],
+        [17, 3, 9, 11],
+        [13, 16, 15, 4],
+        [16, 15, 4, 9],
+        [16, 4, 10, 9],
+        [14, 17, 16, 5],
+        [17, 16, 5, 10],
+        [17, 5, 11, 10],
+        [15, 16, 17, 9],
+        [16, 17, 9, 10],
+        [17, 9, 10, 11],
     ];
     let patterns: &[[usize; 4]] = match kind {
         CellType::Tetra => &TET4,
@@ -94,6 +114,7 @@ pub fn subdivide_curvilinear_surface(
     if !has_quad_surface || n_sub == 1 {
         // Return a clean linear-triangle representation preserving linear cells and fields.
         let mut out_cells: Vec<(CellType, Vec<u32>)> = Vec::new();
+        let mut parent_cells: Vec<usize> = Vec::new();
         for cell in 0..dataset.cell_count() {
             let kind = dataset.cells.types[cell];
             let nodes = dataset.cells.cell(cell).unwrap_or(&[]);
@@ -101,6 +122,7 @@ pub fn subdivide_curvilinear_surface(
                 CellType::Tri6 => {
                     for t in [[0, 3, 5], [3, 1, 4], [5, 4, 2], [3, 4, 5]] {
                         out_cells.push((CellType::Triangle, t.map(|i| nodes[i]).to_vec()));
+                        parent_cells.push(cell);
                     }
                 }
                 CellType::Quad8 => {
@@ -113,6 +135,7 @@ pub fn subdivide_curvilinear_surface(
                         [5, 6, 7],
                     ] {
                         out_cells.push((CellType::Triangle, t.map(|i| nodes[i]).to_vec()));
+                        parent_cells.push(cell);
                     }
                 }
                 CellType::Quad9 => {
@@ -127,9 +150,13 @@ pub fn subdivide_curvilinear_surface(
                         [0, 8, 7],
                     ] {
                         out_cells.push((CellType::Triangle, t.map(|i| nodes[i]).to_vec()));
+                        parent_cells.push(cell);
                     }
                 }
-                _ => out_cells.push((kind, nodes.to_vec())),
+                _ => {
+                    out_cells.push((kind, nodes.to_vec()));
+                    parent_cells.push(cell);
+                }
             }
         }
         let cell_refs: Vec<(CellType, &[u32])> =
@@ -141,6 +168,9 @@ pub fn subdivide_curvilinear_surface(
         );
         for field in &dataset.point_data {
             out = out.with_field(field.clone());
+        }
+        for field in &dataset.cell_data {
+            out = out.with_field(remap_cell_field(field, &parent_cells));
         }
         return Ok(out);
     }
@@ -216,6 +246,7 @@ pub fn subdivide_curvilinear_surface(
     };
 
     let mut out_cells: Vec<(CellType, Vec<u32>)> = Vec::new();
+    let mut parent_cells: Vec<usize> = Vec::new();
     for cell in 0..dataset.cell_count() {
         let kind = dataset.cells.types[cell];
         let nodes = dataset.cells.cell(cell).unwrap_or(&[]);
@@ -244,11 +275,13 @@ pub fn subdivide_curvilinear_surface(
                             CellType::Triangle,
                             vec![grid[i][j], grid[i + 1][j], grid[i][j + 1]],
                         ));
+                        parent_cells.push(cell);
                         if i + j + 1 < n_sub {
                             out_cells.push((
                                 CellType::Triangle,
                                 vec![grid[i + 1][j], grid[i + 1][j + 1], grid[i][j + 1]],
                             ));
+                            parent_cells.push(cell);
                         }
                     }
                 }
@@ -296,14 +329,19 @@ pub fn subdivide_curvilinear_surface(
                             CellType::Triangle,
                             vec![grid[i][j], grid[i + 1][j], grid[i + 1][j + 1]],
                         ));
+                        parent_cells.push(cell);
                         out_cells.push((
                             CellType::Triangle,
                             vec![grid[i][j], grid[i + 1][j + 1], grid[i][j + 1]],
                         ));
+                        parent_cells.push(cell);
                     }
                 }
             }
-            _ => out_cells.push((kind, nodes.to_vec())),
+            _ => {
+                out_cells.push((kind, nodes.to_vec()));
+                parent_cells.push(cell);
+            }
         }
     }
 
@@ -339,7 +377,31 @@ pub fn subdivide_curvilinear_surface(
         f.label = orig_field.label.clone();
         out = out.with_field(f);
     }
+    for field in &dataset.cell_data {
+        out = out.with_field(remap_cell_field(field, &parent_cells));
+    }
     Ok(out)
+}
+
+fn remap_cell_field(field: &Field, parent_cells: &[usize]) -> Field {
+    let mut remapped = match &field.data {
+        FieldData::Scalar(vals) => {
+            Field::scalar(field.name.clone(), parent_cells.iter().map(|&c| vals[c]).collect::<Vec<_>>())
+        }
+        FieldData::Vector(vals) => {
+            Field::vector(field.name.clone(), parent_cells.iter().map(|&c| vals[c]).collect::<Vec<_>>())
+        }
+        FieldData::Tensor(vals) => {
+            Field::tensor(field.name.clone(), parent_cells.iter().map(|&c| vals[c]).collect::<Vec<_>>())
+        }
+        FieldData::Complex(vals) => {
+            Field::complex(field.name.clone(), parent_cells.iter().map(|&c| vals[c]).collect::<Vec<_>>())
+        }
+    }
+    .on_cells();
+    remapped.unit = field.unit.clone();
+    remapped.label = field.label.clone();
+    remapped
 }
 
 #[cfg(test)]
@@ -445,7 +507,38 @@ mod tests {
         assert!((v_tet10 - 1.0 / 6.0).abs() < 1e-12);
 
         let pri18_nodes: [u32; 18] = std::array::from_fn(|i| i as u32);
-        assert_eq!(tetrahedra(CellType::Pri18, &pri18_nodes).len(), 6);
+        let pri18_pts: [[f64; 3]; 18] = [
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [0.0, 0.0, 1.0],
+            [1.0, 0.0, 1.0],
+            [0.0, 1.0, 1.0],
+            [0.5, 0.0, 0.0],
+            [0.5, 0.5, 0.0],
+            [0.0, 0.5, 0.0],
+            [0.5, 0.0, 1.0],
+            [0.5, 0.5, 1.0],
+            [0.0, 0.5, 1.0],
+            [0.0, 0.0, 0.5],
+            [1.0, 0.0, 0.5],
+            [0.0, 1.0, 0.5],
+            [0.5, 0.0, 0.5],
+            [0.5, 0.5, 0.5],
+            [0.0, 0.5, 0.5],
+        ];
+        let pri18_tets: Vec<[u32; 4]> = tetrahedra(CellType::Pri18, &pri18_nodes).collect();
+        assert_eq!(pri18_tets.len(), 24);
+        let mut v_pri18 = 0.0_f64;
+        for tet in &pri18_tets {
+            let v = volume(tet.map(|n| pri18_pts[n as usize]));
+            assert!((v - 1.0 / 48.0).abs() < 1e-12, "bad Pri18 sub-tet vol: {v}");
+            v_pri18 += v;
+        }
+        assert!(
+            (v_pri18 - 0.5).abs() < 1e-12,
+            "Pri18 unit prism volume must equal 0.5, got {v_pri18}"
+        );
 
         let positions = vec![
             [0.0, 0.0, 0.0],
@@ -460,10 +553,12 @@ mod tests {
             positions,
             Cells::from_cells(&[(CellType::Tri6, &[0, 1, 2, 3, 4, 5][..])]),
         )
-        .with_field(Field::scalar("spl", vec![90.0, 92.0, 94.0, 91.0, 93.0, 92.0]));
+        .with_field(Field::scalar("spl", vec![90.0, 92.0, 94.0, 91.0, 93.0, 92.0]))
+        .with_field(Field::scalar("cell_tag", vec![42.0]).on_cells());
         let fine = subdivide_curvilinear_surface(&ds, 4).unwrap();
         assert_eq!(fine.cell_count(), 16);
         assert!(fine.positions.iter().any(|p| p[2] > 0.1));
         assert_eq!(fine.point_data[0].data.len(), fine.point_count());
+        assert_eq!(fine.cell_data[0].data.len(), 16);
     }
 }

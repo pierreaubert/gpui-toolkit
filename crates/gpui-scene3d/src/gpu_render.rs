@@ -23,8 +23,8 @@ use crate::camera::Camera;
 use crate::retained::SceneRevision;
 use crate::scene::Scene;
 use crate::shaders::{
-    PackedClipPlanes, SCENE_UNIFORM_SIZE, SURFACE_WGSL, packed_clip_planes,
-    scene_uniform_block_with_equations,
+    HarmonicUniformParams, PackedClipPlanes, SCENE_UNIFORM_SIZE, SURFACE_WGSL, packed_clip_planes,
+    scene_uniform_block_with_equations, set_harmonic_params,
 };
 use crate::{RenderLimits, SceneError};
 use std::sync::{Arc, OnceLock};
@@ -54,6 +54,8 @@ struct GpuChunkBuffers {
     /// Rebased-space AABB [`min_xyz`, `max_xyz`] for frustum culling.
     bounds: [[f32; 3]; 2],
     vertices: [wgpu::Buffer; 3],
+    phasor: Option<[wgpu::Buffer; 3]>,
+    pick_vertices: wgpu::Buffer,
     index: wgpu::Buffer,
     index_count: u32,
     edges: Option<(wgpu::Buffer, u32)>,
@@ -122,6 +124,9 @@ fn chunk_layout(chunk: &crate::GpuChunk, limit: u64) -> Result<(u32, u32, u64), 
         (chunk.positions.len(), "GPU position buffer bytes"),
         (chunk.normals.len(), "GPU normal buffer bytes"),
         (chunk.scalars.len(), "GPU scalar buffer bytes"),
+        (chunk.phasors.len(), "GPU phasor buffer bytes"),
+        (chunk.disp_re.len(), "GPU displacement real buffer bytes"),
+        (chunk.disp_im.len(), "GPU displacement imag buffer bytes"),
         (chunk.indices.len(), "GPU triangle buffer bytes"),
         (chunk.edges.len(), "GPU wireframe buffer bytes"),
     ] {
@@ -307,6 +312,7 @@ struct GpuActor {
     lut: wgpu::Texture,
     transfer: Option<crate::TransferFunction>,
     color: [f32; 4],
+    harmonic_params: HarmonicUniformParams,
 }
 
 /// A scene whose geometry lives entirely in GPU buffers.
@@ -446,11 +452,77 @@ pub struct GpuRenderer {
     pipeline_wireframe: wgpu::RenderPipeline,
     line_pipelines: OnceLock<[wgpu::RenderPipeline; 2]>,
     point_pipelines: OnceLock<[wgpu::RenderPipeline; 2]>,
+    phasor_pipelines: OnceLock<[wgpu::RenderPipeline; 2]>,
+    marching_tets_compute: OnceLock<(wgpu::ComputePipeline, wgpu::BindGroupLayout)>,
+    marching_tets_render: OnceLock<wgpu::RenderPipeline>,
+    pick_pipeline: OnceLock<(wgpu::RenderPipeline, wgpu::BindGroupLayout)>,
+    glyph_pipeline: OnceLock<(wgpu::RenderPipeline, wgpu::BindGroupLayout)>,
+    lic_pipeline: OnceLock<(wgpu::ComputePipeline, wgpu::BindGroupLayout)>,
+    balloon_pipeline: OnceLock<(wgpu::RenderPipeline, wgpu::BindGroupLayout)>,
     shader: wgpu::ShaderModule,
     pipeline_layout: wgpu::PipelineLayout,
     bind_layout: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
     format: wgpu::TextureFormat,
+}
+
+/// GPU-resident volume slice / isosurface compute + indirect draw resource (`MARCHING_TETS_WGSL`).
+pub struct GpuVolumeSlice {
+    compute_uniforms: wgpu::Buffer,
+    indirect_args: wgpu::Buffer,
+    out_vertices: wgpu::Buffer,
+    out_indices: wgpu::Buffer,
+    compute_bind_group: wgpu::BindGroup,
+    surface_uniforms: wgpu::Buffer,
+    _lut: wgpu::Texture,
+    surface_bind_group: wgpu::BindGroup,
+    tet_count: u32,
+    max_vertices: u32,
+    scalar_range: [f32; 2],
+    center: [f64; 3],
+}
+
+/// One instanced oscillating intensity/velocity arrow glyph (`GLYPH_WGSL`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GlyphInstanceData {
+    /// Arrow base position in world coordinates [m].
+    pub origin: [f32; 3],
+    /// Real part of complex vector field.
+    pub vec_re: [f32; 3],
+    /// Imaginary part of complex vector field.
+    pub vec_im: [f32; 3],
+    /// RGBA glyph color.
+    pub color: [f32; 4],
+}
+
+/// GPU-resident instanced vector glyph buffer set (`GLYPH_WGSL`).
+pub struct GpuGlyphSet {
+    unit_vertices: wgpu::Buffer,
+    unit_indices: wgpu::Buffer,
+    unit_index_count: u32,
+    instances: wgpu::Buffer,
+    instance_count: u32,
+    uniforms: wgpu::Buffer,
+    bind_group: wgpu::BindGroup,
+}
+
+/// GPU-resident 3D radiation balloon backed by an `[n_angles, n_freqs]` `R32Float` storage texture.
+pub struct GpuRadiationBalloon {
+    vertices: wgpu::Buffer,
+    indices: wgpu::Buffer,
+    index_count: u32,
+    _spl_table: wgpu::Texture,
+    _lut: wgpu::Texture,
+    uniforms: wgpu::Buffer,
+    bind_group: wgpu::BindGroup,
+    center: [f64; 3],
+    min_radius: f32,
+    max_radius: f32,
+    floor_db: f32,
+    dynamic_span_db: f32,
+    scalar_range: [f32; 2],
+    n_angles: u32,
+    n_freqs: u32,
 }
 
 impl GpuRenderer {
@@ -654,6 +726,13 @@ impl GpuRenderer {
             pipeline_wireframe: make_pipeline(false, Some(wgpu::BlendState::ALPHA_BLENDING), true),
             line_pipelines: OnceLock::new(),
             point_pipelines: OnceLock::new(),
+            phasor_pipelines: OnceLock::new(),
+            marching_tets_compute: OnceLock::new(),
+            marching_tets_render: OnceLock::new(),
+            pick_pipeline: OnceLock::new(),
+            glyph_pipeline: OnceLock::new(),
+            lic_pipeline: OnceLock::new(),
+            balloon_pipeline: OnceLock::new(),
             shader,
             pipeline_layout,
             device,
@@ -767,6 +846,31 @@ impl GpuRenderer {
                         usage: wgpu::BufferUsages::VERTEX,
                     })
             };
+            let phasor = (!chunk.phasors.is_empty()).then(|| {
+                [
+                    make(&chunk.phasors, "phasors"),
+                    make(&chunk.disp_re, "disp_re"),
+                    make(&chunk.disp_im, "disp_im"),
+                ]
+            });
+            let mut pick_data = Vec::with_capacity(chunk.indices.len() * 16);
+            for (tri_i, tri) in chunk.indices.as_chunks::<3>().0.iter().enumerate() {
+                let packed_id = ((index as u32) << 20) | ((tri_i as u32) & 0x000f_ffff);
+                for &vi in tri {
+                    let base = vi as usize * 3;
+                    for c in 0..3 {
+                        pick_data.extend_from_slice(&chunk.positions[base + c].to_le_bytes());
+                    }
+                    pick_data.extend_from_slice(&packed_id.to_le_bytes());
+                }
+            }
+            let pick_vertices =
+                self.device
+                    .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                        label: Some("pick vertices"),
+                        contents: &pick_data,
+                        usage: wgpu::BufferUsages::VERTEX,
+                    });
             gpu_chunks.push(GpuChunkBuffers {
                 bounds: chunk_bounds(&chunk.positions),
                 vertices: [
@@ -774,6 +878,8 @@ impl GpuRenderer {
                     make(&chunk.normals, "normals"),
                     make(&chunk.scalars, "scalars"),
                 ],
+                phasor,
+                pick_vertices,
                 index: self
                     .device
                     .create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -848,6 +954,7 @@ impl GpuRenderer {
             lut,
             transfer: actor.active_transfer().cloned(),
             color: actor.effective_color(),
+            harmonic_params: actor.harmonic_params,
         })
     }
 
@@ -1112,6 +1219,7 @@ impl GpuRenderer {
                 gpu.color = actor.effective_color();
             }
             gpu.opacity = actor.opacity;
+            gpu.harmonic_params = actor.harmonic_params;
             if clip_updates
                 .peek()
                 .is_some_and(|(updated, _)| *updated == index)
@@ -1392,6 +1500,7 @@ impl GpuRenderer {
                         &actor.clip_coefficients,
                     );
                     crate::shaders::set_viewport(&mut bytes, target.size)?;
+                    set_harmonic_params(&mut bytes, actor.harmonic_params);
                     mapped
                         .slice(index * SCENE_UNIFORM_SIZE..(index + 1) * SCENE_UNIFORM_SIZE)
                         .copy_from_slice(&bytes);
@@ -1450,11 +1559,6 @@ impl GpuRenderer {
             });
             for &index in &scene.order {
                 let actor = &scene.actors[index];
-                pass.set_pipeline(if actor.transparent {
-                    &self.pipeline_transparent
-                } else {
-                    &self.pipeline_opaque
-                });
                 pass.set_bind_group(0, &actor.bind_group, &[]);
                 for chunk in &actor.chunks {
                     if frustum_culls(&actor.view_projection, chunk.bounds) {
@@ -1462,8 +1566,23 @@ impl GpuRenderer {
                         continue;
                     }
                     drawn = drawn.saturating_add(1);
-                    for (slot, buffer) in chunk.vertices.iter().enumerate() {
-                        pass.set_vertex_buffer(slot as u32, buffer.slice(..));
+                    if let Some(phasor_bufs) = &chunk.phasor {
+                        pass.set_pipeline(self.phasor_pipeline(actor.transparent));
+                        for (slot, buffer) in chunk.vertices[..2].iter().enumerate() {
+                            pass.set_vertex_buffer(slot as u32, buffer.slice(..));
+                        }
+                        for (offset, buffer) in phasor_bufs.iter().enumerate() {
+                            pass.set_vertex_buffer((2 + offset) as u32, buffer.slice(..));
+                        }
+                    } else {
+                        pass.set_pipeline(if actor.transparent {
+                            &self.pipeline_transparent
+                        } else {
+                            &self.pipeline_opaque
+                        });
+                        for (slot, buffer) in chunk.vertices.iter().enumerate() {
+                            pass.set_vertex_buffer(slot as u32, buffer.slice(..));
+                        }
                     }
                     pass.set_index_buffer(chunk.index.slice(..), wgpu::IndexFormat::Uint32);
                     pass.draw_indexed(0..chunk.index_count, 0, 0..1);
@@ -1749,6 +1868,1511 @@ impl GpuRenderer {
             height: target.height,
             rgba,
         })
+    }
+
+    fn phasor_pipeline(&self, transparent: bool) -> &wgpu::RenderPipeline {
+        &self.phasor_pipelines.get_or_init(|| {
+            let layouts = [
+                wgpu::VertexBufferLayout {
+                    array_stride: 12,
+                    step_mode: wgpu::VertexStepMode::Vertex,
+                    attributes: &[wgpu::VertexAttribute {
+                        format: wgpu::VertexFormat::Float32x3,
+                        offset: 0,
+                        shader_location: 0,
+                    }],
+                },
+                wgpu::VertexBufferLayout {
+                    array_stride: 12,
+                    step_mode: wgpu::VertexStepMode::Vertex,
+                    attributes: &[wgpu::VertexAttribute {
+                        format: wgpu::VertexFormat::Float32x3,
+                        offset: 0,
+                        shader_location: 1,
+                    }],
+                },
+                wgpu::VertexBufferLayout {
+                    array_stride: 8,
+                    step_mode: wgpu::VertexStepMode::Vertex,
+                    attributes: &[wgpu::VertexAttribute {
+                        format: wgpu::VertexFormat::Float32x2,
+                        offset: 0,
+                        shader_location: 2,
+                    }],
+                },
+                wgpu::VertexBufferLayout {
+                    array_stride: 12,
+                    step_mode: wgpu::VertexStepMode::Vertex,
+                    attributes: &[wgpu::VertexAttribute {
+                        format: wgpu::VertexFormat::Float32x3,
+                        offset: 0,
+                        shader_location: 3,
+                    }],
+                },
+                wgpu::VertexBufferLayout {
+                    array_stride: 12,
+                    step_mode: wgpu::VertexStepMode::Vertex,
+                    attributes: &[wgpu::VertexAttribute {
+                        format: wgpu::VertexFormat::Float32x3,
+                        offset: 0,
+                        shader_location: 4,
+                    }],
+                },
+            ];
+            std::array::from_fn(|index| {
+                self.device
+                    .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                        label: Some("gpui-scene3d phasor"),
+                        layout: Some(&self.pipeline_layout),
+                        vertex: wgpu::VertexState {
+                            module: &self.shader,
+                            entry_point: Some("vs_phasor"),
+                            buffers: &layouts,
+                            compilation_options: Default::default(),
+                        },
+                        fragment: Some(wgpu::FragmentState {
+                            module: &self.shader,
+                            entry_point: Some("fs_phasor"),
+                            targets: &[Some(wgpu::ColorTargetState {
+                                format: self.format,
+                                blend: (index == 1).then_some(wgpu::BlendState::ALPHA_BLENDING),
+                                write_mask: wgpu::ColorWrites::ALL,
+                            })],
+                            compilation_options: Default::default(),
+                        }),
+                        primitive: wgpu::PrimitiveState {
+                            topology: wgpu::PrimitiveTopology::TriangleList,
+                            ..Default::default()
+                        },
+                        depth_stencil: Some(wgpu::DepthStencilState {
+                            format: wgpu::TextureFormat::Depth32Float,
+                            depth_write_enabled: Some(index == 0),
+                            depth_compare: Some(wgpu::CompareFunction::LessEqual),
+                            stencil: Default::default(),
+                            bias: Default::default(),
+                        }),
+                        multisample: Default::default(),
+                        multiview_mask: None,
+                        cache: None,
+                    })
+            })
+        })[usize::from(transparent)]
+    }
+
+    fn marching_tets_compute_pipeline(&self) -> &(wgpu::ComputePipeline, wgpu::BindGroupLayout) {
+        self.marching_tets_compute.get_or_init(|| {
+            let shader = self.device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("gpui-scene3d marching tets"),
+                source: wgpu::ShaderSource::Wgsl(crate::marching_tets::MARCHING_TETS_WGSL.into()),
+            });
+            let layout = self.device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("marching tets layout"),
+                entries: &[
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 0,
+                        visibility: wgpu::ShaderStages::COMPUTE,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Uniform,
+                            has_dynamic_offset: false,
+                            min_binding_size: None,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 1,
+                        visibility: wgpu::ShaderStages::COMPUTE,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Storage { read_only: true },
+                            has_dynamic_offset: false,
+                            min_binding_size: None,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 2,
+                        visibility: wgpu::ShaderStages::COMPUTE,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Storage { read_only: true },
+                            has_dynamic_offset: false,
+                            min_binding_size: None,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 3,
+                        visibility: wgpu::ShaderStages::COMPUTE,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Storage { read_only: false },
+                            has_dynamic_offset: false,
+                            min_binding_size: None,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 4,
+                        visibility: wgpu::ShaderStages::COMPUTE,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Storage { read_only: false },
+                            has_dynamic_offset: false,
+                            min_binding_size: None,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 5,
+                        visibility: wgpu::ShaderStages::COMPUTE,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Storage { read_only: false },
+                            has_dynamic_offset: false,
+                            min_binding_size: None,
+                        },
+                        count: None,
+                    },
+                ],
+            });
+            let pipeline_layout = self.device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("marching tets pipeline layout"),
+                bind_group_layouts: &[Some(&layout)],
+                immediate_size: 0,
+            });
+            let pipeline = self.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some("marching tets compute"),
+                layout: Some(&pipeline_layout),
+                module: &shader,
+                entry_point: Some("cs_marching_tets"),
+                compilation_options: Default::default(),
+                cache: None,
+            });
+            (pipeline, layout)
+        })
+    }
+
+    fn marching_tets_render_pipeline(&self) -> &wgpu::RenderPipeline {
+        self.marching_tets_render.get_or_init(|| {
+            self.device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("gpui-scene3d marching tets render"),
+                layout: Some(&self.pipeline_layout),
+                vertex: wgpu::VertexState {
+                    module: &self.shader,
+                    entry_point: Some("vs_interleaved"),
+                    buffers: &[wgpu::VertexBufferLayout {
+                        array_stride: 32,
+                        step_mode: wgpu::VertexStepMode::Vertex,
+                        attributes: &[
+                            wgpu::VertexAttribute {
+                                format: wgpu::VertexFormat::Float32x3,
+                                offset: 0,
+                                shader_location: 0,
+                            },
+                            wgpu::VertexAttribute {
+                                format: wgpu::VertexFormat::Float32,
+                                offset: 12,
+                                shader_location: 1,
+                            },
+                            wgpu::VertexAttribute {
+                                format: wgpu::VertexFormat::Float32x3,
+                                offset: 16,
+                                shader_location: 2,
+                            },
+                        ],
+                    }],
+                    compilation_options: Default::default(),
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &self.shader,
+                    entry_point: Some("fs_main"),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: self.format,
+                        blend: None,
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                    compilation_options: Default::default(),
+                }),
+                primitive: wgpu::PrimitiveState {
+                    topology: wgpu::PrimitiveTopology::TriangleList,
+                    ..Default::default()
+                },
+                depth_stencil: Some(wgpu::DepthStencilState {
+                    format: wgpu::TextureFormat::Depth32Float,
+                    depth_write_enabled: Some(true),
+                    depth_compare: Some(wgpu::CompareFunction::LessEqual),
+                    stencil: Default::default(),
+                    bias: Default::default(),
+                }),
+                multisample: Default::default(),
+                multiview_mask: None,
+                cache: None,
+            })
+        })
+    }
+
+    /// Uploads a tetrahedral/hexahedral/wedge/Pri18/Tet10 volume mesh for GPU compute slicing (`MARCHING_TETS_WGSL`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GpuRenderError`] if `dataset` is invalid or `field_name` is missing/non-scalar.
+    pub fn upload_marching_tets_volume(
+        &self,
+        dataset: &gpui_mesh::DataSet,
+        field_name: &str,
+        max_output_triangles: usize,
+        transfer: &crate::TransferFunction,
+    ) -> Result<GpuVolumeSlice, GpuRenderError> {
+        dataset.validate().map_err(SceneError::from)?;
+        transfer.validate()?;
+        let scalars = dataset
+            .field(gpui_mesh::Association::Point, field_name)
+            .and_then(gpui_mesh::Field::as_scalar)
+            .ok_or_else(|| SceneError::FieldNotFound(field_name.to_owned()))?;
+        let center = dataset.bounds().map_or([0.0; 3], |b| b.center());
+        let mut pos_scalar = Vec::with_capacity(dataset.point_count() * 4);
+        for (p, &s) in dataset.positions.iter().zip(scalars) {
+            pos_scalar.extend_from_slice(&[
+                (p[0] - center[0]) as f32,
+                (p[1] - center[1]) as f32,
+                (p[2] - center[2]) as f32,
+                s as f32,
+            ]);
+        }
+        let mut tet_indices = Vec::new();
+        for cell in 0..dataset.cell_count() {
+            let kind = dataset.cells.types[cell];
+            let nodes = dataset.cells.cell(cell).unwrap_or(&[]);
+            for tet in gpui_mesh::tetrahedra(kind, nodes) {
+                tet_indices.extend_from_slice(&tet);
+            }
+        }
+        let tet_count = (tet_indices.len() / 4) as u32;
+        if tet_indices.is_empty() {
+            tet_indices.extend_from_slice(&[0u32; 4]);
+        }
+        let max_tris = max_output_triangles.max((tet_count as usize) * 2).max(2);
+        let max_vertices = u32::try_from(max_tris * 3).unwrap_or(u32::MAX / 2);
+
+        let compute_uniforms = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("marching tets uniforms"),
+            size: 32,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let positions_scalar_buf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("marching tets pos_scalar"),
+            contents: bytemuck::cast_slice(&pos_scalar),
+            usage: wgpu::BufferUsages::STORAGE,
+        });
+        let tet_indices_buf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("marching tets indices"),
+            contents: bytemuck::cast_slice(&tet_indices),
+            usage: wgpu::BufferUsages::STORAGE,
+        });
+        let out_vertices = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("marching tets out_vertices"),
+            size: u64::from(max_vertices) * 32,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::STORAGE,
+            mapped_at_creation: false,
+        });
+        let out_indices = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("marching tets out_indices"),
+            size: u64::from(max_vertices) * 4,
+            usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::STORAGE,
+            mapped_at_creation: false,
+        });
+        let indirect_args = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("marching tets indirect args"),
+            contents: bytemuck::cast_slice(&[0u32, 1u32, 0u32, 0u32, 0u32]),
+            usage: wgpu::BufferUsages::INDIRECT
+                | wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::COPY_DST
+                | wgpu::BufferUsages::COPY_SRC,
+        });
+
+        let (_, compute_layout) = self.marching_tets_compute_pipeline();
+        let compute_bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("marching tets compute bg"),
+            layout: compute_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: compute_uniforms.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: positions_scalar_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: tet_indices_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: out_vertices.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: out_indices.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 5,
+                    resource: indirect_args.as_entire_binding(),
+                },
+            ],
+        });
+
+        let dummy_actor = crate::Actor::new(dataset.clone())
+            .coloured_by(field_name, transfer.clone());
+        let transport = crate::scalar::ScalarTransport::of(&dummy_actor)?;
+        let (lut_bytes, _) = material_lut(&dummy_actor, transport)?;
+        let lut = self.device.create_texture_with_data(
+            &self.queue,
+            &wgpu::TextureDescriptor {
+                label: Some("marching tets lut"),
+                size: wgpu::Extent3d {
+                    width: crate::transfer::LUT_TEXEL_COUNT_HDR as u32,
+                    height: 1,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D1,
+                format: wgpu::TextureFormat::Rgba16Float,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            },
+            wgpu::wgt::TextureDataOrder::LayerMajor,
+            &lut_bytes,
+        );
+        let surface_uniforms = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("marching tets surface uniforms"),
+            size: SCENE_UNIFORM_SIZE as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let surface_bind_group = self.actor_bind_group(&surface_uniforms, &lut);
+        Ok(GpuVolumeSlice {
+            compute_uniforms,
+            indirect_args,
+            out_vertices,
+            out_indices,
+            compute_bind_group,
+            surface_uniforms,
+            _lut: lut,
+            surface_bind_group,
+            tet_count,
+            max_vertices,
+            scalar_range: [transfer.range[0] as f32, transfer.range[1] as f32],
+            center,
+        })
+    }
+
+    /// Dispatches `MARCHING_TETS_WGSL` on the GPU and renders via `draw_indexed_indirect`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GpuRenderError`] if target size or camera projection is invalid.
+    pub fn render_marching_tets(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        slice: &GpuVolumeSlice,
+        camera: &Camera,
+        target: GpuAttachments<'_>,
+        plane: Option<crate::ClipPlane>,
+        iso_level: f32,
+    ) -> Result<(), GpuRenderError> {
+        if target.size.contains(&0) {
+            return Err(SceneError::InvalidSize(target.size[0], target.size[1]).into());
+        }
+        let aspect = target.size[0] as f32 / target.size[1].max(1) as f32;
+        let frame = camera.gpu_frame(aspect)?;
+        let (view_projection, _) = frame.project_origin(slice.center, false)?;
+
+        let (plane_eq, mode) = match plane {
+            Some(pl) => {
+                let eq = packed_clip_planes(&[pl], slice.center)?
+                    .into_iter()
+                    .next()
+                    .unwrap_or([0.0, 0.0, 1.0, 0.0]);
+                (eq, 0u32)
+            }
+            None => ([0.0, 0.0, 1.0, 0.0], 1u32),
+        };
+        let mut cu = [0u8; 32];
+        for (i, v) in plane_eq.iter().enumerate() {
+            cu[i * 4..(i + 1) * 4].copy_from_slice(&v.to_le_bytes());
+        }
+        cu[16..20].copy_from_slice(&iso_level.to_le_bytes());
+        cu[20..24].copy_from_slice(&mode.to_le_bytes());
+        cu[24..28].copy_from_slice(&slice.tet_count.to_le_bytes());
+        cu[28..32].copy_from_slice(&slice.max_vertices.to_le_bytes());
+        self.queue.write_buffer(&slice.compute_uniforms, 0, &cu);
+        self.queue.write_buffer(
+            &slice.indirect_args,
+            0,
+            bytemuck::cast_slice(&[0u32, 1u32, 0u32, 0u32, 0u32]),
+        );
+
+        let su = scene_uniform_block_with_equations(
+            &view_projection,
+            slice.scalar_range,
+            1.0,
+            &[],
+        );
+        self.queue.write_buffer(&slice.surface_uniforms, 0, &su);
+
+        let (compute_pipeline, _) = self.marching_tets_compute_pipeline();
+        let render_pipeline = self.marching_tets_render_pipeline();
+        if slice.tet_count > 0 {
+            let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("marching tets compute pass"),
+                timestamp_writes: None,
+            });
+            cpass.set_pipeline(compute_pipeline);
+            cpass.set_bind_group(0, &slice.compute_bind_group, &[]);
+            cpass.dispatch_workgroups(slice.tet_count.div_ceil(64), 1, 1);
+        }
+        let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("marching tets indirect render"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: target.color,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: target.load,
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                view: target.depth,
+                depth_ops: Some(wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(1.0),
+                    store: wgpu::StoreOp::Store,
+                }),
+                stencil_ops: None,
+            }),
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        rpass.set_pipeline(render_pipeline);
+        rpass.set_bind_group(0, &slice.surface_bind_group, &[]);
+        rpass.set_vertex_buffer(0, slice.out_vertices.slice(..));
+        rpass.set_index_buffer(slice.out_indices.slice(..), wgpu::IndexFormat::Uint32);
+        rpass.draw_indexed_indirect(&slice.indirect_args, 0);
+        Ok(())
+    }
+
+    fn pick_render_pipeline(&self) -> &(wgpu::RenderPipeline, wgpu::BindGroupLayout) {
+        self.pick_pipeline.get_or_init(|| {
+            let shader = self.device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("gpui-scene3d picking"),
+                source: wgpu::ShaderSource::Wgsl(crate::picking::PICKING_ID_WGSL.into()),
+            });
+            let layout = self.device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("pick bind layout"),
+                entries: &[wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::VERTEX,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                }],
+            });
+            let pl = self.device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("pick pipeline layout"),
+                bind_group_layouts: &[Some(&layout)],
+                immediate_size: 0,
+            });
+            let pipeline = self.device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("pick R32Uint pipeline"),
+                layout: Some(&pl),
+                vertex: wgpu::VertexState {
+                    module: &shader,
+                    entry_point: Some("vs_pick"),
+                    buffers: &[wgpu::VertexBufferLayout {
+                        array_stride: 16,
+                        step_mode: wgpu::VertexStepMode::Vertex,
+                        attributes: &[
+                            wgpu::VertexAttribute {
+                                format: wgpu::VertexFormat::Float32x3,
+                                offset: 0,
+                                shader_location: 0,
+                            },
+                            wgpu::VertexAttribute {
+                                format: wgpu::VertexFormat::Uint32,
+                                offset: 12,
+                                shader_location: 1,
+                            },
+                        ],
+                    }],
+                    compilation_options: Default::default(),
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &shader,
+                    entry_point: Some("fs_pick"),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: wgpu::TextureFormat::R32Uint,
+                        blend: None,
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                    compilation_options: Default::default(),
+                }),
+                primitive: wgpu::PrimitiveState {
+                    topology: wgpu::PrimitiveTopology::TriangleList,
+                    ..Default::default()
+                },
+                depth_stencil: Some(wgpu::DepthStencilState {
+                    format: wgpu::TextureFormat::Depth32Float,
+                    depth_write_enabled: Some(true),
+                    depth_compare: Some(wgpu::CompareFunction::LessEqual),
+                    stencil: Default::default(),
+                    bias: Default::default(),
+                }),
+                multisample: Default::default(),
+                multiview_mask: None,
+                cache: None,
+            });
+            (pipeline, layout)
+        })
+    }
+
+    /// Performs a 1x1 `R32Uint` GPU ID-buffer raycast pick at `(pixel[0], pixel[1])` returning `(actor_index, triangle_index)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GpuRenderError`] if viewport or pixel coordinates are out of range or GPU mapping fails.
+    #[cfg(not(target_family = "wasm"))]
+    pub fn pick_pixel(
+        &self,
+        scene: &GpuScene,
+        camera: &Camera,
+        viewport_size: [u32; 2],
+        pixel: [u32; 2],
+    ) -> Result<Option<(usize, u32)>, GpuRenderError> {
+        if viewport_size.contains(&0) {
+            return Err(SceneError::InvalidSize(viewport_size[0], viewport_size[1]).into());
+        }
+        if pixel[0] >= viewport_size[0] || pixel[1] >= viewport_size[1] {
+            return Ok(None);
+        }
+        let aspect = viewport_size[0] as f32 / viewport_size[1] as f32;
+        let frame = camera.gpu_frame(aspect)?;
+        let sx = viewport_size[0] as f32;
+        let sy = viewport_size[1] as f32;
+        let cx = ((pixel[0] as f32 + 0.5) / sx) * 2.0 - 1.0;
+        let cy = 1.0 - ((pixel[1] as f32 + 0.5) / sy) * 2.0;
+
+        let (pipeline, layout) = self.pick_render_pipeline();
+        let color_tex = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("pick 1x1 color"),
+            size: wgpu::Extent3d {
+                width: 1,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::R32Uint,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let depth_tex = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("pick 1x1 depth"),
+            size: wgpu::Extent3d {
+                width: 1,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Depth32Float,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        });
+        let color_view = color_tex.create_view(&Default::default());
+        let depth_view = depth_tex.create_view(&Default::default());
+
+        let mut actor_bgs = Vec::with_capacity(scene.actors.len());
+        for actor in &scene.actors {
+            let (vp, _) = frame.project_origin(actor.origin, actor.transparent)?;
+            // Crop column-major view_projection to the 1x1 pixel centered at (cx, cy).
+            let mut cropped = [0.0f32; 16];
+            for col in 0..4 {
+                let b = col * 4;
+                let x = vp[b];
+                let y = vp[b + 1];
+                let z = vp[b + 2];
+                let w = vp[b + 3];
+                cropped[b] = sx * (x - cx * w);
+                cropped[b + 1] = sy * (y - cy * w);
+                cropped[b + 2] = z;
+                cropped[b + 3] = w;
+            }
+            let ubuf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("pick actor uniform"),
+                contents: bytemuck::cast_slice(&cropped),
+                usage: wgpu::BufferUsages::UNIFORM,
+            });
+            actor_bgs.push(self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("pick actor bg"),
+                layout,
+                entries: &[wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: ubuf.as_entire_binding(),
+                }],
+            }));
+        }
+
+        let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("pick 1x1 encoder"),
+        });
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("pick 1x1 pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &color_view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &depth_view,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(1.0),
+                        store: wgpu::StoreOp::Store,
+                    }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_pipeline(pipeline);
+            for (actor_idx, (actor, bg)) in scene.actors.iter().zip(&actor_bgs).enumerate() {
+                let _ = actor_idx;
+                pass.set_bind_group(0, bg, &[]);
+                for chunk in &actor.chunks {
+                    pass.set_vertex_buffer(0, chunk.pick_vertices.slice(..));
+                    pass.draw(0..chunk.index_count, 0..1);
+                }
+            }
+        }
+        let readback = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("pick 1x1 readback"),
+            size: 256,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        encoder.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture: &color_tex,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &readback,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(256),
+                    rows_per_image: Some(1),
+                },
+            },
+            wgpu::Extent3d {
+                width: 1,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+        );
+        self.queue.submit([encoder.finish()]);
+        let slice = readback.slice(0..4);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |res| {
+            let _ = tx.send(res);
+        });
+        self.device
+            .poll(wgpu::PollType::Wait {
+                submission_index: None,
+                timeout: Some(std::time::Duration::from_secs(10)),
+            })
+            .map_err(|e| GpuRenderError::Device(e.to_string()))?;
+        rx.recv()
+            .map_err(|e| GpuRenderError::Device(e.to_string()))?
+            .map_err(|e| GpuRenderError::Device(e.to_string()))?;
+        let raw = slice.get_mapped_range();
+        let id_plus_one = u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]);
+        drop(raw);
+        readback.unmap();
+        if id_plus_one == 0 {
+            return Ok(None);
+        }
+        let packed = id_plus_one - 1;
+        Ok(Some(((packed >> 20) as usize, packed & 0x000f_ffff)))
+    }
+
+    fn glyph_render_pipeline(&self) -> &(wgpu::RenderPipeline, wgpu::BindGroupLayout) {
+        self.glyph_pipeline.get_or_init(|| {
+            let shader = self.device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("gpui-scene3d glyph"),
+                source: wgpu::ShaderSource::Wgsl(crate::acoustic_visuals::GLYPH_WGSL.into()),
+            });
+            let layout = self.device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("glyph layout"),
+                entries: &[wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::VERTEX,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                }],
+            });
+            let pl = self.device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("glyph pipeline layout"),
+                bind_group_layouts: &[Some(&layout)],
+                immediate_size: 0,
+            });
+            let pipeline = self.device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("glyph instanced pipeline"),
+                layout: Some(&pl),
+                vertex: wgpu::VertexState {
+                    module: &shader,
+                    entry_point: Some("vs_glyph"),
+                    buffers: &[
+                        wgpu::VertexBufferLayout {
+                            array_stride: 12,
+                            step_mode: wgpu::VertexStepMode::Vertex,
+                            attributes: &[wgpu::VertexAttribute {
+                                format: wgpu::VertexFormat::Float32x3,
+                                offset: 0,
+                                shader_location: 0,
+                            }],
+                        },
+                        wgpu::VertexBufferLayout {
+                            array_stride: 52,
+                            step_mode: wgpu::VertexStepMode::Instance,
+                            attributes: &[
+                                wgpu::VertexAttribute {
+                                    format: wgpu::VertexFormat::Float32x3,
+                                    offset: 0,
+                                    shader_location: 1,
+                                },
+                                wgpu::VertexAttribute {
+                                    format: wgpu::VertexFormat::Float32x3,
+                                    offset: 12,
+                                    shader_location: 2,
+                                },
+                                wgpu::VertexAttribute {
+                                    format: wgpu::VertexFormat::Float32x3,
+                                    offset: 24,
+                                    shader_location: 3,
+                                },
+                                wgpu::VertexAttribute {
+                                    format: wgpu::VertexFormat::Float32x4,
+                                    offset: 36,
+                                    shader_location: 4,
+                                },
+                            ],
+                        },
+                    ],
+                    compilation_options: Default::default(),
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &shader,
+                    entry_point: Some("fs_glyph"),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: self.format,
+                        blend: None,
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                    compilation_options: Default::default(),
+                }),
+                primitive: wgpu::PrimitiveState {
+                    topology: wgpu::PrimitiveTopology::TriangleList,
+                    ..Default::default()
+                },
+                depth_stencil: Some(wgpu::DepthStencilState {
+                    format: wgpu::TextureFormat::Depth32Float,
+                    depth_write_enabled: Some(true),
+                    depth_compare: Some(wgpu::CompareFunction::LessEqual),
+                    stencil: Default::default(),
+                    bias: Default::default(),
+                }),
+                multisample: Default::default(),
+                multiview_mask: None,
+                cache: None,
+            });
+            (pipeline, layout)
+        })
+    }
+
+    /// Uploads instanced oscillating complex intensity/velocity arrows (`GLYPH_WGSL`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GpuRenderError`] if `instances` overflows 32-bit instance counts.
+    pub fn upload_glyphs(
+        &self,
+        instances: &[GlyphInstanceData],
+    ) -> Result<GpuGlyphSet, GpuRenderError> {
+        let instance_count = index_count(instances.len(), "glyph instance count")?;
+        // Unit arrow oriented along +Z in [0, 1].
+        let unit_pos: [[f32; 3]; 6] = [
+            [-0.08, -0.08, 0.0],
+            [0.08, -0.08, 0.0],
+            [0.0, 0.08, 0.0],
+            [-0.18, 0.0, 0.65],
+            [0.18, 0.0, 0.65],
+            [0.0, 0.0, 1.0],
+        ];
+        let unit_idx: [u32; 12] = [0, 1, 5, 1, 2, 5, 2, 0, 5, 3, 4, 5];
+        let mut flat_verts = Vec::with_capacity(18);
+        for v in &unit_pos {
+            flat_verts.extend_from_slice(v);
+        }
+        let unit_vertices = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("glyph unit verts"),
+            contents: bytemuck::cast_slice(&flat_verts),
+            usage: wgpu::BufferUsages::VERTEX,
+        });
+        let unit_indices = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("glyph unit indices"),
+            contents: bytemuck::cast_slice(&unit_idx),
+            usage: wgpu::BufferUsages::INDEX,
+        });
+        let mut inst_bytes = Vec::with_capacity(instances.len().max(1) * 52);
+        if instances.is_empty() {
+            inst_bytes.resize(52, 0);
+        } else {
+            for inst in instances {
+                for f in inst
+                    .origin
+                    .iter()
+                    .chain(&inst.vec_re)
+                    .chain(&inst.vec_im)
+                    .chain(&inst.color)
+                {
+                    inst_bytes.extend_from_slice(&f.to_le_bytes());
+                }
+            }
+        }
+        let inst_buf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("glyph instances"),
+            contents: &inst_bytes,
+            usage: wgpu::BufferUsages::VERTEX,
+        });
+        let uniforms = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("glyph uniforms"),
+            size: 80,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let (_, layout) = self.glyph_render_pipeline();
+        let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("glyph bg"),
+            layout,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: uniforms.as_entire_binding(),
+            }],
+        });
+        Ok(GpuGlyphSet {
+            unit_vertices,
+            unit_indices,
+            unit_index_count: unit_idx.len() as u32,
+            instances: inst_buf,
+            instance_count,
+            uniforms,
+            bind_group,
+        })
+    }
+
+    /// Renders instanced oscillating vector glyphs into `target` (`GLYPH_WGSL`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GpuRenderError`] on invalid target dimensions or camera matrices.
+    pub fn render_glyphs(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        glyphs: &GpuGlyphSet,
+        camera: &Camera,
+        phase_rad: f32,
+        scale: f32,
+        target: GpuAttachments<'_>,
+    ) -> Result<(), GpuRenderError> {
+        if target.size.contains(&0) {
+            return Err(SceneError::InvalidSize(target.size[0], target.size[1]).into());
+        }
+        let aspect = target.size[0] as f32 / target.size[1].max(1) as f32;
+        let frame = camera.gpu_frame(aspect)?;
+        let (vp, _) = frame.project_origin([0.0; 3], false)?;
+        let mut u = [0u8; 80];
+        for (i, v) in vp.iter().enumerate() {
+            u[i * 4..(i + 1) * 4].copy_from_slice(&v.to_le_bytes());
+        }
+        u[64..68].copy_from_slice(&phase_rad.to_le_bytes());
+        u[68..72].copy_from_slice(&scale.to_le_bytes());
+        self.queue.write_buffer(&glyphs.uniforms, 0, &u);
+
+        let (pipeline, _) = self.glyph_render_pipeline();
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("glyph pass"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: target.color,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: target.load,
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                view: target.depth,
+                depth_ops: Some(wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(1.0),
+                    store: wgpu::StoreOp::Store,
+                }),
+                stencil_ops: None,
+            }),
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        if glyphs.instance_count > 0 {
+            pass.set_pipeline(pipeline);
+            pass.set_bind_group(0, &glyphs.bind_group, &[]);
+            pass.set_vertex_buffer(0, glyphs.unit_vertices.slice(..));
+            pass.set_vertex_buffer(1, glyphs.instances.slice(..));
+            pass.set_index_buffer(glyphs.unit_indices.slice(..), wgpu::IndexFormat::Uint32);
+            pass.draw_indexed(0..glyphs.unit_index_count, 0, 0..glyphs.instance_count);
+        }
+        Ok(())
+    }
+
+    fn lic_compute_pipeline(&self) -> &(wgpu::ComputePipeline, wgpu::BindGroupLayout) {
+        self.lic_pipeline.get_or_init(|| {
+            let shader = self.device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("gpui-scene3d lic"),
+                source: wgpu::ShaderSource::Wgsl(crate::acoustic_visuals::LIC_WGSL.into()),
+            });
+            let layout = self.device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("lic layout"),
+                entries: &[
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 0,
+                        visibility: wgpu::ShaderStages::COMPUTE,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Uniform,
+                            has_dynamic_offset: false,
+                            min_binding_size: None,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 1,
+                        visibility: wgpu::ShaderStages::COMPUTE,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Storage { read_only: true },
+                            has_dynamic_offset: false,
+                            min_binding_size: None,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 2,
+                        visibility: wgpu::ShaderStages::COMPUTE,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Storage { read_only: true },
+                            has_dynamic_offset: false,
+                            min_binding_size: None,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 3,
+                        visibility: wgpu::ShaderStages::COMPUTE,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Storage { read_only: false },
+                            has_dynamic_offset: false,
+                            min_binding_size: None,
+                        },
+                        count: None,
+                    },
+                ],
+            });
+            let pl = self.device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("lic pipeline layout"),
+                bind_group_layouts: &[Some(&layout)],
+                immediate_size: 0,
+            });
+            let pipeline = self.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some("lic compute"),
+                layout: Some(&pl),
+                module: &shader,
+                entry_point: Some("cs_lic_2d"),
+                compilation_options: Default::default(),
+                cache: None,
+            });
+            (pipeline, layout)
+        })
+    }
+
+    /// Executes 2D Line Integral Convolution (`LIC_WGSL`) on the GPU and returns the `width * height` scalar field.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GpuRenderError`] if dimensions are zero, `vel_xy` length mismatches, or readback fails.
+    #[cfg(not(target_family = "wasm"))]
+    pub fn dispatch_lic_2d(
+        &self,
+        width: u32,
+        height: u32,
+        vel_xy: &[[f32; 2]],
+        steps: u32,
+        step_size: f32,
+    ) -> Result<Vec<f32>, GpuRenderError> {
+        let count = (width as usize)
+            .checked_mul(height as usize)
+            .ok_or(SceneError::InvalidSize(width, height))?;
+        if width == 0 || height == 0 || vel_xy.len() != count {
+            return Err(SceneError::InvalidSize(width, height).into());
+        }
+        let noise: Vec<f32> = (0..count)
+            .map(|idx| {
+                let mut x = (idx as u32)
+                    .wrapping_mul(747_796_405)
+                    .wrapping_add(2_891_336_453);
+                x = ((x >> ((x >> 28).wrapping_add(4))) ^ x).wrapping_mul(277_803_737);
+                x ^= x >> 22;
+                (x as f32) / (u32::MAX as f32)
+            })
+            .collect();
+        let mut vel_flat = Vec::with_capacity(count * 2);
+        for v in vel_xy {
+            vel_flat.extend_from_slice(v);
+        }
+        let mut u = [0u8; 16];
+        u[0..4].copy_from_slice(&width.to_le_bytes());
+        u[4..8].copy_from_slice(&height.to_le_bytes());
+        u[8..12].copy_from_slice(&steps.to_le_bytes());
+        u[12..16].copy_from_slice(&step_size.to_le_bytes());
+
+        let ubuf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("lic params"),
+            contents: &u,
+            usage: wgpu::BufferUsages::UNIFORM,
+        });
+        let vel_buf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("lic vel"),
+            contents: bytemuck::cast_slice(&vel_flat),
+            usage: wgpu::BufferUsages::STORAGE,
+        });
+        let noise_buf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("lic noise"),
+            contents: bytemuck::cast_slice(&noise),
+            usage: wgpu::BufferUsages::STORAGE,
+        });
+        let out_bytes = (count * 4) as u64;
+        let out_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("lic out"),
+            size: out_bytes,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+        let readback = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("lic readback"),
+            size: out_bytes,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let (pipeline, layout) = self.lic_compute_pipeline();
+        let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("lic bg"),
+            layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: ubuf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: vel_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: noise_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: out_buf.as_entire_binding(),
+                },
+            ],
+        });
+        let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("lic encoder"),
+        });
+        {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("lic pass"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(pipeline);
+            pass.set_bind_group(0, &bg, &[]);
+            pass.dispatch_workgroups(width.div_ceil(8), height.div_ceil(8), 1);
+        }
+        encoder.copy_buffer_to_buffer(&out_buf, 0, &readback, 0, out_bytes);
+        self.queue.submit([encoder.finish()]);
+        let slice = readback.slice(..);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |res| {
+            let _ = tx.send(res);
+        });
+        self.device
+            .poll(wgpu::PollType::Wait {
+                submission_index: None,
+                timeout: Some(std::time::Duration::from_secs(10)),
+            })
+            .map_err(|e| GpuRenderError::Device(e.to_string()))?;
+        rx.recv()
+            .map_err(|e| GpuRenderError::Device(e.to_string()))?
+            .map_err(|e| GpuRenderError::Device(e.to_string()))?;
+        let data = slice.get_mapped_range();
+        let floats: Vec<f32> = bytemuck::cast_slice(&data).to_vec();
+        drop(data);
+        readback.unmap();
+        Ok(floats)
+    }
+
+    fn balloon_render_pipeline(&self) -> &(wgpu::RenderPipeline, wgpu::BindGroupLayout) {
+        self.balloon_pipeline.get_or_init(|| {
+            let shader = self.device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("gpui-scene3d balloon"),
+                source: wgpu::ShaderSource::Wgsl(crate::acoustic_visuals::BALLOON_WGSL.into()),
+            });
+            let layout = self.device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("balloon layout"),
+                entries: &[
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 0,
+                        visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Uniform,
+                            has_dynamic_offset: false,
+                            min_binding_size: None,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 1,
+                        visibility: wgpu::ShaderStages::VERTEX,
+                        ty: wgpu::BindingType::Texture {
+                            sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                            view_dimension: wgpu::TextureViewDimension::D2,
+                            multisampled: false,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 2,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Texture {
+                            sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                            view_dimension: wgpu::TextureViewDimension::D1,
+                            multisampled: false,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 3,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                        count: None,
+                    },
+                ],
+            });
+            let pl = self.device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("balloon pipeline layout"),
+                bind_group_layouts: &[Some(&layout)],
+                immediate_size: 0,
+            });
+            let pipeline = self.device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("balloon gpu pipeline"),
+                layout: Some(&pl),
+                vertex: wgpu::VertexState {
+                    module: &shader,
+                    entry_point: Some("vs_balloon"),
+                    buffers: &[wgpu::VertexBufferLayout {
+                        array_stride: 16,
+                        step_mode: wgpu::VertexStepMode::Vertex,
+                        attributes: &[
+                            wgpu::VertexAttribute {
+                                format: wgpu::VertexFormat::Float32x3,
+                                offset: 0,
+                                shader_location: 0,
+                            },
+                            wgpu::VertexAttribute {
+                                format: wgpu::VertexFormat::Uint32,
+                                offset: 12,
+                                shader_location: 1,
+                            },
+                        ],
+                    }],
+                    compilation_options: Default::default(),
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &shader,
+                    entry_point: Some("fs_balloon"),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: self.format,
+                        blend: None,
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                    compilation_options: Default::default(),
+                }),
+                primitive: wgpu::PrimitiveState {
+                    topology: wgpu::PrimitiveTopology::TriangleList,
+                    ..Default::default()
+                },
+                depth_stencil: Some(wgpu::DepthStencilState {
+                    format: wgpu::TextureFormat::Depth32Float,
+                    depth_write_enabled: Some(true),
+                    depth_compare: Some(wgpu::CompareFunction::LessEqual),
+                    stencil: Default::default(),
+                    bias: Default::default(),
+                }),
+                multisample: Default::default(),
+                multiview_mask: None,
+                cache: None,
+            });
+            (pipeline, layout)
+        })
+    }
+
+    /// Uploads a `[n_angles, n_freqs]` GPU `R32Float` storage/lookup texture for [`RadiationBalloon3D`](crate::RadiationBalloon3D).
+    ///
+    /// `spl_freq_angle_db` is laid out row-major `[freq_idx * (nt * np) + angle_idx]`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GpuRenderError`] if dimensions are invalid or exceed device limits.
+    pub fn upload_radiation_balloon(
+        &self,
+        balloon: &crate::RadiationBalloon3D,
+        freqs_hz: &[f64],
+        theta_rad: &[f64],
+        phi_rad: &[f64],
+        spl_freq_angle_db: &[f64],
+        transfer: &crate::TransferFunction,
+    ) -> Result<GpuRadiationBalloon, GpuRenderError> {
+        let nf = freqs_hz.len();
+        let nt = theta_rad.len();
+        let np = phi_rad.len();
+        let n_angles = nt * np;
+        if nf == 0 || nt < 2 || np < 3 || spl_freq_angle_db.len() != nf * n_angles {
+            return Err(SceneError::InvalidMaterial("invalid radiation balloon grid").into());
+        }
+        transfer.validate()?;
+        let mut vert_bytes = Vec::with_capacity(n_angles * 16);
+        for (ti, &theta) in theta_rad.iter().enumerate() {
+            let (st, ct) = theta.sin_cos();
+            for (pi, &phi) in phi_rad.iter().enumerate() {
+                let (sp, cp) = phi.sin_cos();
+                let angle_idx = (ti * np + pi) as u32;
+                for c in [(st * cp) as f32, (st * sp) as f32, ct as f32] {
+                    vert_bytes.extend_from_slice(&c.to_le_bytes());
+                }
+                vert_bytes.extend_from_slice(&angle_idx.to_le_bytes());
+            }
+        }
+        let mut indices = Vec::with_capacity((nt - 1) * np * 6);
+        for ti in 0..(nt - 1) {
+            for pi in 0..np {
+                let pi_next = (pi + 1) % np;
+                let a = (ti * np + pi) as u32;
+                let b = (ti * np + pi_next) as u32;
+                let c = ((ti + 1) * np + pi_next) as u32;
+                let d = ((ti + 1) * np + pi) as u32;
+                indices.extend_from_slice(&[a, b, c, a, c, d]);
+            }
+        }
+        let spl_f32: Vec<f32> = spl_freq_angle_db.iter().map(|&v| v as f32).collect();
+        let spl_table = self.device.create_texture_with_data(
+            &self.queue,
+            &wgpu::TextureDescriptor {
+                label: Some("balloon spl_table"),
+                size: wgpu::Extent3d {
+                    width: n_angles as u32,
+                    height: nf as u32,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::R32Float,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            },
+            wgpu::wgt::TextureDataOrder::LayerMajor,
+            bytemuck::cast_slice(&spl_f32),
+        );
+        let dummy = crate::Actor::new(gpui_mesh::DataSet::surface("b", Vec::new(), &[]))
+            .coloured_by("SPL", transfer.clone());
+        let (lut_bytes, _) = material_lut(&dummy, crate::scalar::ScalarTransport::Raw)?;
+        let lut = self.device.create_texture_with_data(
+            &self.queue,
+            &wgpu::TextureDescriptor {
+                label: Some("balloon lut"),
+                size: wgpu::Extent3d {
+                    width: crate::transfer::LUT_TEXEL_COUNT_HDR as u32,
+                    height: 1,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D1,
+                format: wgpu::TextureFormat::Rgba16Float,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            },
+            wgpu::wgt::TextureDataOrder::LayerMajor,
+            &lut_bytes,
+        );
+        let uniforms = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("balloon uniforms"),
+            size: 112,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let (_, layout) = self.balloon_render_pipeline();
+        let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("balloon bg"),
+            layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: uniforms.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(
+                        &spl_table.create_view(&Default::default()),
+                    ),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::TextureView(
+                        &lut.create_view(&Default::default()),
+                    ),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::Sampler(&self.sampler),
+                },
+            ],
+        });
+        let vertices = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("balloon verts"),
+            contents: &vert_bytes,
+            usage: wgpu::BufferUsages::VERTEX,
+        });
+        let index_buf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("balloon indices"),
+            contents: bytemuck::cast_slice(&indices),
+            usage: wgpu::BufferUsages::INDEX,
+        });
+        Ok(GpuRadiationBalloon {
+            vertices,
+            indices: index_buf,
+            index_count: indices.len() as u32,
+            _spl_table: spl_table,
+            _lut: lut,
+            uniforms,
+            bind_group,
+            center: balloon.center,
+            min_radius: balloon.min_radius_m as f32,
+            max_radius: balloon.max_radius_m as f32,
+            floor_db: balloon.floor_db as f32,
+            dynamic_span_db: balloon.dynamic_range_db as f32,
+            scalar_range: [transfer.range[0] as f32, transfer.range[1] as f32],
+            n_angles: n_angles as u32,
+            n_freqs: nf as u32,
+        })
+    }
+
+    /// Renders a GPU-resident [`GpuRadiationBalloon`] at frequency index `freq_pos` (`0..n_freqs-1`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GpuRenderError`] on invalid target dimensions or camera projection.
+    pub fn render_radiation_balloon(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        balloon: &GpuRadiationBalloon,
+        freq_pos: f32,
+        camera: &Camera,
+        target: GpuAttachments<'_>,
+    ) -> Result<(), GpuRenderError> {
+        if target.size.contains(&0) {
+            return Err(SceneError::InvalidSize(target.size[0], target.size[1]).into());
+        }
+        let aspect = target.size[0] as f32 / target.size[1].max(1) as f32;
+        let frame = camera.gpu_frame(aspect)?;
+        let (vp, _) = frame.project_origin(balloon.center, false)?;
+        let mut u = [0u8; 112];
+        for (i, v) in vp.iter().enumerate() {
+            u[i * 4..(i + 1) * 4].copy_from_slice(&v.to_le_bytes());
+        }
+        // center relative to origin == [0, 0, 0]
+        u[76..80].copy_from_slice(&freq_pos.to_le_bytes());
+        u[80..84].copy_from_slice(&balloon.min_radius.to_le_bytes());
+        u[84..88].copy_from_slice(&balloon.max_radius.to_le_bytes());
+        u[88..92].copy_from_slice(&balloon.floor_db.to_le_bytes());
+        u[92..96].copy_from_slice(&balloon.dynamic_span_db.to_le_bytes());
+        u[96..100].copy_from_slice(&balloon.scalar_range[0].to_le_bytes());
+        u[100..104].copy_from_slice(&balloon.scalar_range[1].to_le_bytes());
+        u[104..108].copy_from_slice(&balloon.n_angles.to_le_bytes());
+        u[108..112].copy_from_slice(&balloon.n_freqs.to_le_bytes());
+        self.queue.write_buffer(&balloon.uniforms, 0, &u);
+
+        let (pipeline, _) = self.balloon_render_pipeline();
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("balloon pass"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: target.color,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: target.load,
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                view: target.depth,
+                depth_ops: Some(wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(1.0),
+                    store: wgpu::StoreOp::Store,
+                }),
+                stencil_ops: None,
+            }),
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        pass.set_pipeline(pipeline);
+        pass.set_bind_group(0, &balloon.bind_group, &[]);
+        pass.set_vertex_buffer(0, balloon.vertices.slice(..));
+        pass.set_index_buffer(balloon.indices.slice(..), wgpu::IndexFormat::Uint32);
+        pass.draw_indexed(0..balloon.index_count, 0, 0..1);
+        Ok(())
     }
 }
 
@@ -2286,6 +3910,9 @@ mod tests {
             scalar_domain: None,
             indices: vec![0, 1, 2],
             edges: vec![0, 1, 1, 2, 0, 2],
+            phasors: Vec::new(),
+            disp_re: Vec::new(),
+            disp_im: Vec::new(),
         };
         assert_eq!(chunk_layout(&chunk, 36).unwrap(), (3, 6, 120));
         chunk.edges = vec![0; 10];
@@ -2883,5 +4510,173 @@ mod tests {
             .is_err()
         );
         assert!(readback_layout(65_536, 65_536, RenderLimits::default()).is_err());
+    }
+
+    #[test]
+    fn phasor_marching_tets_picking_glyph_lic_and_balloon_execute_on_gpu() {
+        let Some(renderer) = renderer() else { return };
+
+        // 1. vs_phasor / fs_phasor + harmonic displacement warp at two phase angles.
+        let ds_phasor = DataSet::surface(
+            "phasor",
+            vec![[-0.8, -0.8, 0.0], [0.8, -0.8, 0.0], [0.0, 0.8, 0.0]],
+            &[[0, 1, 2]],
+        )
+        .with_field(Field::complex("p", vec![[1.0, 0.0], [0.5, 0.8], [0.0, 1.0]]))
+        .with_field(Field::vector("u_re", vec![[0.0, 0.0, 0.25]; 3]))
+        .with_field(Field::vector("u_im", vec![[0.0, 0.25, 0.0]; 3]));
+        let mut params = HarmonicUniformParams {
+            phase_rad: 0.0,
+            mode: crate::shaders::ComplexDisplayMode::Instantaneous,
+            warp_scale: 0.5,
+            spl_floor_db: 0.0,
+            p_ref_pa: 20.0e-6,
+        };
+        let mut phasor_scene = Scene::new().with_actor(
+            Actor::new(ds_phasor)
+                .phasor_by("p", TransferFunction::rdbu([-1.0, 1.0]), params)
+                .harmonic_displacement("u_re", "u_im"),
+        );
+        let cam = Camera::fitted(phasor_scene.bounds().unwrap());
+        let target = renderer.create_target(32, 32).unwrap();
+        let mut gpu_phasor = renderer.upload(&phasor_scene).unwrap();
+        renderer.render(&mut gpu_phasor, &cam, &target).unwrap();
+        let frame0 = renderer.read_rgba(&target).unwrap();
+        params.phase_rad = std::f32::consts::FRAC_PI_2;
+        phasor_scene.actors[0].harmonic_params = params;
+        renderer.sync(&mut gpu_phasor, &phasor_scene).unwrap();
+        renderer.render(&mut gpu_phasor, &cam, &target).unwrap();
+        let frame1 = renderer.read_rgba(&target).unwrap();
+        assert_ne!(frame0.rgba, frame1.rgba, "phasor phase update must change frame");
+
+        // 2. 1x1 R32Uint GPU ID-buffer picking (center hit + corner miss).
+        let pick_hit = renderer.pick_pixel(&gpu_phasor, &cam, [32, 32], [16, 16]).unwrap();
+        assert_eq!(pick_hit, Some((0, 0)));
+        let pick_miss = renderer.pick_pixel(&gpu_phasor, &cam, [32, 32], [0, 0]).unwrap();
+        assert_eq!(pick_miss, None);
+
+        // 3. MARCHING_TETS_WGSL GPU compute + draw_indexed_indirect on a unit cube of tets.
+        let vol = DataSet::structured_grid("tet_cube", [2, 2, 2], [-1.0; 3], [1.0; 3])
+            .unwrap()
+            .with_field(Field::scalar("p", (0..8).map(|i| i as f64).collect::<Vec<_>>()));
+        let slice = renderer
+            .upload_marching_tets_volume(&vol, "p", 64, &TransferFunction::viridis([-1.0, 8.0]))
+            .unwrap();
+        let mut enc = renderer.device().create_command_encoder(&Default::default());
+        renderer
+            .render_marching_tets(
+                &mut enc,
+                &slice,
+                &cam,
+                GpuAttachments {
+                    color: target.color_view(),
+                    depth: &target.depth_view,
+                    size: [32, 32],
+                    load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                },
+                Some(crate::ClipPlane {
+                    origin: [0.0, 0.0, 0.0],
+                    normal: [0.0, 0.0, 1.0],
+                }),
+                0.0,
+            )
+            .unwrap();
+        renderer.queue.submit([enc.finish()]);
+        let slice_img = renderer.read_rgba(&target).unwrap();
+        assert!(slice_img.rgba.iter().any(|&b| b != 0));
+
+        // 4. GLYPH_WGSL instanced arrows + LIC_WGSL 2D GPU compute parity.
+        let glyphs = renderer
+            .upload_glyphs(&[GlyphInstanceData {
+                origin: [0.0, 0.0, 0.0],
+                vec_re: [0.6, 0.0, 0.0],
+                vec_im: [0.0, 0.6, 0.0],
+                color: [1.0, 0.2, 0.1, 1.0],
+            }])
+            .unwrap();
+        let mut g_enc = renderer.device().create_command_encoder(&Default::default());
+        renderer
+            .render_glyphs(
+                &mut g_enc,
+                &glyphs,
+                &cam,
+                0.3,
+                1.0,
+                GpuAttachments {
+                    color: target.color_view(),
+                    depth: &target.depth_view,
+                    size: [32, 32],
+                    load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                },
+            )
+            .unwrap();
+        renderer.queue.submit([g_enc.finish()]);
+
+        let vel = vec![[1.0_f32, 0.25_f32]; 16 * 16];
+        let gpu_lic = renderer.dispatch_lic_2d(16, 16, &vel, 6, 1.0).unwrap();
+        let cpu_lic = crate::compute_lic_2d(16, 16, &vel, 6, 1.0);
+        assert_eq!(gpu_lic.len(), cpu_lic.len());
+        let max_diff = gpu_lic
+            .iter()
+            .zip(&cpu_lic)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0_f32, f32::max);
+        assert!(max_diff < 1e-4, "GPU LIC diverged from CPU parity: {max_diff}");
+
+        // 5. RadiationBalloon3D GPU [freq, angle] R32Float storage texture.
+        let thetas: Vec<f64> = (0..=6).map(|i| i as f64 * std::f64::consts::PI / 6.0).collect();
+        let phis: Vec<f64> = (0..12).map(|i| i as f64 * std::f64::consts::TAU / 12.0).collect();
+        let n_ang = thetas.len() * phis.len();
+        let mut spl_table = Vec::with_capacity(2 * n_ang);
+        for f in [50.0, 90.0] {
+            for _ in 0..n_ang {
+                spl_table.push(f);
+            }
+        }
+        let balloon = renderer
+            .upload_radiation_balloon(
+                &crate::RadiationBalloon3D::default(),
+                &[100.0, 1000.0],
+                &thetas,
+                &phis,
+                &spl_table,
+                &TransferFunction::turbo([40.0, 100.0]),
+            )
+            .unwrap();
+        let mut b_enc = renderer.device().create_command_encoder(&Default::default());
+        renderer
+            .render_radiation_balloon(
+                &mut b_enc,
+                &balloon,
+                0.0,
+                &cam,
+                GpuAttachments {
+                    color: target.color_view(),
+                    depth: &target.depth_view,
+                    size: [32, 32],
+                    load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                },
+            )
+            .unwrap();
+        renderer.queue.submit([b_enc.finish()]);
+        let balloon0 = renderer.read_rgba(&target).unwrap();
+        let mut b_enc1 = renderer.device().create_command_encoder(&Default::default());
+        renderer
+            .render_radiation_balloon(
+                &mut b_enc1,
+                &balloon,
+                1.0,
+                &cam,
+                GpuAttachments {
+                    color: target.color_view(),
+                    depth: &target.depth_view,
+                    size: [32, 32],
+                    load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                },
+            )
+            .unwrap();
+        renderer.queue.submit([b_enc1.finish()]);
+        let balloon1 = renderer.read_rgba(&target).unwrap();
+        assert_ne!(balloon0.rgba, balloon1.rgba, "balloon freq index must update GPU radius/color");
     }
 }

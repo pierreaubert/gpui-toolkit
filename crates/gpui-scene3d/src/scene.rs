@@ -344,6 +344,14 @@ pub struct Actor {
     pub opacity: f32,
     /// Clipping planes applied to this actor in every render path.
     pub clip_planes: Vec<ClipPlane>,
+    /// Edge subdivisions used when tessellating quadratic surface cells (`Tri6`, `Quad8`, `Quad9`).
+    pub curvilinear_subdivisions: usize,
+    /// Optional point complex phasor field (`FieldData::Complex`) rendered with `vs_phasor`/`fs_phasor`.
+    pub phasor_field: Option<String>,
+    /// Optional `(disp_re, disp_im)` point vector fields (`FieldData::Vector`) for harmonic warp.
+    pub harmonic_displacement_fields: Option<(String, String)>,
+    /// Dynamic harmonic display and displacement-warp parameters (`SCENE_UNIFORM_VERSION = 5`).
+    pub harmonic_params: crate::shaders::HarmonicUniformParams,
 }
 
 impl Actor {
@@ -358,6 +366,10 @@ impl Actor {
             wireframe: false,
             opacity: 1.0,
             clip_planes: Vec::new(),
+            curvilinear_subdivisions: 4,
+            phasor_field: None,
+            harmonic_displacement_fields: None,
+            harmonic_params: crate::shaders::HarmonicUniformParams::default(),
         }
     }
 
@@ -396,6 +408,45 @@ impl Actor {
         self
     }
 
+    /// Sets the subdivision count for curvilinear surface cells (`Tri6`, `Quad8`, `Quad9`).
+    #[must_use]
+    pub fn curvilinear_subdivisions(mut self, subdivisions: usize) -> Self {
+        self.curvilinear_subdivisions = subdivisions.max(1);
+        self
+    }
+
+    /// Colours the actor using a point `Complex` phasor field and dynamic harmonic display params.
+    #[must_use]
+    pub fn phasor_by(
+        mut self,
+        field: impl Into<String>,
+        transfer: TransferFunction,
+        params: crate::shaders::HarmonicUniformParams,
+    ) -> Self {
+        self.phasor_field = Some(field.into());
+        self.transfer = Some(transfer);
+        self.harmonic_params = params;
+        self
+    }
+
+    /// Attaches complex `(disp_re, disp_im)` point vector fields for 60 FPS GPU harmonic warp.
+    #[must_use]
+    pub fn harmonic_displacement(
+        mut self,
+        disp_re_field: impl Into<String>,
+        disp_im_field: impl Into<String>,
+    ) -> Self {
+        self.harmonic_displacement_fields = Some((disp_re_field.into(), disp_im_field.into()));
+        self
+    }
+
+    /// Updates the dynamic harmonic phasor/warp parameters on this actor.
+    #[must_use]
+    pub fn with_harmonic_params(mut self, params: crate::shaders::HarmonicUniformParams) -> Self {
+        self.harmonic_params = params;
+        self
+    }
+
     /// Adds a clipping plane (positive half-space kept).
     #[must_use]
     pub fn clip(mut self, plane: ClipPlane) -> Self {
@@ -420,7 +471,11 @@ impl Actor {
     }
 
     pub(crate) fn active_transfer(&self) -> Option<&TransferFunction> {
-        self.field.as_ref().and(self.transfer.as_ref())
+        if self.field.is_some() || self.phasor_field.is_some() {
+            self.transfer.as_ref()
+        } else {
+            None
+        }
     }
 
     #[cfg(any(test, feature = "gpu", feature = "gpui"))]

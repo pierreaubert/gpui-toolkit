@@ -109,6 +109,77 @@ fn cs_lic_2d(@builtin(global_invocation_id) gid: vec3<u32>) {
 }
 ";
 
+/// GPU Radiation Balloon shader sampling a `[n_angles, n_freqs]` `R32Float` storage/lookup texture.
+///
+/// Updates vertex radius and colour directly on the GPU when scrubbing frequency or phase
+/// without rebuilding or re-uploading mesh buffers.
+pub const BALLOON_WGSL: &str = r"
+struct BalloonUniforms {
+    view_proj: mat4x4<f32>,
+    center: vec3<f32>,
+    freq_pos: f32,
+    min_radius: f32,
+    max_radius: f32,
+    floor_db: f32,
+    dynamic_span_db: f32,
+    scalar_min: f32,
+    scalar_max: f32,
+    n_angles: u32,
+    n_freqs: u32,
+};
+
+@group(0) @binding(0) var<uniform> params: BalloonUniforms;
+@group(0) @binding(1) var spl_table: texture_2d<f32>;
+@group(0) @binding(2) var lut_texture: texture_1d<f32>;
+@group(0) @binding(3) var lut_sampler: sampler;
+
+struct BalloonVertexInput {
+    @location(0) unit_dir: vec3<f32>,
+    @location(1) angle_idx: u32,
+};
+
+struct BalloonVertexOut {
+    @builtin(position) clip_position: vec4<f32>,
+    @location(0) normal: vec3<f32>,
+    @location(1) spl_db: f32,
+};
+
+@vertex
+fn vs_balloon(input: BalloonVertexInput) -> BalloonVertexOut {
+    let f_max = max(i32(params.n_freqs) - 1, 0);
+    let f0 = clamp(i32(floor(params.freq_pos)), 0, f_max);
+    let f1 = min(f0 + 1, f_max);
+    let frac = clamp(params.freq_pos - f32(f0), 0.0, 1.0);
+    let ax = clamp(i32(input.angle_idx), 0, max(i32(params.n_angles) - 1, 0));
+    let spl0 = textureLoad(spl_table, vec2<i32>(ax, f0), 0).x;
+    let spl1 = textureLoad(spl_table, vec2<i32>(ax, f1), 0).x;
+    let spl = mix(spl0, spl1, frac);
+    let span = max(params.dynamic_span_db, 1.0);
+    let norm = clamp((spl - params.floor_db) / span, 0.0, 1.0);
+    let r = params.min_radius + norm * (params.max_radius - params.min_radius);
+    let pos = params.center + input.unit_dir * r;
+    var out: BalloonVertexOut;
+    out.clip_position = params.view_proj * vec4<f32>(pos, 1.0);
+    out.normal = input.unit_dir;
+    out.spl_db = spl;
+    return out;
+}
+
+@fragment
+fn fs_balloon(input: BalloonVertexOut) -> @location(0) vec4<f32> {
+    let range = max(params.scalar_max - params.scalar_min, 1e-6);
+    let t = clamp((input.spl_db - params.scalar_min) / range, 0.0, 1.0);
+    let colour = textureSample(lut_texture, lut_sampler, t);
+    let light_dir = normalize(vec3<f32>(-0.4, 0.7, 0.6));
+    let sq = dot(input.normal, input.normal);
+    var diffuse = 0.0;
+    if (sq > 0.0) {
+        diffuse = clamp(abs(dot(input.normal, light_dir)) / sqrt(sq), 0.0, 1.0);
+    }
+    return vec4<f32>(colour.rgb * (0.35 + 0.65 * diffuse), colour.a);
+}
+";
+
 /// 3D Radiation Balloon surface builder mapping `(theta, phi)` directivity SPL/phase into 3D mesh geometry.
 #[derive(Debug, Clone, PartialEq)]
 pub struct RadiationBalloon3D {
