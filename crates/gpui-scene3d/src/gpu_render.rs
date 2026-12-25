@@ -383,6 +383,12 @@ impl GpuTarget {
     pub fn color_view(&self) -> &wgpu::TextureView {
         &self.color_view
     }
+
+    /// `Depth32Float` attachment view matching [`Self::color_view`].
+    #[must_use]
+    pub fn depth_view(&self) -> &wgpu::TextureView {
+        &self.depth_view
+    }
 }
 
 /// Caller-owned attachments for encoding a scene in a host command stream.

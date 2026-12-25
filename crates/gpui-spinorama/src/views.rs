@@ -14,11 +14,14 @@ use d3rs::shape::{
     ContourConfig, HeatmapData, LinePoint, StrokeDashArray, render_contour_bands, render_heatmap,
 };
 use gpui::prelude::*;
-use gpui::{AnyElement, Div, PathBuilder, div, point, px};
+use gpui::{AnyElement, Bounds, Div, MouseButton, PathBuilder, Pixels, div, fill, point, px, size};
 use gpui_mesh::{CellType, Cells, DataSet, Field};
 use gpui_scene3d::{Actor, TransferFunction};
 use gpui_ui_kit::theme::Theme;
+use std::cell::RefCell;
 use std::collections::HashMap;
+use std::fmt;
+use std::rc::Rc;
 
 /// Extracted beamwidth contour curve (`-3 dB` or `-6 dB`) across frequency.
 #[derive(Debug, Clone, PartialEq)]
@@ -253,8 +256,24 @@ impl Cea2034View {
     }
 }
 
+/// Maps a horizontal pointer coordinate on a log-frequency sonogram to Hz.
+#[must_use]
+pub fn map_sonogram_x_to_frequency_hz(
+    x_px: f32,
+    bounds_origin_x: f32,
+    bounds_width: f32,
+    f_min: f64,
+    f_max: f64,
+) -> Option<f64> {
+    if !f_min.is_finite() || !f_max.is_finite() || f_min <= 0.0 || f_max <= f_min {
+        return None;
+    }
+    let t = f64::from(((x_px - bounds_origin_x) / bounds_width.max(1.0)).clamp(0.0, 1.0));
+    Some(f_min * (f_max / f_min).powf(t))
+}
+
 /// Reusable directivity contour sonogram with `-3 dB` / `-6 dB` beamwidth contours.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct DirectivitySonogram {
     /// Gridded angle-frequency SPL contour payload.
     pub data: ContourPlotData,
@@ -268,10 +287,22 @@ pub struct DirectivitySonogram {
     pub show_beamwidth_contours: bool,
     /// Optional frequency hairline in Hz.
     pub cursor_hz: Option<f64>,
+    /// Optional pointer click/drag callback updating frequency in Hz.
+    pub on_cursor_change: Option<Rc<dyn Fn(f64, &mut gpui::Window, &mut gpui::App)>>,
     /// Plot width in pixels.
     pub width: f32,
     /// Plot height in pixels.
     pub height: f32,
+}
+
+impl fmt::Debug for DirectivitySonogram {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DirectivitySonogram")
+            .field("cursor_hz", &self.cursor_hz)
+            .field("width", &self.width)
+            .field("height", &self.height)
+            .finish_non_exhaustive()
+    }
 }
 
 impl DirectivitySonogram {
@@ -285,9 +316,27 @@ impl DirectivitySonogram {
             spl_range: (-30.0, 3.0),
             show_beamwidth_contours: true,
             cursor_hz: None,
+            on_cursor_change: None,
             width,
             height,
         }
+    }
+
+    /// Sets the active frequency hairline in Hz.
+    #[must_use]
+    pub fn cursor_hz(mut self, freq_hz: Option<f64>) -> Self {
+        self.cursor_hz = freq_hz;
+        self
+    }
+
+    /// Registers an interactive click/drag callback updating frequency in Hz.
+    #[must_use]
+    pub fn on_cursor_change(
+        mut self,
+        cb: impl Fn(f64, &mut gpui::Window, &mut gpui::App) + 'static,
+    ) -> Self {
+        self.on_cursor_change = Some(Rc::new(cb));
+        self
     }
 
     /// Computes the `-3 dB` and `-6 dB` beamwidth contours for this sonogram.
@@ -368,11 +417,102 @@ impl DirectivitySonogram {
             }
         };
 
-        div()
+        let f_min = self
+            .data
+            .freq
+            .iter()
+            .copied()
+            .filter(|f| f.is_finite() && *f > 0.0)
+            .fold(f64::INFINITY, f64::min);
+        let f_max = self
+            .data
+            .freq
+            .iter()
+            .copied()
+            .filter(|f| f.is_finite() && *f > 0.0)
+            .fold(0.0_f64, f64::max);
+        let bounds_slot = Rc::new(RefCell::new(None::<Bounds<Pixels>>));
+        let bounds_paint = Rc::clone(&bounds_slot);
+        let cursor_hz = self.cursor_hz;
+        let width_f = self.width;
+        let height_f = self.height;
+        let hairline_overlay = gpui::canvas(
+            move |bounds, _, _| {
+                *bounds_paint.borrow_mut() = Some(bounds);
+            },
+            move |bounds, (), window, _| {
+                if let Some(hz) = cursor_hz
+                    && hz.is_finite()
+                    && hz > 0.0
+                    && f_min.is_finite()
+                    && f_max > f_min
+                {
+                    let t = ((hz.clamp(f_min, f_max).log10() - f_min.log10())
+                        / (f_max.log10() - f_min.log10()))
+                    .clamp(0.0, 1.0) as f32;
+                    let rect = Bounds {
+                        origin: point(
+                            bounds.origin.x + px(t * width_f - 1.0),
+                            bounds.origin.y,
+                        ),
+                        size: size(px(2.0), px(height_f)),
+                    };
+                    window.paint_quad(fill(
+                        rect,
+                        gpui::Rgba {
+                            r: 0.33,
+                            g: 0.84,
+                            b: 0.74,
+                            a: 0.9,
+                        },
+                    ));
+                }
+            },
+        )
+        .absolute()
+        .inset_0();
+
+        let mut container = div()
             .relative()
             .w(px(self.width))
             .h(px(self.height))
             .child(content)
+            .child(hairline_overlay);
+        if let Some(cb) = &self.on_cursor_change {
+            let bounds_down = Rc::clone(&bounds_slot);
+            let bounds_move = Rc::clone(&bounds_slot);
+            let cb_down = Rc::clone(cb);
+            let cb_move = Rc::clone(cb);
+            container = container
+                .on_mouse_down(MouseButton::Left, move |ev, window, cx| {
+                    if let Some(b) = *bounds_down.borrow()
+                        && let Some(freq) = map_sonogram_x_to_frequency_hz(
+                            f32::from(ev.position.x),
+                            f32::from(b.origin.x),
+                            f32::from(b.size.width),
+                            f_min,
+                            f_max,
+                        )
+                    {
+                        cb_down(freq, window, cx);
+                    }
+                })
+                .on_mouse_move(move |ev, window, cx| {
+                    if ev.pressed_button == Some(MouseButton::Left)
+                        && let Some(b) = *bounds_move.borrow()
+                        && let Some(freq) = map_sonogram_x_to_frequency_hz(
+                            f32::from(ev.position.x),
+                            f32::from(b.origin.x),
+                            f32::from(b.size.width),
+                            f_min,
+                            f_max,
+                        )
+                    {
+                        cb_move(freq, window, cx);
+                    }
+                });
+        }
+        container
     }
 }
 
@@ -714,5 +854,11 @@ mod tests {
         assert_eq!(ds.validate(), Ok(()));
         assert!(ds.point_count() > 0);
         assert!(ds.cell_count() > 0);
+    }
+
+    #[test]
+    fn sonogram_x_mapping_recovers_log_frequency() {
+        let f_mid = map_sonogram_x_to_frequency_hz(350.0, 0.0, 700.0, 20.0, 20_000.0).unwrap();
+        assert!((f_mid - (20.0_f64 * 20_000.0).sqrt()).abs() < 1e-6);
     }
 }

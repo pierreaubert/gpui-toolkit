@@ -13,8 +13,11 @@ use crate::interaction::SimulationCursor;
 #[cfg(feature = "gpui")]
 use crate::{ChartAnnotation, ScaleType, heatmap, line};
 #[cfg(feature = "gpui")]
-use gpui::{AnyElement, IntoElement, div, prelude::*, px, rgb};
+use gpui::{AnyElement, Bounds, IntoElement, MouseButton, Pixels, div, prelude::*, px, rgb};
+use std::cell::RefCell;
 use std::f64::consts::PI;
+use std::fmt;
+use std::rc::Rc;
 
 /// Unwrap wrapped phase (radians) and return degrees.
 #[must_use]
@@ -42,7 +45,7 @@ pub fn unwrap_phase_deg(phase_rad: &[f64]) -> Vec<f64> {
     unwrapped
 }
 
-/// Compute group delay $\tau_g(f) = -\frac{1}{2\pi}\frac{d\phi}{df}$ in milliseconds from unwrapped phase (deg).
+/// Compute group delay `tau_g(f) = -1/(2*pi) * d(phi)/df` in milliseconds from unwrapped phase (deg).
 #[must_use]
 pub fn compute_group_delay_ms(frequencies_hz: &[f64], unwrapped_phase_deg: &[f64]) -> Vec<f64> {
     let n = frequencies_hz.len().min(unwrapped_phase_deg.len());
@@ -75,7 +78,7 @@ pub fn group_delay_audibility_threshold_ms(frequencies_hz: &[f64]) -> Vec<f64> {
 }
 
 /// Stacked 3-row Bode chart specification (`|H|`, Phase, Group Delay) sharing a log frequency axis.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct BodePlot {
     /// Frequency axis in Hz (strictly positive).
     pub frequencies_hz: Vec<f64>,
@@ -93,6 +96,38 @@ pub struct BodePlot {
     pub show_audibility_threshold: bool,
     /// Shared cursor whose `frequency_hz` draws synced vertical hairlines across all 3 rows.
     pub cursor: Option<SimulationCursor>,
+    /// Optional callback invoked when the user clicks or drags the frequency hairline.
+    #[cfg(feature = "gpui")]
+    pub on_cursor_change: Option<Rc<dyn Fn(f64, &mut gpui::Window, &mut gpui::App)>>,
+}
+
+impl fmt::Debug for BodePlot {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("BodePlot")
+            .field("title", &self.title)
+            .field("frequencies_hz_len", &self.frequencies_hz.len())
+            .field("cursor", &self.cursor)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Maps a horizontal pointer coordinate inside a log-frequency plot to Hz.
+#[must_use]
+pub fn map_bode_x_to_frequency_hz(
+    x_px: f32,
+    bounds_origin_x: f32,
+    bounds_width: f32,
+    f_min: f64,
+    f_max: f64,
+) -> Option<f64> {
+    if !f_min.is_finite() || !f_max.is_finite() || f_min <= 0.0 || f_max <= f_min {
+        return None;
+    }
+    let left_margin = 60.0_f32;
+    let right_margin = 20.0_f32;
+    let plot_w = (bounds_width - left_margin - right_margin).max(16.0);
+    let t = f64::from(((x_px - bounds_origin_x - left_margin) / plot_w).clamp(0.0, 1.0));
+    Some(f_min * (f_max / f_min).powf(t))
 }
 
 impl BodePlot {
@@ -115,6 +150,8 @@ impl BodePlot {
             mag_label: "Magnitude (dB)".into(),
             show_audibility_threshold: true,
             cursor: None,
+            #[cfg(feature = "gpui")]
+            on_cursor_change: None,
         }
     }
 
@@ -122,6 +159,17 @@ impl BodePlot {
     #[must_use]
     pub fn with_cursor(mut self, cursor: SimulationCursor) -> Self {
         self.cursor = Some(cursor);
+        self
+    }
+
+    /// Attach an interactive pointer click/drag callback updating frequency in Hz.
+    #[cfg(feature = "gpui")]
+    #[must_use]
+    pub fn on_cursor_change(
+        mut self,
+        cb: impl Fn(f64, &mut gpui::Window, &mut gpui::App) + 'static,
+    ) -> Self {
+        self.on_cursor_change = Some(Rc::new(cb));
         self
     }
 
@@ -138,8 +186,7 @@ impl BodePlot {
             .as_ref()
             .and_then(|c| c.frequency_hz)
             .filter(|&f| f > 0.0)
-            .map(|f| vec![ChartAnnotation::vline("cursor-f", format!("{f:.0} Hz"), f)])
-            .unwrap_or_default();
+            .map_or_default(|f| vec![ChartAnnotation::vline("cursor-f", format!("{f:.0} Hz"), f)]);
 
         let mut mag_chart = line(&self.frequencies_hz, &self.magnitude_db)
             .title(self.title.clone())
@@ -174,14 +221,77 @@ impl BodePlot {
         let mag_el = mag_chart.build()?;
         let phase_el = phase_chart.build()?;
         let gd_el = gd_chart.build()?;
-        Ok(div()
+        let stack = div()
             .flex()
             .flex_col()
             .gap(px(6.0))
             .child(mag_el)
             .child(phase_el)
-            .child(gd_el)
-            .into_any_element())
+            .child(gd_el);
+
+        if let Some(cb) = &self.on_cursor_change {
+            let f_min = self
+                .frequencies_hz
+                .iter()
+                .copied()
+                .filter(|f| f.is_finite() && *f > 0.0)
+                .fold(f64::INFINITY, f64::min);
+            let f_max = self
+                .frequencies_hz
+                .iter()
+                .copied()
+                .filter(|f| f.is_finite() && *f > 0.0)
+                .fold(0.0_f64, f64::max);
+            let bounds_slot = Rc::new(RefCell::new(None::<Bounds<Pixels>>));
+            let bounds_paint = Rc::clone(&bounds_slot);
+            let bounds_down = Rc::clone(&bounds_slot);
+            let bounds_move = Rc::clone(&bounds_slot);
+            let cb_down = Rc::clone(cb);
+            let cb_move = Rc::clone(cb);
+            return Ok(div()
+                .relative()
+                .w(px(width))
+                .child(stack)
+                .child(
+                    gpui::canvas(
+                        move |bounds, _, _| {
+                            *bounds_paint.borrow_mut() = Some(bounds);
+                        },
+                        |_, (), _, _| {},
+                    )
+                    .absolute()
+                    .inset_0(),
+                )
+                .on_mouse_down(MouseButton::Left, move |ev, window, cx| {
+                    if let Some(b) = *bounds_down.borrow()
+                        && let Some(freq) = map_bode_x_to_frequency_hz(
+                            f32::from(ev.position.x),
+                            f32::from(b.origin.x),
+                            f32::from(b.size.width),
+                            f_min,
+                            f_max,
+                        )
+                    {
+                        cb_down(freq, window, cx);
+                    }
+                })
+                .on_mouse_move(move |ev, window, cx| {
+                    if ev.pressed_button == Some(MouseButton::Left)
+                        && let Some(b) = *bounds_move.borrow()
+                        && let Some(freq) = map_bode_x_to_frequency_hz(
+                            f32::from(ev.position.x),
+                            f32::from(b.origin.x),
+                            f32::from(b.size.width),
+                            f_min,
+                            f_max,
+                        )
+                    {
+                        cb_move(freq, window, cx);
+                    }
+                })
+                .into_any_element());
+        }
+        Ok(stack.into_any_element())
     }
 }
 
@@ -492,5 +602,15 @@ mod tests {
         };
         let deltas = overlay.delta_db_series();
         assert_eq!(deltas[0].2, vec![0.5, 1.0]);
+    }
+
+    #[test]
+    fn bode_x_mapping_recovers_log_frequency_endpoints_and_midpoint() {
+        let f_lo = map_bode_x_to_frequency_hz(60.0, 0.0, 480.0, 20.0, 20_000.0).unwrap();
+        let f_mid = map_bode_x_to_frequency_hz(260.0, 0.0, 480.0, 20.0, 20_000.0).unwrap();
+        let f_hi = map_bode_x_to_frequency_hz(460.0, 0.0, 480.0, 20.0, 20_000.0).unwrap();
+        assert!((f_lo - 20.0).abs() < 1e-9);
+        assert!((f_mid - (20.0_f64 * 20_000.0).sqrt()).abs() < 1e-6);
+        assert!((f_hi - 20_000.0).abs() < 1e-6);
     }
 }

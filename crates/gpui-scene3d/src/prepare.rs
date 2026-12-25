@@ -447,12 +447,14 @@ pub(crate) fn prepare_chunks_with_bounds_and_limits(
     Ok((bounds, out, out_point_ids))
 }
 
+type HarmonicAttributeBuffers = (Vec<f32>, Vec<f32>, Vec<f32>);
+
 fn extract_phasor_attributes(
     actor: &Actor,
     dataset: &gpui_mesh::DataSet,
     orig_point_ids: &[u32],
     split_orig: &[u32],
-) -> Result<(Vec<f32>, Vec<f32>, Vec<f32>), SceneError> {
+) -> Result<HarmonicAttributeBuffers, SceneError> {
     let Some(phasor_name) = &actor.phasor_field else {
         return Ok((Vec::new(), Vec::new(), Vec::new()));
     };
