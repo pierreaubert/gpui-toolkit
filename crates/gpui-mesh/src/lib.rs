@@ -25,7 +25,7 @@ pub use chunk::{
 };
 pub use composite::{Block, CompositeDataSet};
 pub use dataset::{Bounds, CellType, Cells, DataSet, DataSetKind, MeshError, ValidatedDataSet};
-pub use decomposition::tetrahedra;
+pub use decomposition::{subdivide_curvilinear_surface, tetrahedra};
 pub use field::{Association, Field, FieldData};
 #[doc(inline)]
 pub use grid::GridBuildLimits;

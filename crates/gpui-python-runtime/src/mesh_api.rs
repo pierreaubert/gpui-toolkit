@@ -489,6 +489,11 @@ fn dataset_geometry(dataset: &DataSet) -> Value {
             gpui_mesh::CellType::Wedge => "wedge",
             gpui_mesh::CellType::Pyramid => "pyramid",
             gpui_mesh::CellType::Polygon => "polygon",
+            gpui_mesh::CellType::Tri6 => "tri6",
+            gpui_mesh::CellType::Quad8 => "quad8",
+            gpui_mesh::CellType::Quad9 => "quad9",
+            gpui_mesh::CellType::Tet10 => "tet10",
+            gpui_mesh::CellType::Pri18 => "pri18",
         };
         cells.push(json!({ "type": name, "nodes": nodes }));
         match kind {

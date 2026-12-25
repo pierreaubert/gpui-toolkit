@@ -11,6 +11,7 @@
 
 // Rust guideline compliant 2026-02-21
 
+pub mod acoustic_visuals;
 pub mod animate;
 pub mod camera;
 mod clipping;
@@ -22,7 +23,9 @@ mod gpu_element;
 pub mod gpu_render;
 pub mod legend;
 pub mod limits;
+pub mod marching_tets;
 pub mod movie;
+pub mod picking;
 pub mod prepare;
 #[cfg(any(feature = "gpui", test))]
 mod presentation;
@@ -35,17 +38,25 @@ pub mod shaders;
 pub mod transfer;
 pub mod volume;
 
+#[doc(inline)]
+pub use acoustic_visuals::{GLYPH_WGSL, LIC_WGSL, RadiationBalloon3D, compute_lic_2d};
 pub use animate::Player;
 pub use camera::{Camera, Projection};
 #[cfg(feature = "gpu")]
 pub use gpu_render::{GpuAttachments, GpuRenderError, GpuRenderer, GpuScene, GpuTarget};
 pub use legend::{
-    Annotation, ColorBar, ColorBarLayout, Rect, draw_axis_triad, draw_colorbar, layout_colorbar,
-    nice_ticks,
+    Annotation, ColorBar, ColorBarHandle, ColorBarHandles, ColorBarLayout, Rect, draw_axis_triad,
+    draw_colorbar, layout_colorbar, nice_ticks,
 };
 #[doc(inline)]
 pub use limits::{GpuUploadLimits, RenderLimits};
+#[doc(inline)]
+pub use marching_tets::{
+    ExtractedSurface, MARCHING_TETS_WGSL, extract_capped_box_cutaway, extract_marching_tets_surface,
+};
 pub use movie::{MovieError, TimedFrame, frame_rate, validate_frames};
+#[doc(inline)]
+pub use picking::{MeshBvh, PICKING_ID_WGSL, RayHit, VirtualMicProbe};
 pub use prepare::{GpuChunk, prepare_chunks, prepare_chunks_with_limits};
 pub use raster::{Frame, render, render_with_limits};
 #[doc(inline)]

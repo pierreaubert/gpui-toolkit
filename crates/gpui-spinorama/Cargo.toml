@@ -17,6 +17,10 @@ capture-bench = ["dep:gpui_macos", "dep:image", "gpui_macos/test-support", "gpui
 [lints]
 workspace = true
 
+[lib]
+name = "gpui_spinorama"
+path = "src/lib.rs"
+
 [[bin]]
 name = "spinorama-showcase"
 path = "src/main.rs"
@@ -34,6 +38,8 @@ gpui = { workspace = true }
 gpui-miniapp = { workspace = true }
 gpui-ui-kit = { workspace = true }
 d3rs = { package = "gpui-d3rs", path = "../gpui-d3rs", version = "0.12", default-features = false, features = ["gpui", "gpu-2d", "gpu-3d", "vello-gpui"] }
+gpui-mesh = { workspace = true }
+gpui-scene3d = { workspace = true, features = ["gpui"] }
 gpui-builder = { workspace = true }
 gpui-design = { workspace = true }
 ndarray = { version = "0.17", default-features = false }

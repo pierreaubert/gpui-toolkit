@@ -162,6 +162,13 @@
 //! ```
 
 #[cfg(feature = "gpui")]
+pub mod acoustics;
+#[cfg(feature = "gpui")]
+pub use acoustics::{
+    BodePlot, CampbellDiagram, CsdWaterfallChart, MultiTierOverlay, WaveletDecayChart,
+    compute_group_delay_ms, group_delay_audibility_threshold_ms, unwrap_phase_deg,
+};
+#[cfg(feature = "gpui")]
 pub use area::{AreaChart, area};
 #[cfg(feature = "gpui")]
 pub use bar::{BarChart, BarTheme, bar};

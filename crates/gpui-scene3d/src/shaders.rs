@@ -12,15 +12,56 @@
 /// Maximum clipping planes in the shader uniform block.
 pub const MAX_CLIP_PLANES: usize = 6;
 
-/// Uniform ABI version: viewport dimensions occupy the final aligned eight bytes.
-pub const SCENE_UNIFORM_VERSION: u32 = 4;
+/// Uniform ABI version: includes complex phasor / harmonic warp controls (v5).
+pub const SCENE_UNIFORM_VERSION: u32 = 5;
 /// Maximum forward f32 depth steps for black surface edge overlays.
 ///
 /// Four representable steps cover surface/line interpolation rounding without a
 /// fixed normalized-depth offset. Overlay fragments never write depth.
 pub const WIREFRAME_DEPTH_ULPS: u32 = 4;
-/// Surface uniform block size, including 16-byte alignment padding.
-pub const SCENE_UNIFORM_SIZE: usize = 192;
+/// Surface uniform block size, including 16-byte alignment padding (`v5` = 224 bytes).
+pub const SCENE_UNIFORM_SIZE: usize = 224;
+
+/// Harmonic complex field display mode encoded in `phasor_params.y`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ComplexDisplayMode {
+    /// Static real scalar mode (`vs_main` / `fs_main` compatibility).
+    #[default]
+    RealScalar = 0,
+    /// Complex magnitude $|p| = \sqrt{\operatorname{Re}^2 + \operatorname{Im}^2}$.
+    Magnitude = 1,
+    /// Instantaneous harmonic snapshot $\operatorname{Re}(p e^{-j\phi})$.
+    Instantaneous = 2,
+    /// Per-fragment Sound Pressure Level $20\log_{10}(|p|/(\sqrt{2} p_{\mathrm{ref}}))$.
+    SplDb = 3,
+}
+
+/// Dynamic phasor and harmonic displacement warp parameters for 60 FPS GPU animation.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HarmonicUniformParams {
+    /// Animation phase $\phi \in [0, 2\pi)$ in radians.
+    pub phase_rad: f32,
+    /// Complex display mode (magnitude, instantaneous, or dB SPL).
+    pub mode: ComplexDisplayMode,
+    /// Multiplicative scale for vertex harmonic displacement warp.
+    pub warp_scale: f32,
+    /// Minimum SPL display floor in dB (e.g. `-20.0` or `0.0`).
+    pub spl_floor_db: f32,
+    /// Acoustic reference pressure in Pa (default `20e-6`).
+    pub p_ref_pa: f32,
+}
+
+impl Default for HarmonicUniformParams {
+    fn default() -> Self {
+        Self {
+            phase_rad: 0.0,
+            mode: ComplexDisplayMode::RealScalar,
+            warp_scale: 0.0,
+            spl_floor_db: 0.0,
+            p_ref_pa: 20.0e-6,
+        }
+    }
+}
 
 /// Surface shader: per-vertex scalar colouring through a LUT texture,
 /// interpolated two-sided lighting, and up to [`MAX_CLIP_PLANES`] clipping planes.
@@ -39,7 +80,12 @@ struct SceneUniforms {
     scalar_range: vec4<f32>,
     clip_equations: array<vec4<f32>, 6>,
     clip_count: u32,
+    _pad_clip: u32,
     viewport: vec2<f32>,
+    // v5 extension: phasor_params = [phase_rad, mode_f32, warp_scale, spl_floor_db],
+    // phasor_ref = [p_ref_pa, 0, 0, 0].
+    phasor_params: vec4<f32>,
+    phasor_ref: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> scene: SceneUniforms;
@@ -164,6 +210,70 @@ fn fs_wire(input: VertexOutput) -> WireOutput {
     let steps = min(depth_bits, u32(scene.scalar_range.w));
     output.depth = bitcast<f32>(depth_bits - steps);
     return output;
+}
+
+struct PhasorVertexInput {
+    @location(0) position: vec3<f32>,
+    @location(1) normal: vec3<f32>,
+    @location(2) phasor: vec2<f32>,
+    @location(3) disp_re: vec3<f32>,
+    @location(4) disp_im: vec3<f32>,
+};
+
+struct PhasorVertexOutput {
+    @builtin(position) clip_position: vec4<f32>,
+    @location(0) local_position: vec3<f32>,
+    @location(1) normal: vec3<f32>,
+    @location(2) phasor: vec2<f32>,
+};
+
+@vertex
+fn vs_phasor(input: PhasorVertexInput) -> PhasorVertexOutput {
+    let phi = scene.phasor_params.x;
+    let warp = scene.phasor_params.z;
+    let disp = (input.disp_re * cos(phi) + input.disp_im * sin(phi)) * warp;
+    let warped = input.position + disp;
+    var out: PhasorVertexOutput;
+    out.clip_position = scene.view_proj * vec4<f32>(warped, 1.0);
+    out.local_position = warped;
+    out.normal = input.normal;
+    out.phasor = input.phasor;
+    return out;
+}
+
+@fragment
+fn fs_phasor(input: PhasorVertexOutput) -> @location(0) vec4<f32> {
+    for (var i: u32 = 0u; i < scene.clip_count; i = i + 1u) {
+        let plane = scene.clip_equations[i];
+        if (dot(input.local_position, plane.xyz) - plane.w < 0.0) {
+            discard;
+        }
+    }
+    let phi = scene.phasor_params.x;
+    let mode = u32(round(scene.phasor_params.y));
+    let mag = length(input.phasor);
+    var scalar = mag;
+    if (mode == 2u) {
+        // Re(p * e^{-i phi}) = p_re cos(phi) + p_im sin(phi)
+        scalar = input.phasor.x * cos(phi) + input.phasor.y * sin(phi);
+    } else if (mode == 3u) {
+        let p_ref = max(scene.phasor_ref.x, 1e-12);
+        let p_rms = max(mag * 0.70710678, 1e-12);
+        scalar = 20.0 * log2(p_rms / p_ref) * 0.30102999566;
+    }
+    let range = scene.scalar_range.y - scene.scalar_range.x;
+    var t = 0.0;
+    if (range > 0.0) {
+        t = clamp((scalar - scene.scalar_range.x) / range, 0.0, 1.0);
+    }
+    var colour = textureSample(lut_texture, lut_sampler, t);
+    let squared = dot(input.normal, input.normal);
+    var diffuse = 0.0;
+    if (squared > 0.0) {
+        let light_dir = normalize(vec3<f32>(-0.4, 0.7, 0.6));
+        diffuse = clamp(abs(dot(input.normal, light_dir)) / sqrt(squared), 0.0, 1.0);
+    }
+    return vec4<f32>(colour.rgb * (0.35 + 0.65 * diffuse), colour.a * scene.scalar_range.z);
 }
 ";
 
@@ -331,7 +441,20 @@ pub(crate) fn scene_uniform_block_with_equations(
         }
     }
     append((equations.len().min(MAX_CLIP_PLANES) as u32).to_le_bytes());
+    bytes[208..212].copy_from_slice(&(20.0e-6_f32).to_le_bytes());
     bytes
+}
+
+/// Set v5 dynamic harmonic phasor / displacement warp fields in an already-packed uniform block.
+pub fn set_harmonic_params(
+    bytes: &mut [u8; SCENE_UNIFORM_SIZE],
+    harmonic: HarmonicUniformParams,
+) {
+    bytes[192..196].copy_from_slice(&harmonic.phase_rad.to_le_bytes());
+    bytes[196..200].copy_from_slice(&(harmonic.mode as u32 as f32).to_le_bytes());
+    bytes[200..204].copy_from_slice(&harmonic.warp_scale.to_le_bytes());
+    bytes[204..208].copy_from_slice(&harmonic.spl_floor_db.to_le_bytes());
+    bytes[208..212].copy_from_slice(&harmonic.p_ref_pa.to_le_bytes());
 }
 
 #[cfg(test)]
@@ -343,7 +466,7 @@ mod tests {
         let bytes =
             scene_uniform_block_for_target(&[0.0; 16], [0.0, 1.0], 1.0, &[], [0.0; 3], [96, 80])
                 .unwrap();
-        assert_eq!(bytes.len(), 192);
+        assert_eq!(bytes.len(), 224);
         assert_eq!(
             f32::from_le_bytes(bytes[184..188].try_into().unwrap()),
             96.0
@@ -421,7 +544,9 @@ mod tests {
             ),
             Err(crate::SceneError::InvalidClipPlane(_))
         ));
-        assert_eq!(SCENE_UNIFORM_VERSION, 4);
-        assert_eq!(SCENE_UNIFORM_SIZE, 192);
+        assert_eq!(SCENE_UNIFORM_VERSION, 5);
+        assert_eq!(SCENE_UNIFORM_SIZE, 224);
+        assert!(SURFACE_WGSL.contains("vs_phasor"));
+        assert!(SURFACE_WGSL.contains("fs_phasor"));
     }
 }

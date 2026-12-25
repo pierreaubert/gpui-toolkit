@@ -76,11 +76,16 @@ pub fn smooth(
     for cell in 0..dataset.cell_count() {
         let nodes = dataset.cells.cell(cell).unwrap_or(&[]);
         match dataset.cells.types[cell] {
-            CellType::Tetra | CellType::Hexahedron | CellType::Wedge | CellType::Pyramid => {
+            CellType::Tetra
+            | CellType::Hexahedron
+            | CellType::Wedge
+            | CellType::Pyramid
+            | CellType::Tet10
+            | CellType::Pri18 => {
                 let edges = match dataset.cells.types[cell] {
-                    CellType::Tetra => TET_EDGES,
+                    CellType::Tetra | CellType::Tet10 => TET_EDGES,
                     CellType::Hexahedron => HEX_EDGES,
-                    CellType::Wedge => WEDGE_EDGES,
+                    CellType::Wedge | CellType::Pri18 => WEDGE_EDGES,
                     _ => PYRAMID_EDGES,
                 };
                 for &(a, b) in edges {

@@ -136,7 +136,8 @@ fn chunk_layout(chunk: &crate::GpuChunk, limit: u64) -> Result<(u32, u32, u64), 
     Ok((count, edges, bytes))
 }
 
-const ACTOR_MATERIAL_BYTES: u64 = 256 * 4 + SCENE_UNIFORM_SIZE as u64;
+const ACTOR_MATERIAL_BYTES: u64 =
+    (crate::transfer::LUT_TEXEL_COUNT_HDR as u64) * 8 + SCENE_UNIFORM_SIZE as u64;
 
 struct UploadPlan {
     geometry_bytes: u64,
@@ -244,10 +245,10 @@ fn upload_plan(
                 limit: buffer_limit,
             });
         }
-        if lut_width_limit < 256 {
+        if lut_width_limit < crate::transfer::LUT_TEXEL_COUNT_HDR as u32 {
             return Err(SceneError::ResourceLimit {
                 resource: "GPU material LUT width",
-                requested: 256,
+                requested: crate::transfer::LUT_TEXEL_COUNT_HDR as u64,
                 limit: u64::from(lut_width_limit),
             });
         }
@@ -809,14 +810,14 @@ impl GpuRenderer {
             &wgpu::TextureDescriptor {
                 label: Some("gpui-scene3d lut"),
                 size: wgpu::Extent3d {
-                    width: 256,
+                    width: crate::transfer::LUT_TEXEL_COUNT_HDR as u32,
                     height: 1,
                     depth_or_array_layers: 1,
                 },
                 mip_level_count: 1,
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D1,
-                format: wgpu::TextureFormat::Rgba8Unorm,
+                format: wgpu::TextureFormat::Rgba16Float,
                 usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
                 view_formats: &[],
             },
@@ -1091,14 +1092,14 @@ impl GpuRenderer {
                     &wgpu::TextureDescriptor {
                         label: Some("gpui-scene3d lut"),
                         size: wgpu::Extent3d {
-                            width: 256,
+                            width: crate::transfer::LUT_TEXEL_COUNT_HDR as u32,
                             height: 1,
                             depth_or_array_layers: 1,
                         },
                         mip_level_count: 1,
                         sample_count: 1,
                         dimension: wgpu::TextureDimension::D1,
-                        format: wgpu::TextureFormat::Rgba8Unorm,
+                        format: wgpu::TextureFormat::Rgba16Float,
                         usage: wgpu::TextureUsages::TEXTURE_BINDING,
                         view_formats: &[],
                     },
@@ -1805,10 +1806,15 @@ fn material_lut(
 ) -> Result<(Vec<u8>, [f32; 2]), SceneError> {
     let range = transport.display_range(actor)?.map(|v| v as f32);
     if let Some(transfer) = actor.active_transfer() {
-        Ok((transfer.lut_bytes(), range))
+        Ok((transfer.lut_rgba16f_bytes(), range))
     } else {
-        let color = actor.color.map(|value| (value * 255.0) as u8);
-        Ok((color.repeat(256), range))
+        let mut texel = [0u8; 8];
+        for (i, c) in actor.color.iter().enumerate() {
+            let bits = crate::transfer::f32_to_f16_bits(c.clamp(0.0, 1.0)).to_le_bytes();
+            texel[2 * i] = bits[0];
+            texel[2 * i + 1] = bits[1];
+        }
+        Ok((texel.repeat(crate::transfer::LUT_TEXEL_COUNT_HDR), range))
     }
 }
 
@@ -2055,14 +2061,14 @@ mod tests {
             max_resource_bytes: expected,
             ..Default::default()
         };
-        let plan = upload_plan(&prepared, u64::MAX, 256, limits, 0).unwrap();
+        let plan = upload_plan(&prepared, u64::MAX, 1024, limits, 0).unwrap();
         assert_eq!(plan.geometry_bytes, 192);
         assert_eq!(plan.actor_geometry, [96, 96]);
         assert_eq!(plan.resource_bytes, expected);
         limits.max_resource_bytes -= 1;
-        assert!(upload_plan(&prepared, u64::MAX, 256, limits, 0).is_err());
+        assert!(upload_plan(&prepared, u64::MAX, 1024, limits, 0).is_err());
         assert!(matches!(
-            upload_plan(&prepared, 191, 256, crate::GpuUploadLimits::default(), 0),
+            upload_plan(&prepared, 191, 1024, crate::GpuUploadLimits::default(), 0),
             Err(SceneError::ResourceLimit {
                 resource: "GPU material uniform buffer bytes",
                 ..
@@ -2072,7 +2078,7 @@ mod tests {
             upload_plan(
                 &prepared,
                 u64::MAX,
-                255,
+                1023,
                 crate::GpuUploadLimits::default(),
                 0
             ),
@@ -2095,9 +2101,9 @@ mod tests {
         let plan = upload_plan(
             &mixed.prepare().unwrap(),
             u64::MAX,
-            256,
+            1024,
             crate::GpuUploadLimits::default(),
-            0,
+            0
         )
         .unwrap();
         assert_eq!(plan.actor_geometry, [9 * 32, 96]);

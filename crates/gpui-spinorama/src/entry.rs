@@ -3,21 +3,9 @@
 use gpui::*;
 use gpui_miniapp::{MiniApp, MiniAppConfig};
 
-mod api;
-mod app;
-mod auth;
 #[cfg(all(target_os = "macos", feature = "capture-bench"))]
-mod capture_bench;
-#[cfg(all(target_os = "macos", feature = "capture-bench"))]
-mod headless;
-mod render;
-#[cfg(all(target_os = "macos", feature = "capture-bench"))]
-mod render_images;
-mod spinorama_section;
-mod types;
-mod utils;
-
-use app::SpinoramaApp;
+use gpui_spinorama::{capture_bench, render_images};
+use gpui_spinorama::{app::SpinoramaApp, spinorama_section};
 
 fn run_app() {
     let config = MiniAppConfig::new("Spinorama Showcase")

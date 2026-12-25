@@ -1,6 +1,6 @@
-pub(super) use crate::types::PlotSection as SpinoramaSection;
+pub use crate::types::PlotSection as SpinoramaSection;
 
-pub(super) fn initial_section() -> SpinoramaSection {
+pub fn initial_section() -> SpinoramaSection {
     #[cfg(target_family = "wasm")]
     let requested = gpui_miniapp::web_query_param("section");
     #[cfg(not(target_family = "wasm"))]
@@ -23,7 +23,7 @@ pub(super) fn initial_section() -> SpinoramaSection {
 /// Keep this beside the enum so adding a section automatically adds it
 /// to the generated snapshot matrix.
 #[cfg(not(target_family = "wasm"))]
-pub(super) fn visual_manifest_json() -> String {
+pub fn visual_manifest_json() -> String {
     use std::fmt::Write;
 
     const VIEWPORTS: &[(&str, &str, u32, u32, u32)] = &[

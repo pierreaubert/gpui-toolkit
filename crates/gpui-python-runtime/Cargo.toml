@@ -39,6 +39,8 @@ showcase = [
     "dep:gpui-audio-kit",
     "dep:gpui-miniapp",
     "dep:gpui-px",
+    "dep:gpui-scene3d",
+    "gpui-scene3d/gpui-gpu",
     "dep:gpui-ui-kit",
     "dep:security-framework",
     "dep:tempfile",
@@ -93,6 +95,7 @@ gpui-miniapp = { workspace = true, optional = true }
 gpui-px = { workspace = true, default-features = false, optional = true }
 gpui-mesh = { workspace = true }
 gpui-dataset-transformation = { workspace = true }
+gpui-scene3d = { workspace = true, features = ["gpui"], optional = true }
 gpui-ui-kit = { workspace = true, optional = true }
 glam = { workspace = true, optional = true }
 serde = { workspace = true, features = ["derive"] }

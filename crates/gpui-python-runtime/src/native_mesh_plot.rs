@@ -1100,6 +1100,31 @@ pub fn build_prepared(
     if let Some(camera) = parsed_camera {
         apply_camera(&mut state.borrow_mut(), camera);
     }
+    if spec.view == "surface3d" {
+        let built = {
+            let state_ref = state.borrow();
+            build_scene3d_inner(spec, prepared, Some(&state_ref), &options)
+        };
+        match built {
+            Ok((scene_element, _camera)) => {
+                let mut container = div();
+                if spec.fill {
+                    container = container.size_full();
+                } else if let (Some(width), Some(height)) = (spec.width, spec.height) {
+                    container = container.w(gpui::px(width)).h(gpui::px(height));
+                } else {
+                    container = container.size_full();
+                }
+                return Ok((container.child(scene_element).into_any_element(), state));
+            }
+            Err(error) => {
+                state
+                    .borrow_mut()
+                    .restore_configuration(configuration_snapshot);
+                return Err(error);
+            }
+        }
+    }
     plot = plot
         .renderer_backend(renderer_backend(&spec.renderer_backend)?)
         .view(view)
@@ -1157,6 +1182,129 @@ pub fn build_prepared(
         }
     };
     Ok((div().size_full().child(element).into_any_element(), state))
+}
+
+/// Build a retained `gpui-scene3d::SceneElement` and shared `SceneCamera`
+/// directly from a `MeshPlotSpec` and decoded `PreparedMeshPlot`.
+pub fn build_scene3d(
+    spec: &MeshPlotSpec,
+    prepared: &PreparedMeshPlot,
+) -> Result<
+    (
+        gpui_scene3d::element::SceneElement,
+        gpui_scene3d::element::SceneCamera,
+    ),
+    String,
+> {
+    let mesh_id = spec
+        .geometry
+        .get("id")
+        .and_then(Value::as_str)
+        .unwrap_or("mesh");
+    let mesh_options = options(spec, mesh_id)?;
+    build_scene3d_inner(spec, prepared, None, &mesh_options)
+}
+
+fn build_scene3d_inner(
+    spec: &MeshPlotSpec,
+    prepared: &PreparedMeshPlot,
+    state: Option<&MeshPlotState>,
+    mesh_options: &NativeMeshPlotOptions,
+) -> Result<
+    (
+        gpui_scene3d::element::SceneElement,
+        gpui_scene3d::element::SceneCamera,
+    ),
+    String,
+> {
+    let mut dataset = gpui_mesh::DataSet::surface(
+        prepared.mesh.id.clone(),
+        prepared.mesh.positions.clone(),
+        &prepared.mesh.triangles,
+    );
+    let mut actor = if let Some(field) = prepared.field() {
+        let association = match field.association {
+            ScalarAssociation::Vertex => gpui_mesh::Association::Point,
+            ScalarAssociation::Cell => gpui_mesh::Association::Cell,
+        };
+        let mut gpui_field = gpui_mesh::Field::scalar(field.id.clone(), field.values.clone());
+        gpui_field.association = association;
+        gpui_field.label = field.label.clone();
+        if let Some(unit) = &field.unit {
+            gpui_field.unit = Some(unit.clone());
+        }
+        gpui_field.valid = field.valid.clone();
+        dataset = dataset.with_field(gpui_field);
+
+        let (lo, hi) = match mesh_options.color_range {
+            ColorRange::Fixed { min, max } => (min, max),
+            ColorRange::Symmetric { center, extent } => {
+                let half = match extent {
+                    AutoOrFixed::Fixed(v) => v,
+                    AutoOrFixed::Auto => field
+                        .values
+                        .iter()
+                        .copied()
+                        .filter(|v| v.is_finite())
+                        .map(|v| (v - center).abs())
+                        .fold(0.0_f64, f64::max)
+                        .max(1.0e-6),
+                };
+                (center - half, center + half)
+            }
+            ColorRange::Auto => {
+                let (min, max) = field
+                    .values
+                    .iter()
+                    .copied()
+                    .filter(|v| v.is_finite())
+                    .fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), v| {
+                        (a.min(v), b.max(v))
+                    });
+                if min.is_finite() && max.is_finite() && min < max {
+                    (min, max)
+                } else if min.is_finite() {
+                    (min - 0.5, min + 0.5)
+                } else {
+                    (0.0, 1.0)
+                }
+            }
+        };
+        let transfer = match mesh_options.color_scale {
+            ColorScale::Coolwarm | ColorScale::Heat => gpui_scene3d::TransferFunction::coolwarm([lo, hi]),
+            _ => gpui_scene3d::TransferFunction::viridis([lo, hi]),
+        };
+        match association {
+            gpui_mesh::Association::Point => {
+                gpui_scene3d::Actor::new(dataset).coloured_by(field.id.as_ref(), transfer)
+            }
+            gpui_mesh::Association::Cell => {
+                gpui_scene3d::Actor::new(dataset).coloured_by_cell(field.id.as_ref(), transfer)
+            }
+        }
+    } else {
+        gpui_scene3d::Actor::new(dataset).color([0.75, 0.80, 0.86, 1.0])
+    };
+    actor = actor.wireframe(spec.wireframe);
+    let scene = gpui_scene3d::Scene::new().with_actor(actor);
+    let camera = if let Some(s) = state {
+        Rc::new(RefCell::new(gpui_scene3d::Camera {
+            target: [
+                f64::from(s.orbit.target.x),
+                f64::from(s.orbit.target.y),
+                f64::from(s.orbit.target.z),
+            ],
+            azimuth: s.orbit.azimuth,
+            elevation: s.orbit.elevation,
+            distance: s.orbit.distance,
+            ..gpui_scene3d::Camera::default()
+        }))
+    } else {
+        gpui_scene3d::element::fitted_camera(&scene)
+    };
+    let element = gpui_scene3d::element::SceneElement::new(scene, camera.clone())
+        .id(format!("scene3d-{}", spec.id));
+    Ok((element, camera))
 }
 
 /// Export an already decoded resource-backed mesh through gpui-px's native
@@ -1784,5 +1932,14 @@ mod tests {
             prepared.field().unwrap().valid.as_deref(),
             Some([true, false, true].as_slice())
         );
+    }
+
+    #[test]
+    fn surface3d_builds_retained_scene3d_element() {
+        let mut plot = spec(serde_json::json!("auto"));
+        plot.view = "surface3d".into();
+        let prepared = prepare(&plot, &MeshFrameStore::new()).unwrap();
+        let (_elem, cam) = build_scene3d(&plot, &prepared).unwrap();
+        assert!(cam.borrow().distance > 0.0);
     }
 }

@@ -55,6 +55,7 @@ mod chart_interaction;
 mod misc;
 mod mouse_state;
 mod qa_report;
+pub mod simulation_cursor;
 #[cfg(test)]
 mod tests;
 mod types;
@@ -63,6 +64,7 @@ mod wheel_config;
 pub use chart_interaction::*;
 pub use mouse_state::*;
 pub use qa_report::*;
+pub use simulation_cursor::*;
 pub use types::*;
 pub use wheel_config::*;
 

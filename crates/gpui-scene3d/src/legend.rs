@@ -66,6 +66,81 @@ impl ColorBar {
     }
 }
 
+/// Interactive handle identifier for dragging colorbar min/max range endpoints.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ColorBarHandle {
+    /// Lower scalar clamp bound handle (bottom of vertical bar).
+    Min,
+    /// Upper scalar clamp bound handle (top of vertical bar).
+    Max,
+}
+
+/// Interactive range-handle state attached to a [`ColorBar`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ColorBarHandles {
+    /// Full physical domain `[min_bound, max_bound]`.
+    pub domain: [f64; 2],
+    /// Current active transfer-function display range `[lo, hi]`.
+    pub active_range: [f64; 2],
+    /// Currently dragged handle, if any.
+    pub dragging: Option<ColorBarHandle>,
+}
+
+impl ColorBarHandles {
+    /// Construct range handles matching `domain` initially.
+    #[must_use]
+    pub fn new(domain: [f64; 2]) -> Self {
+        Self {
+            domain,
+            active_range: domain,
+            dragging: None,
+        }
+    }
+
+    /// Hit-test a pointer vertical `y` pixel inside `bar` against min/max handle zones (`radius_px`).
+    #[must_use]
+    pub fn hit_test(&self, bar: Rect, y_px: f32, radius_px: f32) -> Option<ColorBarHandle> {
+        let lo_y = self.value_to_y(bar, self.active_range[0]);
+        let hi_y = self.value_to_y(bar, self.active_range[1]);
+        let d_lo = (y_px - lo_y).abs();
+        let d_hi = (y_px - hi_y).abs();
+        if d_hi <= radius_px && d_hi <= d_lo {
+            Some(ColorBarHandle::Max)
+        } else if d_lo <= radius_px {
+            Some(ColorBarHandle::Min)
+        } else {
+            None
+        }
+    }
+
+    /// Update the active range as the dragged handle moves to pixel `y_px`.
+    pub fn drag_to_y(&mut self, bar: Rect, y_px: f32) {
+        let Some(handle) = self.dragging else {
+            return;
+        };
+        let span = self.domain[1] - self.domain[0];
+        let min_gap = (span * 1.0e-3).max(1.0e-9);
+        let t = (1.0 - ((f64::from(y_px) - f64::from(bar.y)) / f64::from(bar.height.max(1))))
+            .clamp(0.0, 1.0);
+        let val = self.domain[0] + t * span;
+        match handle {
+            ColorBarHandle::Min => {
+                self.active_range[0] = val.min(self.active_range[1] - min_gap);
+            }
+            ColorBarHandle::Max => {
+                self.active_range[1] = val.max(self.active_range[0] + min_gap);
+            }
+        }
+    }
+
+    #[must_use]
+    fn value_to_y(&self, bar: Rect, value: f64) -> f32 {
+        let span = (self.domain[1] - self.domain[0]).max(1.0e-12);
+        let t = ((value - self.domain[0]) / span).clamp(0.0, 1.0);
+        bar.y as f32 + ((1.0 - t) as f32) * (bar.height.max(1) as f32)
+    }
+}
+
 /// An axis-aligned pixel rectangle.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Rect {

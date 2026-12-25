@@ -307,30 +307,50 @@ pub fn clip_halfspace(
         let kind = dataset.cells.types[cell];
         match kind {
             CellType::Vertex | CellType::Line => {}
+            CellType::Tri6 => {
+                let nodes = dataset.cells.cell(cell).unwrap_or(&[]);
+                for t in [[0, 3, 5], [3, 1, 4], [5, 4, 2], [3, 4, 5]] {
+                    clip_surface_cell(dataset, &[nodes[t[0]], nodes[t[1]], nodes[t[2]]], plane, keep_positive, &mut builder);
+                }
+            }
+            CellType::Quad8 => {
+                let nodes = dataset.cells.cell(cell).unwrap_or(&[]);
+                for t in [
+                    [0, 4, 7],
+                    [4, 1, 5],
+                    [5, 2, 6],
+                    [6, 3, 7],
+                    [4, 5, 7],
+                    [5, 6, 7],
+                ] {
+                    clip_surface_cell(dataset, &[nodes[t[0]], nodes[t[1]], nodes[t[2]]], plane, keep_positive, &mut builder);
+                }
+            }
+            CellType::Quad9 => {
+                let nodes = dataset.cells.cell(cell).unwrap_or(&[]);
+                for t in [
+                    [0, 4, 8],
+                    [4, 1, 5],
+                    [4, 5, 8],
+                    [8, 5, 2],
+                    [8, 2, 6],
+                    [7, 8, 6],
+                    [7, 6, 3],
+                    [0, 8, 7],
+                ] {
+                    clip_surface_cell(dataset, &[nodes[t[0]], nodes[t[1]], nodes[t[2]]], plane, keep_positive, &mut builder);
+                }
+            }
             CellType::Triangle | CellType::Quad | CellType::Polygon => {
                 let nodes = dataset.cells.cell(cell).unwrap_or(&[]);
-                let dists: SmallVec<[f64; 8]> = nodes
-                    .iter()
-                    .map(|&n| plane.distance(dataset.positions[n as usize]))
-                    .collect();
-                let all_pos = dists.iter().all(|&d| d > 0.0);
-                let all_neg = dists.iter().all(|&d| d < 0.0);
-                if (keep_positive && all_neg) || (!keep_positive && all_pos) {
-                    continue;
-                }
-                if (keep_positive && all_pos) || (!keep_positive && all_neg) {
-                    if nodes.len() >= 3 {
-                        for i in 1..nodes.len() - 1 {
-                            builder.node_triangle(dataset, [nodes[0], nodes[i], nodes[i + 1]]);
-                        }
-                    }
-                    continue;
-                }
-                let pts: SmallVec<[V; 8]> =
-                    nodes.iter().map(|&n| V::from_node(dataset, n)).collect();
-                emit_polygon(&mut builder, &clip_polygon(&pts, &dists, keep_positive));
+                clip_surface_cell(dataset, nodes, plane, keep_positive, &mut builder);
             }
-            CellType::Tetra | CellType::Hexahedron | CellType::Wedge | CellType::Pyramid => {
+            CellType::Tetra
+            | CellType::Hexahedron
+            | CellType::Wedge
+            | CellType::Pyramid
+            | CellType::Tet10
+            | CellType::Pri18 => {
                 let nodes = dataset.cells.cell(cell).unwrap_or(&[]);
                 let dists: SmallVec<[f64; 8]> = nodes
                     .iter()
@@ -544,13 +564,24 @@ pub fn slice(dataset: &DataSet, plane: &Plane) -> Result<DataSet, TransformError
         }
         let pts: SmallVec<[V; 8]> = nodes.iter().map(|&n| V::from_node(dataset, n)).collect();
         match kind {
-            CellType::Tetra | CellType::Hexahedron | CellType::Wedge | CellType::Pyramid => {
+            CellType::Tetra
+            | CellType::Hexahedron
+            | CellType::Wedge
+            | CellType::Pyramid
+            | CellType::Tet10
+            | CellType::Pri18 => {
                 slice_volume_cell(&mut builder, &pts, &dists, kind, plane);
             }
-            CellType::Triangle | CellType::Quad | CellType::Polygon => {
+            CellType::Triangle
+            | CellType::Quad
+            | CellType::Polygon
+            | CellType::Tri6
+            | CellType::Quad8
+            | CellType::Quad9 => {
+                let poly_len = kind.corner_count();
                 let mut hits: SmallVec<[V; 4]> = SmallVec::new();
-                for i in 0..pts.len() {
-                    let j = (i + 1) % pts.len();
+                for i in 0..poly_len {
+                    let j = (i + 1) % poly_len;
                     let da = dists[i];
                     let db = dists[j];
                     if (da >= 0.0) != (db >= 0.0) {
@@ -614,12 +645,40 @@ fn slice_volume_cell(
 /// Face node lists per volume kind, in dataset node ordering.
 fn volume_face_list(kind: CellType) -> &'static [&'static [usize]] {
     match kind {
-        CellType::Tetra => TET_FACE_SLICE,
+        CellType::Tetra | CellType::Tet10 => TET_FACE_SLICE,
         CellType::Hexahedron => HEX_FACE_SLICE,
-        CellType::Wedge => WEDGE_FACE_SLICE,
+        CellType::Wedge | CellType::Pri18 => WEDGE_FACE_SLICE,
         CellType::Pyramid => PYRAMID_FACE_SLICE,
         _ => &[],
     }
+}
+
+fn clip_surface_cell(
+    dataset: &DataSet,
+    nodes: &[u32],
+    plane: &Plane,
+    keep_positive: bool,
+    builder: &mut Builder,
+) {
+    let dists: SmallVec<[f64; 8]> = nodes
+        .iter()
+        .map(|&n| plane.distance(dataset.positions[n as usize]))
+        .collect();
+    let all_pos = dists.iter().all(|&d| d > 0.0);
+    let all_neg = dists.iter().all(|&d| d < 0.0);
+    if (keep_positive && all_neg) || (!keep_positive && all_pos) {
+        return;
+    }
+    if (keep_positive && all_pos) || (!keep_positive && all_neg) {
+        if nodes.len() >= 3 {
+            for i in 1..nodes.len() - 1 {
+                builder.node_triangle(dataset, [nodes[0], nodes[i], nodes[i + 1]]);
+            }
+        }
+        return;
+    }
+    let pts: SmallVec<[V; 8]> = nodes.iter().map(|&n| V::from_node(dataset, n)).collect();
+    emit_polygon(builder, &clip_polygon(&pts, &dists, keep_positive));
 }
 
 #[cfg(test)]

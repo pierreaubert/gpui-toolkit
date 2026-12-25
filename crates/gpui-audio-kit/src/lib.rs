@@ -8,6 +8,7 @@
 #![allow(clippy::wrong_self_convention)]
 
 pub mod audio;
+pub mod auralization;
 mod audio_accessibility;
 mod audio_automation_patterns;
 pub mod audio_design_tokens;
@@ -27,6 +28,10 @@ pub use audio::volume_knob::{VolumeKnob, VolumeKnobTheme};
 pub use audio::{
     DragState, InteractionConfig, ValueTracker, clear_drag_state, get_drag_state, handle_drag,
     handle_keyboard, handle_scroll, store_drag_state, value_tracker,
+};
+pub use auralization::{
+    AuralizationDeck, AuralizationError, AuralizationSlot, GardnerConvolver, HammersteinConfig,
+    StereoImpulseSpec, lufs_match_gain, measure_lufs_i,
 };
 pub use audio_accessibility::AudioAccessibilitySummary;
 pub use audio_automation_patterns::{

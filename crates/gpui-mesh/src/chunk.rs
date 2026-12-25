@@ -110,7 +110,9 @@ pub struct SurfaceChunk {
 /// Hexahedron faces follow VTK node ordering.
 fn volume_faces(kind: CellType) -> &'static [[usize; 4]] {
     match kind {
-        CellType::Tetra => &[[0, 2, 1, 1], [0, 1, 3, 3], [1, 2, 3, 3], [2, 0, 3, 3]],
+        CellType::Tetra | CellType::Tet10 => {
+            &[[0, 2, 1, 1], [0, 1, 3, 3], [1, 2, 3, 3], [2, 0, 3, 3]]
+        }
         CellType::Hexahedron => &[
             [0, 3, 2, 1],
             [4, 5, 6, 7],
@@ -119,7 +121,7 @@ fn volume_faces(kind: CellType) -> &'static [[usize; 4]] {
             [2, 3, 7, 6],
             [3, 0, 4, 7],
         ],
-        CellType::Wedge => &[
+        CellType::Wedge | CellType::Pri18 => &[
             [0, 2, 1, 1],
             [3, 4, 5, 5],
             [0, 1, 4, 3],
@@ -261,7 +263,43 @@ fn visit_boundary_with_grid<E>(
                         .map_err(BoundaryError::Callback)?;
                 }
             }
-            CellType::Tetra | CellType::Hexahedron | CellType::Wedge | CellType::Pyramid => {
+            CellType::Tri6 => {
+                for tri in [[0, 3, 5], [3, 1, 4], [5, 4, 2], [3, 4, 5]] {
+                    visit(cell, tri.map(|i| nodes[i])).map_err(BoundaryError::Callback)?;
+                }
+            }
+            CellType::Quad8 => {
+                for tri in [
+                    [0, 4, 7],
+                    [4, 1, 5],
+                    [5, 2, 6],
+                    [6, 3, 7],
+                    [4, 5, 7],
+                    [5, 6, 7],
+                ] {
+                    visit(cell, tri.map(|i| nodes[i])).map_err(BoundaryError::Callback)?;
+                }
+            }
+            CellType::Quad9 => {
+                for tri in [
+                    [0, 4, 8],
+                    [4, 1, 5],
+                    [4, 5, 8],
+                    [8, 5, 2],
+                    [8, 2, 6],
+                    [7, 8, 6],
+                    [7, 6, 3],
+                    [0, 8, 7],
+                ] {
+                    visit(cell, tri.map(|i| nodes[i])).map_err(BoundaryError::Callback)?;
+                }
+            }
+            CellType::Tetra
+            | CellType::Hexahedron
+            | CellType::Wedge
+            | CellType::Pyramid
+            | CellType::Tet10
+            | CellType::Pri18 => {
                 for (face_index, face) in volume_faces(kind).iter().enumerate() {
                     if let Some(polygon) = Face::new(nodes, face) {
                         faces.push(FaceRecord {
@@ -322,7 +360,43 @@ fn visit_general_boundary<E>(
                     visit(cell, [nodes[0], nodes[i], nodes[i + 1]])?;
                 }
             }
-            CellType::Tetra | CellType::Hexahedron | CellType::Wedge | CellType::Pyramid => {
+            CellType::Tri6 => {
+                for tri in [[0, 3, 5], [3, 1, 4], [5, 4, 2], [3, 4, 5]] {
+                    visit(cell, tri.map(|i| nodes[i]))?;
+                }
+            }
+            CellType::Quad8 => {
+                for tri in [
+                    [0, 4, 7],
+                    [4, 1, 5],
+                    [5, 2, 6],
+                    [6, 3, 7],
+                    [4, 5, 7],
+                    [5, 6, 7],
+                ] {
+                    visit(cell, tri.map(|i| nodes[i]))?;
+                }
+            }
+            CellType::Quad9 => {
+                for tri in [
+                    [0, 4, 8],
+                    [4, 1, 5],
+                    [4, 5, 8],
+                    [8, 5, 2],
+                    [8, 2, 6],
+                    [7, 8, 6],
+                    [7, 6, 3],
+                    [0, 8, 7],
+                ] {
+                    visit(cell, tri.map(|i| nodes[i]))?;
+                }
+            }
+            CellType::Tetra
+            | CellType::Hexahedron
+            | CellType::Wedge
+            | CellType::Pyramid
+            | CellType::Tet10
+            | CellType::Pri18 => {
                 for (face_index, face) in volume_faces(kind).iter().enumerate() {
                     // Triangular faces are stored with a repeated last node.
                     let Some(polygon) = Face::new(nodes, face) else {
