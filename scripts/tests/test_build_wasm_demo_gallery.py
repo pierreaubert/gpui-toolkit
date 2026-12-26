@@ -54,6 +54,30 @@ class DemoGalleryTest(unittest.TestCase):
             self.assertEqual(json.loads((output / "manifest.json").read_text())["entries"], [])
             self.assertIn("Cross-Origin-Embedder-Policy", (output / "_headers").read_text())
 
+    def test_external_demo_app_renders_direct_link_without_source(self):
+        catalog = {
+            "schema_version": 1,
+            "title": "Demos",
+            "description": "Test",
+            "featured": [],
+            "apps": [
+                {
+                    "id": "spinorama",
+                    "title": "Spinorama Showcase",
+                    "description": "External live app.",
+                    "route": "https://measurements.dev.spinorama.org/app/",
+                }
+            ],
+        }
+        entries = gallery.entries_for(catalog, {})
+        self.assertEqual(entries, [])
+        with tempfile.TemporaryDirectory() as temporary:
+            output = Path(temporary)
+            gallery.write_site(catalog, entries, output)
+            html = (output / "index.html").read_text()
+            self.assertIn('href="https://measurements.dev.spinorama.org/app/"', html)
+            self.assertNotIn('<a class="source"', html)
+
     def test_live_links_carry_seeded_theme_and_style(self):
         catalog = {
             "schema_version": 1,

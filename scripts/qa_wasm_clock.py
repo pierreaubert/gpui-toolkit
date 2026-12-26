@@ -36,7 +36,6 @@ WASM_CRATES = (
     "crates/gpui-px/",
     "crates/gpui-scene3d/",
     "crates/gpui-showcase/",
-    "crates/gpui-spinorama/",
     "crates/gpui-themes/",
     "crates/gpui-toolkit/",
     "crates/gpui-ui-kit/",

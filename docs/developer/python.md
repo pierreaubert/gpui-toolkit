@@ -257,7 +257,7 @@ Full apps in the repository, each runnable against the installed wheel:
 |---|---|
 | [Tutorial `demo_app.py`](https://github.com/pierreaubert/gpui-toolkit/blob/main/crates/gpui-python-runtime/python/tutorial/demo_app.py) | Start here, after this page: mini-app shell, theme picker, two charts, live patch loop |
 | [`chart_gallery.py`](https://github.com/pierreaubert/gpui-toolkit/blob/main/crates/gpui-python-runtime/python/examples/chart_gallery.py) | Every `px` chart type |
-| [`spinorama_demo.py`](https://github.com/pierreaubert/gpui-toolkit/blob/main/crates/gpui-python-runtime/python/examples/spinorama_demo.py) | CEA2034 speaker measurements: SPL charts, contour, 3D surface — compare with the [live Spinorama demo](/spinorama/) |
+| [`spinorama_demo.py`](https://github.com/pierreaubert/gpui-toolkit/blob/main/crates/gpui-python-runtime/python/examples/spinorama_demo.py) | CEA2034 speaker measurements: SPL charts, contour, 3D surface — compare with the [live Spinorama demo](https://measurements.dev.spinorama.org/app/) |
 | [`surface3d_demo.py`](https://github.com/pierreaubert/gpui-toolkit/blob/main/crates/gpui-python-runtime/python/examples/surface3d_demo.py) | 3D surface modes with orbit camera |
 | [`games_demo.py`](https://github.com/pierreaubert/gpui-toolkit/blob/main/crates/gpui-python-runtime/python/examples/games_demo.py) | Scene2D boards: Sudoku, Chess, Tetris, Othello, Queens, Zip — chess also runs in the [UI kit demo](/showcase/?section=chess) |
 | [`showcase.py`](https://github.com/pierreaubert/gpui-toolkit/blob/main/crates/gpui-python-runtime/python/showcase.py) | The full component catalog, background jobs, live patching |

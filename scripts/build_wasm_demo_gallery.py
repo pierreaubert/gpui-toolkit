@@ -286,8 +286,7 @@ def capture_entries(
         query = urlencode(query_params)
         output = output_root / Path(entry["image"]).relative_to("snapshots")
         output.parent.mkdir(parents=True, exist_ok=True)
-        ready_selector = ("html[data-spinorama-state='loaded']" if entry["app_id"] == "spinorama"
-                          else "html[data-gpui-ready='true']")
+        ready_selector = "html[data-gpui-ready='true']"
         command = [
             sys.executable,
             str(screenshot_script),
@@ -462,12 +461,13 @@ def write_site(catalog: dict, entries: list[dict], output: Path) -> None:
             preview = next((entry for entry in base_entries if entry["app_id"] == app["id"]), None)
         media = media_for(preview) if preview else '<div class="placeholder">↗</div>'
         route = escape(app["route"])
-        source = escape(app.get("source_url", "https://github.com/pierreaubert/gpui-toolkit"))
+        source_url = app.get("source_url", "")
+        source_link = f'<a class="source" href="{escape(source_url)}">Source ↗</a>' if source_url else ""
         app_cards.append(
             f'<article class="app"><a class="app-preview" href="{route}" aria-label="Open {escape(app["title"])}">{media}</a>'
             f'<div class="app-meta"><span class="eyebrow">{index:02d} / LIVE DEMO</span>'
             f'<h3>{escape(app["title"])}</h3><p>{escape(app["description"])}</p>'
-            f'<a href="{route}">Launch demo ↗</a><a class="source" href="{source}">Source ↗</a></div></article>'
+            f'<a href="{route}">Launch demo ↗</a>{source_link}</div></article>'
         )
     assets = REPO_ROOT / "docs/demos"
     for name in ("landing.css", "landing.js"):
@@ -560,7 +560,6 @@ def main() -> int:
     import build_docs_site
 
     build_docs_site.build(output / "docs")
-    shutil.copyfile(REPO_ROOT / "docs/demos/spinorama-nginx.conf", output / "spinorama-nginx.conf")
     if args.readme_snippet:
         write_readme_snippet(catalog, entries, args.readme_snippet.resolve())
     base_count = sum(1 for entry in entries if "variant_kind" not in entry)

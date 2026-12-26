@@ -102,12 +102,12 @@ speaker port, and a necking bar; see `crates/gpui-scene3d/README.md`.
 ## Explore the toolkit
 
 The browser landing page introduces the toolkit with separate paths for users
-and developers, direct links to all five live WASM demos, and Rust, `layout!`,
+and developers, direct links to the live WASM demos, and Rust, `layout!`,
 and Python examples. Every demo has a browser menu for themes and design
 languages. The expandable catalog includes feature snapshots and theme/style
 variants generated from the real showcases.
 
-The [full Spinorama viewer](https://gpui-toolkit.spinorama.org/spinorama/?section=3d-surface&theme=dark)
+The [full Spinorama viewer](https://measurements.dev.spinorama.org/app/)
 includes live speaker and measurement selection, CEA-2034 curves, polar
 directivity, contours, and interactive 3D surface and sphere views.
 
@@ -166,7 +166,6 @@ Two open source examples:
 | [gpui-release-gates](./crates/gpui-release-gates/) | Release-QA metadata (stability, gates, publish plan) for the GPUI toolkit workspace. |
 | [gpui-scaffolder](./crates/gpui-scaffolder/) | CLI for creating standalone GPUI mini-app projects backed by `gpui-miniapp`. |
 | [gpui-scene3d](./crates/gpui-scene3d/) | 3D scene rendering: orbit camera, transfer functions, WGSL clipping planes, chunked GPU buffers, software rasterizer, volume raycasting, and time playback. |
-| [gpui-spinorama](./crates/gpui-spinorama/) | Spinorama-style speaker measurement showcase (CEA-2034 and dispersion) with native and wasm entries. |
 | [gpui-themes](./crates/gpui-themes/) | Theme editor and theme showcase infrastructure for GPUI applications. |
 | [gpui-ui-kit](./crates/gpui-ui-kit/) | Reusable UI component library: buttons, inputs, dialogs, menus, tabs, tables, QR, command palette, sidebar, wizard, workflow canvas, and more. |
 | [gpui-ui-kit-macros](./crates/gpui-ui-kit-macros/) | Procedural macros used by `gpui-ui-kit`, including builder and theme derivation helpers. |

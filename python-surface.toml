@@ -18169,9 +18169,6 @@ path = "crates/gpui-mesh"
 id = "gpui-scene3d"
 path = "crates/gpui-scene3d"
 [[inventory.crate]]
-id = "gpui-spinorama"
-path = "crates/gpui-spinorama"
-[[inventory.crate]]
 id = "gpui-web-foreign"
 path = "crates/gpui-web-foreign"
 [[inventory.crate]]

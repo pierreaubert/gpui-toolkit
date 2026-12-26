@@ -9,6 +9,7 @@
   const designs = ['neutral', 'apple', 'apple_hig', 'material3', 'fluent', 'adwaita', 'breeze', 'carbon'];
   const names = { apple: 'macOS', apple_hig: 'Apple HIG', material3: 'Material 3', fluent: 'Fluent', neutral: 'Neutral', adwaita: 'Adwaita', breeze: 'Breeze', carbon: 'Carbon' };
   const demos = { showcase: 'UI Kit', px: 'Charts', d3rs: 'D3 primitives', spinorama: 'Spinorama', mesh: 'Mesh', hello: 'Hello WebGPU' };
+  const externalDemos = { spinorama: 'https://measurements.dev.spinorama.org/app/' };
   const app = document.documentElement.dataset.demo;
   const style = document.createElement('style');
   style.textContent = `
@@ -44,6 +45,10 @@
     container.append(select); menu.append(container);
   }
   selector('Demo', 'demo', Object.keys(demos), app, value => {
+    if (externalDemos[value]) {
+      location.assign(externalDemos[value]);
+      return;
+    }
     const destination = new URL(`/${value}/`, location.origin);
     for (const key of ['theme', 'style']) if (url.searchParams.has(key)) destination.searchParams.set(key, url.searchParams.get(key));
     location.assign(destination);

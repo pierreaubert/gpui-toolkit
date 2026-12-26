@@ -1,6 +1,6 @@
 # Browser landing page and demo menus
 
-`just demo-site` builds the five live WASM routes and generates the landing
+`just demo-site` builds the hosted live WASM routes and generates the landing
 page from `catalog.json` and the Rust showcase manifests. The landing template,
 styles, and interaction code live in `landing.html`, `landing.css`, and
 `landing.js`. Section inventories come from the Rust applications, so new
@@ -22,46 +22,15 @@ by `scripts/build_docs_site.py` into `target/demo-site/docs/` as part of every
 gallery/site build; `just docs-site` rebuilds only the docs for fast local
 iteration. Edit the `.md` files — never the generated HTML.
 
-The full D3rs Spinorama viewer uses the live speaker catalog and measurements
-from `api.spinorama.org`, with eight views, curve selection, zoom, polar
-frequencies, contour modes, and interactive 3D surfaces/spheres.
-The measurement API is key-protected: on first run a popup asks for an API
-key (saved in the OS credential store on native builds, memory-only on
-wasm, sent as `Authorization: Bearer …`). Without a key the viewer shows
-only the public result picture (`?measurement_format=png`) with no access
-to measurement data; a rejected (401/403) key reopens the popup.
-Three additional sections (`All Graphs (Frequency/Polar/Bars)`) expose
-every other spinorama.org graph — reflections, directivity, group delay,
-headphone graphs, radar/spider, histograms, and the `filters_*` family —
-through generic Plotly trace renderers, and the batch image generator
-classifies those payload stems the same way. The upstream
-does not send CORS headers. Include `spinorama-nginx.conf` inside the site's
-nginx server block before publishing: browser requests use
-`/api/spinorama/v1/`. Trunk's Spinorama configuration provides the same proxy
-for `just wasm-serve-spinorama`. To preview the assembled site, run
+The Spinorama demo card and demo switcher link directly to the standalone
+Spinorama web application at `https://measurements.dev.spinorama.org/app/`.
+To preview the assembled local demo site, run
 `python3 scripts/serve_demo_site.py` and open `http://127.0.0.1:8090/`.
 
-For the current host, the installer `scripts/install_demo_nginx_proxy.sh`
-adds the snippet to `/etc/nginx/sites-available/gpui-toolkit-prod`, validates
-nginx, and reloads it; failed validation restores the original configuration.
-Stage the installer and `spinorama-nginx.conf` together and run the installer
-with sudo. The snippet also enables WASM gzip responses and COOP/COEP headers.
-`just wasm-upload` checks the required API route before publishing.
-
-All five Trunk Rust links explicitly select `data-wasm-opt="2"`. Site builds,
+All hosted Trunk Rust links explicitly select `data-wasm-opt="2"`. Site builds,
 development servers, and visual QA servers use `--release`: Cargo applies its
 release optimization and thin LTO, wasm-bindgen removes debug information,
 and Binaryen optimizes the generated WASM. `wasm-check` remains a compile check.
-
-The viewer starts with KEF R3 measurements. Gallery readiness waits for the
-measurement data, rather than just the first canvas frame. Real CEA2034 and
-contour response fixtures cover typed arrays and grid validation in Rust tests.
-
-Run `uv run --with pillow --with playwright python scripts/qa_spinorama_browser.py`
-against the local assembled site to check all eight views with real recorded
-measurements, ensure meshes remain visible after rotation, and change sphere
-frequency. Add `--live-api` to verify upstream data loading. This check also
-runs in the demo-gallery workflow.
 
 `demo-shell.js` is copied by Trunk into each demo route. It exposes demo,
 theme, and design selectors above the GPUI canvas on desktop and mobile.

@@ -372,14 +372,6 @@ pub const CRATE_STABILITY_MANIFEST: &[CrateStability] = &[
         note: "Interactive component showcase application across desktop, mobile, and wasm.",
     },
     CrateStability {
-        crate_name: "gpui-spinorama",
-        aggregate_feature: AggregateFeature::Tooling,
-        stability: StabilityLevel::InternalOnly,
-        publish_decision: PublishDecision::DoNotPublish,
-        required_gate: "desktop and wasm demo build plus speaker-measurement rendering checks",
-        note: "Spinorama speaker-measurement showcase application.",
-    },
-    CrateStability {
         crate_name: "gpui-toolkit",
         aggregate_feature: AggregateFeature::Core,
         stability: StabilityLevel::InternalOnly,

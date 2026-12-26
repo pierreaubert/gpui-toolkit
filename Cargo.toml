@@ -25,7 +25,6 @@ members = [
     "crates/gpui-release-gates",
     "crates/gpui-scaffolder",
     "crates/gpui-scene3d",
-    "crates/gpui-spinorama",
     "crates/gpui-showcase",
     "crates/gpui-showcase/android",
     "crates/gpui-showcase/tvos",

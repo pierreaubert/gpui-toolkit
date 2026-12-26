@@ -6,7 +6,7 @@
 # ----------------------------------------------------------------------
 
 wasm_target := "wasm32-unknown-unknown"
-wasm_packages := "-p sotf-gpui-toolkit-gpui-web -p gpui-miniapp -p gpui-hello-web -p gpui-showcase -p gpui-px -p gpui-d3rs -p gpui-mesh -p gpui-dataset-transformation -p gpui-scene3d -p gpui-spinorama -p gpui-foreign-parent -p gpui-web-foreign"
+wasm_packages := "-p sotf-gpui-toolkit-gpui-web -p gpui-miniapp -p gpui-hello-web -p gpui-showcase -p gpui-px -p gpui-d3rs -p gpui-mesh -p gpui-dataset-transformation -p gpui-scene3d -p gpui-foreign-parent -p gpui-web-foreign"
 
 # `wasm-build-site` produces release artifacts first, while `trunk serve
 # --release` serves the browser capture servers. Two apps can still build
@@ -39,10 +39,6 @@ wasm-serve-px:
 [group('wasm')]
 wasm-serve-d3rs:
 	cd crates/gpui-d3rs && env -u NO_COLOR RUSTUP_TOOLCHAIN=nightly CARGO_UNSTABLE_BUILD_STD=std,panic_abort trunk serve --release
-
-[group('wasm')]
-wasm-serve-spinorama:
-	cd crates/gpui-spinorama && env -u NO_COLOR RUSTUP_TOOLCHAIN=nightly CARGO_UNSTABLE_BUILD_STD=std,panic_abort trunk serve --release
 
 [group('wasm')]
 wasm-serve-mesh:
@@ -90,7 +86,7 @@ wasm-visual name="showcase" port="8081" dir="gpui-showcase" record="" click_x=""
 wasm-build-site:
 	#!/usr/bin/env bash
 	set -euo pipefail
-	mkdir -p target/demo-site/hello target/demo-site/showcase target/demo-site/px target/demo-site/d3rs target/demo-site/spinorama target/demo-site/mesh
+	mkdir -p target/demo-site/hello target/demo-site/showcase target/demo-site/px target/demo-site/d3rs target/demo-site/mesh
 	assert_wasm_public_url() {
 		local dist="$1"
 		local public_url="$2"
@@ -116,9 +112,6 @@ wasm-build-site:
 	cd ../gpui-d3rs
 	env -u NO_COLOR RUSTUP_TOOLCHAIN=nightly CARGO_UNSTABLE_BUILD_STD=std,panic_abort trunk build --release --cargo-profile wasm-release --public-url /d3rs/ --dist ../../target/demo-site/d3rs
 	assert_wasm_public_url ../../target/demo-site/d3rs /d3rs/
-	cd ../gpui-spinorama
-	env -u NO_COLOR RUSTUP_TOOLCHAIN=nightly CARGO_UNSTABLE_BUILD_STD=std,panic_abort trunk build --release --cargo-profile wasm-release --public-url /spinorama/ --dist ../../target/demo-site/spinorama
-	assert_wasm_public_url ../../target/demo-site/spinorama /spinorama/
 	cd ../gpui-scene3d
 	env -u NO_COLOR RUSTUP_TOOLCHAIN=nightly CARGO_UNSTABLE_BUILD_STD=std,panic_abort trunk build --release --cargo-profile wasm-release --public-url /mesh/ --dist ../../target/demo-site/mesh
 	assert_wasm_public_url ../../target/demo-site/mesh /mesh/
@@ -151,14 +144,10 @@ wasm-gallery only="":
 		env -u NO_COLOR RUSTUP_TOOLCHAIN=nightly CARGO_UNSTABLE_BUILD_STD=std,panic_abort trunk serve --release --port 8083 --open=false --no-autoreload
 	) & pids+=("$!")
 	(
-		cd crates/gpui-spinorama
-		env -u NO_COLOR RUSTUP_TOOLCHAIN=nightly CARGO_UNSTABLE_BUILD_STD=std,panic_abort trunk serve --release --port 8084 --open=false --no-autoreload
-	) & pids+=("$!")
-	(
 		cd crates/gpui-scene3d
 		env -u NO_COLOR RUSTUP_TOOLCHAIN=nightly CARGO_UNSTABLE_BUILD_STD=std,panic_abort trunk serve --release --port 8085 --open=false --no-autoreload
 	) & pids+=("$!")
-	for port in 8081 8082 8083 8084 8085; do
+	for port in 8081 8082 8083 8085; do
 		server_up=""
 		startup_interval_s=2
 		startup_attempts=$(( ({{wasm_gallery_startup_timeout_s}} + startup_interval_s - 1) / startup_interval_s ))
@@ -184,7 +173,6 @@ wasm-gallery only="":
 		--url showcase=http://127.0.0.1:8081 \
 		--url px=http://127.0.0.1:8082 \
 		--url d3rs=http://127.0.0.1:8083 \
-		--url spinorama=http://127.0.0.1:8084 \
 		--url mesh=http://127.0.0.1:8085 \
 		${only_flags[@]+"${only_flags[@]}"} \
 		--readme-snippet target/demo-site/README-snippet.md
@@ -290,12 +278,4 @@ wasm-upload-dev:
 wasm-upload:
 	#!/usr/bin/env bash
 	set -euo pipefail
-	# Refuse to publish a viewer whose required backend route is missing.
-	# The API is key-protected: an unauthenticated probe gets 401, which
-	# proves the nginx proxy reached the API. A missing location is a 404.
-	code=$(curl --silent --show-error --max-time 20 --output /dev/null --write-out '%{http_code}' https://gpui-toolkit.spinorama.org/api/spinorama/v1/speakers)
-	if [ "$code" != 200 ] && [ "$code" != 401 ]; then
-		echo "error: /api/spinorama/v1/ answered HTTP $code (expected 200 or 401); is the nginx proxy installed?" >&2
-		exit 1
-	fi
 	rsync -arv --delete target/demo-site/* ovhspin:/var/www/html/gpui-toolkit-prod

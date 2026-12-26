@@ -27,7 +27,6 @@ The `gpui-toolkit` workspace contains several related crates for building GPUI a
 | `gpui-mesh` | Mesh data model only: VTK-style cells (tet/hex/wedge/pyramid), scalar/vector/tensor/complex fields, boundary extraction, bounded surface chunking for large datasets; no GPUI/wgpu/IO, wasm-safe | [README](crates/gpui-mesh/README.md) |
 | `gpui-dataset-transformation` | Pure `DataSet -> DataSet` filters: plane slice/clip, threshold, marching-tet isosurface, calculators, flow diagnostics (vorticity/Q/divergence, optional wgpu compute via `gpu` feature), warp, glyphs, streamlines, probe, VTK/VTU/XDMF I/O; wasm-safe by default | [README](crates/gpui-dataset-transformation/README.md) |
 | `gpui-scene3d` | Scene rendering only: orbit camera, transfer functions, WGSL clipping-plane shaders, chunked GPU-ready buffers, software rasterizer (clipping + sorted transparency), volume raycasting, time playback, PNG sequences and MP4 muxing (`mp4` feature, native ffmpeg), optional GPUI element (`gpui` feature); wasm-safe by default; mesh browser demo via `just wasm-serve-mesh` | [README](crates/gpui-scene3d/README.md) |
-| `gpui-spinorama` | Spinorama-style speaker measurement showcase (CEA-2034 + dispersion, wasm route `/spinorama/`) | this repo, `just wasm-serve-spinorama` |
 | `gpui-themes` | Theme editor and management infrastructure | [AGENTS.md](gpui-themes/AGENTS.md) |
 | `gpui-ui-kit` | Reusable UI components (buttons, forms, layout) with ARIA accessibility support | [lib.rs](gpui-ui-kit/src/lib.rs), [AGENTS.md](crates/gpui-ui-kit/AGENTS.md) |
 | `gpui-ui-kit-macros` | Procedural macros for theme derivation and the `layout!` DSL | [README](gpui-ui-kit-macros/README.md) |
@@ -215,7 +214,6 @@ just wasm-serve-hello      # http://127.0.0.1:8080
 just wasm-serve-showcase   # http://127.0.0.1:8081
 just wasm-serve-px         # http://127.0.0.1:8082
 just wasm-serve-d3rs       # http://127.0.0.1:8083
-just wasm-serve-spinorama  # http://127.0.0.1:8084
 
 # Headless-Chrome smoke test + visual diff
 just wasm-test
