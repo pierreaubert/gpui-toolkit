@@ -242,3 +242,8 @@ toolkit code paths still assume native time APIs.
 - [GPUI Documentation](https://github.com/zed-industries/zed/tree/main/crates/gpui)
 - [D3.js Reference](https://d3js.org/) (for understanding gpui-d3rs concepts)
 - Main project [GPUI.md](../../GPUI.md) for project-wide GPUI conventions
+
+<!-- SPECKIT START -->
+For additional context about technologies to be used, project structure,
+shell commands, and other important information, read the current plan
+<!-- SPECKIT END -->
