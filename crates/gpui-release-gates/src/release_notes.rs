@@ -251,7 +251,7 @@ const RELEASE_NOTES_ENTRIES: &[ReleaseNotesEntry] = &[
     },
     ReleaseNotesEntry {
         crate_name: "gpui-builder",
-        lane: "public-core",
+        lane: "deferred-registry",
         status: ReleaseNotesStatus::BlockedByReleaseGate,
         stability: "release-candidate",
         platform_support: "all Rust targets supported by the layout solver",
@@ -281,7 +281,7 @@ const RELEASE_NOTES_ENTRIES: &[ReleaseNotesEntry] = &[
     },
     ReleaseNotesEntry {
         crate_name: "gpui-pretext",
-        lane: "public-core",
+        lane: "deferred-registry",
         status: ReleaseNotesStatus::PendingArtifact,
         stability: "release-candidate",
         platform_support: "all Rust targets; shaping/rendering remains caller/backend dependent",
@@ -291,7 +291,7 @@ const RELEASE_NOTES_ENTRIES: &[ReleaseNotesEntry] = &[
     },
     ReleaseNotesEntry {
         crate_name: "gpui-keybinding",
-        lane: "public-core",
+        lane: "source-beta",
         status: ReleaseNotesStatus::PendingArtifact,
         stability: "beta",
         platform_support: "desktop keybinding presets for macOS, Windows, and Linux labels",
@@ -668,5 +668,21 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn release_notes_lanes_match_publish_plan() {
+        let lane_of = |crate_name: &str| {
+            release_notes_entries()
+                .iter()
+                .find(|entry| entry.crate_name == crate_name)
+                .expect("release notes entry exists")
+                .lane
+        };
+
+        assert_eq!(lane_of("gpui-design"), "deferred-registry");
+        assert_eq!(lane_of("gpui-builder"), "deferred-registry");
+        assert_eq!(lane_of("gpui-pretext"), "deferred-registry");
+        assert_eq!(lane_of("gpui-keybinding"), "source-beta");
     }
 }

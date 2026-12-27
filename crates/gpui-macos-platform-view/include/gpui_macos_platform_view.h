@@ -13,8 +13,9 @@ extern "C" {
 /// "height": 0, "z_index": 0, "visible": true, "scale_factor": 2.0}]`.
 ///
 /// The caller owns the returned string and must release it with
-/// `gpui_macos_platform_views_free_string`. Returns NULL only on
-/// allocation/serialization failure.
+/// `gpui_macos_platform_views_free_string`. Returns NULL on
+/// allocation/serialization failure, and on macOS when called off the
+/// main thread.
 char *gpui_macos_platform_views_snapshot_json(void);
 
 /// Free a string returned by `gpui_macos_platform_views_snapshot_json`.

@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! Dataset-to-dataset transformations.
 //!
 //! This crate owns exactly one job: pure filters that consume a

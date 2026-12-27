@@ -29,6 +29,7 @@ impl<'de> Deserialize<'de> for TimeOfDay {
         D: Deserializer<'de>,
     {
         #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
         struct WireTimeOfDay {
             hour: u8,
             minute: u8,

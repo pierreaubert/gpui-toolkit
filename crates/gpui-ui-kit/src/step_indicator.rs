@@ -13,6 +13,7 @@
 //! ```
 
 use crate::ComponentTheme;
+use crate::accessibility::{AccessibilityExt, AccessibilityNode, AriaProps, AriaRole};
 use crate::theme::ThemeExt;
 use gpui::prelude::{InteractiveElement, IntoElement, ParentElement, RenderOnce, Styled};
 use gpui::{
@@ -142,6 +143,8 @@ pub struct StepIndicator {
     orientation: StepOrientation,
     size: StepIndicatorSize,
     on_click: Option<Box<dyn Fn(usize, &mut Window, &mut App) + 'static>>,
+    aria_label: Option<SharedString>,
+    aria_role: Option<AriaRole>,
 }
 
 impl StepIndicator {
@@ -153,6 +156,8 @@ impl StepIndicator {
             orientation: StepOrientation::default(),
             size: StepIndicatorSize::default(),
             on_click: None,
+            aria_label: None,
+            aria_role: None,
         }
     }
 
@@ -171,6 +176,18 @@ impl StepIndicator {
     /// Called when a step is clicked (receives step index)
     pub fn on_click(mut self, handler: impl Fn(usize, &mut Window, &mut App) + 'static) -> Self {
         self.on_click = Some(Box::new(handler));
+        self
+    }
+
+    /// Set an explicit accessible label
+    pub fn aria_label(mut self, label: impl Into<SharedString>) -> Self {
+        self.aria_label = Some(label.into());
+        self
+    }
+
+    /// Override the default ARIA role (`Navigation`)
+    pub fn aria_role(mut self, role: AriaRole) -> Self {
+        self.aria_role = Some(role);
         self
     }
 
@@ -283,6 +300,29 @@ impl StepIndicator {
 
 impl RenderOnce for StepIndicator {
     fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let effective_label = self.aria_label.clone().unwrap_or_else(|| {
+            if let Some(active) = self
+                .steps
+                .iter()
+                .position(|step| step.status == StepItemStatus::Active)
+            {
+                format!(
+                    "Step {} of {}: {}",
+                    active + 1,
+                    self.steps.len(),
+                    self.steps[active].label
+                )
+                .into()
+            } else {
+                format!("Steps ({})", self.steps.len()).into()
+            }
+        });
+        cx.register_accessible(AccessibilityNode {
+            element_id: self.id.clone(),
+            label: effective_label,
+            props: AriaProps::with_role(self.aria_role.unwrap_or(AriaRole::Navigation)),
+        });
+
         let global_theme = cx.theme();
         let theme = StepIndicatorTheme::from(global_theme);
         self.build_with_theme(&theme)

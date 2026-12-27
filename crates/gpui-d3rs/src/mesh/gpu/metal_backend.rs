@@ -1,3 +1,5 @@
+#![allow(unsafe_code)]
+
 use super::metal_upload_guard::interleaved_upload_fits_retained_vertices;
 use super::{
     FieldRevision, GeometryRevision, MeshGpuRenderer, MeshSceneState, replace_retained_field,

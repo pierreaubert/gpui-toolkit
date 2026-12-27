@@ -7,6 +7,7 @@ use super::is::is_escaped_quote_cluster_segment;
 use super::is::is_forward_sticky_cluster_segment;
 use super::is::is_left_sticky_punctuation_segment;
 use super::is::is_repeated_single_char_run;
+use super::is::is_text_run_boundary;
 use super::merge::merge_ascii_punctuation_chains_in_place;
 use super::merge::merge_glue_connected_text_runs_in_place;
 use super::merge::merge_numeric_runs_in_place;
@@ -15,7 +16,9 @@ use super::merge::merge_url_query_runs_in_place;
 use super::merged_segmentation::carry_trailing_forward_sticky_across_cjk_boundary_in_place;
 use super::misc::contains_arabic_script;
 use super::normalize::normalize_whitespace_normal;
+use super::normalize::normalize_whitespace_normal_bounded;
 use super::normalize::normalize_whitespace_pre_wrap;
+use super::normalize::normalize_whitespace_pre_wrap_bounded;
 use super::segment::segment_is_word_like;
 use super::split::for_each_break_kind_piece;
 use super::split::split_hyphenated_numeric_runs_in_place;
@@ -23,6 +26,7 @@ use super::split::split_leading_space_and_marks;
 use super::text_analysis::SegmentTexts;
 use super::text_analysis::TextAnalysis;
 use super::types::AnalysisProfile;
+use super::types::AnalyzeBudgetError;
 use super::types::RangeSeg;
 use super::types::SegmentBreakKind;
 use super::types::WhiteSpaceMode;
@@ -61,22 +65,56 @@ fn with_analysis_segs_scratch<R>(f: impl FnOnce(&mut Vec<RangeSeg>) -> R) -> R {
     result
 }
 
-fn build_merged_segmentation_into(
+fn build_merged_segmentation_into_bounded<F: FnMut() -> bool>(
     normalized: &str,
     profile: &AnalysisProfile,
     ws_profile: &WhiteSpaceProfile,
     segs: &mut Vec<RangeSeg>,
-) {
+    max_graphemes: usize,
+    max_segments: usize,
+    cancelled: &mut F,
+) -> Result<(), AnalyzeBudgetError> {
     segs.clear();
-    let est_segments = (normalized.len() / 4).max(8);
+    let est_segments = (normalized.len() / 4)
+        .min(max_segments.saturating_add(1))
+        .min(max_graphemes.saturating_add(1))
+        .max(8);
     if segs.capacity() < est_segments {
         segs.reserve(est_segments - segs.len());
     }
 
+    let check_graphemes = max_graphemes != usize::MAX;
+    let check_segments = max_segments != usize::MAX;
+    let mut running_graphemes = 0usize;
+    let mut committed_segments = 0usize;
+    let mut budget_error: Option<AnalyzeBudgetError> = None;
+
     // Use unicode-segmentation for word boundary detection
-    for (seg_byte_start, segment) in normalized.split_word_bound_indices() {
+    for (word_idx, (seg_byte_start, segment)) in normalized.split_word_bound_indices().enumerate() {
+        if (word_idx & 63) == 63 && cancelled() {
+            return Err(AnalyzeBudgetError::Cancelled);
+        }
+        if check_graphemes {
+            running_graphemes = running_graphemes.saturating_add(
+                if segment.is_ascii() && !segment.contains('\r') {
+                    segment.len()
+                } else {
+                    segment.graphemes(true).count()
+                },
+            );
+            if running_graphemes > max_graphemes {
+                return Err(AnalyzeBudgetError::GraphemesExceeded {
+                    limit: max_graphemes,
+                    actual: running_graphemes,
+                });
+            }
+        }
+
         let is_wl = segment_is_word_like(segment);
         for_each_break_kind_piece(segment, is_wl, seg_byte_start, ws_profile, |piece| {
+            if budget_error.is_some() {
+                return;
+            }
             let piece_end = piece.start + piece.text.len();
             let is_text = piece.kind == SegmentBreakKind::Text;
 
@@ -147,6 +185,26 @@ fn build_merged_segmentation_into(
                 }
             }
 
+            if check_segments {
+                // Boundary segments never merge across post-scan passes, and
+                // every maximal non-boundary run produces at least one final
+                // segment, so `committed_segments` is a sound lower bound.
+                let starts_committed = is_text_run_boundary(piece.kind)
+                    || segs
+                        .last()
+                        .is_none_or(|prev| is_text_run_boundary(prev.kind));
+                if starts_committed {
+                    committed_segments += 1;
+                    if committed_segments > max_segments {
+                        budget_error = Some(AnalyzeBudgetError::SegmentsExceeded {
+                            limit: max_segments,
+                            actual: committed_segments,
+                        });
+                        return;
+                    }
+                }
+            }
+
             // Default: new segment
             segs.push(RangeSeg {
                 start: piece.start,
@@ -155,6 +213,14 @@ fn build_merged_segmentation_into(
                 kind: piece.kind,
             });
         });
+
+        if let Some(err) = budget_error {
+            return Err(err);
+        }
+    }
+
+    if cancelled() {
+        return Err(AnalyzeBudgetError::Cancelled);
     }
 
     let merged_len = segs.len();
@@ -241,6 +307,19 @@ fn build_merged_segmentation_into(
             segs[i + 1].start = split_pos;
         }
     }
+
+    if cancelled() {
+        return Err(AnalyzeBudgetError::Cancelled);
+    }
+
+    if segs.len() > max_segments {
+        return Err(AnalyzeBudgetError::SegmentsExceeded {
+            limit: max_segments,
+            actual: segs.len(),
+        });
+    }
+
+    Ok(())
 }
 
 pub fn analyze_text(
@@ -269,7 +348,16 @@ pub fn analyze_text(
     let normalized_str = normalized.as_ref();
     let (grapheme_count, ranges, is_word_like, kinds, starts) =
         with_analysis_segs_scratch(|segs| {
-            build_merged_segmentation_into(normalized_str, profile, &ws_profile, segs);
+            let mut never_cancel = || false;
+            let _ = build_merged_segmentation_into_bounded(
+                normalized_str,
+                profile,
+                &ws_profile,
+                segs,
+                usize::MAX,
+                usize::MAX,
+                &mut never_cancel,
+            );
             let len = segs.len();
             let mut ranges = Vec::with_capacity(len);
             let mut is_word_like = Vec::with_capacity(len);
@@ -306,4 +394,102 @@ pub fn analyze_text(
         kinds,
         starts,
     }
+}
+
+/// Bounded variant of [`analyze_text`] that enforces grapheme, segment, and
+/// cooperative cancellation limits incrementally before completing unbounded
+/// allocations or merge work.
+pub(crate) fn analyze_text_bounded<F: FnMut() -> bool>(
+    text: &str,
+    profile: &AnalysisProfile,
+    white_space: WhiteSpaceMode,
+    max_graphemes: usize,
+    max_segments: usize,
+    cancelled: &mut F,
+) -> Result<TextAnalysis, AnalyzeBudgetError> {
+    let ws_profile = get_white_space_profile(white_space);
+    let normalized = match ws_profile.mode {
+        WhiteSpaceMode::PreWrap => {
+            normalize_whitespace_pre_wrap_bounded(text, max_graphemes, cancelled)?
+        }
+        WhiteSpaceMode::Normal => {
+            normalize_whitespace_normal_bounded(text, max_graphemes, cancelled)?
+        }
+    };
+
+    if normalized.is_empty() {
+        return Ok(TextAnalysis {
+            normalized: Arc::from(normalized.into_owned()),
+            grapheme_count: 0,
+            chunks: Vec::new(),
+            texts: SegmentTexts::default(),
+            is_word_like: Vec::new(),
+            kinds: Vec::new(),
+            starts: Vec::new(),
+        });
+    }
+
+    let normalized_str = normalized.as_ref();
+    let (grapheme_count, ranges, is_word_like, kinds, starts) =
+        with_analysis_segs_scratch(|segs| {
+            build_merged_segmentation_into_bounded(
+                normalized_str,
+                profile,
+                &ws_profile,
+                segs,
+                max_graphemes,
+                max_segments,
+                cancelled,
+            )?;
+            let len = segs.len();
+            let mut ranges = Vec::with_capacity(len);
+            let mut is_word_like = Vec::with_capacity(len);
+            let mut kinds = Vec::with_capacity(len);
+            let mut starts = Vec::with_capacity(len);
+            let mut grapheme_count = 0usize;
+
+            for (idx, &seg) in segs.iter().enumerate() {
+                if (idx & 255) == 255 && cancelled() {
+                    return Err(AnalyzeBudgetError::Cancelled);
+                }
+                let s = seg.slice(normalized_str);
+                grapheme_count = grapheme_count.saturating_add(
+                    if s.is_ascii() && !s.contains('\r') {
+                        s.len()
+                    } else {
+                        s.graphemes(true).count()
+                    },
+                );
+                if grapheme_count > max_graphemes {
+                    return Err(AnalyzeBudgetError::GraphemesExceeded {
+                        limit: max_graphemes,
+                        actual: grapheme_count,
+                    });
+                }
+                ranges.push(seg.start..seg.end);
+                is_word_like.push(seg.is_word_like);
+                kinds.push(seg.kind);
+                starts.push(seg.start);
+            }
+
+            Ok((grapheme_count, ranges, is_word_like, kinds, starts))
+        })?;
+
+    if cancelled() {
+        return Err(AnalyzeBudgetError::Cancelled);
+    }
+
+    let chunks = compile_analysis_chunks(&kinds, &ws_profile);
+    let normalized: Arc<str> = Arc::from(normalized.into_owned());
+    let texts = SegmentTexts::from_ranges(normalized.clone(), ranges);
+
+    Ok(TextAnalysis {
+        normalized,
+        grapheme_count,
+        chunks,
+        texts,
+        is_word_like,
+        kinds,
+        starts,
+    })
 }

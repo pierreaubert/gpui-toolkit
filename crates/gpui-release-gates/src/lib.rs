@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! # GPUI Release Gates
 //!
 //! Release-QA metadata for the `gpui-toolkit` workspace: per-crate stability

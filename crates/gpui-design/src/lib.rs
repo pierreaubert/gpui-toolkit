@@ -9,6 +9,8 @@
 //! This module contains only data types — no rendering code, no framework deps.
 //! Platform renderers consume it alongside Theme colors.
 
+#![forbid(unsafe_code)]
+
 mod animation_rules;
 mod audio_control_rules;
 mod control_heights;

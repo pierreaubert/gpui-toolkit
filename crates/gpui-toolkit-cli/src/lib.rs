@@ -44,9 +44,9 @@ pub use component::{
 };
 #[doc(inline)]
 pub use config::{
-    CONFIG_FILE_NAME, LayoutComponentConfig, LayoutConfig, LoadedConfig, ProjectConfig,
-    ToolkitConfig, UpgradeConfig, UpgradeRuleConfig, discover_config, load_config, parse_config,
-    read_config_file,
+    CONFIG_FILE_NAME, LayoutComponentConfig, LayoutConfig, LoadedConfig, MAX_CONFIG_FILE_BYTES,
+    ProjectConfig, ToolkitConfig, UpgradeConfig, UpgradeRuleConfig, discover_config, load_config,
+    parse_config, read_config_file,
 };
 #[doc(inline)]
 pub use doctor::{

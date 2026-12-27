@@ -25,6 +25,36 @@ pub struct PvdEntry {
     pub part: usize,
 }
 
+/// Maximum number of `<DataSet>` entries accepted in one PVD document.
+pub const MAX_PVD_ENTRIES: usize = 65_536;
+
+fn escape_xml_attr(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for ch in value.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+/// Rejects sidecar references that could escape the document folder.
+fn check_sidecar_name(file: &str) -> Result<(), String> {
+    if file.is_empty()
+        || file.contains('/')
+        || file.contains('\\')
+        || file.split(['/', '\\']).any(|part| part == "..")
+        || file.starts_with('.')
+    {
+        return Err(format!("unsafe PVD sidecar name '{file}'"));
+    }
+    Ok(())
+}
+
 /// Serialises PVD entries as a collection document.
 #[must_use]
 pub fn write_pvd(entries: &[PvdEntry]) -> String {
@@ -37,7 +67,7 @@ pub fn write_pvd(entries: &[PvdEntry]) -> String {
             "<DataSet timestep=\"{}\" group=\"\" part=\"{}\" file=\"{}\"/>",
             entry.timestep,
             entry.part,
-            entry.file.replace('"', "&quot;")
+            escape_xml_attr(&entry.file)
         );
     }
     out.push_str("</Collection>\n</VTKFile>\n");
@@ -48,11 +78,17 @@ pub fn write_pvd(entries: &[PvdEntry]) -> String {
 ///
 /// # Errors
 ///
-/// Returns an error when an entry lacks a file or has a bad timestep.
+/// Returns an error when an entry lacks a file, has a bad or non-finite
+/// timestep, or the document exceeds [`MAX_PVD_ENTRIES`].
 pub fn parse_pvd(xml: &str) -> Result<Vec<PvdEntry>, String> {
     let mut entries = Vec::new();
     let mut rest = xml;
     while let Some(start) = rest.find("<DataSet") {
+        if entries.len() >= MAX_PVD_ENTRIES {
+            return Err(format!(
+                "PVD document exceeds maximum of {MAX_PVD_ENTRIES} DataSet entries"
+            ));
+        }
         let after = &rest[start..];
         let Some(tag_end) = after.find('>') else {
             break;
@@ -69,6 +105,9 @@ pub fn parse_pvd(xml: &str) -> Result<Vec<PvdEntry>, String> {
             .unwrap_or_else(|| "0".into())
             .parse()
             .map_err(|_| "PVD entry with bad timestep")?;
+        if !timestep.is_finite() {
+            return Err("PVD entry with non-finite timestep".into());
+        }
         let part: usize = attr("part")
             .unwrap_or_else(|| "0".into())
             .parse()
@@ -93,19 +132,20 @@ pub fn parse_pvd(xml: &str) -> Result<Vec<PvdEntry>, String> {
 ///
 /// # Errors
 ///
-/// Returns an error when a file cannot be resolved or parsed, parts of
-/// one step disagree, or timesteps repeat inconsistently.
+/// Returns an error when a file name is unsafe, a file cannot be resolved or
+/// parsed, parts of one step disagree, or timesteps repeat inconsistently.
 pub fn read_pvd(
     xml: &str,
     resolve: impl Fn(&str) -> Option<Vec<u8>>,
 ) -> Result<TimeSeries, String> {
     let mut entries = parse_pvd(xml)?;
-    entries.sort_by(|a, b| {
-        a.timestep
-            .partial_cmp(&b.timestep)
-            .unwrap_or(std::cmp::Ordering::Equal)
-            .then(a.part.cmp(&b.part))
-    });
+    for entry in &entries {
+        if !entry.timestep.is_finite() {
+            return Err("PVD entry with non-finite timestep".into());
+        }
+        check_sidecar_name(&entry.file)?;
+    }
+    entries.sort_by(|a, b| a.timestep.total_cmp(&b.timestep).then(a.part.cmp(&b.part)));
     let mut steps: Vec<DataSet> = Vec::new();
     let mut times: Vec<f64> = Vec::new();
     let mut index = 0;

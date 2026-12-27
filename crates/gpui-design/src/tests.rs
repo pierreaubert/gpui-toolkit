@@ -877,3 +877,41 @@ fn all_presets_meet_wcag_24px_control_height_floor() {
         );
     }
 }
+
+#[test]
+fn tailwind_json_escapes_control_characters() {
+    let mut ds = DesignSystem::neutral();
+    let raw = "Font\nLine2\r\t\x08\x0c\x00\x1fEnd";
+    ds.typography.font_family = raw.to_string();
+
+    let json = ds.to_tailwind_theme_json();
+    assert!(json.contains("\\n"));
+    assert!(json.contains("\\r"));
+    assert!(json.contains("\\t"));
+    assert!(json.contains("\\b"));
+    assert!(json.contains("\\f"));
+    assert!(json.contains("\\u0000"));
+    assert!(json.contains("\\u001f"));
+
+    let parsed: serde_json::Value = serde_json::from_str(&json).unwrap();
+    assert_eq!(parsed["typography.font_family"].as_str(), Some(raw));
+}
+
+#[test]
+fn conformance_validates_slider_heights_and_deduplicates_typography_scale() {
+    let mut ds = DesignSystem::apple_hig();
+    ds.layout.slider_height_compact = f32::NAN;
+    ds.layout.slider_height_normal = 0.0;
+    ds.typography.large_size = ds.typography.base_size - 1.0;
+
+    let report = ds.conformance_report(false);
+    assert!(!report.passed());
+    let ids: Vec<_> = report.findings.iter().map(|finding| finding.id).collect();
+    assert!(ids.contains(&"layout.slider_height_compact"));
+    assert!(ids.contains(&"layout.slider_height_normal"));
+    assert_eq!(
+        ids.iter().filter(|&&id| id == "typography.scale").count(),
+        1,
+        "typography.scale should only be reported once when dynamic_sizing is enabled"
+    );
+}

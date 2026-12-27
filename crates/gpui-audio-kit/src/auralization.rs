@@ -69,6 +69,8 @@ pub enum AuralizationError {
         /// Right channel length.
         right: usize,
     },
+    /// Attempted to load an impulse response into a read-only slot such as [`AuralizationSlot::Dry`].
+    ReadOnlySlot(AuralizationSlot),
 }
 
 impl std::fmt::Display for AuralizationError {
@@ -81,6 +83,13 @@ impl std::fmt::Display for AuralizationError {
             Self::NonFiniteSample => f.write_str("non-finite sample in auralization buffer"),
             Self::ChannelLengthMismatch { left, right } => {
                 write!(f, "stereo IR length mismatch: left={left}, right={right}")
+            }
+            Self::ReadOnlySlot(slot) => {
+                write!(
+                    f,
+                    "cannot load impulse response into read-only slot `{}`",
+                    slot.label()
+                )
             }
         }
     }
@@ -909,7 +918,7 @@ impl AuralizationDeck {
         spec: StereoImpulseSpec,
     ) -> Result<(), AuralizationError> {
         if slot == AuralizationSlot::Dry {
-            return Ok(());
+            return Err(AuralizationError::ReadOnlySlot(slot));
         }
         if spec.sample_rate_hz != self.sample_rate_hz {
             return Err(AuralizationError::InvalidSampleRate(spec.sample_rate_hz));
@@ -1136,5 +1145,17 @@ mod tests {
         deck.render_stereo(&mut l, &mut r);
         assert!(l.iter().all(|v| v.is_finite()));
         assert!(l.iter().any(|&v| v.abs() > 0.05));
+    }
+
+    #[test]
+    fn load_slot_rejects_dry_slot() {
+        let sr = 48_000u32;
+        let dry = vec![0.1_f32; 256];
+        let mut deck = AuralizationDeck::new(sr, dry.clone(), dry).unwrap();
+        let ir = StereoImpulseSpec::from_mono_ir("Dry overwrite", sr, vec![1.0]).unwrap();
+        assert_eq!(
+            deck.load_slot(AuralizationSlot::Dry, ir),
+            Err(AuralizationError::ReadOnlySlot(AuralizationSlot::Dry))
+        );
     }
 }

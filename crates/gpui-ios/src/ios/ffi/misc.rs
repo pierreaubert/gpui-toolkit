@@ -16,7 +16,9 @@ unsafe extern "C" {
 #[inline(never)]
 pub(crate) fn request_frame_for_window(window: &super::super::window::IosWindow) {
     objc::rc::autoreleasepool(|| {
-        if crate::accessibility::take_accessibility_snapshot_dirty() {
+        if crate::accessibility::is_assistive_technology_active()
+            && crate::accessibility::take_accessibility_snapshot_dirty()
+        {
             crate::ios::ffi::gpui_ios_refresh_accessibility();
         }
         window.pump_momentum();

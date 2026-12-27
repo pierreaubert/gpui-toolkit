@@ -14,6 +14,7 @@
 //! ```
 
 use crate::ComponentTheme;
+use crate::accessibility::{AccessibilityExt, AccessibilityNode, AriaProps, AriaRole};
 use crate::data_navigation::DataVirtualWindow;
 use crate::theme::ThemeExt;
 use gpui::prelude::{InteractiveElement, IntoElement, ParentElement, RenderOnce, Styled};
@@ -80,6 +81,8 @@ thread_local! {
         RefCell::new(FxHashMap::default());
 }
 
+const MAX_DRAG_LIST_DRAG_STATES: usize = 1024;
+
 /// A reorderable drag list component
 #[derive(gpui::IntoElement)]
 pub struct DragList {
@@ -91,6 +94,8 @@ pub struct DragList {
     on_reorder: Option<Rc<dyn Fn(usize, usize, &mut Window, &mut App) + 'static>>,
     virtual_window: Option<DataVirtualWindow>,
     virtual_row_height: Option<f32>,
+    aria_label: Option<SharedString>,
+    aria_role: Option<AriaRole>,
 }
 
 impl DragList {
@@ -105,6 +110,8 @@ impl DragList {
             on_reorder: None,
             virtual_window: None,
             virtual_row_height: None,
+            aria_label: None,
+            aria_role: None,
         }
     }
 
@@ -173,6 +180,18 @@ impl DragList {
         handler: impl Fn(usize, usize, &mut Window, &mut App) + 'static,
     ) -> Self {
         self.on_reorder = Some(Rc::new(handler));
+        self
+    }
+
+    /// Set an explicit accessible label
+    pub fn aria_label(mut self, label: impl Into<SharedString>) -> Self {
+        self.aria_label = Some(label.into());
+        self
+    }
+
+    /// Override the default ARIA role (`Listbox`)
+    pub fn aria_role(mut self, role: AriaRole) -> Self {
+        self.aria_role = Some(role);
         self
     }
 
@@ -277,9 +296,17 @@ impl DragList {
                 let list_id_down = list_id.clone();
                 row = row.on_mouse_down(MouseButton::Left, move |_event, window, _cx| {
                     DRAG_LIST_DRAG_STATE.with(|state| {
-                        state
-                            .borrow_mut()
-                            .insert((*list_id_down).clone(), (idx, None));
+                        let mut state = state.borrow_mut();
+                        if !state.contains_key(&*list_id_down) {
+                            while state.len() >= MAX_DRAG_LIST_DRAG_STATES {
+                                if let Some(key) = state.keys().next().cloned() {
+                                    state.remove(&key);
+                                } else {
+                                    break;
+                                }
+                            }
+                        }
+                        state.insert((*list_id_down).clone(), (idx, None));
                     });
                     window.refresh();
                 });
@@ -350,6 +377,15 @@ impl DragList {
 
 impl RenderOnce for DragList {
     fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
+        cx.register_accessible(AccessibilityNode {
+            element_id: self.id.clone(),
+            label: self
+                .aria_label
+                .clone()
+                .unwrap_or_else(|| "Reorderable list".into()),
+            props: AriaProps::with_role(self.aria_role.unwrap_or(AriaRole::Listbox)),
+        });
+
         let global_theme = cx.theme();
         let theme = DragListTheme::from(global_theme);
         self.build_with_theme(&theme)

@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 #![recursion_limit = "512"]
 #![allow(
     clippy::too_many_arguments,

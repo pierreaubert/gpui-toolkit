@@ -2157,8 +2157,9 @@ pub unsafe extern "C" fn Java_dev_gpui_mobile_GpuiMediaSession_nativeMediaSeek(
     position_ms: i64,
 ) {
     jni_boundary((), "nativeMediaSeek", || {
-        log::info!("nativeMediaSeek: {}ms", position_ms);
-        crate::packages::media_session::notify_seek(position_ms as u64);
+        let clamped_ms = position_ms.max(0) as u64;
+        log::info!("nativeMediaSeek: {}ms", clamped_ms);
+        crate::packages::media_session::notify_seek(clamped_ms);
     });
 }
 
@@ -2227,15 +2228,17 @@ pub unsafe extern "C" fn Java_dev_gpui_mobile_GpuiActivity_nativeSetThermalStatu
     _class: *mut std::ffi::c_void,
     status: jni::sys::jint,
 ) {
-    let Ok(status) = u32::try_from(status) else {
-        return;
-    };
-    if let Some(platform) = PLATFORM.get() {
-        platform.update_thermal_status_from_jni(status);
-        if let Some(window) = platform.primary_window() {
-            window.set_thermal_status(status);
+    jni_boundary((), "nativeSetThermalStatus", || {
+        let Ok(status) = u32::try_from(status) else {
+            return;
+        };
+        if let Some(platform) = PLATFORM.get() {
+            platform.update_thermal_status_from_jni(status);
+            if let Some(window) = platform.primary_window() {
+                window.set_thermal_status(status);
+            }
         }
-    }
+    });
 }
 
 /// Optional Java `Choreographer.FrameCallback` bridge for hosts that forward
@@ -2251,5 +2254,7 @@ pub unsafe extern "C" fn Java_dev_gpui_mobile_GpuiActivity_nativeOnVsync(
     _class: *mut std::ffi::c_void,
     frame_time_nanos: jni::sys::jlong,
 ) {
-    deliver_vsync_tick(frame_time_nanos);
+    jni_boundary((), "nativeOnVsync", || {
+        deliver_vsync_tick(frame_time_nanos);
+    });
 }

@@ -30,8 +30,9 @@ impl Serialize for DesignToken {
     }
 }
 
-/// `fmt::Write` adapter that escapes `\` and `"` directly into a target buffer
-/// without allocating intermediate `String`s.
+/// `fmt::Write` adapter that escapes JSON string characters (`\`, `"`, and
+/// control characters `< 0x20`) directly into a target buffer without
+/// allocating intermediate `String`s.
 struct JsonStringEscaper<'a>(&'a mut String);
 
 impl fmt::Write for JsonStringEscaper<'_> {
@@ -40,6 +41,14 @@ impl fmt::Write for JsonStringEscaper<'_> {
             match ch {
                 '\\' => self.0.push_str("\\\\"),
                 '"' => self.0.push_str("\\\""),
+                '\x08' => self.0.push_str("\\b"),
+                '\x0c' => self.0.push_str("\\f"),
+                '\n' => self.0.push_str("\\n"),
+                '\r' => self.0.push_str("\\r"),
+                '\t' => self.0.push_str("\\t"),
+                c if u32::from(c) < 0x20 => {
+                    write!(self.0, "\\u{:04x}", u32::from(c))?;
+                }
                 _ => self.0.push(ch),
             }
         }

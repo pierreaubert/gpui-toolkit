@@ -175,8 +175,11 @@ impl PythonAppIr {
         if let Some(miniapp) = &self.miniapp {
             miniapp.validate()?;
         }
-        for section in &self.sections {
-            section.validate()?;
+        {
+            let _document_scope = DocumentValidateScope::enter();
+            for section in &self.sections {
+                section.validate()?;
+            }
         }
         self.ensure_unique_ids()
     }
@@ -759,18 +762,59 @@ const MAX_UI_NODES: usize = 10_000;
 std::thread_local! {
     static VALIDATE_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static VALIDATE_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static VALIDATE_DOC_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Document-level scope for `PythonAppIr::validate`; keeps `VALIDATE_COUNT`
+/// accumulating across all sections and resets it when the outermost
+/// document validation finishes (including on error).
+struct DocumentValidateScope;
+
+impl DocumentValidateScope {
+    fn enter() -> Self {
+        VALIDATE_DOC_DEPTH.with(|doc_depth| {
+            let prev = doc_depth.get();
+            if prev == 0 {
+                VALIDATE_COUNT.with(|count| count.set(0));
+            }
+            doc_depth.set(prev + 1);
+        });
+        Self
+    }
+}
+
+impl Drop for DocumentValidateScope {
+    fn drop(&mut self) {
+        VALIDATE_DOC_DEPTH.with(|doc_depth| {
+            let next = doc_depth.get().saturating_sub(1);
+            doc_depth.set(next);
+            if next == 0 {
+                VALIDATE_DEPTH.with(|depth| {
+                    if depth.get() == 0 {
+                        VALIDATE_COUNT.with(|count| count.set(0));
+                    }
+                });
+            }
+        });
+    }
 }
 
 /// Depth scope for `UiNode::validate`; resets the node budget when
-/// the outermost validation finishes (including on error).
+/// the outermost validation finishes (including on error), unless a
+/// `DocumentValidateScope` spans multiple sections.
 struct ValidateScope;
 
 impl Drop for ValidateScope {
     fn drop(&mut self) {
         VALIDATE_DEPTH.with(|depth| {
-            depth.set(depth.get() - 1);
-            if depth.get() == 0 {
-                VALIDATE_COUNT.with(|count| count.set(0));
+            let next = depth.get().saturating_sub(1);
+            depth.set(next);
+            if next == 0 {
+                VALIDATE_DOC_DEPTH.with(|doc_depth| {
+                    if doc_depth.get() == 0 {
+                        VALIDATE_COUNT.with(|count| count.set(0));
+                    }
+                });
             }
         });
     }
@@ -5451,6 +5495,53 @@ mod tests {
         UiNode::Divider(SimpleNode::default())
             .validate()
             .expect("budget reset after error");
+    }
+
+    #[test]
+    fn document_node_cap_applies_across_all_sections() {
+        let make_section = |id: &str, child_count: usize| UiSection {
+            id: id.into(),
+            label: id.into(),
+            content: UiNode::Vstack(StackNode {
+                children: vec![UiNode::Divider(SimpleNode::default()); child_count],
+                ..StackNode::default()
+            }),
+        };
+
+        // Two sections of 5,000 nodes each (1 Vstack + 4,999 Dividers) hit
+        // exactly MAX_UI_NODES across the document and must validate.
+        let at_limit = PythonAppIr {
+            schema_version: PYTHON_APP_IR_SCHEMA_VERSION,
+            title: "At limit".into(),
+            width: None,
+            height: None,
+            sidebar_title: "Sections".into(),
+            sidebar_subtitle: String::new(),
+            miniapp: None,
+            serial_reducer: false,
+            tick_interval: None,
+            sections: vec![make_section("s1", 4_999), make_section("s2", 4_999)],
+        };
+        at_limit
+            .validate()
+            .expect("10,000 total nodes across two sections must validate");
+
+        // Adding one more node pushes the document total to 10,001 even though
+        // each individual section stays well below MAX_UI_NODES.
+        let over_limit = PythonAppIr {
+            sections: vec![make_section("s1", 4_999), make_section("s2", 5_000)],
+            ..at_limit.clone()
+        };
+        let error = over_limit.validate().unwrap_err();
+        assert!(
+            matches!(&error, UiIrError::InvalidPatch { message } if message.contains("exceeds maximum")),
+            "{error:?}"
+        );
+
+        // Subsequent validation starts with a fresh document budget.
+        at_limit
+            .validate()
+            .expect("document budget resets after validation failure");
     }
 
     #[test]

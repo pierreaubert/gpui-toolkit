@@ -21,6 +21,8 @@
 //! [`input`] holds the DOM mapping tables as pure functions with host-side
 //! unit tests; [`host`] (wasm only) owns the live DOM objects.
 
+#![cfg_attr(not(target_family = "wasm"), forbid(unsafe_code))]
+
 pub mod input;
 
 #[cfg(any(target_family = "wasm", test))]

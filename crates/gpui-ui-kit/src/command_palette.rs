@@ -14,6 +14,7 @@
 //! .on_select(|id, window, cx| { /* handle selection */ })
 //! ```
 use crate::ComponentTheme;
+use crate::accessibility::{AccessibilityExt, AccessibilityNode, AriaProps, AriaRole, AriaState};
 use crate::data_navigation::{DataNavigationAction, DataNavigationState};
 use crate::theme::ThemeExt;
 use gpui::prelude::{
@@ -223,6 +224,8 @@ pub struct CommandPalette {
     on_highlight_change: Option<Box<dyn Fn(usize, &mut Window, &mut App) + 'static>>,
     on_select: Option<Box<dyn Fn(SharedString, &mut Window, &mut App) + 'static>>,
     on_dismiss: Option<Box<dyn Fn(&mut Window, &mut App) + 'static>>,
+    aria_label: Option<SharedString>,
+    aria_role: Option<AriaRole>,
 }
 
 impl CommandPalette {
@@ -252,6 +255,8 @@ impl CommandPalette {
             on_highlight_change: None,
             on_select: None,
             on_dismiss: None,
+            aria_label: None,
+            aria_role: None,
         }
     }
 
@@ -313,6 +318,18 @@ impl CommandPalette {
     /// Called when the palette is dismissed
     pub fn on_dismiss(mut self, handler: impl Fn(&mut Window, &mut App) + 'static) -> Self {
         self.on_dismiss = Some(Box::new(handler));
+        self
+    }
+
+    /// Set an explicit accessible label
+    pub fn aria_label(mut self, label: impl Into<SharedString>) -> Self {
+        self.aria_label = Some(label.into());
+        self
+    }
+
+    /// Override the default ARIA role (`Dialog`)
+    pub fn aria_role(mut self, role: AriaRole) -> Self {
+        self.aria_role = Some(role);
         self
     }
 
@@ -728,6 +745,15 @@ impl RenderOnce for CommandPalette {
                 .clone();
             self.focus_handle = Some(handle);
         }
+        cx.register_accessible(AccessibilityNode {
+            element_id: self.id.clone(),
+            label: self
+                .aria_label
+                .clone()
+                .unwrap_or_else(|| self.placeholder.clone()),
+            props: AriaProps::with_role(self.aria_role.unwrap_or(AriaRole::Dialog))
+                .state(AriaState::Modal),
+        });
         let global_theme = cx.theme();
         let theme = CommandPaletteTheme::from(global_theme);
         self.build_with_theme(&theme, cx)

@@ -17,10 +17,11 @@ pub const SOTF_THIRD_PARTIES_GIT_URL: &str = "https://github.com/pierreaubert/so
 
 /// Environment override pointing at an explicit sotf-3rdparties checkout.
 ///
-/// When set, [`sotf_third_parties_dir`] returns it verbatim. This covers
-/// developers working from a local clone, e.g. inside the `all_of_sotf`
-/// monorepo; standalone checkouts fall back to the cargo git checkout at
-/// the `Cargo.lock`-pinned revision.
+/// When set and containing [`SOTF_THIRD_PARTIES_PROBE_PATH`],
+/// [`sotf_third_parties_dir`] returns it instead of scanning Cargo git
+/// checkouts. This covers developers working from a local clone, e.g. inside
+/// the `all_of_sotf` monorepo; standalone checkouts fall back to the cargo git
+/// checkout at the `Cargo.lock`-pinned revision.
 pub const SOTF_THIRD_PARTIES_DIR_ENV: &str = "SOTF_3RDPARTIES_DIR";
 
 /// Directory prefix cargo uses for the sotf-3rdparties git checkouts.
@@ -35,10 +36,26 @@ const SOTF_THIRD_PARTIES_CHECKOUT_PREFIX: &str = "sotf-3rdparties-";
 /// mistaken for the dependency source.
 const SOTF_THIRD_PARTIES_PROBE_PATH: &str = "gpui/crates/gpui/VENDORED.md";
 
+/// Return `candidate` only when it contains the expected provenance probe file.
+fn validated_third_parties_dir(candidate: PathBuf) -> Option<PathBuf> {
+    candidate
+        .join(SOTF_THIRD_PARTIES_PROBE_PATH)
+        .is_file()
+        .then_some(candidate)
+}
+
+/// Return true when a Cargo checkout revision directory name is a valid
+/// prefix of `locked_rev` (at least 7 characters so short or empty directory
+/// names never match spuriously).
+fn revision_dir_matches(locked_rev: &str, dir_name: &str) -> bool {
+    dir_name.len() >= 7 && locked_rev.starts_with(dir_name)
+}
+
 /// Locate the local sotf-3rdparties checkout backing this workspace.
 ///
 /// Resolution order:
-/// 1. [`SOTF_THIRD_PARTIES_DIR_ENV`] when set.
+/// 1. [`SOTF_THIRD_PARTIES_DIR_ENV`] when set and containing
+///    `gpui/crates/gpui/VENDORED.md`.
 /// 2. The cargo git checkout (`$CARGO_HOME/git/checkouts/sotf-3rdparties-*/…`)
 ///    matching the revision pinned in the workspace `Cargo.lock`.
 ///
@@ -54,7 +71,7 @@ const SOTF_THIRD_PARTIES_PROBE_PATH: &str = "gpui/crates/gpui/VENDORED.md";
 /// ```
 pub fn sotf_third_parties_dir() -> Option<PathBuf> {
     if let Some(dir) = std::env::var_os(SOTF_THIRD_PARTIES_DIR_ENV) {
-        return Some(PathBuf::from(dir));
+        return validated_third_parties_dir(PathBuf::from(dir));
     }
     let rev = cargo_lock_third_parties_rev()?;
     for cargo_home in cargo_home_candidates().into_iter().flatten() {
@@ -77,11 +94,10 @@ pub fn sotf_third_parties_dir() -> Option<PathBuf> {
                 let Some(dir_name) = dir_name.to_str() else {
                     continue;
                 };
-                if !rev.starts_with(dir_name) {
+                if !revision_dir_matches(rev, dir_name) {
                     continue;
                 }
-                let candidate = revision.path();
-                if candidate.join(SOTF_THIRD_PARTIES_PROBE_PATH).is_file() {
+                if let Some(candidate) = validated_third_parties_dir(revision.path()) {
                     return Some(candidate);
                 }
             }
@@ -338,7 +354,7 @@ const VENDORED_PATCHES: &[VendoredPatch] = &[
         review_cadence_days: 90,
         removal_condition: "Remove when the workspace tracks upstream gpui without local patch-table overrides.",
         delta_evidence_command: "git diff v1.25.2 -- gpui/crates/gpui",
-        local_ref: "0.2.3 script-vendored at Zed v1.25.2",
+        local_ref: "0.2.4 script-vendored at Zed v1.25.2",
         status: VendoredPatchStatus::ActivePatch,
         maintenance: VendoredPatchMaintenance::ScriptVendored,
         reason: "Core GPUI UI framework snapshot.",
@@ -1006,5 +1022,22 @@ source = "git+https://github.com/pierreaubert/sotf-3rdparties#gpui-revision"
         assert!(markdown.contains("script-vendored"));
         assert!(markdown.contains("hand-maintained"));
         assert!(markdown.contains("94b0f28166665e8fd2f53ff6d268a14955c82269"));
+    }
+
+    #[test]
+    fn revision_dir_matches_requires_at_least_seven_chars() {
+        let locked_rev = "e2bd32ed1594103ad31a77b79ae078ff0cf8f395";
+        assert!(!revision_dir_matches(locked_rev, ""));
+        assert!(!revision_dir_matches(locked_rev, "e"));
+        assert!(!revision_dir_matches(locked_rev, "e2bd32"));
+        assert!(revision_dir_matches(locked_rev, "e2bd32e"));
+        assert!(revision_dir_matches(locked_rev, locked_rev));
+        assert!(!revision_dir_matches(locked_rev, "0000000"));
+    }
+
+    #[test]
+    fn validated_third_parties_dir_rejects_directories_without_probe_file() {
+        let missing_probe = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        assert_eq!(validated_third_parties_dir(missing_probe), None);
     }
 }

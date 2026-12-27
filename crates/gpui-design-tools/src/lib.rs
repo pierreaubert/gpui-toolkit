@@ -1,13 +1,19 @@
 //! Toolkit-owned design token import/export and conformance helpers.
 
+#![forbid(unsafe_code)]
+
 use anyhow::{Context, Result, anyhow, bail};
 use gpui_design::{DesignConformanceMatrix, DesignTokenExport};
 use serde::Serialize;
 use serde_json::Value;
 use std::borrow::Cow;
 use std::collections::BTreeMap;
-use std::io::Write as _;
+use std::collections::btree_map::Entry;
+use std::io::{Read as _, Write as _};
 use std::path::Path;
+
+/// Maximum accepted byte length for untrusted design token JSON documents.
+pub const MAX_DESIGN_JSON_BYTES: usize = 16 * 1024 * 1024;
 
 /// Current schema version for `DesignTokenValidationReport` JSON output.
 pub const DESIGN_TOKEN_VALIDATION_REPORT_SCHEMA_VERSION: u32 = 1;
@@ -293,11 +299,48 @@ pub fn export_design_tokens_with_options(
     }
 }
 
+fn check_json_size(input: &str, label: &str) -> Result<()> {
+    if input.len() > MAX_DESIGN_JSON_BYTES {
+        bail!(
+            "{label} exceeds maximum allowed size of {MAX_DESIGN_JSON_BYTES} bytes ({} bytes)",
+            input.len()
+        );
+    }
+    Ok(())
+}
+
+fn read_bounded_to_string(path: &Path) -> Result<String> {
+    let file = std::fs::File::open(path).with_context(|| format!("read {}", path.display()))?;
+    let max_bytes = MAX_DESIGN_JSON_BYTES as u64;
+    if let Ok(meta) = file.metadata()
+        && meta.len() > max_bytes
+    {
+        bail!(
+            "{} exceeds maximum allowed size of {MAX_DESIGN_JSON_BYTES} bytes ({} bytes)",
+            path.display(),
+            meta.len()
+        );
+    }
+    let mut limited = file.take(max_bytes + 1);
+    let mut bytes = Vec::new();
+    limited
+        .read_to_end(&mut bytes)
+        .with_context(|| format!("read {}", path.display()))?;
+    if bytes.len() > MAX_DESIGN_JSON_BYTES {
+        bail!(
+            "{} exceeds maximum allowed size of {MAX_DESIGN_JSON_BYTES} bytes",
+            path.display()
+        );
+    }
+    String::from_utf8(bytes).with_context(|| format!("{} is not valid UTF-8", path.display()))
+}
+
 /// Import and validate a design token document.
 pub fn import_design_tokens(
     input: &str,
     format: DesignTokenFormat,
 ) -> Result<ImportedDesignTokens> {
+    check_json_size(input, "design token JSON")?;
     let raw: Value = serde_json::from_str(input).context("parse design token JSON")?;
     let (preset_count, token_count, findings) = match format {
         DesignTokenFormat::StyleDictionaryJson => inspect_token_value(&raw),
@@ -322,6 +365,7 @@ pub fn validate_design_tokens(
     format: DesignTokenFormat,
     render_markdown: bool,
 ) -> Result<DesignTokenValidationReport> {
+    check_json_size(input, "design token JSON")?;
     let raw: Value = serde_json::from_str(input).context("parse design token JSON")?;
     let (preset_count, token_count, findings) = match format {
         DesignTokenFormat::StyleDictionaryJson => inspect_token_value(&raw),
@@ -438,8 +482,7 @@ pub fn import_design_tokens_from_path(
     path: &Path,
     format: DesignTokenFormat,
 ) -> Result<ImportedDesignTokens> {
-    let input =
-        std::fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
+    let input = read_bounded_to_string(path)?;
     import_design_tokens(&input, format)
 }
 
@@ -449,8 +492,7 @@ pub fn validate_design_tokens_from_path(
     format: DesignTokenFormat,
     render_markdown: bool,
 ) -> Result<DesignTokenValidationReport> {
-    let input =
-        std::fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
+    let input = read_bounded_to_string(path)?;
     validate_design_tokens(&input, format, render_markdown)
 }
 
@@ -795,6 +837,8 @@ pub fn diff_design_tokens(
     new: &str,
     format: DesignTokenFormat,
 ) -> Result<DesignTokenDiff> {
+    check_json_size(old, "old design token JSON")?;
+    check_json_size(new, "new design token JSON")?;
     let old_raw: Value = serde_json::from_str(old).context("parse old design token JSON")?;
     let new_raw: Value = serde_json::from_str(new).context("parse new design token JSON")?;
     let (old_map, new_map) = match format {
@@ -813,10 +857,8 @@ pub fn diff_design_tokens_from_paths(
     new: &Path,
     format: DesignTokenFormat,
 ) -> Result<DesignTokenDiff> {
-    let old_input =
-        std::fs::read_to_string(old).with_context(|| format!("read {}", old.display()))?;
-    let new_input =
-        std::fs::read_to_string(new).with_context(|| format!("read {}", new.display()))?;
+    let old_input = read_bounded_to_string(old)?;
+    let new_input = read_bounded_to_string(new)?;
     diff_design_tokens(&old_input, &new_input, format)
 }
 
@@ -827,11 +869,13 @@ fn flatten_style_dictionary(raw: &Value) -> Result<BTreeMap<String, (&str, &str)
         .and_then(Value::as_array)
         .context("diff requires Style Dictionary JSON with a root.presets array")?;
     let mut map = BTreeMap::new();
-    for preset in presets {
+    for (preset_index, preset) in presets.iter().enumerate() {
         let preset_id = preset
             .get("preset_id")
             .and_then(Value::as_str)
-            .unwrap_or("unknown");
+            .with_context(|| {
+                format!("diff requires presets[{preset_index}].preset_id to be a string")
+            })?;
         let tokens = preset
             .get("tokens")
             .and_then(Value::as_array)
@@ -842,19 +886,27 @@ fn flatten_style_dictionary(raw: &Value) -> Result<BTreeMap<String, (&str, &str)
             let name = token.get("name").and_then(Value::as_str).with_context(|| {
                 format!("diff requires every token in preset '{preset_id}' to have a string name")
             })?;
-            let value = token
-                .get("value")
-                .and_then(Value::as_str)
-                .unwrap_or_default();
+            let value = token.get("value").and_then(Value::as_str).with_context(|| {
+                format!("diff requires token '{preset_id}/{name}' to have a string value")
+            })?;
             let token_type = token
                 .get("token_type")
                 .and_then(Value::as_str)
-                .unwrap_or_default();
+                .with_context(|| {
+                    format!("diff requires token '{preset_id}/{name}' to have a string token_type")
+                })?;
             let mut key = String::with_capacity(preset_id.len() + 1 + name.len());
             key.push_str(preset_id);
             key.push('/');
             key.push_str(name);
-            map.insert(key, (value, token_type));
+            match map.entry(key) {
+                Entry::Occupied(entry) => {
+                    bail!("duplicate design token '{}'", entry.key());
+                }
+                Entry::Vacant(entry) => {
+                    entry.insert((value, token_type));
+                }
+            }
         }
     }
     Ok(map)
@@ -890,8 +942,15 @@ fn flatten_dtcg_node<'a>(
         let token_type = object
             .get("$type")
             .and_then(Value::as_str)
-            .unwrap_or_default();
-        map.insert(path.clone(), (value, token_type));
+            .with_context(|| format!("diff requires DTCG leaf '{path}.$type' to be a string"))?;
+        match map.entry(path.clone()) {
+            Entry::Occupied(entry) => {
+                bail!("duplicate DTCG design token '{}'", entry.key());
+            }
+            Entry::Vacant(entry) => {
+                entry.insert((value, token_type));
+            }
+        }
     }
     let base_len = path.len();
     for (key, child) in object {
@@ -1913,5 +1972,99 @@ mod tests {
         let parsed: Value = serde_json::from_str(&json).unwrap();
         assert_eq!(parsed["p"]["color"]["$value"], "#fff");
         assert_eq!(parsed["p"]["color"]["hover"]["$value"], "#eee");
+    }
+
+    #[test]
+    fn rejects_oversized_design_token_json_inputs() {
+        let oversized = " ".repeat(MAX_DESIGN_JSON_BYTES + 1);
+        let import_err =
+            import_design_tokens(&oversized, DesignTokenFormat::StyleDictionaryJson).unwrap_err();
+        assert!(import_err.to_string().contains("exceeds maximum allowed size"));
+
+        let validate_err =
+            validate_design_tokens(&oversized, DesignTokenFormat::StyleDictionaryJson, false)
+                .unwrap_err();
+        assert!(
+            validate_err
+                .to_string()
+                .contains("exceeds maximum allowed size")
+        );
+
+        let diff_err =
+            diff_design_tokens(&oversized, "{}", DesignTokenFormat::StyleDictionaryJson)
+                .unwrap_err();
+        assert!(diff_err.to_string().contains("exceeds maximum allowed size"));
+
+        let path = std::env::temp_dir().join(format!(
+            "gpui-design-tools-oversized-test-{}.json",
+            std::process::id()
+        ));
+        let file = std::fs::File::create(&path).unwrap();
+        file.set_len((MAX_DESIGN_JSON_BYTES + 1) as u64).unwrap();
+        drop(file);
+
+        let path_err =
+            import_design_tokens_from_path(&path, DesignTokenFormat::StyleDictionaryJson)
+                .unwrap_err();
+        std::fs::remove_file(&path).unwrap();
+        assert!(path_err.to_string().contains("exceeds maximum allowed size"));
+    }
+
+    #[test]
+    fn diff_rejects_duplicate_keys_and_missing_required_fields() {
+        let valid = r#"{"presets": []}"#;
+
+        let dup_sd = r#"{"presets": [
+            {"preset_id": "a", "tokens": [
+                {"name": "dup", "path": ["dup"], "value": "1", "token_type": "string"},
+                {"name": "dup", "path": ["dup"], "value": "2", "token_type": "string"}
+            ]}
+        ]}"#;
+        let err =
+            diff_design_tokens(dup_sd, valid, DesignTokenFormat::StyleDictionaryJson).unwrap_err();
+        assert!(err.to_string().contains("duplicate design token 'a/dup'"));
+
+        let missing_preset_id = r#"{"presets": [
+            {"tokens": [{"name": "x", "path": ["x"], "value": "1", "token_type": "string"}]}
+        ]}"#;
+        let err = diff_design_tokens(
+            missing_preset_id,
+            valid,
+            DesignTokenFormat::StyleDictionaryJson,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("preset_id to be a string"));
+
+        let missing_value = r#"{"presets": [
+            {"preset_id": "a", "tokens": [{"name": "x", "path": ["x"], "token_type": "string"}]}
+        ]}"#;
+        let err = diff_design_tokens(
+            missing_value,
+            valid,
+            DesignTokenFormat::StyleDictionaryJson,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("string value"));
+
+        let missing_type = r#"{"presets": [
+            {"preset_id": "a", "tokens": [{"name": "x", "path": ["x"], "value": "1"}]}
+        ]}"#;
+        let err =
+            diff_design_tokens(missing_type, valid, DesignTokenFormat::StyleDictionaryJson)
+                .unwrap_err();
+        assert!(err.to_string().contains("string token_type"));
+
+        let missing_dtcg_type = r#"{"a": {"x": {"$value": "1"}}}"#;
+        let err =
+            diff_design_tokens(missing_dtcg_type, "{}", DesignTokenFormat::W3cDtcgJson)
+                .unwrap_err();
+        assert!(err.to_string().contains("$type"));
+
+        let dup_dtcg = r#"{"a": {"b.c": {"$value": "1", "$type": "string"}, "b": {"c": {"$value": "2", "$type": "string"}}}}"#;
+        let err = diff_design_tokens(dup_dtcg, "{}", DesignTokenFormat::W3cDtcgJson).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("duplicate DTCG design token 'a.b.c'")
+        );
     }
 }

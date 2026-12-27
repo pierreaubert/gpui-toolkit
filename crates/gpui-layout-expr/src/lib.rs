@@ -33,7 +33,9 @@ mod validate;
 #[doc(inline)]
 pub use canonical::{canonical_layout, layout_node_count};
 #[doc(inline)]
-pub use parser::{MAX_EXPANDED_NODES, ParseError, column_for_offset, parse_layout};
+pub use parser::{
+    MAX_EXPANDED_NODES, MAX_INPUT_BYTES, ParseError, column_for_offset, parse_layout,
+};
 #[doc(inline)]
 pub use registry::{
     CustomComponent, CustomComponents, CustomRegistryError, resolve_layout, validate_layout_with,
@@ -78,16 +80,16 @@ pub struct LayoutAttr {
 /// Collect explicit IDs so emitters can avoid them when assigning automatic IDs.
 #[must_use]
 pub fn explicit_layout_ids(nodes: &[LayoutNode]) -> std::collections::HashSet<String> {
-    fn collect(nodes: &[LayoutNode], ids: &mut std::collections::HashSet<String>) {
-        for node in nodes {
-            if let Some(id) = &node.id {
-                ids.insert(id.clone());
-            }
-            collect(&node.children, ids);
+    let mut ids = std::collections::HashSet::new();
+    let mut stack: Vec<&LayoutNode> = nodes.iter().rev().collect();
+    while let Some(node) = stack.pop() {
+        if let Some(id) = &node.id {
+            ids.insert(id.clone());
+        }
+        for child in node.children.iter().rev() {
+            stack.push(child);
         }
     }
-    let mut ids = std::collections::HashSet::new();
-    collect(nodes, &mut ids);
     ids
 }
 
@@ -122,3 +124,48 @@ examples:
   H > (I#name[label=\"Name\"] + B\"Go\")
   V[g6] > (Hd\"Analytics\"[level=2] + H[g2] > Tx.lg\"$42k\")
 ";
+
+#[cfg(test)]
+mod tests {
+    use super::{LayoutNode, explicit_layout_ids};
+
+    #[test]
+    fn explicit_layout_ids_walks_deep_trees_iteratively() {
+        let mut node = LayoutNode {
+            name: "B".to_owned(),
+            id: Some("leaf".to_owned()),
+            modifier: None,
+            payload: Some("Go".to_owned()),
+            attrs: Vec::new(),
+            repeat: 1,
+            children: Vec::new(),
+            offset: 0,
+        };
+        for depth in 0..1_000 {
+            node = LayoutNode {
+                name: "V".to_owned(),
+                id: if depth == 500 {
+                    Some("mid".to_owned())
+                } else if depth == 999 {
+                    Some("root".to_owned())
+                } else {
+                    None
+                },
+                modifier: None,
+                payload: None,
+                attrs: Vec::new(),
+                repeat: 1,
+                children: vec![node],
+                offset: 0,
+            };
+        }
+        let nodes = vec![node];
+        let ids = explicit_layout_ids(&nodes);
+        assert_eq!(ids.len(), 3);
+        assert!(ids.contains("root"));
+        assert!(ids.contains("mid"));
+        assert!(ids.contains("leaf"));
+        // Avoid recursive Vec drop of the 1000-deep tree itself.
+        std::mem::forget(nodes);
+    }
+}

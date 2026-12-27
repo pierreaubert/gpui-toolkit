@@ -24,6 +24,8 @@
 //! No platform code, no GPU code, no GPUI dependency: bindings translate
 //! native handles and events at their boundary and drive these policies.
 
+#![deny(unsafe_code)]
+
 mod debounce;
 mod ffi;
 mod owned_registry;

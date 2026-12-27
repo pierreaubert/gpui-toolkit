@@ -2,13 +2,13 @@
 
 * **Author:** Pierre F. Aubert and contributors
 * **Date:** 2026-12-27
-* **Version:** 1.0.0
+* **Version:** 1.0.1
 * **Feature:** [specs/001-foundation-governance/spec.md](../spec.md)
 
 ## Content and SDK contract quality { #content-quality }
 
 - [x] Scope boundaries separate Partition `001` (`gpui-profiler`, `gpui-release-gates`, `gpui-toolkit`, and workspace governance) from downstream partitions `002` through `010`
-- [x] Public Rust contracts, feature flags, report schema identifiers, and FFI allowlists match `HEAD` (`4eb7665a`, workspace `0.12.0`)
+- [x] Public Rust contracts, feature flags, report schema identifiers, and FFI allowlists match `HEAD` (`3a6f15ee`, workspace `0.12.0`, Workstream 1 remediation applied)
 - [x] Passes `writing-kit` (`human-readable-docs` + `precise-technical-writing` + `audit_doc.py`) with zero reported issues
 - [x] All mandatory SDK specification template sections are completed
 

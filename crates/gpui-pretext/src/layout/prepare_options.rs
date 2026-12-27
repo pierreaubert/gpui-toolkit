@@ -6,7 +6,9 @@ use super::types::PreparedText;
 use super::types::PreparedTextWithSegments;
 use super::types::measure_analysis;
 use super::types::measure_analysis_with_cache;
-use crate::analysis::{AnalysisProfile, WhiteSpaceMode, analyze_text};
+use crate::analysis::{
+    AnalysisProfile, AnalyzeBudgetError, WhiteSpaceMode, analyze_text, analyze_text_bounded,
+};
 use crate::measurement::{EngineProfile, MeasureCache, TextMeasure};
 
 #[derive(Debug, Clone, Copy)]
@@ -100,23 +102,23 @@ fn analyze_with_budget<F: FnMut() -> bool>(
     let analysis_profile = AnalysisProfile {
         carry_cjk_after_closing_quote: profile.carry_cjk_after_closing_quote,
     };
-    let analysis = analyze_text(text, &analysis_profile, options.white_space);
-    if analysis.grapheme_count > budget.max_graphemes {
-        return Err(TextPrepareError::GraphemesExceeded {
-            limit: budget.max_graphemes,
-            actual: analysis.grapheme_count,
-        });
-    }
-    if cancelled() {
-        return Err(TextPrepareError::Cancelled);
-    }
-    if analysis.len() > budget.max_segments {
-        return Err(TextPrepareError::SegmentsExceeded {
-            limit: budget.max_segments,
-            actual: analysis.len(),
-        });
-    }
-    Ok(analysis)
+    analyze_text_bounded(
+        text,
+        &analysis_profile,
+        options.white_space,
+        budget.max_graphemes,
+        budget.max_segments,
+        cancelled,
+    )
+    .map_err(|err| match err {
+        AnalyzeBudgetError::GraphemesExceeded { limit, actual } => {
+            TextPrepareError::GraphemesExceeded { limit, actual }
+        }
+        AnalyzeBudgetError::SegmentsExceeded { limit, actual } => {
+            TextPrepareError::SegmentsExceeded { limit, actual }
+        }
+        AnalyzeBudgetError::Cancelled => TextPrepareError::Cancelled,
+    })
 }
 
 /// Prepare text for layout. Segments and measures the text once.
@@ -494,5 +496,86 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(error, TextPrepareError::Cancelled);
+    }
+
+    #[test]
+    fn bounded_prepare_aborts_early_on_grapheme_segment_and_cancel_limits() {
+        use std::cell::Cell;
+
+        struct CountingMeasure(Cell<usize>);
+        impl TextMeasure for CountingMeasure {
+            fn measure_width(&self, text: &str) -> f64 {
+                self.0.set(self.0.get() + 1);
+                text.len() as f64
+            }
+        }
+
+        let large = "word ".repeat(10_000);
+        let measure = CountingMeasure(Cell::new(0));
+
+        // Early grapheme abort: stops well before scanning all 50,000 graphemes
+        // and never enters measurement.
+        let err = prepare_with_budget(
+            &large,
+            &measure,
+            &EngineProfile::default(),
+            &PrepareOptions::default(),
+            TextBudget::new(1_000_000, 10, 100_000),
+        )
+        .unwrap_err();
+        match err {
+            TextPrepareError::GraphemesExceeded { limit, actual } => {
+                assert_eq!(limit, 10);
+                assert!(actual > 10 && actual < 100, "actual={actual}");
+            }
+            other => panic!("expected GraphemesExceeded, got {other:?}"),
+        }
+        assert_eq!(measure.0.get(), 0);
+
+        // Early segment abort: stops well before scanning all 20,000 segments.
+        let err = prepare_with_budget(
+            &large,
+            &measure,
+            &EngineProfile::default(),
+            &PrepareOptions::default(),
+            TextBudget::new(1_000_000, 1_000_000, 10),
+        )
+        .unwrap_err();
+        match err {
+            TextPrepareError::SegmentsExceeded { limit, actual } => {
+                assert_eq!(limit, 10);
+                assert!(actual > 10 && actual < 100, "actual={actual}");
+            }
+            other => panic!("expected SegmentsExceeded, got {other:?}"),
+        }
+        assert_eq!(measure.0.get(), 0);
+
+        // Numeric run that merges down to 1 final segment must still succeed
+        // under a tight `max_segments = 1` budget.
+        let ok = prepare_with_budget(
+            "1,000,000.50",
+            &Measure,
+            &EngineProfile::default(),
+            &PrepareOptions::default(),
+            TextBudget::new(64, 64, 1),
+        );
+        assert!(ok.is_ok(), "merged single segment should fit: {ok:?}");
+
+        // Mid-analysis cancellation aborts before measuring any segment.
+        let mut checks = 0usize;
+        let err = super::prepare_with_budget_and_cancel(
+            &large,
+            &measure,
+            &EngineProfile::default(),
+            &PrepareOptions::default(),
+            TextBudget::unlimited(),
+            || {
+                checks += 1;
+                checks >= 3
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err, TextPrepareError::Cancelled);
+        assert_eq!(measure.0.get(), 0);
     }
 }

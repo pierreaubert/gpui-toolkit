@@ -23,6 +23,11 @@ pub(crate) const MAX_DEPTH: usize = 256;
 /// repeat bombs such as `((((B"x")*100)*100)*100)*100` or `(B"x")*9999999999`.
 pub const MAX_EXPANDED_NODES: usize = 4096;
 
+/// Maximum input byte length accepted by [`parse_layout`].
+///
+/// Rejects oversized expressions at entry before scanning or descending.
+pub const MAX_INPUT_BYTES: usize = 256 * 1024;
+
 /// Syntax failure with source position.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParseError {
@@ -70,8 +75,9 @@ pub fn column_for_offset(text: &str, offset: usize) -> usize {
 ///
 /// # Errors
 ///
-/// Returns [`ParseError`] for empty input, malformed nodes, bad
-/// repeats, unterminated groups, or trailing input.
+/// Returns [`ParseError`] for empty input, input exceeding
+/// [`MAX_INPUT_BYTES`], malformed nodes, bad repeats, unterminated
+/// groups, or trailing input.
 ///
 /// # Examples
 ///
@@ -83,6 +89,16 @@ pub fn column_for_offset(text: &str, offset: usize) -> usize {
 /// assert_eq!(nodes[0].children.len(), 1);
 /// ```
 pub fn parse_layout(text: &str) -> Result<Vec<LayoutNode>, ParseError> {
+    if text.len() > MAX_INPUT_BYTES {
+        return Err(ParseError {
+            offset: 0,
+            column: 1,
+            message: format!(
+                "input length {} exceeds maximum of {MAX_INPUT_BYTES} bytes",
+                text.len()
+            ),
+        });
+    }
     let mut parser = Parser {
         bytes: text.as_bytes(),
         offset: 0,
@@ -309,6 +325,7 @@ impl Parser<'_> {
             children: Vec::new(),
             offset,
         };
+        let mut seen_repeat = false;
         loop {
             self.skip_ws();
             match self.peek() {
@@ -340,9 +357,10 @@ impl Parser<'_> {
                     node.attrs = self.parse_attrs()?;
                 }
                 Some(b'*') => {
-                    if node.repeat != 1 {
+                    if seen_repeat {
                         return Err(self.error("duplicate '*N'"));
                     }
+                    seen_repeat = true;
                     node.repeat = self.parse_repeat_suffix()?;
                 }
                 _ => return Ok(node),
@@ -628,6 +646,40 @@ mod tests {
             assert!(
                 err.message.contains("exceeds maximum") || err.message.contains("out of range"),
                 "unexpected error for {hostile}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn enforces_max_input_bytes_at_entry() {
+        use super::MAX_INPUT_BYTES;
+
+        let mut at_limit = " ".repeat(MAX_INPUT_BYTES - 1);
+        at_limit.push('V');
+        assert_eq!(at_limit.len(), MAX_INPUT_BYTES);
+        let nodes = parse_layout(&at_limit).expect("input at MAX_INPUT_BYTES must parse");
+        assert_eq!(nodes.len(), 1);
+        assert_eq!(nodes[0].name, "V");
+
+        let mut over_limit = " ".repeat(MAX_INPUT_BYTES);
+        over_limit.push('V');
+        assert_eq!(over_limit.len(), MAX_INPUT_BYTES + 1);
+        let err = parse_layout(&over_limit).unwrap_err();
+        assert_eq!(err.offset, 0);
+        assert_eq!(err.column, 1);
+        assert!(err.message.contains("exceeds maximum"), "{err}");
+    }
+
+    #[test]
+    fn rejects_duplicate_repeat_suffix_including_repeat_one() {
+        let ok = parse_layout("B\"x\"*1").unwrap();
+        assert_eq!(ok[0].repeat, 1);
+
+        for invalid in ["B\"x\"*1*2", "B\"x\"*1*1", "B\"x\"*2*1"] {
+            let err = parse_layout(invalid).unwrap_err();
+            assert!(
+                err.message.contains("duplicate '*N'"),
+                "unexpected error for {invalid}: {err}"
             );
         }
     }

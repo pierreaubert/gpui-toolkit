@@ -55,7 +55,12 @@ pub(crate) fn validate_grid_dimensions(
     grid_width: usize,
     grid_height: usize,
 ) -> Result<(), ChartError> {
-    let expected = grid_width * grid_height;
+    let Some(expected) = grid_width.checked_mul(grid_height) else {
+        return Err(ChartError::InvalidData {
+            field: "grid dimensions",
+            reason: "width * height overflows usize",
+        });
+    };
     if z.len() != expected {
         return Err(ChartError::GridDimensionMismatch {
             z_len: z.len(),

@@ -7,7 +7,7 @@
 
 ## Platform-neutral core contract (`gpui-foreign-parent`) { #core-contract }
 
-`crates/gpui-foreign-parent` (`publish = false`, dependencies `web-time` and `log` only) defines the shared single-thread and multi-thread policies for every foreign-parent host binding. Only `src/ffi.rs` contains `unsafe` blocks.
+`crates/gpui-foreign-parent` (`publish = false`, dependencies `web-time` and `log` only) defines the shared single-thread and multi-thread policies for every foreign-parent host binding. The crate declares `#![deny(unsafe_code)]` with `#![allow(unsafe_code)]` confined to `src/ffi.rs`.
 
 ```rust
 pub const DEFAULT_FRAME_MIN_INTERVAL: std::time::Duration = std::time::Duration::from_millis(4);
@@ -124,7 +124,7 @@ pub unsafe fn gpui_au_create_with<V: gpui::Render + 'static>(
 ) -> *mut AuContext;
 ```
 
-Binary `AuFullState` wire layout (all fields little-endian, 12-byte header followed by `8 * count` payload bytes):
+Binary `AuFullState` wire layout (all fields little-endian, 12-byte header followed by exactly `8 * count` payload bytes, with any trailing bytes rejected via `AuStateError::TrailingBytes`):
 
 ```text
 Offset  Size  Type   Field
@@ -195,7 +195,7 @@ pub unsafe fn gpui_win_create_with<V: gpui::Render + 'static>(
 
 ## Browser page-owned canvas contracts (`gpui-web-foreign`) { #web-contract }
 
-`crates/gpui-web-foreign` (`publish = false`, zero `unsafe` blocks) exposes portable DOM normalization tables (`input`) on every host and WebAssembly ([WASM](#glossary-wasm))-only `host` exports (`#[wasm_bindgen]`) plus the `ForeignRenderer` provider trait. Until the contract-§16 `gpui_web` fork provider lands, `create_editor` runs headless and counts attempted frames as dropped. Re-entrant provider calls serialize FIFO through `SerializedProvider` with hard limits (`MAX_PENDING = 256`, `MAX_PENDING_BYTES = 1 MiB`, `MAX_DRAIN_WORK = 256`).
+`crates/gpui-web-foreign` (`publish = false`, `#![forbid(unsafe_code)]`) exposes portable DOM normalization tables (`input`) on every host and WebAssembly ([WASM](#glossary-wasm))-only `host` exports (`#[wasm_bindgen]`) plus the `ForeignRenderer` provider trait. Until the contract-§16 `gpui_web` fork provider lands, `create_editor` runs headless and counts attempted frames as dropped. Re-entrant provider calls serialize FIFO through `SerializedProvider` with hard limits (`MAX_PENDING = 256`, `MAX_PENDING_BYTES = 1 MiB`, `MAX_DRAIN_WORK = 256`).
 
 ```rust
 // target_family = "wasm" (crates/gpui-web-foreign/src/host.rs)
@@ -248,10 +248,10 @@ All 24 symbols are declared in `crates/gpui-au/include/gpui_au.h` and wrapped in
 | `gpui_au_parameter_count` | `(*mut AuContext) -> usize` | Any thread | Returns `0` for null/stale token |
 | `gpui_au_parameter_value` | `(*mut AuContext, u32 id, bool *ok) -> f32` | Any thread (RT-safe `<= 256` instances) | Returns `0.0` and sets `*ok = false` (when non-null) on null/unknown ID |
 | `gpui_au_parameter_set` | `(*mut AuContext, u32 id, f32 value) -> bool` | Any thread (RT-safe only with 0 observers) | Clamps finite value; ignores NaN/inf; returns `false` on null/unknown ID |
-| `gpui_au_parameter_register` | `(*mut AuContext, u32 id, f32 min, f32 max, f32 def, const char *name) -> bool` | Non-RT thread | Null `name` defaults to `"param-{id}"`; returns `false` on duplicate ID or invalid range |
-| `gpui_au_frame_stats` | `(*mut AuContext, usize *dropped, usize *coalesced)` | Main thread | Null context leaves out-pointers untouched; optional out-pointers |
+| `gpui_au_parameter_register` | `(*mut AuContext, u32 id, f32 min, f32 max, f32 def, const char *name) -> bool` | Non-RT thread | Null or invalid-UTF-8 `name` defaults to `"param-{id}"`; returns `false` on duplicate ID or invalid range |
+| `gpui_au_frame_stats` | `(*mut AuContext, usize *dropped, usize *coalesced)` | Main thread | Null, stale, unresolved, or wrong-thread context leaves out-pointers untouched; optional out-pointers |
 | `gpui_au_save_state` | `(*mut AuContext, u8 *out, usize capacity, usize *written) -> usize` | Any thread | Two-phase `fill_out_buffer` query/fill; returns `0` for null/stale token |
-| `gpui_au_load_state` | `(*mut AuContext, const u8 *data, usize len) -> bool` | Non-RT thread | Validates `"AUP1"` v1 header and entry cap; returns `false` on null or corrupt buffer |
+| `gpui_au_load_state` | `(*mut AuContext, const u8 *data, usize len) -> bool` | Non-RT thread | Validates `"AUP1"` v1 header, entry cap, and exact byte length (rejects trailing bytes); returns `false` on null or corrupt buffer |
 
 Note: `gpui-au` exports 24 symbols when counting all four IME functions alongside lifecycle (2), render/focus (4), pointer (5), key (2), parameters (4), stats (1), and state (2) — 24 `#[unsafe(no_mangle)]` C exports total in `crates/gpui-au/src/ffi.rs` and `include/gpui_au.h`.
 
@@ -288,7 +288,7 @@ Note: each Linux backend exports 11 symbols (22 C ABI exports total across `gpui
 | `gpui_win_resize` | `(*mut WinContext, f32 w, f32 h, f32 scale)` | Short-circuits identical geometry; verifies convergence via `GetClientRect` |
 | `gpui_win_set_active` | `(*mut WinContext, u8 is_active)` | Transition-only focus update (`is_active != 0`) |
 | `gpui_win_set_hovered` | `(*mut WinContext, u8 is_hovered)` | Transition-only hover update (`is_hovered != 0`) |
-| `gpui_win_frame_stats` | `(*mut WinContext, *mut usize dropped, *mut usize coalesced)` | Null/unknown context leaves out-pointers untouched |
+| `gpui_win_frame_stats` | `(*mut WinContext, *mut usize dropped, *mut usize coalesced)` | Null, stale, unresolved, or wrong-thread context leaves out-pointers untouched |
 | `gpui_win_child_hwnd` | `(*mut WinContext) -> *mut c_void` | Returns child `HWND` for host z-order/show/hide plumbing, or null |
 
 ## Annex C: Glossary and acronyms { #annex-c-glossary }

@@ -125,11 +125,13 @@ pub struct DependencyHygieneReport {
 }
 
 impl DependencyHygieneReport {
-    /// Return true only when every dependency hygiene check is release-ready.
+    /// Return true only when every dependency hygiene check is release-ready
+    /// and no release-blocking advisory remains in triage.
     pub fn all_release_ready(self) -> bool {
         self.checks
             .iter()
             .all(|check| check.status.is_release_ready())
+            && self.blocking_advisories().next().is_none()
     }
 
     /// Return checks that still block an external release claim.
@@ -480,5 +482,24 @@ mod tests {
         assert!(markdown.contains("quick-xml"));
         assert!(markdown.contains(">=0.41.0"));
         assert!(markdown.contains("vendored_patch_manifest"));
+    }
+
+    #[test]
+    fn release_blocking_advisory_forces_not_release_ready() {
+        const BLOCKING_ADVISORIES: &[DependencyAdvisoryTriage] = &[DependencyAdvisoryTriage {
+            advisory_id: "RUSTSEC-9999-0001",
+            crate_name: "example-crate",
+            affected_versions: "0.1.0",
+            status: DependencyAdvisoryTriageStatus::ReleaseBlocking,
+            affected_path: "example -> dep",
+            current_decision: "Unresolved vulnerability.",
+            required_action: "Upgrade before release.",
+        }];
+        let mut report = dependency_hygiene_report();
+        report.advisory_triage = BLOCKING_ADVISORIES;
+
+        assert!(report.blocking_checks().next().is_none());
+        assert_eq!(report.blocking_advisories().count(), 1);
+        assert!(!report.all_release_ready());
     }
 }

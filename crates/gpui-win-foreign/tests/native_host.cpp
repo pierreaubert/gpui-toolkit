@@ -10,6 +10,7 @@
 
 #define NOMINMAX
 #include <windows.h>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 
@@ -49,7 +50,7 @@ int main() {
     const auto child_of = symbol<HWND (*)(void *)>(dll, "gpui_win_child_hwnd");
     const auto resize = symbol<void (*)(void *, float, float, float)>(dll, "gpui_win_resize");
     const auto frame = symbol<void (*)(void *)>(dll, "gpui_win_request_frame");
-    const auto activate = symbol<void (*)(void *, bool)>(dll, "gpui_win_set_active");
+    const auto activate = symbol<void (*)(void *, std::uint8_t)>(dll, "gpui_win_set_active");
     HWND parent = CreateWindowExW(0, L"STATIC", L"SOTF editor QA", WS_OVERLAPPEDWINDOW,
                                   0, 0, 800, 600, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
     require(parent != nullptr, "created native host HWND");
@@ -94,8 +95,8 @@ int main() {
     resize(context, 300.0f, 180.0f, 1.5f);
     pump();
     check_size(child, 450, 270, "later resize superseded the queued size");
-    activate(context, true);
-    activate(context, false);
+    activate(context, 1);
+    activate(context, 0);
     destroy(context);
     require(child_of(context) == nullptr && !IsWindow(child), "detach destroyed native child");
     require(IsWindow(parent), "host survived detach");

@@ -40,6 +40,7 @@ thread_local! {
 }
 
 const VERTICAL_SLIDER_FOCUS_HANDLE_CAPACITY: usize = 256;
+const VERTICAL_SLIDER_TRACK_BOUNDS_CAPACITY: usize = 1024;
 
 mod calculate;
 mod misc;
@@ -802,11 +803,14 @@ fn build_track(element_id: ElementId, track_id: ElementId, layout: &TrackLayout)
                 let h: f32 = bounds.size.height.into();
                 VERTICAL_SLIDER_TRACK_BOUNDS.with(|map| {
                     let mut map = map.borrow_mut();
-                    if map.len() >= VERTICAL_SLIDER_FOCUS_HANDLE_CAPACITY
-                        && !map.contains_key(&element_id)
-                        && let Some(evicted) = map.keys().next().cloned()
-                    {
-                        map.remove(&evicted);
+                    if !map.contains_key(&element_id) {
+                        while map.len() >= VERTICAL_SLIDER_TRACK_BOUNDS_CAPACITY {
+                            if let Some(evicted) = map.keys().next().cloned() {
+                                map.remove(&evicted);
+                            } else {
+                                break;
+                            }
+                        }
                     }
                     map.insert(element_id.clone(), (oy, h));
                 });

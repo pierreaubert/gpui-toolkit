@@ -82,14 +82,36 @@ pub struct MeshBvh {
     nodes: Vec<BvhNode>,
 }
 
+const MAX_BVH_DEPTH: usize = 64;
+
 impl MeshBvh {
     /// Construct a BVH over triangle surface `positions` and `triangles`.
+    ///
+    /// Triangles referencing out-of-range vertex indices are ignored so
+    /// malformed caller input cannot trigger out-of-bounds panics.
     #[must_use]
     pub fn build(positions: &[[f64; 3]], triangles: &[[u32; 3]], leaf_face_ids: &[u32]) -> Self {
-        let mut tri_order: Vec<usize> = (0..triangles.len()).collect();
+        let mut tri_order: Vec<usize> = triangles
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, tri)| {
+                tri.iter()
+                    .all(|&vi| (vi as usize) < positions.len())
+                    .then_some(idx)
+            })
+            .collect();
         let mut nodes = Vec::new();
-        if !triangles.is_empty() {
-            Self::build_node(positions, triangles, &mut tri_order, 0, triangles.len(), &mut nodes);
+        if !tri_order.is_empty() {
+            let valid_len = tri_order.len();
+            Self::build_node(
+                positions,
+                triangles,
+                &mut tri_order,
+                0,
+                valid_len,
+                0,
+                &mut nodes,
+            );
         }
         Self {
             positions: positions.to_vec(),
@@ -157,13 +179,16 @@ impl MeshBvh {
         tri_order: &mut [usize],
         start: usize,
         end: usize,
+        depth: usize,
         nodes: &mut Vec<BvhNode>,
     ) -> usize {
         let mut min = [f64::INFINITY; 3];
         let mut max = [f64::NEG_INFINITY; 3];
         for &ti in &tri_order[start..end] {
             for &vi in &triangles[ti] {
-                let p = positions[vi as usize];
+                let Some(&p) = positions.get(vi as usize) else {
+                    continue;
+                };
                 for axis in 0..3 {
                     min[axis] = min[axis].min(p[axis]);
                     max[axis] = max[axis].max(p[axis]);
@@ -180,7 +205,7 @@ impl MeshBvh {
             start,
             count,
         });
-        if count <= 4 {
+        if count <= 4 || depth >= MAX_BVH_DEPTH {
             return idx;
         }
         let extents = [max[0] - min[0], max[1] - min[1], max[2] - min[2]];
@@ -191,16 +216,33 @@ impl MeshBvh {
         } else {
             2
         };
+        let half = count / 2;
         let slice = &mut tri_order[start..end];
-        slice.sort_by(|&a, &b| {
+        slice.select_nth_unstable_by(half, |&a, &b| {
             let ca = tri_center_axis(positions, triangles[a], axis);
             let cb = tri_center_axis(positions, triangles[b], axis);
             ca.total_cmp(&cb)
         });
-        let mid = start + count / 2;
+        let mid = start + half;
         nodes[idx].count = 0;
-        let left = Self::build_node(positions, triangles, tri_order, start, mid, nodes);
-        let right = Self::build_node(positions, triangles, tri_order, mid, end, nodes);
+        let left = Self::build_node(
+            positions,
+            triangles,
+            tri_order,
+            start,
+            mid,
+            depth + 1,
+            nodes,
+        );
+        let right = Self::build_node(
+            positions,
+            triangles,
+            tri_order,
+            mid,
+            end,
+            depth + 1,
+            nodes,
+        );
         nodes[idx].left = left;
         nodes[idx].right = right;
         idx
@@ -307,7 +349,7 @@ mod tests {
         assert!((hit.distance - 2.0).abs() < 1e-9);
     }
 
-    #[cfg(feature = "gpu")]
+    #[cfg(all(feature = "gpu", not(target_family = "wasm")))]
     #[test]
     fn picking_id_wgsl_compiles_on_real_wgpu_device() {
         let instance = wgpu::Instance::default();

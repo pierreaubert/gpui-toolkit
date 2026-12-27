@@ -827,7 +827,11 @@ impl PlatformWindow for AuWindow {
         };
         let Some(renderer) = slot.as_mut() else {
             self.dropped_frames.fetch_add(1, Ordering::Relaxed);
-            if !self.view.is_null() {
+            // Only re-arm dirty when lazy renderer init is still pending/re-armed;
+            // if `WgpuRenderer::new` already consumed `pending_gpu_init` and failed,
+            // stay idle until `handle_resize` re-arms it instead of spinning every
+            // `CVDisplayLink` tick forever.
+            if !self.view.is_null() && self.pending_gpu_init.get().is_some() {
                 self.mark_dirty();
             }
             return;
@@ -1058,6 +1062,22 @@ mod tests {
         window.draw(&Scene::default());
         assert_eq!(window.dropped_frames(), 1);
         assert!(window.gpu_specs().is_none());
+    }
+
+    #[test]
+    fn draw_after_failed_renderer_init_does_not_rearm_dirty_spin() {
+        let mut window = empty_window();
+        // Simulate a non-null host view whose lazy `WgpuRenderer::new` attempt
+        // already consumed `pending_gpu_init` and failed (`pending_gpu_init` is
+        // `None` and `renderer` is `None`).
+        window.view = std::ptr::dangling_mut();
+        window.needs_render.store(false, Ordering::Release);
+        window.draw(&Scene::default());
+        assert_eq!(window.dropped_frames(), 1);
+        assert!(
+            !window.needs_render.load(Ordering::Acquire),
+            "permanent renderer init failure must not re-arm dirty on every tick"
+        );
     }
 
     #[test]

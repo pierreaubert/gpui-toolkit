@@ -2268,8 +2268,125 @@ impl GpuRenderer {
             .field(gpui_mesh::Association::Point, field_name)
             .and_then(gpui_mesh::Field::as_scalar)
             .ok_or_else(|| SceneError::FieldNotFound(field_name.to_owned()))?;
+        let limits = crate::GpuUploadLimits::default();
+        let device_limits = self.device.limits();
+        let max_buf = device_limits.max_buffer_size;
+        let max_storage = device_limits.max_storage_buffer_binding_size.min(max_buf);
+
+        let mut total_tets: usize = 0;
+        for cell in 0..dataset.cell_count() {
+            let kind = dataset.cells.types[cell];
+            let nodes = dataset.cells.cell(cell).unwrap_or(&[]);
+            total_tets = total_tets
+                .checked_add(gpui_mesh::tetrahedra(kind, nodes).len())
+                .ok_or(SceneError::ResourceLimit {
+                    resource: "marching tets count",
+                    requested: u64::MAX,
+                    limit: u64::from(u32::MAX),
+                })?;
+        }
+        let tet_count = u32::try_from(total_tets).map_err(|_| SceneError::ResourceLimit {
+            resource: "marching tets count",
+            requested: total_tets as u64,
+            limit: u64::from(u32::MAX),
+        })?;
+        let default_tris = total_tets
+            .checked_mul(2)
+            .ok_or(SceneError::ResourceLimit {
+                resource: "marching tets triangles",
+                requested: u64::MAX,
+                limit: limits.max_resource_bytes,
+            })?;
+        let max_tris = max_output_triangles.max(default_tris).max(2);
+        let max_vertices_usize = max_tris.checked_mul(3).ok_or(SceneError::ResourceLimit {
+            resource: "marching tets vertices",
+            requested: u64::MAX,
+            limit: u64::from(u32::MAX),
+        })?;
+        let max_vertices =
+            u32::try_from(max_vertices_usize).map_err(|_| SceneError::ResourceLimit {
+                resource: "marching tets vertices",
+                requested: max_vertices_usize as u64,
+                limit: u64::from(u32::MAX),
+            })?;
+
+        let pos_scalar_bytes =
+            (dataset.point_count() as u64)
+                .checked_mul(16)
+                .ok_or(SceneError::ResourceLimit {
+                    resource: "marching tets position/scalar buffer bytes",
+                    requested: u64::MAX,
+                    limit: max_storage,
+                })?;
+        let tet_indices_bytes =
+            (total_tets.max(1) as u64)
+                .checked_mul(16)
+                .ok_or(SceneError::ResourceLimit {
+                    resource: "marching tets index buffer bytes",
+                    requested: u64::MAX,
+                    limit: max_storage,
+                })?;
+        let out_vertices_bytes =
+            u64::from(max_vertices)
+                .checked_mul(32)
+                .ok_or(SceneError::ResourceLimit {
+                    resource: "marching tets output vertex buffer bytes",
+                    requested: u64::MAX,
+                    limit: max_storage,
+                })?;
+        let out_indices_bytes =
+            u64::from(max_vertices)
+                .checked_mul(4)
+                .ok_or(SceneError::ResourceLimit {
+                    resource: "marching tets output index buffer bytes",
+                    requested: u64::MAX,
+                    limit: max_storage,
+                })?;
+
+        for (bytes, resource) in [
+            (pos_scalar_bytes, "marching tets position/scalar buffer bytes"),
+            (tet_indices_bytes, "marching tets index buffer bytes"),
+            (out_vertices_bytes, "marching tets output vertex buffer bytes"),
+            (out_indices_bytes, "marching tets output index buffer bytes"),
+        ] {
+            if bytes > max_storage {
+                return Err(SceneError::ResourceLimit {
+                    resource,
+                    requested: bytes,
+                    limit: max_storage,
+                }
+                .into());
+            }
+        }
+        let total_resource_bytes = pos_scalar_bytes
+            .checked_add(tet_indices_bytes)
+            .and_then(|v| v.checked_add(out_vertices_bytes))
+            .and_then(|v| v.checked_add(out_indices_bytes))
+            .and_then(|v| v.checked_add(32 + 20 + SCENE_UNIFORM_SIZE as u64))
+            .ok_or(SceneError::ResourceLimit {
+                resource: "marching tets GPU upload bytes",
+                requested: u64::MAX,
+                limit: limits.max_resource_bytes,
+            })?;
+        if total_resource_bytes > limits.max_resource_bytes {
+            return Err(SceneError::ResourceLimit {
+                resource: "marching tets GPU upload bytes",
+                requested: total_resource_bytes,
+                limit: limits.max_resource_bytes,
+            }
+            .into());
+        }
+
         let center = dataset.bounds().map_or([0.0; 3], |b| b.center());
-        let mut pos_scalar = Vec::with_capacity(dataset.point_count() * 4);
+        let pos_scalar_len = dataset
+            .point_count()
+            .checked_mul(4)
+            .ok_or(SceneError::ResourceLimit {
+                resource: "marching tets position/scalar elements",
+                requested: u64::MAX,
+                limit: limits.max_resource_bytes,
+            })?;
+        let mut pos_scalar = Vec::with_capacity(pos_scalar_len);
         for (p, &s) in dataset.positions.iter().zip(scalars) {
             pos_scalar.extend_from_slice(&[
                 (p[0] - center[0]) as f32,
@@ -2278,7 +2395,15 @@ impl GpuRenderer {
                 s as f32,
             ]);
         }
-        let mut tet_indices = Vec::new();
+        let tet_indices_len = total_tets
+            .max(1)
+            .checked_mul(4)
+            .ok_or(SceneError::ResourceLimit {
+                resource: "marching tets index elements",
+                requested: u64::MAX,
+                limit: limits.max_resource_bytes,
+            })?;
+        let mut tet_indices = Vec::with_capacity(tet_indices_len);
         for cell in 0..dataset.cell_count() {
             let kind = dataset.cells.types[cell];
             let nodes = dataset.cells.cell(cell).unwrap_or(&[]);
@@ -2286,12 +2411,9 @@ impl GpuRenderer {
                 tet_indices.extend_from_slice(&tet);
             }
         }
-        let tet_count = (tet_indices.len() / 4) as u32;
         if tet_indices.is_empty() {
             tet_indices.extend_from_slice(&[0u32; 4]);
         }
-        let max_tris = max_output_triangles.max((tet_count as usize) * 2).max(2);
-        let max_vertices = u32::try_from(max_tris * 3).unwrap_or(u32::MAX / 2);
 
         let compute_uniforms = self.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("marching tets uniforms"),
@@ -2311,13 +2433,13 @@ impl GpuRenderer {
         });
         let out_vertices = self.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("marching tets out_vertices"),
-            size: u64::from(max_vertices) * 32,
+            size: out_vertices_bytes,
             usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::STORAGE,
             mapped_at_creation: false,
         });
         let out_indices = self.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("marching tets out_indices"),
-            size: u64::from(max_vertices) * 4,
+            size: out_indices_bytes,
             usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::STORAGE,
             mapped_at_creation: false,
         });
@@ -3066,11 +3188,66 @@ impl GpuRenderer {
         steps: u32,
         step_size: f32,
     ) -> Result<Vec<f32>, GpuRenderError> {
-        let count = (width as usize)
-            .checked_mul(height as usize)
-            .ok_or(SceneError::InvalidSize(width, height))?;
-        if width == 0 || height == 0 || vel_xy.len() != count {
+        const MAX_LIC_STEPS: u32 = 4096;
+        if steps > MAX_LIC_STEPS {
+            return Err(SceneError::ResourceLimit {
+                resource: "LIC integration steps",
+                requested: u64::from(steps),
+                limit: u64::from(MAX_LIC_STEPS),
+            }
+            .into());
+        }
+        if !step_size.is_finite() {
+            return Err(SceneError::InvalidMaterial("LIC step_size must be finite").into());
+        }
+        // Live GPU storage per pixel: velocity (8B) + noise (4B) + output (4B) + readback (4B).
+        let count = RenderLimits::default().pixel_count(width, height, 20)?;
+        if vel_xy.len() != count {
             return Err(SceneError::InvalidSize(width, height).into());
+        }
+        let device_limits = self.device.limits();
+        let max_buf = device_limits.max_buffer_size;
+        let max_storage = device_limits.max_storage_buffer_binding_size.min(max_buf);
+        let vel_bytes = (count as u64)
+            .checked_mul(8)
+            .ok_or(SceneError::ResourceLimit {
+                resource: "LIC velocity buffer bytes",
+                requested: u64::MAX,
+                limit: max_storage,
+            })?;
+        let out_bytes = (count as u64)
+            .checked_mul(4)
+            .ok_or(SceneError::ResourceLimit {
+                resource: "LIC output buffer bytes",
+                requested: u64::MAX,
+                limit: max_storage,
+            })?;
+        if vel_bytes > max_storage {
+            return Err(SceneError::ResourceLimit {
+                resource: "LIC velocity buffer bytes",
+                requested: vel_bytes,
+                limit: max_storage,
+            }
+            .into());
+        }
+        if out_bytes > max_storage {
+            return Err(SceneError::ResourceLimit {
+                resource: "LIC output buffer bytes",
+                requested: out_bytes,
+                limit: max_storage,
+            }
+            .into());
+        }
+        let groups_x = width.div_ceil(8);
+        let groups_y = height.div_ceil(8);
+        let max_groups = device_limits.max_compute_workgroups_per_dimension;
+        if groups_x > max_groups || groups_y > max_groups {
+            return Err(SceneError::ResourceLimit {
+                resource: "LIC compute workgroups",
+                requested: u64::from(groups_x.max(groups_y)),
+                limit: u64::from(max_groups),
+            }
+            .into());
         }
         let noise: Vec<f32> = (0..count)
             .map(|idx| {
@@ -3082,7 +3259,12 @@ impl GpuRenderer {
                 (x as f32) / (u32::MAX as f32)
             })
             .collect();
-        let mut vel_flat = Vec::with_capacity(count * 2);
+        let vel_flat_len = count.checked_mul(2).ok_or(SceneError::ResourceLimit {
+            resource: "LIC velocity elements",
+            requested: u64::MAX,
+            limit: max_storage,
+        })?;
+        let mut vel_flat = Vec::with_capacity(vel_flat_len);
         for v in vel_xy {
             vel_flat.extend_from_slice(v);
         }
@@ -3107,7 +3289,6 @@ impl GpuRenderer {
             contents: bytemuck::cast_slice(&noise),
             usage: wgpu::BufferUsages::STORAGE,
         });
-        let out_bytes = (count * 4) as u64;
         let out_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("lic out"),
             size: out_bytes,
@@ -3152,7 +3333,7 @@ impl GpuRenderer {
         });
         pass.set_pipeline(pipeline);
         pass.set_bind_group(0, &bg, &[]);
-        pass.dispatch_workgroups(width.div_ceil(8), height.div_ceil(8), 1);
+        pass.dispatch_workgroups(groups_x, groups_y, 1);
         drop(pass);
         encoder.copy_buffer_to_buffer(&out_buf, 0, &readback, 0, out_bytes);
         self.queue.submit([encoder.finish()]);

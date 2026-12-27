@@ -2,7 +2,7 @@
 
 * **Author:** Pierre F. Aubert and contributors
 * **Date:** 2026-12-27
-* **Version:** 1.0.0
+* **Version:** 1.1.0
 * **Partition:** `003-layout-text-input`
 
 ## Layout expressions contract (`gpui-layout-expr`) { #layout-expr-contract }
@@ -11,6 +11,7 @@
 
 ```rust
 pub const MAX_EXPANDED_NODES: usize = 4096;
+pub const MAX_INPUT_BYTES: usize = 256 * 1024;
 pub const GRAMMAR: &str = "...";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -122,12 +123,17 @@ pub struct ContainerNode<'a> {
 pub enum LayoutNode<'a> { Slot(SlotNode<'a>), Container(ContainerNode<'a>) }
 
 pub struct LayoutPreferences<'a> { /* O(1) ratio & collapse maps */ }
+pub struct TextMeasureCacheStats {
+    pub retained_bytes: usize,
+    pub high_water_bytes: usize,
+    pub evictions: u64,
+}
 pub struct TextMeasureCache { /* 4 MiB ClockMap vertical/horizontal text cache */ }
 impl TextMeasureCache {
     pub fn new() -> Self;
     pub fn clear(&mut self);
     pub fn trim(&mut self);
-    pub fn stats(&self) -> TextMeasureCacheStats; // Note: struct not re-exported at root (GAP-003)
+    pub fn stats(&self) -> TextMeasureCacheStats;
 }
 
 // Primary solvers (prefer RetainedLayoutSolver / solve_tree_into on frame-rate paths)
@@ -163,7 +169,7 @@ pub fn benchmark_cases() -> &'static [BenchmarkCase];
 
 ## Multiline text measurement and line breaking contract (`gpui-pretext`) { #pretext-contract }
 
-`crates/gpui-pretext` has zero GPU-accelerated User Interface ([GPUI](#glossary-gpui)) dependencies, uses `unicode-segmentation`, `unicode-bidi`, and `hashbrown`, targets native and WebAssembly ([WASM](#glossary-wasm)) platforms, and sets `publish = false` pending wave-1 `gpui-profiler` publication.
+`crates/gpui-pretext` declares `#![forbid(unsafe_code)]`, has zero GPU-accelerated User Interface ([GPUI](#glossary-gpui)) dependencies, uses `unicode-segmentation`, `unicode-bidi`, and `hashbrown`, targets native and WebAssembly ([WASM](#glossary-wasm)) platforms, and sets `publish = false` pending wave-1 `gpui-profiler` publication.
 
 ```rust
 pub const DEFAULT_MEASURE_CACHE_CAPACITY: usize = 4096;
@@ -251,7 +257,7 @@ pub fn benchmark_baseline_report() -> BenchmarkBaselineReport;
 
 ## Keybinding presets and discovery contract (`gpui-keybinding`) { #keybinding-contract }
 
-`crates/gpui-keybinding` (`publish = false`, source-beta) depends on `gpui`, `serde`, and `serde_json`. `KeybindingRegistry` is single-thread UI-affine (`!Sync`) and backs cached discovery queries with `Rc<[T]>` slices. Cache budgets and Python surface dispositions appear in [Annex B](#annex-b-caps-and-caches) and [Annex C](#annex-c-reports-and-parity).
+`crates/gpui-keybinding` declares `#![forbid(unsafe_code)]`, sets `publish = false` (source-beta), and depends on `gpui`, `serde`, and `serde_json`. `KeybindingRegistry` is single-thread UI-affine (`!Sync`) and backs cached discovery queries with `Rc<[T]>` slices. Cache budgets and Python surface dispositions appear in [Annex B](#annex-b-caps-and-caches) and [Annex C](#annex-c-reports-and-parity).
 
 ```rust
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
@@ -299,6 +305,9 @@ impl KeybindingRegistry {
     pub fn keybinding_hints_cached(&self, preset: KeymapPreset, prefix: &str) -> Rc<[KeybindingHint]>;
 }
 
+pub const MAX_USER_OVERRIDES_JSON_BYTES: usize = 1024 * 1024;
+pub const MAX_USER_OVERRIDES_COUNT: usize = 4096;
+
 pub fn parse_user_overrides(json: &str) -> Result<Vec<DocumentedKeybinding>, serde_json::Error>;
 pub fn serialize_user_overrides(bindings: &[DocumentedKeybinding]) -> Result<String, serde_json::Error>;
 pub fn apply_user_overrides(base: Vec<DocumentedKeybinding>, overrides: Vec<DocumentedKeybinding>) -> Vec<DocumentedKeybinding>;
@@ -338,16 +347,19 @@ pub fn navigation_mappings(preset: KeymapPreset) -> &'static [NavigationMapping]
 
 | Crate | Constant / structure | Limit | Eviction / behavior |
 | :--- | :--- | :--- | :--- |
+| `gpui-layout-expr` | `MAX_INPUT_BYTES` (`parser.rs`) | `256 KiB` | Rejects oversized expressions at entry before scanning or descending |
 | `gpui-layout-expr` | `MAX_DEPTH` (`parser.rs`, `validate.rs`, `registry.rs`) | `256` levels | Rejects deeper chains, groups, or programmatic trees with error |
 | `gpui-layout-expr` | `MAX_EXPANDED_NODES` | `4096` nodes | Checked arithmetic rejects combinatorial repeats during parse and validate |
 | `gpui-builder` | `CHILD_INFO_POOL_CAP` | `16` vectors | Thread-local recursion scratch pool drops excess vectors |
+| `gpui-builder` | `MAX_CHASSIS_SCRATCH_CAPACITY` (`CHASSIS_*_SCRATCH`) | `1024` elements | Oversized transient chassis scratch buffers drop on return |
 | `gpui-builder` | `FreezeMask` / `FractionalList` / `IndexList` inline threshold | `64` children | Zero heap allocation up to 64 children; `Flex` switches to O(f log f) sort above 64 |
 | `gpui-builder` | `TextMeasureCache` (`ClockMap`) | `64` measures, `128` texts/measure, `4 MiB` bytes | Deterministic Second-Chance Clock eviction; ephemeral keys purged per solve |
-| `gpui-pretext` | `MeasureCache` default budget | `4096` entries, `4 MiB` bytes | Intrusive O(1) Second-Chance Clock eviction; oversized items unretained |
-| `gpui-pretext` | `TextBudget::default()` | `16 MiB` bytes, `4,000,000` graphemes, `1,000,000` segments | Returns `TextPrepareError` on exceeded limits or cancellation |
+| `gpui-pretext` | `MeasureCache` default budget (including TLS `PREPARE_MEASURE_CACHE`) | `4096` entries, `4 MiB` bytes | Intrusive O(1) Second-Chance Clock eviction; oversized items unretained; `trim_measurement_scratch()` clears TLS instance |
+| `gpui-pretext` | `TextBudget::default()` | `16 MiB` bytes, `4,000,000` graphemes, `1,000,000` segments | Incremental checks abort normalization and segmentation early; returns `TextPrepareError` on exceeded limits or cancellation |
 | `gpui-pretext` | `KpItemCacheStore` | `256` entries, `1 MiB` bytes | FIFO eviction per prepared text; oversized slices unretained |
-| `gpui-pretext` | TLS scratch caps (`GRAPHEME`, `WIDTH`, `LINE_TEXT`, `BIDI`, `KP_*`) | `64 KiB` per buffer | Excess capacity shrunk/dropped on return; `trim_measurement_scratch()` clears |
-| `gpui-keybinding` | TLS discovery caches (`SEARCH_CACHE`, `HINTS_*_CACHE`) | `16` palette sets / `32` hint sets, `64` queries/prefixes each, `256` B max query | Deterministic FIFO eviction + unreferenced `Rc` pruning; `clear_discovery_caches()` |
+| `gpui-pretext` | TLS scratch caps (`GRAPHEME`, `WIDTH`, `ANALYSIS_SEGS`, `LINE_TEXT`, `BIDI`, `KP_*`) | `64 KiB` per buffer | Excess capacity shrunk/dropped on return; `trim_measurement_scratch()` clears metric scratch |
+| `gpui-keybinding` | `MAX_USER_OVERRIDES_JSON_BYTES` / `MAX_USER_OVERRIDES_COUNT` | `1 MiB` bytes, `4,096` entries | Rejects oversized JSON inputs up front and stops deserialization on entry 4,097 |
+| `gpui-keybinding` | TLS discovery caches (`SEARCH_CACHE`, `HINTS_*_CACHE`) | `16` palette sets / `32` hint sets, `64` queries/prefixes each, `256` B max query | Deterministic FIFO eviction + unreferenced `Rc` pruning + O(1) content fingerprint in `HINTS_REV_CACHE`; `clear_discovery_caches()` |
 | `gpui-keybinding` | `KeybindingRegistry` per-preset caches | `64` queries / `64` prefixes per preset, `256` B max query | FIFO eviction; cleared automatically on `register()`, `invalidate()`, or `revision()` change |
 
 ## Annex C: Versioned QA reports and `python-surface.toml` dispositions { #annex-c-reports-and-parity }

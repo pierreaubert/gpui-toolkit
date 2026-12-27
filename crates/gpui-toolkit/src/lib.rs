@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! # GPUI Toolkit
 //!
 //! Convenience aggregate crate that re-exports all libraries in the

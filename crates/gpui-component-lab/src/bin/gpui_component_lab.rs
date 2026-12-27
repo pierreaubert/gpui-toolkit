@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 use anyhow::{Context, Result};
 use clap::Parser;
 #[cfg(feature = "visual-capture")]
@@ -526,7 +528,9 @@ fn emit_visual_diff(
 }
 
 fn write_report(path: &Path, body: String) -> Result<()> {
-    if let Some(parent) = path.parent() {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
         std::fs::create_dir_all(parent).with_context(|| format!("create {}", parent.display()))?;
     }
     std::fs::write(path, body).with_context(|| format!("write {}", path.display()))

@@ -2,7 +2,7 @@
 
 * **Author:** Pierre F. Aubert and contributors
 * **Date:** 2026-12-27
-* **Version:** 1.0.0
+* **Version:** 1.0.1
 * **Feature:** [specs/006-scientific-3d-mesh/spec.md](../spec.md)
 
 ## Content and SDK contract quality { #content-quality }
@@ -23,7 +23,7 @@
 ## Readiness for planning { #readiness }
 
 - [x] Scenarios P1 and P2 have independent crate test suites and allocation/WASM gates
-- [x] Ready for `$speckit-plan` when scheduling remediation of `GAP-001` through `GAP-007` (higher-order `u32` bounds, `marching_tets` indirect-count safety, `MeshBvh` depth/bounds hardening, `0.12.0` version alignment, and `#![forbid(unsafe_code)]`)
+- [x] Ready for `$speckit-plan` when scheduling remaining Partition `006` remediation work (1D `marching_tets` dispatch cap and field error/masking in `GAP-002`, `0.12.0` Cargo version alignment in `GAP-004`, facade/Python capability rows in `GAP-005`, `UNKEYED_WINDOWS` cleanup in `GAP-006`, and legacy panicking chunk helpers plus Track D `volume.rs` threading policy in `GAP-007`, with `GAP-001`, `GAP-003`, `CONST-05`, `pvd.rs`, and `MARCHING_TETS_WGSL` guards resolved)
 
 ---
 

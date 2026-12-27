@@ -121,7 +121,9 @@ pub fn promote_component_lab_baselines(
         }
         let image = load_validated_actual(case)?;
         let baseline = Path::new(&case.baseline_path);
-        if let Some(parent) = baseline.parent() {
+        if let Some(parent) = baseline.parent()
+            && !parent.as_os_str().is_empty()
+        {
             std::fs::create_dir_all(parent)
                 .with_context(|| format!("create {}", parent.display()))?;
         }
@@ -145,7 +147,9 @@ pub fn promote_component_lab_baselines(
         case_count: entries.len(),
         cases: entries,
     };
-    if let Some(parent) = index_path.parent() {
+    if let Some(parent) = index_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
         std::fs::create_dir_all(parent).with_context(|| format!("create {}", parent.display()))?;
     }
     std::fs::write(index_path, serde_json::to_string_pretty(&index)?)

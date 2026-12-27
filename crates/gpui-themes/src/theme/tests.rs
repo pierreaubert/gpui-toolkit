@@ -892,3 +892,125 @@ fn test_style_dictionary_json_includes_alpha_hex_and_matches_tokens() {
     assert_eq!(accent["value"], "#12345680");
     assert_eq!(accent["type"], "color");
 }
+
+#[test]
+fn rust_identifier_escapes_rust_2024_gen_keyword() {
+    use super::misc::rust_identifier;
+
+    assert_eq!(rust_identifier("gen"), "gen_theme");
+    assert_eq!(rust_identifier("Self"), "self_theme");
+
+    let mut theme = EditorTheme::dark();
+    theme.name = "gen".into();
+    let code = theme.to_rust_code();
+    assert!(code.contains("pub fn gen_theme() -> EditorTheme"));
+}
+
+#[test]
+fn accessibility_issues_never_drops_translucent_failing_pairs() {
+    use super::contrast_fix::{WCAG_AA_MIN_RATIO, nearest_passing_color};
+
+    let mut theme = EditorTheme::dark();
+    let translucent = Color::new(255, 255, 255, 16);
+    assert_eq!(nearest_passing_color(translucent, theme.background), None);
+
+    theme.text_primary = translucent;
+    theme.text_on_accent = translucent;
+    assert!(theme.validate_accessibility().is_err());
+
+    let issues = theme.accessibility_issues();
+    assert_eq!(issues.len(), theme.accessibility_issue_count());
+    assert_eq!(issues.len(), 3);
+    for issue in &issues {
+        let bg = match issue.pair {
+            "text_primary/background" => theme.background,
+            "text_primary/surface" => theme.surface,
+            "text_on_accent/accent" => theme.accent,
+            other => panic!("unexpected pair {other}"),
+        };
+        assert!(contrast_ratio(issue.suggested, bg) >= WCAG_AA_MIN_RATIO);
+    }
+
+    let fixed = theme.auto_fix_contrast();
+    fixed.validate_accessibility().unwrap();
+    assert!(fixed.accessibility_issues().is_empty());
+}
+
+#[test]
+fn tui_ansi_palette_uses_wcag_luminance_midpoint() {
+    let mut palette = TuiThemePreset::SolarizedDark.palette();
+    // Mid-light background (#9a9a9a, L ~ 0.32 >= 0.1791, < 0.5) should select
+    // the light EditorTheme base to match EditorTheme::appearance().
+    palette.background = Color::from_hex(0x9a9a9a);
+    let converted = palette.to_editor_theme();
+    assert_eq!(converted.appearance(), ThemeAppearance::Light);
+    assert_eq!(converted.border, EditorTheme::light().border);
+}
+
+#[test]
+fn from_json_rejects_oversized_inputs_and_unknown_nested_fields() {
+    use super::misc::MAX_THEME_JSON_BYTES;
+
+    let oversized = " ".repeat(MAX_THEME_JSON_BYTES + 1);
+    assert!(EditorTheme::from_json(&oversized).is_err());
+    assert!(CommunityThemeBundle::from_json(&oversized).is_err());
+
+    let base = serde_json::to_value(EditorTheme::dark()).unwrap();
+    for nested_field in [
+        "plugin_colors",
+        "graph_colors",
+        "eq_curve_colors",
+        "spectrum_colors",
+        "meter_colors",
+    ] {
+        let mut mutated = base.clone();
+        mutated[nested_field]
+            .as_object_mut()
+            .unwrap()
+            .insert("unknown_nested".into(), serde_json::json!(true));
+        let json = serde_json::to_string(&mutated).unwrap();
+        assert!(
+            EditorTheme::from_json(&json).is_err(),
+            "nested struct {nested_field} must deny unknown fields"
+        );
+    }
+
+    let bundle_base = serde_json::to_value(CommunityThemeBundle::from_theme(EditorTheme::dark()))
+        .unwrap();
+    let mut bad_bundle = bundle_base.clone();
+    bad_bundle
+        .as_object_mut()
+        .unwrap()
+        .insert("extra_top".into(), serde_json::json!(1));
+    assert!(CommunityThemeBundle::from_json(&serde_json::to_string(&bad_bundle).unwrap()).is_err());
+
+    let mut bad_manifest = bundle_base;
+    bad_manifest["manifest"]
+        .as_object_mut()
+        .unwrap()
+        .insert("extra_manifest".into(), serde_json::json!(1));
+    assert!(
+        CommunityThemeBundle::from_json(&serde_json::to_string(&bad_manifest).unwrap()).is_err()
+    );
+
+    serde_json::from_str::<TimeOfDay>(r#"{"hour": 12, "minute": 30, "extra": 1}"#).unwrap_err();
+}
+
+#[test]
+fn validate_rejects_blank_name_and_non_finite_separator_size() {
+    let mut blank_name = EditorTheme::dark();
+    blank_name.name = "   ".into();
+    assert!(blank_name.validate().is_err());
+
+    let mut nan_sep = EditorTheme::dark();
+    nan_sep.separator_size = f32::NAN;
+    assert!(nan_sep.validate().is_err());
+
+    let mut inf_sep = EditorTheme::dark();
+    inf_sep.separator_size = f32::INFINITY;
+    assert!(inf_sep.validate().is_err());
+
+    let mut neg_inf_sep = EditorTheme::dark();
+    neg_inf_sep.separator_size = f32::NEG_INFINITY;
+    assert!(neg_inf_sep.validate().is_err());
+}

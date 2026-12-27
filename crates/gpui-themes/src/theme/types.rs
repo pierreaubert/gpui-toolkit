@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 
 /// Plugin type color mapping
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PluginColors {
     pub eq: Color,
     pub gain: Color,
@@ -21,6 +22,7 @@ pub struct PluginColors {
 
 /// Graph visualization line colors
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct GraphColors {
     pub input: Color,
     pub target: Color,
@@ -36,6 +38,7 @@ pub struct GraphColors {
 
 /// EQ curve visualization colors
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct EQCurveColors {
     pub background: Color,
     pub grid: Color,
@@ -48,6 +51,7 @@ pub struct EQCurveColors {
 
 /// Spectrum analyzer colors
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SpectrumColors {
     pub background: Color,
     pub bass: Color,
@@ -57,6 +61,7 @@ pub struct SpectrumColors {
 
 /// Level meter colors
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct MeterColors {
     pub background: Color,
     pub normal: Color,

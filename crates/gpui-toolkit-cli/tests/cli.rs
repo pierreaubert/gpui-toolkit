@@ -227,6 +227,22 @@ fn init_rejects_traversal() {
 }
 
 #[test]
+fn init_rejects_reversed_markers() {
+    let dir = tempfile::tempdir().unwrap();
+    let agents = dir.path().join("AGENTS.md");
+    let original = format!("# Notes\n{CATALOG_END}\n{CATALOG_BEGIN}\n");
+    std::fs::write(&agents, &original).unwrap();
+
+    let options = gpui_toolkit_cli::InitOptions {
+        dir: dir.path().to_path_buf(),
+        agents_file: "AGENTS.md".to_owned(),
+    };
+    let error = run_init(&options).unwrap_err();
+    assert_eq!(error.code, ErrorCode::InvalidArgument);
+    assert_eq!(std::fs::read_to_string(&agents).unwrap(), original);
+}
+
+#[test]
 fn component_detail_resolves_id_and_title() {
     let by_id = component_detail("ui-kit.button").unwrap();
     assert_eq!(by_id.story.id, "ui-kit.button");
@@ -437,6 +453,40 @@ fn eject_snake_cases_and_aliases() {
 }
 
 #[test]
+fn eject_honors_configured_issues_url() {
+    let root = tempfile::tempdir().unwrap();
+    let src = root.path().join("crates/gpui-ui-kit/src");
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::write(src.join("widget.rs"), "// widget\n").unwrap();
+
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("toolkit.toml"),
+        "[project]\nissues_url = \"https://example.test/custom/issues\"\n",
+    )
+    .unwrap();
+    let target = dir.path().join("vendor");
+    std::fs::create_dir(&target).unwrap();
+
+    let receipt = eject_component_from_root("Widget", &target, root.path()).unwrap();
+    assert_eq!(receipt.issues_url, "https://example.test/custom/issues");
+}
+
+#[cfg(unix)]
+#[test]
+fn eject_refuses_symlinks_in_component_dir() {
+    let root = tempfile::tempdir().unwrap();
+    let src = root.path().join("crates/gpui-ui-kit/src");
+    std::fs::create_dir_all(src.join("widget")).unwrap();
+    std::fs::write(src.join("widget.rs"), "mod extra;\n").unwrap();
+    std::os::unix::fs::symlink(src.join("widget"), src.join("widget/loop")).unwrap();
+
+    let dir = tempfile::tempdir().unwrap();
+    let error = eject_component_from_root("Widget", dir.path(), root.path()).unwrap_err();
+    assert_eq!(error.code, ErrorCode::NoSource);
+}
+
+#[test]
 fn toolkit_root_found_from_checkout() {
     let root = find_toolkit_root().expect("tests run inside the checkout");
     assert!(root.join("crates/gpui-ui-kit").is_dir());
@@ -488,6 +538,38 @@ fn theme_build_check_and_targets() {
 
     let error = theme_build("nope", dir.path(), None).unwrap_err();
     assert_eq!(error.code, ErrorCode::UnknownTheme);
+}
+
+#[test]
+fn theme_build_check_exits_1_when_stale() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().to_str().unwrap();
+
+    // Missing output -> exit code 1.
+    let cli = Cli::try_parse_from([
+        "gpui-toolkit",
+        "theme",
+        "build",
+        "dark",
+        "--out",
+        out,
+        "--check",
+    ])
+    .unwrap();
+    let output = run_command(&cli).unwrap();
+    assert_eq!(output.exit_code, 1);
+
+    // Build fresh output -> --check exits 0.
+    let build_cli =
+        Cli::try_parse_from(["gpui-toolkit", "theme", "build", "dark", "--out", out]).unwrap();
+    assert_eq!(run_command(&build_cli).unwrap().exit_code, 0);
+    let fresh = run_command(&cli).unwrap();
+    assert_eq!(fresh.exit_code, 0);
+
+    // Outdated output -> --check exits 1.
+    std::fs::write(dir.path().join("dark.tokens.json"), "stale").unwrap();
+    let stale = run_command(&cli).unwrap();
+    assert_eq!(stale.exit_code, 1);
 }
 
 #[test]

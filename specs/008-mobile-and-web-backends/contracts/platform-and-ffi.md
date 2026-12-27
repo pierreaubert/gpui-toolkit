@@ -7,7 +7,7 @@
 
 ## iOS and tvOS Rust and C ABI contract (`gpui-ios`) { #ios-contract }
 
-`crates/gpui-ios` (`publish = false`) exposes portable bridge modules on all host targets and target-gates its Objective-C, UIKit, CoreText, and Metal (`gpui_wgpu`) implementation behind `cfg(any(target_os = "ios", target_os = "tvos"))`. All Foreign Function Interface ([FFI](#glossary-ffi)) window callbacks run inside `gpui_foreign_parent::ffi_boundary` or `panic::catch_unwind`, validate host pointers against `IOS_WINDOW_LIST` or `FOREIGN_CONTEXTS`, and enforce single-main-thread UIKit ownership (`IosWindow` is `!Send` and `!Sync`). Full C Application Binary Interface ([ABI](#glossary-abi)) export listings appear in [Annex A](#annex-a-ios-ffi).
+`crates/gpui-ios` (`publish = false`) exposes portable bridge modules on all host targets and target-gates its Objective-C, UIKit, CoreText, and Metal (`gpui_wgpu`) implementation behind `cfg(any(target_os = "ios", target_os = "tvos"))`. All Foreign Function Interface ([FFI](#glossary-ffi)) window callbacks run inside `gpui_foreign_parent::ffi_boundary`, validate host pointers against `IOS_WINDOW_LIST` or `FOREIGN_CONTEXTS`, and enforce single-main-thread UIKit ownership (`IosWindow` is `!Send` and `!Sync`). Full C Application Binary Interface ([ABI](#glossary-abi)) export listings appear in [Annex A](#annex-a-ios-ffi).
 
 ```rust
 // Portable host-compiled surface (crates/gpui-ios/src/lib.rs)
@@ -157,11 +157,11 @@ pub extern "C" fn gpui_macos_platform_views_snapshot_json() -> *mut c_char;
 pub unsafe extern "C" fn gpui_macos_platform_views_free_string(ptr: *mut c_char);
 ```
 
-Each JSON array element emitted by `gpui_macos_platform_views_snapshot_json` carries fields `{"id", "x", "y", "width", "height", "z_index", "visible", "scale_factor"}` sorted by `(z_index, id)`.
+Each JSON array element emitted by `gpui_macos_platform_views_snapshot_json` carries fields `{"id", "x", "y", "width", "height", "z_index", "visible", "scale_factor"}` sorted by `(z_index, id)`. Both C ABI exports execute inside `std::panic::catch_unwind`, returning null or performing a no-op on unwind, and `gpui_macos_platform_views_snapshot_json` also returns null when called off the main thread on macOS.
 
 ## Cross-platform shell and WebGPU WASM contract (`gpui-miniapp`, `gpui-hello-web`) { #miniapp-and-web-contract }
 
-`crates/gpui-miniapp` (`publish = false`) and `crates/gpui-hello-web` (`publish = false`) contain zero `unsafe` code and define the compile-time backend selector, embedded font bundles, and WebAssembly ([WASM](#glossary-wasm)) browser startup protocol. Feature flags and target bindings appear in [Annex C](#annex-c-miniapp-web).
+`crates/gpui-miniapp` (`publish = false`) and `crates/gpui-hello-web` (`publish = false`) enforce `#![forbid(unsafe_code)]` and define the compile-time backend selector, embedded font bundles, and WebAssembly ([WASM](#glossary-wasm)) browser startup protocol. Feature flags and target bindings appear in [Annex C](#annex-c-miniapp-web).
 
 ```rust
 // crates/gpui-miniapp/src/
@@ -224,7 +224,7 @@ pub fn web_mark_ready();
 | `gpui_ios_did_finish_launching`, `gpui_ios_will_enter_foreground`, `gpui_ios_did_become_active`, `gpui_ios_will_resign_active`, `gpui_ios_did_enter_background`, `gpui_ios_will_terminate` | `ios/ffi/gpui_mod.rs` | `ffi_boundary` | App-delegate lifecycle forwarding across snapshotted registered windows. |
 | `gpui_ios_finish_launching`, `gpui_ios_scene_will_connect`, `gpui_ios_scene_did_disconnect` | `ios/ffi/gpui_mod.rs` | `ffi_boundary` | `UIScene` primary-scene claim/release and launch drain. |
 | `gpui_ios_lifecycle_forwarding_{will_enter_foreground,did_become_active,will_resign_active,did_enter_background,will_terminate}` | `ios/ffi/gpui_mod.rs` | `ffi_boundary` | Per-window scene lifecycle forwarding (null targets current app or foreign window). |
-| `gpui_ios_request_frame` / `gpui_ios_request_current_frame` | `ios/ffi/gpui_mod.rs` | `catch_unwind` / `ffi_boundary` | Validates registered window, skips idle frames in `O(1)`, and poisons only the panicking window on unwind. |
+| `gpui_ios_request_frame` / `gpui_ios_request_current_frame` | `ios/ffi/gpui_mod.rs` | `ffi_boundary` | Validates registered window, skips idle frames in `O(1)`, and poisons only the panicking window via inner `catch_unwind`. |
 | `gpui_ios_handle_touch`, `gpui_ios_handle_text_input`, `gpui_ios_handle_key_event` | `ios/ffi/gpui_mod.rs` | `ffi_boundary` | Validates `window_ptr` via `validated_window` before forwarding touch, text, or hardware key events. |
 | `gpui_ios_register_platform_view_factory` | `ios/ffi/gpui_mod.rs` | `ffi_boundary` | Registers Swift `UIView` callbacks by view type (`0..=4` + custom) and returns `bool`. |
 | `gpui_ios_refresh_accessibility` | `ios/ffi/gpui_mod.rs` | `ffi_boundary` | Refreshes UIKit VoiceOver elements across all registered windows. |
@@ -242,8 +242,8 @@ pub fn web_mark_ready();
 | `GpuiActivity_nativeOnDeepLink` | `android/jni.rs` | `android` (`deeplink` enables callback) | `jni_boundary` | Enqueues non-empty intent URL into `PENDING_OPEN_URLS`, notifies `packages::deeplink`, and wakes `ALooper`. |
 | `GpuiActivity_nativeCommitText`, `nativeSetComposingText`, `nativeFinishComposingText`, `nativeDeleteSurroundingText` | `android/jni.rs` | `android` | `jni_boundary` | Enqueues Android `InputConnection` edits into `IME_EVENTS`, sets `TEXT_INPUT_DIRTY`, and wakes main thread. |
 | `GpuiActivity_nativeAccessibilitySnapshot` / `nativeAccessibilityAction` | `android/jni.rs` | `android` | `jni_boundary` | Returns JSON snapshot with 16-hex-digit `u64` IDs; dispatches action codes `1=Click`, `2=Focus`, `3=Increment`, `4=Decrement`. |
-| `GpuiMediaSession_nativeMediaAction` / `nativeMediaSeek` | `android/jni.rs` | `android` + `media_session` | `jni_boundary` | Parses `"play"`, `"pause"`, `"stop"`, `"next"`, `"previous"` or seek ms and dispatches to `packages::media_session`. |
-| `GpuiActivity_nativeSetThermalStatus` / `nativeOnVsync` | `android/jni.rs` | `android` | none (`GAP-001`) | Updates `PowerManager` thermal band (`0..=6`) and forwards optional Java `Choreographer` VSync timestamps. |
+| `GpuiMediaSession_nativeMediaAction` / `nativeMediaSeek` | `android/jni.rs` | `android` + `media_session` | `jni_boundary` | Parses `"play"`, `"pause"`, `"stop"`, `"next"`, `"previous"` or seek ms (clamped `>= 0`) and dispatches to `packages::media_session`. |
+| `GpuiActivity_nativeSetThermalStatus` / `nativeOnVsync` | `android/jni.rs` | `android` | `jni_boundary` | Updates `PowerManager` thermal band (`0..=6`) and forwards optional Java `Choreographer` VSync timestamps. |
 | `GpuiForeign_nativeCreate` / `nativeDestroy` | `android/foreign_parent.rs` | `android` | `ffi_boundary` | Creates/destroys foreign `Surface` editor returning non-zero `jlong` editor id (`0` on failure). |
 | `GpuiForeign_nativeRequestFrame`, `nativeResize`, `nativeSetActive`, `nativeTouch`, `nativeKey` | `android/foreign_parent.rs` | `android` | `ffi_boundary` | Drives foreign editor frame, debounced resize, `u8` active transition, pointer input, and key down/up (`0`/`1`). |
 | `GpuiForeign_nativeSurfaceCreated` / `nativeSurfaceDestroyed` | `android/foreign_parent.rs` | `android` | `ffi_boundary` | Re-attaches or detaches `ANativeWindow` across rotation/backgrounding while preserving logical window state. |

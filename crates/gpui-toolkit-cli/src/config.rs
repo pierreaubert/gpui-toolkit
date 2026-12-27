@@ -25,10 +25,14 @@ use crate::error_codes::{ErrorCode, ToolkitError};
 use crate::upgrade::{UpgradeRule, builtin_rules};
 use gpui_layout_expr::{CustomComponent, CustomComponents, component_kind};
 use serde::Deserialize;
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
 
 /// Config file name discovered by walking up from a directory.
 pub const CONFIG_FILE_NAME: &str = "toolkit.toml";
+
+/// Maximum size in bytes accepted when reading a `toolkit.toml` file (1 MiB).
+pub const MAX_CONFIG_FILE_BYTES: u64 = 1024 * 1024;
 
 /// Root `toolkit.toml` document.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
@@ -285,7 +289,42 @@ pub fn discover_config(start: &Path) -> Option<PathBuf> {
 /// assert_eq!(loaded.config.project.name.as_deref(), Some("demo"));
 /// ```
 pub fn read_config_file(path: &Path) -> Result<LoadedConfig, ToolkitError> {
-    let text = std::fs::read_to_string(path).map_err(|error| {
+    let file = std::fs::File::open(path).map_err(|error| {
+        ToolkitError::new(
+            ErrorCode::InvalidConfig,
+            format!("cannot read '{}': {error}", path.display()),
+        )
+    })?;
+    if let Ok(meta) = file.metadata()
+        && meta.len() > MAX_CONFIG_FILE_BYTES
+    {
+        return Err(ToolkitError::new(
+            ErrorCode::InvalidConfig,
+            format!(
+                "config '{}' exceeds maximum size of {MAX_CONFIG_FILE_BYTES} bytes",
+                path.display()
+            ),
+        ));
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_CONFIG_FILE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|error| {
+            ToolkitError::new(
+                ErrorCode::InvalidConfig,
+                format!("cannot read '{}': {error}", path.display()),
+            )
+        })?;
+    if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > MAX_CONFIG_FILE_BYTES {
+        return Err(ToolkitError::new(
+            ErrorCode::InvalidConfig,
+            format!(
+                "config '{}' exceeds maximum size of {MAX_CONFIG_FILE_BYTES} bytes",
+                path.display()
+            ),
+        ));
+    }
+    let text = String::from_utf8(bytes).map_err(|error| {
         ToolkitError::new(
             ErrorCode::InvalidConfig,
             format!("cannot read '{}': {error}", path.display()),
@@ -330,7 +369,7 @@ pub fn load_config(explicit: Option<&Path>) -> Result<LoadedConfig, ToolkitError
 
 #[cfg(test)]
 mod tests {
-    use super::{ErrorCode, LoadedConfig, parse_config, read_config_file};
+    use super::{ErrorCode, LoadedConfig, MAX_CONFIG_FILE_BYTES, parse_config, read_config_file};
 
     #[test]
     fn parses_full_config() {
@@ -371,6 +410,18 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let error = read_config_file(&dir.path().join("toolkit.toml")).unwrap_err();
         assert_eq!(error.code, ErrorCode::InvalidConfig);
+    }
+
+    #[test]
+    fn rejects_oversized_config_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("toolkit.toml");
+        let oversized = vec![b'#'; usize::try_from(MAX_CONFIG_FILE_BYTES).unwrap() + 1];
+        std::fs::write(&path, oversized).unwrap();
+
+        let error = read_config_file(&path).unwrap_err();
+        assert_eq!(error.code, ErrorCode::InvalidConfig);
+        assert!(error.message.contains("exceeds maximum size"));
     }
 
     #[test]

@@ -70,8 +70,13 @@ fn emit_tri(a: vec4<f32>, b: vec4<f32>, c: vec4<f32>) {
     if (len > 1e-12) {
         n = cr / len;
     }
+    let current = atomicLoad(&indirect_args.index_count);
+    if (current > params.max_vertices || params.max_vertices - current < 3u) {
+        return;
+    }
     let base_v = atomicAdd(&indirect_args.index_count, 3u);
-    if (base_v + 3u > params.max_vertices) {
+    if (base_v > params.max_vertices || params.max_vertices - base_v < 3u) {
+        atomicSub(&indirect_args.index_count, 3u);
         return;
     }
     out_vertices[base_v + 0u] = OutVertex(a, vec4<f32>(n, 0.0));
@@ -101,7 +106,11 @@ fn cs_marching_tets(@builtin(global_invocation_id) gid: vec3<u32>) {
     var n_pos = 0u;
     var n_neg = 0u;
     for (var i = 0u; i < 4u; i = i + 1u) {
-        if (vals[i] >= 0.0) {
+        let v = vals[i];
+        if (v != v || abs(v) > 3.402823e38) {
+            return;
+        }
+        if (v >= 0.0) {
             pos_ids[n_pos] = i;
             n_pos = n_pos + 1u;
         } else {
@@ -293,7 +302,18 @@ pub fn extract_capped_box_cutaway(
                 .enumerate()
                 .all(|(k, pl)| k == p_idx || pl.distance(centroid) >= -1.0e-9);
             if inside_rest {
-                let base = out_pos.len() as u32;
+                let base = u32::try_from(out_pos.len()).map_err(|_| MeshError::ResourceLimit {
+                    resource: "cutaway vertex count",
+                    requested: out_pos.len() as u64,
+                    limit: u64::from(u32::MAX),
+                })?;
+                if base.checked_add(2).is_none() {
+                    return Err(MeshError::ResourceLimit {
+                        resource: "cutaway vertex count",
+                        requested: (out_pos.len() as u64).saturating_add(3),
+                        limit: u64::from(u32::MAX),
+                    });
+                }
                 out_pos.extend_from_slice(&tri_pts);
                 out_scal.extend_from_slice(&tri_vals);
                 out_tris.push([base, base + 1, base + 2]);
@@ -314,13 +334,37 @@ pub fn extract_capped_box_cutaway(
             }
         }
         if poly.len() >= 3 {
-            let base = out_pos.len() as u32;
+            let base = u32::try_from(out_pos.len()).map_err(|_| MeshError::ResourceLimit {
+                resource: "cutaway vertex count",
+                requested: out_pos.len() as u64,
+                limit: u64::from(u32::MAX),
+            })?;
+            let max_end = out_pos
+                .len()
+                .checked_add(poly.len())
+                .ok_or(MeshError::ResourceLimit {
+                    resource: "cutaway vertex count",
+                    requested: u64::MAX,
+                    limit: u64::from(u32::MAX),
+                })?;
+            if u32::try_from(max_end).is_err() {
+                return Err(MeshError::ResourceLimit {
+                    resource: "cutaway vertex count",
+                    requested: max_end as u64,
+                    limit: u64::from(u32::MAX),
+                });
+            }
             for &(p, s) in &poly {
                 out_pos.push(p);
                 out_scal.push(s);
             }
             for i in 1..(poly.len() - 1) {
-                out_tris.push([base, base + i as u32, base + i as u32 + 1]);
+                let i_u32 = u32::try_from(i).map_err(|_| MeshError::ResourceLimit {
+                    resource: "cutaway polygon vertex index",
+                    requested: i as u64,
+                    limit: u64::from(u32::MAX),
+                })?;
+                out_tris.push([base, base + i_u32, base + i_u32 + 1]);
             }
         }
     }
@@ -386,6 +430,9 @@ fn march_single_tet(
     let mut n_pos = 0usize;
     let mut n_neg = 0usize;
     for (i, &v) in vals.iter().enumerate() {
+        if !v.is_finite() {
+            return;
+        }
         if v >= 0.0 {
             pos[n_pos] = i;
             n_pos += 1;
@@ -467,7 +514,7 @@ mod tests {
         assert!(MARCHING_TETS_WGSL.contains("atomicAdd"));
     }
 
-    #[cfg(feature = "gpu")]
+    #[cfg(all(feature = "gpu", not(target_family = "wasm")))]
     #[test]
     fn marching_tets_wgsl_compiles_on_real_wgpu_device() {
         let instance = wgpu::Instance::default();

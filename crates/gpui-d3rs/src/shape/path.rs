@@ -740,11 +740,41 @@ impl<'a> SvgScanner<'a> {
     }
 }
 
+/// Maximum input length in bytes accepted by [`Path::from_svg_path`].
+pub const MAX_SVG_PATH_BYTES: usize = 16 * 1024 * 1024;
+
+/// Maximum number of SVG path commands (including implicit repeated tuples)
+/// accepted by [`Path::from_svg_path`].
+pub const MAX_SVG_PATH_COMMANDS: usize = 500_000;
+
 fn parse_svg_path(d: &str) -> Result<Path, PathParseError> {
+    if d.len() > MAX_SVG_PATH_BYTES {
+        return Err(PathParseError {
+            message: format!(
+                "SVG path length {} exceeds maximum of {MAX_SVG_PATH_BYTES} bytes",
+                d.len()
+            ),
+            offset: MAX_SVG_PATH_BYTES,
+        });
+    }
     let mut scanner = SvgScanner::new(d);
     let mut builder = PathBuilder::new();
     let mut last_cubic_ctrl: Option<Point> = None;
     let mut last_quad_ctrl: Option<Point> = None;
+    let mut command_count: usize = 0;
+
+    let mut check_command_budget = |offset: usize| -> Result<(), PathParseError> {
+        command_count += 1;
+        if command_count > MAX_SVG_PATH_COMMANDS {
+            return Err(PathParseError {
+                message: format!(
+                    "SVG path exceeds maximum command count of {MAX_SVG_PATH_COMMANDS}"
+                ),
+                offset,
+            });
+        }
+        Ok(())
+    };
 
     while !scanner.is_eof() {
         let cmd_offset = scanner.pos;
@@ -754,6 +784,7 @@ fn parse_svg_path(d: &str) -> Result<Path, PathParseError> {
 
         match upper {
             'Z' => {
+                check_command_budget(cmd_offset)?;
                 builder = builder.close_path();
                 last_cubic_ctrl = None;
                 last_quad_ctrl = None;
@@ -761,6 +792,7 @@ fn parse_svg_path(d: &str) -> Result<Path, PathParseError> {
             'M' => {
                 let mut first = true;
                 while first || (!scanner.is_eof() && !scanner.peek_is_command()) {
+                    check_command_budget(scanner.pos)?;
                     let mut x = scanner.next_number()?;
                     let mut y = scanner.next_number()?;
                     if is_rel {
@@ -781,6 +813,7 @@ fn parse_svg_path(d: &str) -> Result<Path, PathParseError> {
             'L' => {
                 let mut first = true;
                 while first || (!scanner.is_eof() && !scanner.peek_is_command()) {
+                    check_command_budget(scanner.pos)?;
                     first = false;
                     let mut x = scanner.next_number()?;
                     let mut y = scanner.next_number()?;
@@ -797,6 +830,7 @@ fn parse_svg_path(d: &str) -> Result<Path, PathParseError> {
             'H' => {
                 let mut first = true;
                 while first || (!scanner.is_eof() && !scanner.peek_is_command()) {
+                    check_command_budget(scanner.pos)?;
                     first = false;
                     let mut x = scanner.next_number()?;
                     if is_rel {
@@ -810,6 +844,7 @@ fn parse_svg_path(d: &str) -> Result<Path, PathParseError> {
             'V' => {
                 let mut first = true;
                 while first || (!scanner.is_eof() && !scanner.peek_is_command()) {
+                    check_command_budget(scanner.pos)?;
                     first = false;
                     let mut y = scanner.next_number()?;
                     if is_rel {
@@ -823,6 +858,7 @@ fn parse_svg_path(d: &str) -> Result<Path, PathParseError> {
             'C' => {
                 let mut first = true;
                 while first || (!scanner.is_eof() && !scanner.peek_is_command()) {
+                    check_command_budget(scanner.pos)?;
                     first = false;
                     let cur = builder.current_point();
                     let (ox, oy) = if is_rel { (cur.x, cur.y) } else { (0.0, 0.0) };
@@ -840,6 +876,7 @@ fn parse_svg_path(d: &str) -> Result<Path, PathParseError> {
             'S' => {
                 let mut first = true;
                 while first || (!scanner.is_eof() && !scanner.peek_is_command()) {
+                    check_command_budget(scanner.pos)?;
                     first = false;
                     let cur = builder.current_point();
                     let (ox, oy) = if is_rel { (cur.x, cur.y) } else { (0.0, 0.0) };
@@ -859,6 +896,7 @@ fn parse_svg_path(d: &str) -> Result<Path, PathParseError> {
             'Q' => {
                 let mut first = true;
                 while first || (!scanner.is_eof() && !scanner.peek_is_command()) {
+                    check_command_budget(scanner.pos)?;
                     first = false;
                     let cur = builder.current_point();
                     let (ox, oy) = if is_rel { (cur.x, cur.y) } else { (0.0, 0.0) };
@@ -874,6 +912,7 @@ fn parse_svg_path(d: &str) -> Result<Path, PathParseError> {
             'T' => {
                 let mut first = true;
                 while first || (!scanner.is_eof() && !scanner.peek_is_command()) {
+                    check_command_budget(scanner.pos)?;
                     first = false;
                     let cur = builder.current_point();
                     let (ox, oy) = if is_rel { (cur.x, cur.y) } else { (0.0, 0.0) };
@@ -891,6 +930,7 @@ fn parse_svg_path(d: &str) -> Result<Path, PathParseError> {
             'A' => {
                 let mut first = true;
                 while first || (!scanner.is_eof() && !scanner.peek_is_command()) {
+                    check_command_budget(scanner.pos)?;
                     first = false;
                     let cur = builder.current_point();
                     let (ox, oy) = if is_rel { (cur.x, cur.y) } else { (0.0, 0.0) };

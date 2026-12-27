@@ -1289,13 +1289,6 @@ impl DesignSystem {
                 ),
             });
         }
-        if self.typography.dynamic_sizing && self.typography.large_size < self.typography.base_size
-        {
-            findings.push(ConformanceFinding {
-                id: "typography.scale",
-                message: Cow::Borrowed("dynamic typography large_size must be >= base_size"),
-            });
-        }
         if !(self.typography.fluid_min_size.is_finite()
             && self.typography.fluid_max_size.is_finite()
             && self.typography.fluid_min_size > 0.0
@@ -1357,6 +1350,18 @@ impl DesignSystem {
             "spring damping must be finite and positive",
         );
 
+        finite_positive(
+            &mut findings,
+            "layout.slider_height_compact",
+            self.layout.slider_height_compact,
+            "compact slider height must be finite and positive",
+        );
+        finite_positive(
+            &mut findings,
+            "layout.slider_height_normal",
+            self.layout.slider_height_normal,
+            "normal slider height must be finite and positive",
+        );
         if self.layout.slider_height_compact > self.layout.slider_height_normal {
             findings.push(ConformanceFinding {
                 id: "layout.slider_height_order",

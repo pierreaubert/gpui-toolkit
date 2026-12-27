@@ -8,7 +8,7 @@ macOS-only (`#[cfg(target_os = "macos")]`). Follows the same pattern as `gpui-io
 
 - `platform.rs` — `AuPlatform`: implements GPUI `Platform` trait for AU context
 - `window.rs` — `AuWindow`: wraps an external NSView (from AUViewController), renders via CAMetalLayer + wgpu. Exports `PENDING_VIEW` and `PendingViewInfo`
-- Shared host/guest policy comes from `gpui-foreign-parent`: keyed editor registry (single-key specialization in `window/au_window_ptr.rs`), `FrameThrottle`, `ResizeDebounce`, `CallbackSlot`/`TransitionCell`, and null-safe FFI helpers. See `docs/foreign-parent-editor-embedding.md` for the contract.
+- Shared host/guest policy comes from `gpui-foreign-parent`: `OwnedEditorRegistry` opaque `EditorHandle` tokens in `ffi.rs` paired with the multi-instance `AU_WINDOWS` lease registry in `window/au_window_ptr.rs`, `FrameThrottle`, `ResizeDebounce`, `CallbackSlot`/`TransitionCell`, and null-safe FFI helpers. See `docs/foreign-parent-editor-embedding.md` for the contract.
 - `display.rs` — `AuDisplay`: display identification for the AU host
 - `dispatcher.rs` — `AuDispatcher`: thread dispatch for GPUI event loop
 - `text_system.rs` — `AuTextSystem`: CoreText-based text rendering

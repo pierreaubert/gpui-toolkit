@@ -13,13 +13,33 @@ pub struct ChassisLayout {
     pub footer: Option<FooterSpec>,
 }
 
+/// Maximum element capacity retained per thread-local chassis scratch buffer.
+/// Larger transient solves release their temporary storage on return so a
+/// pathological section count cannot pin unbounded memory in TLS.
+pub(super) const MAX_CHASSIS_SCRATCH_CAPACITY: usize = 1024;
+
 // Thread-local scratch buffers for the temporary vectors used by
 // [`ChassisLayout::solve`]. The function is not recursive, so a single buffer
-// per type is sufficient; buffers are cleared and reused each call.
+// per type is sufficient; buffers are cleared, capped, and reused each call.
 thread_local! {
     static CHASSIS_VISIBLE_SCRATCH: RefCell<Vec<bool>> = const { RefCell::new(Vec::new()) };
     static CHASSIS_WIDTHS_SCRATCH: RefCell<Vec<f32>> = const { RefCell::new(Vec::new()) };
     static CHASSIS_INDICES_SCRATCH: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
+}
+
+fn trim_scratch_vec<T>(vec: &mut Vec<T>) {
+    vec.clear();
+    if vec.capacity() > MAX_CHASSIS_SCRATCH_CAPACITY {
+        *vec = Vec::new();
+    }
+}
+
+#[cfg(test)]
+pub(super) fn chassis_scratch_capacities() -> (usize, usize, usize) {
+    let visible = CHASSIS_VISIBLE_SCRATCH.with(|cell| cell.borrow().capacity());
+    let widths = CHASSIS_WIDTHS_SCRATCH.with(|cell| cell.borrow().capacity());
+    let indices = CHASSIS_INDICES_SCRATCH.with(|cell| cell.borrow().capacity());
+    (visible, widths, indices)
 }
 
 /// Run `f` with cleared, reusable scratch vectors sized for `n` sections.
@@ -27,21 +47,33 @@ fn with_chassis_scratch<R>(
     n: usize,
     f: impl FnOnce(&mut Vec<bool>, &mut Vec<f32>, &mut Vec<usize>) -> R,
 ) -> R {
-    CHASSIS_VISIBLE_SCRATCH.with(|visible| {
-        CHASSIS_WIDTHS_SCRATCH.with(|widths| {
-            CHASSIS_INDICES_SCRATCH.with(|indices| {
-                let mut visible = visible.borrow_mut();
-                let mut widths = widths.borrow_mut();
-                let mut indices = indices.borrow_mut();
-                visible.clear();
-                visible.resize(n, true);
-                widths.clear();
-                widths.resize(n, 0.0);
-                indices.clear();
-                f(&mut visible, &mut widths, &mut indices)
-            })
-        })
-    })
+    let mut visible = CHASSIS_VISIBLE_SCRATCH.with(|cell| std::mem::take(&mut *cell.borrow_mut()));
+    let mut widths = CHASSIS_WIDTHS_SCRATCH.with(|cell| std::mem::take(&mut *cell.borrow_mut()));
+    let mut indices = CHASSIS_INDICES_SCRATCH.with(|cell| std::mem::take(&mut *cell.borrow_mut()));
+
+    visible.clear();
+    visible.resize(n, true);
+    widths.clear();
+    widths.resize(n, 0.0);
+    indices.clear();
+
+    let result = f(&mut visible, &mut widths, &mut indices);
+
+    trim_scratch_vec(&mut visible);
+    trim_scratch_vec(&mut widths);
+    trim_scratch_vec(&mut indices);
+
+    if visible.capacity() > 0 {
+        CHASSIS_VISIBLE_SCRATCH.with(|cell| *cell.borrow_mut() = visible);
+    }
+    if widths.capacity() > 0 {
+        CHASSIS_WIDTHS_SCRATCH.with(|cell| *cell.borrow_mut() = widths);
+    }
+    if indices.capacity() > 0 {
+        CHASSIS_INDICES_SCRATCH.with(|cell| *cell.borrow_mut() = indices);
+    }
+
+    result
 }
 
 impl ChassisLayout {
@@ -92,6 +124,11 @@ impl ChassisLayout {
     /// Solve into a caller-retained result, reusing its section and id
     /// allocations across interactive layout updates.
     pub fn solve_into(&self, available_width: f32, solved: &mut SolvedChassis) {
+        let available_width = if available_width.is_nan() || available_width <= 0.0 {
+            0.0
+        } else {
+            available_width
+        };
         let n = self.sections.len();
 
         if n == 0 {

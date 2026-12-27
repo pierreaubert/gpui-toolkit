@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! GPUI Showcase — a comprehensive demonstration of gpui-ui-kit components.
 pub mod release_artifacts;
 pub mod showcase;

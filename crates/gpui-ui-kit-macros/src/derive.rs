@@ -8,7 +8,9 @@ use syn::{Data, DeriveInput, Expr, Fields, Lit, LitInt, Meta, Token};
 
 pub(crate) fn combined_compile_error(errors: Vec<syn::Error>) -> TokenStream {
     let mut iter = errors.into_iter();
-    let mut combined = iter.next().expect("expected at least one macro error");
+    let Some(mut combined) = iter.next() else {
+        return TokenStream::new();
+    };
     for error in iter {
         combined.combine(error);
     }
@@ -327,8 +329,14 @@ pub(crate) fn derive_component_theme_impl(input: TokenStream) -> TokenStream {
     let mut errors: Vec<syn::Error> = Vec::with_capacity(field_count);
 
     for field in fields {
-        let field_name = field.ident.as_ref().unwrap();
-        let field_span = field.ident.span();
+        let Some(field_name) = field.ident.as_ref() else {
+            errors.push(syn::Error::new(
+                field.span(),
+                "ComponentTheme only supports structs with named fields",
+            ));
+            continue;
+        };
+        let field_span = field_name.span();
 
         // Find the #[theme(...)] attribute
         let mut theme_attrs = field

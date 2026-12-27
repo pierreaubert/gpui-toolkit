@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! gpui-keybinding — Reusable keybinding framework for GPUI applications.
 //!
 //! Provides:
@@ -42,7 +44,8 @@ pub use platform::{format_key_label, platform_modifier, platform_modifier_symbol
 pub use preset::KeymapPreset;
 pub use presets::{NavigationAction, NavigationMapping, navigation_key, navigation_mappings};
 pub use provider::{
-    DocumentedKeybinding, KeybindingCategory, KeybindingProvider, apply_user_overrides,
-    parse_user_overrides, serialize_user_overrides,
+    DocumentedKeybinding, KeybindingCategory, KeybindingProvider, MAX_USER_OVERRIDES_COUNT,
+    MAX_USER_OVERRIDES_JSON_BYTES, apply_user_overrides, parse_user_overrides,
+    serialize_user_overrides,
 };
 pub use registry::KeybindingRegistry;

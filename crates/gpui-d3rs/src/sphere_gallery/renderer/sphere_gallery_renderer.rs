@@ -541,11 +541,13 @@ impl SphereGalleryRenderer {
         #[cfg(target_family = "wasm")]
         {
             let _ = (camera, cell_count, selected_index, hovered_index);
-            return None;
+            None
         }
-        if self.vertex_buffer.is_none() || self.width == 0 || self.height == 0 {
-            return None;
-        }
+        #[cfg(not(target_family = "wasm"))]
+        {
+            if self.vertex_buffer.is_none() || self.width == 0 || self.height == 0 {
+                return None;
+            }
 
         // Update uniforms
         let view_proj = camera.view_projection_matrix();
@@ -670,6 +672,7 @@ impl SphereGalleryRenderer {
                 Some(pixels)
             }
             _ => None,
+        }
         }
     }
 

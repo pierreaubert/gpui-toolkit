@@ -6,6 +6,8 @@
 //! - A component showcase for previewing theme changes
 //! - A theme editor application
 
+#![forbid(unsafe_code)]
+
 mod editor;
 mod showcase;
 mod theme;
@@ -18,9 +20,9 @@ pub use showcase::ComponentShowcase;
 pub use theme::{
     AccentPalette, AccentSource, AccessibilityPalette, BuiltInThemePreset,
     COMMUNITY_THEME_SCHEMA_VERSION, Color, ColorGroup, CommunityThemeBundle,
-    CommunityThemeManifest, ContrastIssue, EQCurveColors, EditorTheme, GraphColors, MeterColors,
-    PluginColors, SpectrumColors, ThemeAppearance, ThemeDesignToken, ThemeGallery,
-    ThemeGalleryEntry, ThemeModePreference, ThemeSchedule, ThemeTransition, ThemeTransitionEasing,
-    TimeOfDay, TuiAnsiPalette, TuiThemePreset, WCAG_AA_MIN_RATIO, nearest_passing_color,
-    token_aliases,
+    CommunityThemeManifest, ContrastIssue, EQCurveColors, EditorTheme, GraphColors,
+    MAX_THEME_JSON_BYTES, MeterColors, PluginColors, SpectrumColors, ThemeAppearance,
+    ThemeDesignToken, ThemeGallery, ThemeGalleryEntry, ThemeModePreference, ThemeSchedule,
+    ThemeTransition, ThemeTransitionEasing, TimeOfDay, TuiAnsiPalette, TuiThemePreset,
+    WCAG_AA_MIN_RATIO, nearest_passing_color, token_aliases,
 };

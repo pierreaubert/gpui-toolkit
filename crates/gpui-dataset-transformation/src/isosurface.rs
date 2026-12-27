@@ -9,10 +9,11 @@ use std::collections::HashMap;
 
 use gpui_mesh::tetrahedra as tetrahedralize;
 
-/// Upper bound on minted output points: at most 6 tets per volume cell
-/// (hexahedron decomposition) with at most 6 crossed edges per tet.
+/// Upper bound on minted output points: at most 24 tets per volume cell
+/// (`Pri18` decomposition; `Tet10` uses 8, `Hexahedron` uses 6) with at most
+/// 6 crossed edges per tet.
 fn max_output_points(volume_cells: usize) -> Option<usize> {
-    volume_cells.checked_mul(36)
+    volume_cells.checked_mul(144)
 }
 
 /// Canonical 6-edge vertex-pair table for a right-handed tetrahedron `[0, 1, 2, 3]`
@@ -400,11 +401,11 @@ mod tests {
     #[test]
     fn max_output_points_bounds_tet_edges_without_overflowing() {
         assert_eq!(max_output_points(0), Some(0));
-        assert_eq!(max_output_points(1), Some(36));
+        assert_eq!(max_output_points(1), Some(144));
         assert_eq!(max_output_points(usize::MAX), None);
         // A bound past u32 ids is rejected by the shared output_base gate:
-        // (2^32 / 36) + 1 hexahedra can mint more points than u32 holds.
-        let huge = max_output_points((u32::MAX as usize / 36) + 1).expect("fits usize");
+        // (2^32 / 144) + 1 Pri18 cells can mint more points than u32 holds.
+        let huge = max_output_points((u32::MAX as usize / 144) + 1).expect("fits usize");
         crate::geometry::output_base(0, huge).expect_err("bound past u32 ids must be rejected");
     }
 

@@ -2,12 +2,12 @@
 
 * **Author:** Pierre F. Aubert and contributors
 * **Date:** 2026-12-27
-* **Version:** 1.0.0
+* **Version:** 1.1.0
 * **Partition:** `002-design-and-theming`
 
 ## Platform-adaptive design system contract (`gpui-design`) { #design-contract }
 
-`crates/gpui-design` (`0.12.2`, `publish = false`) exposes pure serializable design-rule data types by default (`default = []`) and gates GPU-accelerated User Interface ([GPUI](#glossary-gpui)) context integration behind `feature = "gpui"`. All eight built-in presets are tabulated in [Annex A](#annex-a-preset-matrix).
+`crates/gpui-design` (`0.12.2`, `publish = false`, `#![forbid(unsafe_code)]`) exposes pure serializable design-rule data types by default (`default = []`) and gates GPU-accelerated User Interface ([GPUI](#glossary-gpui)) context integration behind `feature = "gpui"`. All eight built-in presets are tabulated in [Annex A](#annex-a-preset-matrix).
 
 ```rust
 pub const DESIGN_DOCUMENTATION_REPORT_SCHEMA_VERSION: u32 = 1;
@@ -152,9 +152,10 @@ impl DesignSystemState {
 
 ## Design token tooling and CLI contract (`gpui-design-tools`) { #design-tools-contract }
 
-`crates/gpui-design-tools` (`0.12.0`, `publish = false`) has zero GPUI dependencies and supports both Style Dictionary JSON and World Wide Web Consortium Design Tokens Community Group ([W3C DTCG](#glossary-dtcg)) JSON across library functions and four Command-Line Interface ([CLI](#glossary-cli)) binaries gated by `feature = "cli"` (enabled in `default`).
+`crates/gpui-design-tools` (`0.12.0`, `publish = false`, `#![forbid(unsafe_code)]`) has zero GPUI dependencies and supports both Style Dictionary JSON and World Wide Web Consortium Design Tokens Community Group ([W3C DTCG](#glossary-dtcg)) JSON across library functions and four Command-Line Interface ([CLI](#glossary-cli)) binaries gated by `feature = "cli"` (enabled in `default`).
 
 ```rust
+pub const MAX_DESIGN_JSON_BYTES: usize = 16 * 1024 * 1024;
 pub const DESIGN_TOKEN_VALIDATION_REPORT_SCHEMA_VERSION: u32 = 1;
 pub const DESIGN_TOKEN_VALIDATION_REPORT_TYPE: &str = "gpui-design-token-validation";
 pub const DESIGN_TOOLING_HANDOFF_REPORT_SCHEMA_VERSION: u32 = 1;
@@ -232,15 +233,16 @@ CLI binary surface (all under `required-features = ["cli"]`):
 | :--- | :--- | :--- |
 | `gpui-export-design-tokens` | `-f/--format <fmt>` (default `style-dictionary-json`), `-o/--output <path>` (default `design-tokens/gpui-tokens.json`), `--compact`, `--durable` | Writes atomically and exits `0` on success |
 | `gpui-import-design-tokens` | `-f/--format <fmt>`, `-i/--input <path>` | Exits non-zero if JSON parsing or token-shape validation fails |
-| `gpui-validate-design-tokens` | `-f/--format <fmt>`, `-i/--input <path>` (optional), `--json`, `--report-json <path>`, `--report-markdown <path>`, `--durable` | Writes requested report files before returning `ensure_passed(&report)` (non-zero on findings) |
-| `gpui-diff-design-tokens` | `<old> <new>`, `-f/--format <fmt>`, `--json` | Exits `0` for empty or purely additive diffs; exits non-zero when `is_breaking()` is `true` |
+| `gpui-validate-design-tokens` | `-f/--format <fmt>`, `-i/--input <path>` (optional), `--json`, `--report-json <path>`, `--report-markdown <path>`, `--durable` | Sets `conformance_markdown` to `""` when only `--json` is requested; writes requested report files before returning `ensure_passed(&report)` (non-zero on findings) |
+| `gpui-diff-design-tokens` | `<old> <new>`, `-f/--format <fmt>`, `--json` | Exits `0` for empty or purely additive diffs (omitting trailing prose when `--json` is set); exits non-zero when `is_breaking()` is `true` or input has duplicate keys/missing required fields |
 
 ## Theme model, contrast solver, and editor contract (`gpui-themes`) { #themes-contract }
 
-`crates/gpui-themes` (`0.12.1`, `publish = false`) re-exports `gpui_ui_kit::{Color, ColorPickerMode, ColorPickerView}` alongside serializable theme models, Web Content Accessibility Guidelines ([WCAG](#glossary-wcag)) AA contrast repair, community bundle serialization, Cascading Style Sheets ([CSS](#glossary-css)) and token exports, and GPUI interactive views.
+`crates/gpui-themes` (`0.12.1`, `publish = false`, `#![forbid(unsafe_code)]`) re-exports `gpui_ui_kit::{Color, ColorPickerMode, ColorPickerView}` alongside serializable theme models, Web Content Accessibility Guidelines ([WCAG](#glossary-wcag)) AA contrast repair, community bundle serialization, Cascading Style Sheets ([CSS](#glossary-css)) and token exports, and GPUI interactive views. Ten of the 12 built-in presets pass `validate_accessibility()`, while `MacosDark` and `MacosLight` preserve AppKit's `#ffffff` on `#007aff` accent (`4.02:1` contrast) as an intentional native exception.
 
 ```rust
 pub const COMMUNITY_THEME_SCHEMA_VERSION: u32 = 1;
+pub const MAX_THEME_JSON_BYTES: usize = 4 * 1024 * 1024;
 pub const WCAG_AA_MIN_RATIO: f32 = 4.5;
 
 pub enum BuiltInThemePreset {
@@ -264,7 +266,7 @@ impl ThemeAppearance {
     pub fn from_system_dark_flag(is_dark: bool) -> Self;
 }
 
-pub struct TimeOfDay { pub hour: u8, pub minute: u8 } // rejects >= 24 / >= 60 on serde
+pub struct TimeOfDay { pub hour: u8, pub minute: u8 } // rejects >= 24 / >= 60 and unknown fields on serde
 pub struct ThemeSchedule { pub light_start: TimeOfDay, pub dark_start: TimeOfDay }
 pub enum ThemeModePreference { FollowSystem, Light, Dark, Scheduled { schedule: ThemeSchedule } }
 impl ThemeModePreference {
@@ -321,7 +323,7 @@ impl EditorTheme {
     pub fn accessibility_badge(&self) -> String;
 
     pub fn to_json(&self) -> Result<String, serde_json::Error>;
-    pub fn from_json(json: &str) -> Result<Self, serde_json::Error>; // runs validate()
+    pub fn from_json(json: &str) -> Result<Self, serde_json::Error>; // enforces MAX_THEME_JSON_BYTES and validate()
     pub fn to_community_bundle(&self) -> CommunityThemeBundle;
     pub fn to_community_json(&self) -> Result<String, serde_json::Error>;
     pub fn to_rust_code(&self) -> String;
@@ -339,13 +341,15 @@ impl EditorTheme {
     pub fn to_tabs_theme(&self) -> gpui_ui_kit::TabsTheme;
 }
 
+#[serde(deny_unknown_fields)]
 pub struct CommunityThemeManifest { /* schema_version (default 1), id, display_name, author, license, tags, accessibility, preferred_mode, accent_source, transition */ }
+#[serde(deny_unknown_fields)]
 pub struct CommunityThemeBundle { pub manifest: CommunityThemeManifest, pub theme: EditorTheme }
 impl CommunityThemeBundle {
     pub fn new(manifest: CommunityThemeManifest, theme: EditorTheme) -> Self;
     pub fn from_theme(theme: EditorTheme) -> Self;
     pub fn to_json(&self) -> Result<String, serde_json::Error>;
-    pub fn from_json(json: &str) -> Result<Self, serde_json::Error>; // runs validate()
+    pub fn from_json(json: &str) -> Result<Self, serde_json::Error>; // enforces MAX_THEME_JSON_BYTES and validate()
     pub fn validate(&self) -> Result<(), String>;
 }
 
@@ -406,7 +410,7 @@ Static design handoff spans four repository artifacts verified in part by `gpui-
 | `DesignReleasePresentation` | `gpui-design-release-presentation` | `1` | `crates/gpui-design` | Lists 3 `Generated` report assets and 8 `CaptureRequired` preset screenshots. |
 | `DesignTokenValidationReport` | `gpui-design-token-validation` | `1` | `crates/gpui-design-tools` | Stable JSON keys (`schema_version`, `report_type`, `passed`, `findings`, `preset_count`, `token_count`, `conformance_markdown`). |
 | `DesignToolingHandoffReport` | `gpui-design-tooling-handoff` | `1` | `crates/gpui-design-tools` | 6 handoff rows (`4` `implemented`, `1` `documented`, `1` `external-gate`). |
-| `CommunityThemeBundle` | `manifest.schema_version` | `1` | `crates/gpui-themes` | Defaults missing `schema_version` to `1`; rejects any version `!= 1` and unknown `EditorTheme` fields. |
+| `CommunityThemeBundle` | `manifest.schema_version` | `1` | `crates/gpui-themes` | Enforces `MAX_THEME_JSON_BYTES` (`4 MiB`), defaults missing `schema_version` to `1`, rejects any version `!= 1`, and denies unknown fields across bundle, manifest, `EditorTheme`, nested color structs, and `TimeOfDay`. |
 | Static Figma Code Connect table | `gpui-toolkit-figma-code-connect-mappings` | `1` | `figma/CODE_CONNECT_MAPPINGS.md` | 9 component-set rows verified by `gpui-design-tools` unit tests. |
 
 ## Annex C: Cargo feature and binary matrix { #annex-c-features }

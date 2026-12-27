@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! Mesh data model for 2D and 3D visualization.
 //!
 //! This crate owns exactly one job: representing datasets. It has no GPUI,

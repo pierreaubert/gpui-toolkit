@@ -8,7 +8,7 @@
 ## Content and SDK contract quality { #content-quality }
 
 - [x] Scope boundaries separate Partition `009` (`gpui-foreign-parent`, `gpui-au`, `gpui-linux-foreign`, `gpui-win-foreign`, and `gpui-web-foreign`) from standalone app and native-child-view backends in Partition `008`
-- [x] Public Rust contracts, C Application Binary Interface ([ABI](#glossary-abi)) exports (24 in `gpui-au`, 22 in `gpui-linux-foreign`, 9 in `gpui-win-foreign`), WebAssembly ([WASM](#glossary-wasm)) host exports, `AuFullState` wire format, and `scripts/qa_unsafe_policy.py` allowlists match `HEAD` (`4eb7665a`, workspace `0.12.0`)
+- [x] Public Rust contracts, C Application Binary Interface ([ABI](#glossary-abi)) exports (24 in `gpui-au`, 22 in `gpui-linux-foreign`, 9 in `gpui-win-foreign`), WebAssembly ([WASM](#glossary-wasm)) host exports, `AuFullState` wire format, and `scripts/qa_unsafe_policy.py` allowlists match baseline `3a6f15ee` (workspace `0.12.0`)
 - [x] Passes `writing-kit` (`human-readable-docs` + `precise-technical-writing` + `audit_doc.py`) with zero reported issues across all three files
 - [x] All mandatory Software Development Kit ([SDK](#glossary-sdk)) specification template sections are completed
 

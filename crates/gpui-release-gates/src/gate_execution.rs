@@ -83,7 +83,8 @@ fn bytes_to_string_lossy(bytes: Vec<u8>) -> String {
 }
 
 /// Parse a recorded `command_or_action` into executable argv when it matches
-/// the allowlisted `cargo publish --dry-run -p <crate>` shape.
+/// the allowlisted `cargo publish --dry-run -p <crate>` shape (rejecting
+/// non-`publish` subcommands and `--allow-dirty`).
 /// Returns `None` for manual actions, so callers fail closed instead of
 /// executing prose.
 pub fn parse_executable_gate_command(command: &str) -> Option<ExecutableGateCommand> {
@@ -92,7 +93,13 @@ pub fn parse_executable_gate_command(command: &str) -> Option<ExecutableGateComm
     if program != "cargo" {
         return None;
     }
+    if args.first().map(String::as_str) != Some("publish") {
+        return None;
+    }
     if !args.iter().any(|arg| arg == "--dry-run") {
+        return None;
+    }
+    if args.iter().any(|arg| arg == "--allow-dirty") {
         return None;
     }
     let mut crate_name = None;
@@ -200,6 +207,28 @@ mod tests {
         assert!(parse_executable_gate_command("make install").is_none());
         assert!(parse_executable_gate_command("cargo build -p foo").is_none());
         assert!(parse_executable_gate_command("").is_none());
+    }
+
+    #[test]
+    fn non_publish_subcommands_are_rejected() {
+        assert!(parse_executable_gate_command("cargo test --dry-run -p gpui-profiler").is_none());
+        assert!(
+            parse_executable_gate_command("cargo package --dry-run -p gpui-profiler").is_none()
+        );
+        assert!(parse_executable_gate_command("cargo build --dry-run -p gpui-profiler").is_none());
+        assert!(parse_executable_gate_command("cargo --dry-run -p gpui-profiler").is_none());
+    }
+
+    #[test]
+    fn allow_dirty_flag_is_rejected() {
+        assert!(
+            parse_executable_gate_command("cargo publish --dry-run --allow-dirty -p gpui-profiler")
+                .is_none()
+        );
+        assert!(
+            parse_executable_gate_command("cargo publish --allow-dirty --dry-run -p gpui-profiler")
+                .is_none()
+        );
     }
 
     #[test]

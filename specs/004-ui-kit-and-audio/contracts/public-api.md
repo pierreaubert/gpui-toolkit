@@ -2,7 +2,7 @@
 
 * **Author:** Pierre F. Aubert and contributors
 * **Date:** 2026-12-27
-* **Version:** 1.0.0
+* **Version:** 1.1.0
 * **Partition:** `004-ui-kit-and-audio`
 
 ## UI component library contract (`gpui-ui-kit`) { #ui-kit-contract }
@@ -90,7 +90,7 @@ impl<T: 'static> Table<T> {
 pub fn cleanup_input_state(id: &ElementId);
 pub fn cleanup_stale_input_states<S: std::hash::BuildHasher>(retained_ids: &HashSet<ElementId, S>);
 pub fn clear_all_input_states();
-pub fn input_state_count() -> usize;
+pub fn input_state_count() -> (usize, usize, usize);
 pub fn is_input_editing() -> bool;
 pub fn cleanup_number_input_state(id: &ElementId);
 pub fn is_number_input_editing() -> bool;
@@ -104,11 +104,15 @@ pub struct LineState(pub u16);
 pub struct LineStateLexer;
 
 // Single-pass Markdown, math, Mermaid, and O(tail) streaming (crates/gpui-ui-kit/src/markdown/)
-pub fn parse_markdown(source: &str) -> MarkdownDocument;
+impl MarkdownDocument {
+    pub fn parse(source: &str) -> Self; // single-pass pulldown-cmark 0.13 document parser
+}
+pub fn parse_markdown(source: &str) -> Vec<MarkdownBlock>; // legacy block parser
 pub fn parse_math(latex: &str) -> MathNode;
 pub fn parse_mermaid(source: &str) -> Result<MermaidDiagram, MermaidError>;
-pub fn render_mermaid_scene(diagram: &MermaidDiagram, palette: &MermaidPalette) -> Scene2DScene;
-pub fn toggle_markdown_task(source: &str, task_index: usize) -> Option<String>;
+pub fn render_mermaid_scene(source: &str, palette: &MermaidPalette) -> Result<Scene2DScene, MermaidError>;
+pub fn build_mermaid_scene(diagram: &MermaidDiagram, palette: &MermaidPalette) -> Result<Scene2DScene, MermaidError>;
+pub fn toggle_markdown_task(source: &str, task_index: usize, checked: bool) -> String;
 impl MarkdownStreamBuffer {
     pub fn new() -> Self;
     pub fn with_source(source: impl Into<String>) -> Self;
@@ -131,16 +135,16 @@ pub enum QrCodeError {
 
 ## Procedural macro contract (`gpui-ui-kit-macros`) { #macros-contract }
 
-`crates/gpui-ui-kit-macros` (`0.12.0`, `proc-macro = true`, `publish = false`) depends only on `gpui-layout-expr`, `proc-macro2`, `quote`, and `syn`. It exposes four derive macros and one function-like macro:
+`crates/gpui-ui-kit-macros` (`0.12.0`, `proc-macro = true`, `publish = false`) declares `#![forbid(unsafe_code)]` and depends only on `gpui-layout-expr`, `proc-macro2`, `quote`, and `syn`. It exposes four derive macros and one function-like macro:
 
 ```rust
 #[proc_macro_derive(ComponentTheme, attributes(theme, theme_path, gpui_path))]
 pub fn derive_component_theme(input: TokenStream) -> TokenStream;
-// Emits: impl Default, impl From<&Theme>, pub const THEME_SOURCES: &[&str]
+// Emits: impl Default, impl From<&Theme>, pub const THEME_SOURCES: &'static [&'static str]
 
 #[proc_macro_derive(ComponentBuilder, attributes(field, builder))]
 pub fn derive_component_builder(input: TokenStream) -> TokenStream;
-// Emits: constructor, chainable setters, pub const __PROP_DOCS_JSON: &str
+// Emits: constructor, chainable setters, pub const __PROP_DOCS_JSON: &'static str
 
 #[proc_macro_derive(FormField, attributes(field, builder))]
 pub fn derive_form_field(input: TokenStream) -> TokenStream;
@@ -159,7 +163,7 @@ Validation in `layout!` delegates to `gpui_layout_expr::validate_layout` and rej
 
 ## Audio control, metering, and auralization contract (`gpui-audio-kit`) { #audio-kit-contract }
 
-`crates/gpui-audio-kit` (`0.12.1`, `publish = false`) layers audio widgets, realtime lock-free metering, and loudspeaker auralization on top of `gpui-ui-kit`, `gpui-d3rs`, `gpui-design`, and `web-time`. Default feature `vello = ["gpui-d3rs/vello-gpui", "gpui-d3rs/vello-metal"]` enables GPU-accelerated rendering with `renderer_2d` / `vello_backend` overrides and Legacy fallback when disabled.
+`crates/gpui-audio-kit` (`0.12.1`, `publish = false`) declares `#![forbid(unsafe_code)]` and layers audio widgets, realtime lock-free metering, and loudspeaker auralization on top of `gpui-ui-kit`, `gpui-d3rs`, `gpui-design`, and `web-time`. Default feature `vello = ["gpui-d3rs/vello-gpui", "gpui-d3rs/vello-metal"]` enables GPU-accelerated rendering with `renderer_2d` / `vello_backend` overrides and Legacy fallback when disabled.
 
 ```rust
 // Controls & audio design tokens
@@ -206,11 +210,12 @@ pub enum AuralizationError {
     InvalidSampleRate(u32),
     NonFiniteSample,
     ChannelLengthMismatch { left: usize, right: usize },
+    ReadOnlySlot(AuralizationSlot),
 }
 pub struct GardnerConvolver { /* non-uniform partitioned stereo convolver */ }
 pub struct AuralizationDeck { /* 4-slot LUFS-matched crossfading deck */ }
-pub fn measure_lufs_i(left: &[f32], right: &[f32], sample_rate_hz: u32) -> f32;
-pub fn lufs_match_gain(source_lufs: f32, target_lufs: f32) -> f32;
+pub fn measure_lufs_i(left: &[f32], right: &[f32], sample_rate_hz: u32) -> f64;
+pub fn lufs_match_gain(slot_lufs: f64, target_lufs: f64) -> f32;
 ```
 
 Versioned release-QA report schemas and crate feature matrices appear in [Annex A](#annex-a-report-schemas) and [Annex B](#annex-b-feature-matrix).

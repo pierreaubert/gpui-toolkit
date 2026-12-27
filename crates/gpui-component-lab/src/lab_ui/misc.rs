@@ -472,6 +472,7 @@ pub(super) fn layout_string(layout: &Value, key: &str) -> Option<String> {
 }
 
 static DESIGN_SYSTEM_CACHE: OnceLock<Mutex<HashMap<String, Arc<DesignSystem>>>> = OnceLock::new();
+static NEUTRAL_DESIGN_SYSTEM: OnceLock<Arc<DesignSystem>> = OnceLock::new();
 
 pub(super) fn design_for_theme_preset(theme: &ThemePreset) -> Arc<DesignSystem> {
     let cache = DESIGN_SYSTEM_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
@@ -482,11 +483,21 @@ pub(super) fn design_for_theme_preset(theme: &ThemePreset) -> Arc<DesignSystem> 
         }
     }
 
-    let design = Arc::new(
-        DesignSystem::from_language_id(&theme.design).unwrap_or_else(DesignSystem::neutral),
-    );
+    let Some(parsed) = DesignSystem::from_language_id(&theme.design) else {
+        return NEUTRAL_DESIGN_SYSTEM
+            .get_or_init(|| Arc::new(DesignSystem::neutral()))
+            .clone();
+    };
+    let design = Arc::new(parsed);
     lock_recover(cache).insert(theme.design.clone(), design.clone());
     design
+}
+
+#[cfg(test)]
+pub(super) fn design_system_cache_contains(design_id: &str) -> bool {
+    DESIGN_SYSTEM_CACHE
+        .get()
+        .is_some_and(|cache| lock_recover(cache).contains_key(design_id))
 }
 
 pub(super) fn clamp_f32(value: f64, min: f32, max: f32) -> f32 {

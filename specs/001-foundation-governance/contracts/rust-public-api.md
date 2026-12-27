@@ -2,8 +2,8 @@
 
 * **Author:** Pierre F. Aubert and contributors
 * **Date:** 2026-12-27
-* **Version:** 1.0.0
-* **Partition:** `001-foundation-governance`
+* **Version:** 1.0.1
+* **Partition:** `001-foundation-governance` (baseline `3a6f15ee`, Workstream 1 remediation applied)
 
 ## Allocation profiling contract (`gpui-profiler`) { #profiler-contract }
 
@@ -83,7 +83,7 @@ pub fn samples_to_chrome_trace(samples: &[LabeledAllocSample]) -> String;
 
 ## Release-gates schema and report contract (`gpui-release-gates`) { #release-gates-contract }
 
-`crates/gpui-release-gates` has zero runtime dependencies (`publish = false`) and exports eight versioned reports plus a shell-free dry-run command executor. Full report constant tables appear in [Annex A](#annex-a-report-schemas).
+`crates/gpui-release-gates` declares `#![forbid(unsafe_code)]`, has zero runtime dependencies (`publish = false`), and exports eight versioned reports plus a shell-free dry-run command executor. Full report constant tables appear in [Annex A](#annex-a-report-schemas).
 
 ```rust
 pub const SOTF_THIRD_PARTIES_GIT_URL: &str = "https://github.com/pierreaubert/sotf-3rdparties";
@@ -116,7 +116,7 @@ pub fn execute_packaging_entry(id: &str) -> std::io::Result<Option<GateExecution
 
 ## Aggregate feature contract (`gpui-toolkit`) { #facade-contract }
 
-`crates/gpui-toolkit` (`publish = false`) exposes constituent crates behind opt-in Cargo feature boundaries. Note that `gpui-d3rs` is re-exported under the alias `pub extern crate d3rs as gpui_d3rs` because its library target is named `d3rs`. Exact feature expansions appear in [Annex B](#annex-b-facade-features).
+`crates/gpui-toolkit` declares `#![forbid(unsafe_code)]`, remains `publish = false`, and exposes constituent crates behind opt-in Cargo feature boundaries. Note that `gpui-d3rs` is re-exported under the alias `pub extern crate d3rs as gpui_d3rs` because its library target is named `d3rs`. Exact feature expansions appear in [Annex B](#annex-b-facade-features).
 
 ## Workspace profiles and unsafe-boundary allowlist { #profiles-and-unsafe }
 
@@ -130,9 +130,9 @@ Root `Cargo.toml` defines five build profiles (`dev`, `release`, `dist`, `size`,
 | :--- | :--- | :---: | :--- | :---: |
 | `PublishPlan` | `gpui-toolkit-publish-plan` | `1` | `all_release_ready()` | 12 |
 | `ReleasePackagingReport` | `gpui-toolkit-release-packaging` | `2` | `all_release_ready()` | 12 |
-| `ReleaseQaMatrix` | `gpui-toolkit-release-qa-matrix` | `1` | `all_passed()` | 14 |
-| `PlatformCapabilityMatrix` | `gpui-toolkit-platform-capability-matrix` | `1` | `all_release_ready()` | 9 |
-| `DependencyHygieneReport` | `gpui-toolkit-dependency-hygiene` | `1` | `all_release_ready()` | 7 checks / 7 advisories |
+| `ReleaseQaMatrix` | `gpui-toolkit-release-qa-matrix` | `1` | `all_passed()` / `blocking_entries()` | 15 |
+| `PlatformCapabilityMatrix` | `gpui-toolkit-platform-capability-matrix` | `1` | `all_release_ready()` / `blocking_entries()` | 9 |
+| `DependencyHygieneReport` | `gpui-toolkit-dependency-hygiene` | `1` | `all_release_ready()` (checks and advisories) | 7 checks / 7 advisories |
 | `ReleaseNotesReport` | `gpui-toolkit-release-notes` | `1` | `all_release_ready()` | 13 |
 | `ReleaseNotesArtifactReport` | `gpui-toolkit-release-note-artifacts` | `1` | `blocking_artifacts().count() == 0` | 11 |
 | `VendoredPatchManifest` | `gpui-toolkit-vendored-patches` | `1` | per-patch `verification_gate` | 19 |
@@ -168,7 +168,6 @@ Root `Cargo.toml` defines five build profiles (`dev`, `release`, `dist`, `size`,
 | `FFI_BOUNDARY_FILES` | `crates/gpui-d3rs/src/mesh/gpu/metal_backend.rs` | Shared Metal `MTLBuffer::contents()` pointer writes |
 | `FFI_BOUNDARY_FILES` | `crates/gpui-d3rs/src/vello2d/metal_draw.rs` | Zero-copy Vello2D `MTLDevice` / `MTLTexture` HAL compositing |
 | `FFI_BOUNDARY_FILES` | `crates/gpui-foreign-parent/src/ffi.rs` | C ABI panic/null boundary helpers |
-| `FFI_BOUNDARY_FILES` | `crates/gpui-foreign-parent/src/registry.rs` | Opaque host editor handle table (`Send`/`Sync` pointer storage) |
 | `FFI_BOUNDARY_FILES` | `crates/gpui-macos-platform-view/src/lib.rs` | AppKit `NSView` handle wrapper and C ABI exports |
 | `FFI_BOUNDARY_FILES` | `crates/gpui-macos-platform-view/src/host.rs` | AppKit superview attachment and frame application |
 | `FFI_BOUNDARY_FILES` | `crates/gpui-macos-platform-view/examples/below_gpui.rs` | Example AppKit `NSView` construction |

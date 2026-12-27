@@ -495,12 +495,11 @@ impl ResourceDescriptor {
                 message: "resource shape dimensions must be positive".into(),
             });
         }
-        if !self.schema.is_empty()
-            && (self.schema.len() != self.column_types.len()
-                || self
-                    .schema
-                    .iter()
-                    .any(|field| field.trim().is_empty() || !self.column_types.contains_key(field)))
+        if self.schema.len() != self.column_types.len()
+            || self
+                .schema
+                .iter()
+                .any(|field| field.trim().is_empty() || !self.column_types.contains_key(field))
         {
             return Err(SessionError::MalformedMessage {
                 message: "resource schema and column types disagree".into(),
@@ -825,13 +824,20 @@ pub fn parse_python_message(line: &[u8], max_bytes: usize) -> Result<PythonMessa
             message: error.to_string(),
         })?;
     // A snapshot must be a valid app before any host renders it;
+    // resource descriptors must also satisfy protocol invariants on parse;
     // patches are validated transactionally at apply time.
-    if let PythonMessage::Snapshot { app_ir } = &message {
-        app_ir
-            .validate()
-            .map_err(|error| SessionError::MalformedMessage {
-                message: format!("invalid app snapshot: {error}"),
-            })?;
+    match &message {
+        PythonMessage::Snapshot { app_ir } => {
+            app_ir
+                .validate()
+                .map_err(|error| SessionError::MalformedMessage {
+                    message: format!("invalid app snapshot: {error}"),
+                })?;
+        }
+        PythonMessage::ResourceDescriptor(descriptor) => {
+            descriptor.validate()?;
+        }
+        _ => {}
     }
     Ok(message)
 }
@@ -1473,5 +1479,83 @@ mod tests {
         assert_eq!(wire["complete"], true);
         assert_eq!(wire["accepted"], true);
         assert_eq!(wire["error"], Value::Null);
+    }
+
+    #[test]
+    fn resource_descriptor_rejects_column_types_without_schema() {
+        let descriptor = ResourceDescriptor {
+            schema_version: 2,
+            resource_id: "events".into(),
+            generation: 1,
+            resource_kind: "dataset".into(),
+            schema_fingerprint: None,
+            schema: vec![],
+            column_types: HashMap::from([("x".into(), "f64".into())]),
+            shape: vec![],
+            dtype: None,
+            byte_length: None,
+        };
+        assert!(matches!(
+            descriptor.validate(),
+            Err(SessionError::MalformedMessage { .. })
+        ));
+    }
+
+    #[test]
+    fn parse_python_message_validates_resource_descriptors() {
+        let valid = serde_json::json!({
+            "type": "resource_descriptor",
+            "schema_version": 2,
+            "resource_id": "events",
+            "generation": 1,
+            "resource_kind": "dataset",
+            "schema": ["x"],
+            "column_types": {"x": "f64"},
+        });
+        let parsed = parse_python_message(
+            &serde_json::to_vec(&valid).unwrap(),
+            DEFAULT_MAX_SESSION_MESSAGE_BYTES,
+        );
+        assert!(matches!(parsed, Ok(PythonMessage::ResourceDescriptor(_))));
+
+        for invalid in [
+            serde_json::json!({
+                "type": "resource_descriptor",
+                "schema_version": 1,
+                "resource_id": "events",
+                "generation": 1,
+                "resource_kind": "dataset",
+            }),
+            serde_json::json!({
+                "type": "resource_descriptor",
+                "schema_version": 2,
+                "resource_id": "events",
+                "generation": 0,
+                "resource_kind": "dataset",
+            }),
+            serde_json::json!({
+                "type": "resource_descriptor",
+                "schema_version": 2,
+                "resource_id": "events",
+                "generation": 1,
+                "resource_kind": "dataset",
+                "schema": [],
+                "column_types": {"x": "f64"},
+            }),
+            serde_json::json!({
+                "type": "resource_descriptor",
+                "schema_version": 2,
+                "resource_id": "img",
+                "generation": 1,
+                "resource_kind": "array_data",
+                "shape": [16, 0],
+            }),
+        ] {
+            let bytes = serde_json::to_vec(&invalid).unwrap();
+            assert!(
+                parse_python_message(&bytes, DEFAULT_MAX_SESSION_MESSAGE_BYTES).is_err(),
+                "expected parse_python_message to reject invalid descriptor: {invalid}"
+            );
+        }
     }
 }

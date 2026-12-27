@@ -2,12 +2,12 @@
 
 * **Author:** Pierre F. Aubert and contributors
 * **Date:** 2026-12-27
-* **Version:** 1.0.0
+* **Version:** 1.0.1
 * **Partition:** `006-scientific-3d-mesh`
 
 ## Mesh data model contract (`gpui-mesh`) { #mesh-contract }
 
-`crates/gpui-mesh` (`publish = false`, zero GPUI/wgpu/I/O dependencies) owns immutable `Arc`-backed Visualization Toolkit ([VTK](#glossary-vtk)) datasets, budgeted grid builders, canonical surface chunking, multi-block Adaptive Mesh Refinement ([AMR](#glossary-amr)) composites, and validated time series. All public spatial coordinates and field values use `f64`.
+`crates/gpui-mesh` (`publish = false`, `#![forbid(unsafe_code)]`, zero GPUI/wgpu/I/O dependencies) owns immutable `Arc`-backed Visualization Toolkit ([VTK](#glossary-vtk)) datasets, budgeted grid builders, canonical surface chunking, multi-block Adaptive Mesh Refinement ([AMR](#glossary-amr)) composites, and validated time series. All public spatial coordinates and field values use `f64`.
 
 ```rust
 pub enum CellType {
@@ -88,7 +88,7 @@ pub struct PreparedTimeSeries { /* Arc-shared immutable sampling plan */ }
 
 ## Dataset transformation and I/O contract (`gpui-dataset-transformation`) { #transform-contract }
 
-`crates/gpui-dataset-transformation` (`publish = false`, `default = []`, optional `gpu = ["dep:wgpu", "dep:bytemuck", "dep:pollster"]`) provides pure `DataSet -> DataSet` filters, expression evaluation, host-agnostic format I/O, and optional `wgpu` flow/threshold compute.
+`crates/gpui-dataset-transformation` (`publish = false`, `#![forbid(unsafe_code)]`, `default = []`, optional `gpu = ["dep:wgpu", "dep:bytemuck", "dep:pollster"]`) provides pure `DataSet -> DataSet` filters, expression evaluation, host-agnostic format I/O, and optional `wgpu` flow/threshold compute.
 
 ```rust
 pub enum TransformError {
@@ -153,7 +153,7 @@ pub fn feature_edges(dataset: &DataSet, angle_degrees: f64) -> Result<DataSet, T
 pub fn decimate(dataset: &DataSet, cell_size: f64) -> Result<DataSet, TransformError>;
 pub fn smooth(dataset: &DataSet, iterations: usize, lambda: f64) -> Result<DataSet, TransformError>;
 pub fn transform_dataset(dataset: &DataSet, matrix: [[f64; 4]; 4]) -> Result<DataSet, TransformError>;
-pub fn append_datasets(datasets: &[&DataSet], id: &str) -> Result<DataSet, TransformError>;
+pub fn append_datasets(a: &DataSet, b: &DataSet) -> Result<DataSet, TransformError>;
 pub fn delaunay_2d(positions: &[[f64; 3]]) -> Result<DataSet, TransformError>;
 pub fn convex_hull(positions: &[[f64; 3]]) -> Result<DataSet, TransformError>;
 
@@ -169,7 +169,7 @@ pub fn write_vtk(dataset: &DataSet) -> String;
 pub fn read_vtu_bytes_with_limits(bytes: &[u8], limits: VtuReadLimits) -> Result<DataSet, VtuError>;
 pub fn write_vtu(dataset: &DataSet) -> String;
 pub fn write_vtu_appended(dataset: &DataSet) -> Vec<u8>;
-pub fn write_vtu_compressed(dataset: &DataSet) -> Vec<u8>;
+pub fn write_vtu_compressed(dataset: &DataSet) -> String;
 pub fn read_xdmf(xml: &str, resolve: impl Fn(&str) -> Option<Vec<u8>>) -> Result<DataSet, String>;
 pub fn write_xdmf(dataset: &DataSet) -> XdmfBundle;
 pub fn read_pvd(xml: &str, resolve: impl Fn(&str) -> Option<Vec<u8>>) -> Result<TimeSeries, String>;
@@ -197,7 +197,7 @@ pub fn threshold_gpu(gpu: &gpu::GpuFlow, dataset: &DataSet, field_name: &str, as
 
 ## 3D scene, software/GPU rendering, and GPUI element contract (`gpui-scene3d`) { #scene3d-contract }
 
-`crates/gpui-scene3d` (`publish = false`, `default = []`, optional `png`, `mp4`, `gpu`, `gpui`, `gpui-gpu`) renders `gpui_mesh::DataSet` actors through deterministic software rasterization, tetrahedral volume raycasting, resident `wgpu` pipelines, and a retained GPU-accelerated User Interface ([GPUI](#glossary-gpui)) `SceneElement`. Feature matrices and WebGPU Shading Language ([WGSL](#glossary-wgsl)) shader contracts appear in [Annex A](#annex-a-features) and [Annex B](#annex-b-shaders).
+`crates/gpui-scene3d` (`publish = false`, `#![forbid(unsafe_code)]`, `default = []`, optional `png`, `mp4`, `gpu`, `gpui`, `gpui-gpu`) renders `gpui_mesh::DataSet` actors through deterministic software rasterization, tetrahedral volume raycasting, resident `wgpu` pipelines, and a retained GPU-accelerated User Interface ([GPUI](#glossary-gpui)) `SceneElement`. Feature matrices and WebGPU Shading Language ([WGSL](#glossary-wgsl)) shader contracts appear in [Annex A](#annex-a-features) and [Annex B](#annex-b-shaders).
 
 ```rust
 pub struct RenderLimits { pub max_dimension: u32, pub max_frame_bytes: u64 }            // default: 16_384, 64 MiB
@@ -263,7 +263,7 @@ pub struct SceneElement { /* new, id, on_pick, colorbar_handles, on_range_change
 | `TET_GEOMETRY_WGSL`, `TET_JACOBIAN_WGSL`, `POINT_REDUCE_WGSL` | `crates/gpui-dataset-transformation/src/gpu.rs` | Compute | Three-stage resident `PreparedFlow` pipeline caching tet inverses and CSR point adjacency on GPU. |
 | `CLASSIFY_WGSL`, `SCAN_WGSL`, `SCAN_TOTALS_WGSL`, `SCATTER_WGSL` | `crates/gpui-dataset-transformation/src/gpu_threshold.rs` | Compute (`64` / `256`) | Blocked exclusive Hillis-Steele scan (`4096` cells/workgroup) + compacted cell index scatter matching CPU `threshold`. |
 | `SURFACE_WGSL` | `crates/gpui-scene3d/src/shaders.rs` | Render (`vs_main`, `vs_interleaved`, `vs_primitive`, `vs_point`, `vs_phasor`, `fs_main`, `fs_phasor`) | `SceneUniforms` v5 (`224` bytes): `view_proj`, `scalar_range`, `clip_equations[6]`, `clip_count`, `viewport`, `phasor_params`, `phasor_ref` + 1D LUT texture/sampler. |
-| `MARCHING_TETS_WGSL` | `crates/gpui-scene3d/src/marching_tets.rs` | Compute `@workgroup_size(64)` | Plane slice / scalar isosurface extraction into `OutVertex` + `DrawIndexedIndirectArgs` (see `GAP-002` for overflow guard). |
+| `MARCHING_TETS_WGSL` | `crates/gpui-scene3d/src/marching_tets.rs` | Compute `@workgroup_size(64)` | Plane slice / scalar isosurface extraction into `OutVertex` + `DrawIndexedIndirectArgs` with `atomicLoad`/`atomicSub` `max_vertices` clamping and non-finite scalar skip. |
 | `PICKING_ID_WGSL` | `crates/gpui-scene3d/src/picking.rs` | Render (`vs_pick`, `fs_pick`) | 1x1 `R32Uint` ID buffer encoding `prim_id + 1` (`0` = background). |
 | `GLYPH_WGSL`, `LIC_WGSL`, `BALLOON_WGSL` | `crates/gpui-scene3d/src/acoustic_visuals.rs` | Render / Compute `@workgroup_size(8, 8)` | Instanced complex intensity glyphs, 2D GPU LIC advection, and `[n_angles, n_freqs]` `R32Float` radiation balloon vertex displacement. |
 

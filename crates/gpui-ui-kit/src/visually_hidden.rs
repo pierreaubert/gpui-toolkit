@@ -40,15 +40,19 @@ const MAX_VISUALLY_HIDDEN_FOCUS_HANDLES: usize = 1024;
 fn visually_hidden_focus_handle(id: &ElementId, cx: &mut App) -> FocusHandle {
     VISUALLY_HIDDEN_FOCUS_HANDLES.with(|handles| {
         let mut handles = handles.borrow_mut();
-        while handles.len() > MAX_VISUALLY_HIDDEN_FOCUS_HANDLES {
+        if let Some(handle) = handles.get(id) {
+            return handle.clone();
+        }
+        while handles.len() >= MAX_VISUALLY_HIDDEN_FOCUS_HANDLES {
             if let Some(key) = handles.keys().next().cloned() {
                 handles.remove(&key);
+            } else {
+                break;
             }
         }
-        handles
-            .entry(id.clone())
-            .or_insert_with(|| cx.focus_handle())
-            .clone()
+        let handle = cx.focus_handle();
+        handles.insert(id.clone(), handle.clone());
+        handle
     })
 }
 

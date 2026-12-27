@@ -8,6 +8,9 @@
 
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Write `contents` to `path` atomically (temp sibling + rename).
 ///
@@ -42,10 +45,12 @@ pub(crate) fn copy_atomic(from: &Path, path: &Path) -> std::io::Result<()> {
 }
 
 fn temp_sibling(path: &Path) -> PathBuf {
-    let mut name = path
-        .file_name()
-        .map_or_else(|| "gpui-toolkit".to_owned(), |name| name.to_string_lossy().into_owned());
-    name.push_str(&format!(".tmp-{}", std::process::id()));
+    let seq = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let mut name = path.file_name().map_or_else(
+        || "gpui-toolkit".to_owned(),
+        |name| name.to_string_lossy().into_owned(),
+    );
+    name.push_str(&format!(".tmp-{}-{seq}", std::process::id()));
     match path.parent() {
         Some(parent) if !parent.as_os_str().is_empty() => parent.join(format!(".{name}")),
         _ => PathBuf::from(format!(".{name}")),
@@ -81,5 +86,13 @@ mod tests {
         let path = dir.path().join("missing-dir").join("AGENTS.md");
         assert!(write_atomic(&path, "nope").is_err());
         assert!(!path.exists());
+    }
+
+    #[test]
+    fn temp_sibling_names_are_unique_within_process() {
+        let path = Path::new("/tmp/AGENTS.md");
+        let first = temp_sibling(path);
+        let second = temp_sibling(path);
+        assert_ne!(first, second);
     }
 }

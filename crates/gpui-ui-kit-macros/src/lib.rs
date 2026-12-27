@@ -36,6 +36,8 @@
 //! This is a proc-macro crate. It must be used alongside the main `gpui-ui-kit`
 //! crate which re-exports the macro as `ComponentTheme`.
 
+#![forbid(unsafe_code)]
+
 use proc_macro::TokenStream;
 
 mod builder_field;

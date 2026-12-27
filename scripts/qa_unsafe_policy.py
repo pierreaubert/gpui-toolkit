@@ -37,17 +37,15 @@ FFI_BOUNDARY_DIRS = (
 # closed it, unlinked on Unix at map time, and the crate root denies
 # `unsafe_code` with one targeted `#[allow]` on the mapping function.
 # gpui-foreign-parent is the platform-neutral core shared by the
-# foreign-parent bindings. Only its FFI surface is a boundary: `ffi.rs`
-# provides the C ABI helpers and `registry.rs` stores opaque host instance
-# pointers (`unsafe impl Send/Sync`, raw-pointer registration). The rest of
-# the crate (throttle, debounce, slots) remains safe Rust.
+# foreign-parent bindings. Only its FFI surface (`ffi.rs`) is a boundary,
+# providing the C ABI helpers. The rest of the crate (throttle, debounce,
+# slots) remains safe Rust.
 FFI_BOUNDARY_FILES = {
     "crates/gpui-d3rs/src/mesh/gpu/metal_backend.rs",
     # Metal HAL / Objective-C interop (MTLDevice, MTLTexture, MTLCommandBuffer)
     # for zero-copy Vello2D compositing into GPUI's Metal layer.
     "crates/gpui-d3rs/src/vello2d/metal_draw.rs",
     "crates/gpui-foreign-parent/src/ffi.rs",
-    "crates/gpui-foreign-parent/src/registry.rs",
     # AppKit view handles and the C ABI bridge are native ownership boundaries.
     "crates/gpui-macos-platform-view/src/lib.rs",
     "crates/gpui-macos-platform-view/src/host.rs",

@@ -608,11 +608,14 @@ pub fn extract_beamwidth_contours(
     levels_db: &[f64],
     normalize_on_axis: bool,
 ) -> Vec<BeamwidthContour> {
+    let Some(expected_spl_len) = data.freq_count.checked_mul(data.angle_count) else {
+        return Vec::new();
+    };
     if data.freq.is_empty()
         || data.angles.is_empty()
         || data.freq.len() != data.freq_count
         || data.angles.len() != data.angle_count
-        || data.spl.len() != data.freq_count * data.angle_count
+        || data.spl.len() != expected_spl_len
     {
         return Vec::new();
     }

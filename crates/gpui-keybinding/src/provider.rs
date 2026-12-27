@@ -106,27 +106,79 @@ impl DocumentedKeybinding {
     }
 }
 
+/// Maximum JSON document byte length accepted by [`parse_user_overrides`] (1 MiB).
+pub const MAX_USER_OVERRIDES_JSON_BYTES: usize = 1024 * 1024;
+
+/// Maximum number of override entries accepted by [`parse_user_overrides`].
+pub const MAX_USER_OVERRIDES_COUNT: usize = 4096;
+
+#[derive(Default)]
+struct BoundedBindings(Vec<DocumentedKeybinding>);
+
+impl<'de> Deserialize<'de> for BoundedBindings {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct Visitor;
+
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = BoundedBindings;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a sequence of documented keybinding overrides")
+            }
+
+            fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::SeqAccess<'de>,
+            {
+                let initial_cap = seq.size_hint().unwrap_or(0).min(MAX_USER_OVERRIDES_COUNT);
+                let mut bindings = Vec::with_capacity(initial_cap);
+                while let Some(binding) = seq.next_element::<DocumentedKeybinding>()? {
+                    if bindings.len() >= MAX_USER_OVERRIDES_COUNT {
+                        return Err(serde::de::Error::custom(format!(
+                            "user overrides exceed maximum of {MAX_USER_OVERRIDES_COUNT} entries"
+                        )));
+                    }
+                    bindings.push(binding);
+                }
+                Ok(BoundedBindings(bindings))
+            }
+        }
+
+        deserializer.deserialize_seq(Visitor)
+    }
+}
+
 #[derive(Deserialize)]
 struct OverrideFile {
     #[serde(default)]
-    bindings: Vec<DocumentedKeybinding>,
+    bindings: BoundedBindings,
 }
 
 /// Parse user keybinding overrides from a `keybindings.json`-style document.
 ///
 /// Accepts either a bare JSON array of [`DocumentedKeybinding`] values or an
 /// object with a `"bindings"` array. A blank document yields an empty vec.
-/// Malformed JSON, or a document of any other shape, returns `Err`.
+/// Documents exceeding [`MAX_USER_OVERRIDES_JSON_BYTES`], containing more than
+/// [`MAX_USER_OVERRIDES_COUNT`] entries, malformed JSON, or any other shape
+/// return `Err`.
 pub fn parse_user_overrides(json: &str) -> Result<Vec<DocumentedKeybinding>, serde_json::Error> {
-    if json.trim().is_empty() {
+    if json.len() > MAX_USER_OVERRIDES_JSON_BYTES {
+        return Err(<serde_json::Error as serde::de::Error>::custom(format!(
+            "user overrides JSON length {} exceeds maximum of {MAX_USER_OVERRIDES_JSON_BYTES} bytes",
+            json.len()
+        )));
+    }
+    let trimmed = json.trim();
+    if trimmed.is_empty() {
         return Ok(Vec::new());
     }
-    match serde_json::from_str::<Vec<DocumentedKeybinding>>(json) {
-        Ok(bindings) => Ok(bindings),
-        Err(array_err) => match serde_json::from_str::<OverrideFile>(json) {
-            Ok(file) => Ok(file.bindings),
-            Err(_) => Err(array_err),
-        },
+    if trimmed.starts_with('{') {
+        serde_json::from_str::<OverrideFile>(trimmed).map(|file| file.bindings.0)
+    } else {
+        serde_json::from_str::<BoundedBindings>(trimmed).map(|BoundedBindings(bindings)| bindings)
     }
 }
 
@@ -296,6 +348,43 @@ mod tests {
         parse_user_overrides("{not json").unwrap_err();
         parse_user_overrides("{\"bindings\": 42}").unwrap_err();
         parse_user_overrides("[{\"key\": 42}]").unwrap_err();
+    }
+
+    #[test]
+    fn parse_user_overrides_enforces_byte_and_entry_limits() {
+        let oversized = " ".repeat(MAX_USER_OVERRIDES_JSON_BYTES + 1);
+        let err = parse_user_overrides(&oversized).unwrap_err();
+        assert!(err.to_string().contains("exceeds maximum"), "{err}");
+
+        let entry = r#"{"key":"a","description":"d","category":"View"}"#;
+        let mut at_limit = String::from("[");
+        for idx in 0..MAX_USER_OVERRIDES_COUNT {
+            if idx > 0 {
+                at_limit.push(',');
+            }
+            at_limit.push_str(entry);
+        }
+        at_limit.push(']');
+        assert!(at_limit.len() <= MAX_USER_OVERRIDES_JSON_BYTES);
+        let parsed = parse_user_overrides(&at_limit).expect("exact entry cap must parse");
+        assert_eq!(parsed.len(), MAX_USER_OVERRIDES_COUNT);
+
+        let mut over_limit = String::from("[");
+        for idx in 0..=MAX_USER_OVERRIDES_COUNT {
+            if idx > 0 {
+                over_limit.push(',');
+            }
+            over_limit.push_str(entry);
+        }
+        over_limit.push(']');
+        assert!(over_limit.len() <= MAX_USER_OVERRIDES_JSON_BYTES);
+        let err = parse_user_overrides(&over_limit).unwrap_err();
+        assert!(err.to_string().contains("exceed maximum"), "{err}");
+
+        let wrapped_over = format!("{{\"bindings\": {over_limit}}}");
+        assert!(wrapped_over.len() <= MAX_USER_OVERRIDES_JSON_BYTES);
+        let err = parse_user_overrides(&wrapped_over).unwrap_err();
+        assert!(err.to_string().contains("exceed maximum"), "{err}");
     }
 
     #[test]

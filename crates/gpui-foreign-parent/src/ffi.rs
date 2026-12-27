@@ -4,6 +4,8 @@
 //! rejected or treated as queries, strings are validated, and state
 //! transfer is two-phase (query size with a null buffer, then fill).
 
+#![allow(unsafe_code)]
+
 // Rust guideline compliant 2026-02-21
 
 use std::ffi::{CStr, c_char};

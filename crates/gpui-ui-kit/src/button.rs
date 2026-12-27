@@ -26,10 +26,21 @@ thread_local! {
         RefCell::new(FxHashMap::default());
 }
 
+const MAX_BUTTON_SCROLL_ANCHORS: usize = 1024;
+
 fn set_button_scroll_anchor(id: &ElementId, anchor: Option<&ScrollAnchor>) {
     BUTTON_SCROLL_ANCHORS.with(|anchors| {
         let mut anchors = anchors.borrow_mut();
         if let Some(anchor) = anchor {
+            if !anchors.contains_key(id) {
+                while anchors.len() >= MAX_BUTTON_SCROLL_ANCHORS {
+                    if let Some(key) = anchors.keys().next().cloned() {
+                        anchors.remove(&key);
+                    } else {
+                        break;
+                    }
+                }
+            }
             anchors.insert(id.clone(), anchor.clone());
         } else {
             anchors.remove(id);

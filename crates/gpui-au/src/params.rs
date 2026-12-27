@@ -69,6 +69,8 @@ pub enum AuStateError {
     Truncated { needed: usize, available: usize },
     /// Entry count exceeds [`AU_STATE_MAX_ENTRIES`].
     TooManyEntries { count: u32 },
+    /// Unexpected extra bytes follow the declared entries.
+    TrailingBytes { expected: usize, actual: usize },
 }
 
 impl fmt::Display for AuStateError {
@@ -88,6 +90,10 @@ impl fmt::Display for AuStateError {
             AuStateError::TooManyEntries { count } => {
                 write!(f, "AU state payload has too many entries ({count})")
             }
+            AuStateError::TrailingBytes { expected, actual } => write!(
+                f,
+                "trailing bytes in AU state payload (expected {expected} bytes, got {actual})"
+            ),
         }
     }
 }
@@ -169,12 +175,10 @@ impl AuParameter {
     }
 
     fn set_with_changed(&self, value: f32) -> (f32, bool) {
-        let prev = self.value_bits.load(Ordering::Relaxed);
-        let stored = if value.is_finite() {
-            value.clamp(self.min_value, self.max_value)
-        } else {
-            f32::from_bits(prev)
-        };
+        if !value.is_finite() {
+            return (f32::from_bits(self.value_bits.load(Ordering::Relaxed)), false);
+        }
+        let stored = value.clamp(self.min_value, self.max_value);
         let next = stored.to_bits();
         let prev = self.value_bits.swap(next, Ordering::Relaxed);
         (stored, prev != next)
@@ -559,6 +563,9 @@ impl AuParameterTree {
                 .ok_or(AuParamError::UnknownParameter(id))?;
             param.set_with_changed(value)
         };
+        if !value.is_finite() {
+            return Ok(stored);
+        }
         if changed {
             self.change_generation.fetch_add(1, Ordering::Release);
         }
@@ -688,6 +695,12 @@ impl AuFullState {
             let value = f32::from_le_bytes(word(bytes, &mut at)?);
             entries.push((id, value));
         }
+        if at != bytes.len() {
+            return Err(AuStateError::TrailingBytes {
+                expected: at,
+                actual: bytes.len(),
+            });
+        }
         Ok(entries)
     }
 }
@@ -768,6 +781,25 @@ mod tests {
     }
 
     #[test]
+    fn non_finite_set_does_not_bump_generation_or_fire_observers() {
+        let tree = AuParameterTree::new();
+        tree.add_parameter(3, "mix", 0.0, 1.0, 0.5)
+            .expect("valid parameter registers");
+        let calls = Arc::new(AtomicUsize::new(0));
+        let capture = Arc::clone(&calls);
+        tree.observe(move |_, _| {
+            capture.fetch_add(1, Ordering::Relaxed);
+        });
+        let gen_before = tree.change_generation();
+        assert_eq!(tree.set_value(3, f32::NAN), Ok(0.5));
+        assert_eq!(tree.set_value(3, f32::INFINITY), Ok(0.5));
+        assert_eq!(tree.set_value(3, f32::NEG_INFINITY), Ok(0.5));
+        assert_eq!(tree.change_generation(), gen_before);
+        assert_eq!(calls.load(Ordering::Relaxed), 0);
+        assert_eq!(tree.get_value(3), Some(0.5));
+    }
+
+    #[test]
     fn normalized_mapping_round_trips() {
         let param = AuParameter::new(1, "pan", -1.0, 1.0, 0.0).expect("valid");
         assert_eq!(param.set_normalized(0.75), 0.5);
@@ -829,6 +861,15 @@ mod tests {
             AuFullState::decode(&too_many),
             Err(AuStateError::TooManyEntries { .. })
         ));
+        let mut with_trailing = bytes.clone();
+        with_trailing.push(0xAA);
+        assert_eq!(
+            AuFullState::decode(&with_trailing),
+            Err(AuStateError::TrailingBytes {
+                expected: bytes.len(),
+                actual: bytes.len() + 1,
+            })
+        );
     }
 
     #[test]

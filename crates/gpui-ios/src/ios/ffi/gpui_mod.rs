@@ -278,32 +278,35 @@ pub extern "C" fn gpui_ios_handle_touch(
 #[inline(never)]
 #[unsafe(no_mangle)]
 pub extern "C" fn gpui_ios_request_frame(window_ptr: *mut c_void) {
-    if window_ptr.is_null() {
-        return;
-    }
-    let Some(window) = registered_window(window_ptr as *const super::super::window::IosWindow)
-    else {
-        log::warn!(
-            "GPUI iOS: Ignoring frame request for unregistered window {:p}",
-            window_ptr
-        );
-        return;
-    };
-    if window.frame_requests_disabled.get() {
-        return;
-    }
+    gpui_foreign_parent::ffi_boundary((), || {
+        if window_ptr.is_null() {
+            return;
+        }
+        let Some(window) =
+            registered_window(window_ptr as *const super::super::window::IosWindow)
+        else {
+            log::warn!(
+                "GPUI iOS: Ignoring frame request for unregistered window {:p}",
+                window_ptr
+            );
+            return;
+        };
+        if window.frame_requests_disabled.get() {
+            return;
+        }
 
-    let result = panic::catch_unwind(AssertUnwindSafe(|| {
-        request_frame_for_window(window);
-    }));
+        let result = panic::catch_unwind(AssertUnwindSafe(|| {
+            request_frame_for_window(window);
+        }));
 
-    if let Err(payload) = result {
-        window.frame_requests_disabled.set(true);
-        log::error!(
-            "GPUI iOS: request frame panicked; disabling frame requests for this window: {}",
-            panic_payload_message(payload.as_ref())
-        );
-    }
+        if let Err(payload) = result {
+            window.frame_requests_disabled.set(true);
+            log::error!(
+                "GPUI iOS: request frame panicked; disabling frame requests for this window: {}",
+                panic_payload_message(payload.as_ref())
+            );
+        }
+    });
 }
 
 #[inline(never)]

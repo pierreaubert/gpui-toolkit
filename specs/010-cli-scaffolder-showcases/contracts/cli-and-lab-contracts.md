@@ -2,17 +2,18 @@
 
 * **Author:** Pierre F. Aubert and contributors
 * **Date:** 2026-12-27
-* **Version:** 1.0.0
+* **Version:** 1.1.0
 * **Partition:** `010-cli-scaffolder-showcases`
 
 ## Unified CLI wire and library contract (`gpui-toolkit-cli`) { #cli-contract }
 
-`crates/gpui-toolkit-cli` declares `#![forbid(unsafe_code)]`, `publish = false`, and compiles without native windowing or GPU runtime crates by depending on `gpui-component-lab` and `gpui-themes` with `default-features = false`. The binary `src/main.rs` delegates every command to `run_command_with_format`, so spawning `gpui-toolkit --json` and calling the Rust library emit identical envelopes.
+`crates/gpui-toolkit-cli` declares `#![forbid(unsafe_code)]` on both `src/lib.rs` and `src/main.rs`, sets `publish = false`, and consumes `gpui-component-lab` and `gpui-themes` with `default-features = false` (excluding `gpui-miniapp` and interactive binaries, though both crates still list `gpui` and `gpui-ui-kit` unconditionally, tracked in `GAP-009` in `spec.md`). The binary `src/main.rs` delegates every command to `run_command_with_format`, so spawning `gpui-toolkit --json` and calling the Rust library emit identical envelopes.
 
 ```rust
 pub const API_VERSION: u32 = 1;
 pub const ERROR_TYPE: &str = "error";
 pub const CONFIG_FILE_NAME: &str = "toolkit.toml";
+pub const MAX_CONFIG_FILE_BYTES: u64 = 1024 * 1024;
 pub const CATALOG_BEGIN: &str = "<!-- BEGIN GENERATED: toolkit-catalog -->";
 pub const CATALOG_END: &str = "<!-- END GENERATED: toolkit-catalog -->";
 pub const TOOLKIT_ROOT_ENV: &str = "GPUI_TOOLKIT_ROOT";
@@ -124,9 +125,10 @@ At `HEAD`, `gpui-scaffolder` pins `RUST_VERSION = "1.100"`, `GPUI_PACKAGE = "sot
 
 ## Component lab and visual regression contract (`gpui-component-lab`) { #lab-contract }
 
-`crates/gpui-component-lab` (`publish = false`) exposes a GPUI-free data model and conformance library with `default-features = false`, an interactive application behind `feature = "app"`, allocation-budget hooks behind `feature = "profiler"`, and macOS headless Metal rendering behind `feature = "visual-capture"`.
+`crates/gpui-component-lab` (`#![forbid(unsafe_code)]`, `publish = false`) exposes a headless data model and conformance library with `default-features = false` (currently linking `gpui` and `gpui-ui-kit` unconditionally, tracked in `GAP-009`), an interactive application behind `feature = "app"`, allocation-budget hooks behind `feature = "profiler"`, and macOS headless Metal rendering behind `feature = "visual-capture"`.
 
 ```rust
+pub const MAX_STORY_JSON_BYTES: u64 = 4 * 1024 * 1024;
 pub const COMPONENT_LAB_VISUAL_MANIFEST_SCHEMA_VERSION: u32 = 2;
 pub const COMPONENT_LAB_VISUAL_DIFF_SCHEMA_VERSION: u32 = 2;
 pub const COMPONENT_LAB_VISUAL_DIFF_REPORT_TYPE: &str = "gpui-component-lab-visual-diff";
@@ -181,7 +183,7 @@ Default presets consist of `4` viewports (`mobile` `390x844`, `tablet` `834x1112
 
 ## Multi-platform showcase and demo-site contract (`gpui-showcase`) { #showcase-contract }
 
-`crates/gpui-showcase` (`publish = false`) exposes `Showcase`, its group and section inventories, release-artifact reports, visual capture manifests, and optional macOS headless Metal capture (`feature = "visual-capture"`). On WebAssembly ([WASM](#glossary-wasm)), `#[wasm_bindgen(start)] pub fn start()` initializes `gpui_miniapp::web_init()` and boots `run_showcase()`.
+`crates/gpui-showcase` (`#![forbid(unsafe_code)]` on `src/lib.rs` and native `src/main.rs`, `publish = false`) exposes `Showcase`, its group and section inventories, release-artifact reports, visual capture manifests, and optional macOS headless Metal capture (`feature = "visual-capture"`). On WebAssembly ([WASM](#glossary-wasm)), `#[wasm_bindgen(start)] pub fn start()` initializes `gpui_miniapp::web_init()` and boots `run_showcase()`.
 
 ```rust
 pub const SHOWCASE_RELEASE_ARTIFACT_SCHEMA_VERSION: u32 = 1;
@@ -218,14 +220,14 @@ Mobile showcase host libraries (`gpui-showcase-ios`, `gpui-showcase-tvos`, `gpui
 | Command path | JSON supported | Response `type` discriminators | Exit code `1` conditions |
 | :--- | :---: | :--- | :--- |
 | `manifest` | yes | `manifest`, `error` | Serialization error |
-| `init` | yes | `init.run`, `error` | Invalid dir/filename, unterminated catalog block, I/O failure |
+| `init` | yes | `init.run`, `error` | Invalid dir/filename, unterminated or reversed catalog block, I/O failure |
 | `component` | yes | `component.list`, `component.detail`, `component.detail.props`, `component.batch`, `error` | `--props` without name, unknown component (single lookup), catalog load failure |
 | `search` | yes | `search`, `error` | Catalog load failure |
 | `template` | yes | `template.list`, `template.show`, `template.skeleton`, `template.copy`, `error` | `--out` without ID, unknown template, existing target file, I/O failure |
-| `eject` | yes | `eject`, `error` | Non-PascalCase name, missing checkout or source, existing target file, I/O failure |
+| `eject` | yes | `eject`, `error` | Non-PascalCase name, missing checkout or source, symlink in source tree, existing target file, I/O failure |
 | `theme` | no (group) | none | Usage error (`2`) |
 | `theme list` | yes | `theme.list`, `error` | Serialization error |
-| `theme build` | yes | `theme.build`, `theme.build.check`, `error` | Unknown preset, invalid dir/filename, I/O failure (`--check` currently exits `0` even when stale; see `GAP-001`) |
+| `theme build` | yes | `theme.build`, `theme.build.check`, `error` | Unknown preset, invalid dir/filename, I/O failure, or `--check` finding stale or missing output |
 | `theme targets` | yes | `theme.targets`, `error` | Unknown preset |
 | `doctor` | yes | `doctor`, `error` | Any check with status `fail` (`config`, `catalog`, `story-coverage`) |
 | `upgrade` | yes | `upgrade.list`, `upgrade.detect`, `error` | Invalid config/dir, or `--detect` finding count `> 0` |

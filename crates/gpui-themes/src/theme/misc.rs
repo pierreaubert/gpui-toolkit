@@ -3,6 +3,9 @@ pub use gpui_ui_kit::Color;
 /// Current version for shareable community theme bundles.
 pub const COMMUNITY_THEME_SCHEMA_VERSION: u32 = 1;
 
+/// Maximum accepted byte length for untrusted theme and community bundle JSON.
+pub const MAX_THEME_JSON_BYTES: usize = 4 * 1024 * 1024;
+
 pub(super) fn normalize_theme_id(id: &str) -> String {
     id.chars()
         .filter_map(|c| {
@@ -49,8 +52,8 @@ pub(super) fn rust_identifier(name: &str) -> String {
     // "match" must not generate `pub fn match()`, which won't compile.
     const RUST_KEYWORDS: &[&str] = &[
         "as", "async", "await", "break", "const", "continue", "crate", "dyn", "else", "enum",
-        "extern", "false", "fn", "for", "if", "impl", "in", "let", "loop", "match", "mod", "move",
-        "mut", "pub", "ref", "return", "self", "Self", "static", "struct", "super", "trait",
+        "extern", "false", "fn", "for", "gen", "if", "impl", "in", "let", "loop", "match", "mod",
+        "move", "mut", "pub", "ref", "return", "self", "static", "struct", "super", "trait",
         "true", "type", "union", "unsafe", "use", "where", "while", "abstract", "become", "box",
         "do", "final", "macro", "override", "priv", "typeof", "unsized", "virtual", "yield",
         "try",

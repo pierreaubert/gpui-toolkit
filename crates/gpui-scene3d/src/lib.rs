@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! 3D scene rendering for datasets.
 //!
 //! This crate owns exactly one job: turning datasets into pictures. It

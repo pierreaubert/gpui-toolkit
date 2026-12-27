@@ -53,7 +53,7 @@ fn run_layout(input: TokenStream2) -> syn::Result<TokenStream2> {
             .spans
             .get(error.offset)
             .copied()
-            .expect("span table covers validated nodes");
+            .unwrap_or_else(Span::call_site);
         return Err(syn::Error::new(span, error.message));
     }
     let root = &nodes[0];
@@ -69,7 +69,7 @@ fn run_layout(input: TokenStream2) -> syn::Result<TokenStream2> {
         reserved_ids: gpui_layout_expr::explicit_layout_ids(&nodes),
         ..Default::default()
     };
-    let body = emit_single(root, &mut emitter);
+    let body = emit_single(root, &mut emitter, &forest.spans)?;
     if emitter.uses_div {
         Ok(quote! {{
             use ::gpui::prelude::ParentElement;
@@ -269,18 +269,35 @@ impl MacroEmitter {
 }
 
 /// Emits one expression per repeat instance.
-fn emit_instances(node: &LayoutNode, emitter: &mut MacroEmitter) -> Vec<TokenStream2> {
+fn emit_instances(
+    node: &LayoutNode,
+    emitter: &mut MacroEmitter,
+    spans: &[Span],
+) -> syn::Result<Vec<TokenStream2>> {
     (0..node.repeat)
-        .map(|_| emit_single(node, emitter))
+        .map(|_| emit_single(node, emitter, spans))
         .collect()
 }
 
 /// Emits one node expression; children splice per repeat.
-fn emit_single(node: &LayoutNode, emitter: &mut MacroEmitter) -> TokenStream2 {
-    let kind = gpui_layout_expr::component_kind(&node.name).expect("validated node name");
+fn emit_single(
+    node: &LayoutNode,
+    emitter: &mut MacroEmitter,
+    spans: &[Span],
+) -> syn::Result<TokenStream2> {
+    let node_span = spans
+        .get(node.offset)
+        .copied()
+        .unwrap_or_else(Span::call_site);
+    let kind = gpui_layout_expr::component_kind(&node.name).ok_or_else(|| {
+        syn::Error::new(
+            node_span,
+            format!("unknown layout component `{}`", node.name),
+        )
+    })?;
     let mut children = Vec::new();
     for child in &node.children {
-        children.extend(emit_instances(child, emitter));
+        children.extend(emit_instances(child, emitter, spans)?);
     }
     let mut expr = match kind {
         gpui_layout_expr::ComponentKind::VStack => {
@@ -312,20 +329,39 @@ fn emit_single(node: &LayoutNode, emitter: &mut MacroEmitter) -> TokenStream2 {
             quote! { ::gpui::div() }
         }
         gpui_layout_expr::ComponentKind::Text => {
-            let text = node.payload.as_deref().expect("validated payload");
+            let text = node.payload.as_deref().ok_or_else(|| {
+                syn::Error::new(node_span, "Text node requires a string payload")
+            })?;
             let text = LitStr::new(text, Span::call_site());
             let size = node
                 .modifier
                 .as_deref()
-                .map(|modifier| text_size_ident(modifier).expect("validated modifier"));
-            let weight = node.attrs.iter().find_map(|attr| {
-                if attr.key != "weight" {
-                    return None;
-                }
-                attr.value
-                    .as_deref()
-                    .map(|weight| text_weight_ident(weight).expect("validated attr"))
-            });
+                .map(|modifier| {
+                    text_size_ident(modifier).ok_or_else(|| {
+                        syn::Error::new(
+                            node_span,
+                            format!("unknown Text size modifier `.{modifier}`"),
+                        )
+                    })
+                })
+                .transpose()?;
+            let weight = node
+                .attrs
+                .iter()
+                .find_map(|attr| {
+                    if attr.key != "weight" {
+                        return None;
+                    }
+                    attr.value.as_deref().map(|weight| {
+                        text_weight_ident(weight).ok_or_else(|| {
+                            syn::Error::new(
+                                node_span,
+                                format!("unknown Text weight attribute `{weight}`"),
+                            )
+                        })
+                    })
+                })
+                .transpose()?;
             let muted = node.attrs.iter().any(|attr| attr.key == "muted");
             if size.is_none() && weight.is_none() && !muted && children.is_empty() {
                 quote! { #text }
@@ -349,17 +385,26 @@ fn emit_single(node: &LayoutNode, emitter: &mut MacroEmitter) -> TokenStream2 {
             }
         }
         gpui_layout_expr::ComponentKind::Heading => {
-            let text = node.payload.as_deref().expect("validated payload");
+            let text = node.payload.as_deref().ok_or_else(|| {
+                syn::Error::new(node_span, "Heading node requires a string payload")
+            })?;
             let text = LitStr::new(text, Span::call_site());
             let level = Ident::new(heading_level_of(node), Span::call_site());
             quote! { ::gpui_ui_kit::Heading::#level(#text) }
         }
         gpui_layout_expr::ComponentKind::Button => {
             let id = emitter.resolve_id(node.id.as_ref());
-            let label = node.payload.as_deref().expect("validated payload");
+            let label = node.payload.as_deref().ok_or_else(|| {
+                syn::Error::new(node_span, "Button node requires a label payload")
+            })?;
             let mut expr = quote! { ::gpui_ui_kit::Button::new(#id, #label) };
             if let Some(modifier) = &node.modifier {
-                let variant = button_variant_ident(modifier).expect("validated modifier");
+                let variant = button_variant_ident(modifier).ok_or_else(|| {
+                    syn::Error::new(
+                        node_span,
+                        format!("unknown Button variant modifier `.{modifier}`"),
+                    )
+                })?;
                 let variant = Ident::new(variant, Span::call_site());
                 expr.extend(quote! { .variant(::gpui_ui_kit::ButtonVariant::#variant) });
             }
@@ -394,7 +439,7 @@ fn emit_single(node: &LayoutNode, emitter: &mut MacroEmitter) -> TokenStream2 {
             .children([#( ::gpui::prelude::IntoElement::into_any_element(#children) ),*])
         });
     }
-    expr
+    Ok(expr)
 }
 
 #[cfg(test)]

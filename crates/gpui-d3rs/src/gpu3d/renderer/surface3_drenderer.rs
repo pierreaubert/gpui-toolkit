@@ -1,5 +1,6 @@
 use super::super::camera::Camera3D;
 use super::super::config::Surface3DConfig;
+#[cfg(not(target_family = "wasm"))]
 use super::super::config::SurfacePlotType;
 use super::super::mesh::{GpuVertex, SurfaceMesh};
 use super::super::shaders;
@@ -7,6 +8,7 @@ use super::Uniforms;
 #[cfg(feature = "headless-qa")]
 use super::misc::background_surface_clear_color;
 use super::transparent::transparent_surface_clear_color;
+#[cfg(not(target_family = "wasm"))]
 use super::unpremultiply::readback_unpadded_pixels;
 #[cfg(feature = "gpu-2d")]
 use crate::gpu2d::Gpu2DContext;
@@ -675,11 +677,13 @@ impl Surface3DRenderer {
                 unpremultiply_alpha,
                 swizzle_bgra,
             );
-            return None;
+            None
         }
-        if self.vertex_buffer.is_none() || self.width == 0 || self.height == 0 {
-            return None;
-        }
+        #[cfg(not(target_family = "wasm"))]
+        {
+            if self.vertex_buffer.is_none() || self.width == 0 || self.height == 0 {
+                return None;
+            }
 
         // Update uniforms
         let mut surface_config = self.config.clone();
@@ -874,6 +878,7 @@ impl Surface3DRenderer {
                 Some(pixels)
             }
             _ => None,
+        }
         }
     }
 

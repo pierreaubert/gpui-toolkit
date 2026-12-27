@@ -12,6 +12,7 @@ use super::misc::StoryPreviewKind;
 use super::misc::button_variant;
 use super::misc::clear_lab_id_cache;
 use super::misc::design_for_theme_preset;
+use super::misc::design_system_cache_contains;
 use super::misc::id_fragment;
 use super::misc::lab_id;
 use super::misc::lab_id_cache_len;
@@ -80,16 +81,19 @@ fn prop_helpers_fall_back_by_type() {
 #[test]
 fn theme_presets_resolve_design_languages() {
     let apple = ThemePreset::new("apple-hig", "Apple HIG", "apple_hig", false);
-    let unknown = ThemePreset::new("custom", "Custom", "missing", false);
+    let unknown_a = ThemePreset::new("custom-a", "Custom A", "missing-untrusted-a", false);
+    let unknown_b = ThemePreset::new("custom-b", "Custom B", "missing-untrusted-b", false);
 
     assert_eq!(
         design_for_theme_preset(&apple).language.as_str(),
         "apple_hig"
     );
-    assert_eq!(
-        design_for_theme_preset(&unknown).language.as_str(),
-        "neutral"
-    );
+    let fallback_a = design_for_theme_preset(&unknown_a);
+    let fallback_b = design_for_theme_preset(&unknown_b);
+    assert_eq!(fallback_a.language.as_str(), "neutral");
+    assert!(std::sync::Arc::ptr_eq(&fallback_a, &fallback_b));
+    assert!(!design_system_cache_contains("missing-untrusted-a"));
+    assert!(!design_system_cache_contains("missing-untrusted-b"));
 }
 
 #[test]

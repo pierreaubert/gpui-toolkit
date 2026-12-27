@@ -568,14 +568,17 @@ fn snapshot_json_string() -> Option<String> {
 /// thread, so another thread would silently see an empty registry.
 #[unsafe(no_mangle)]
 pub extern "C" fn gpui_macos_platform_views_snapshot_json() -> *mut c_char {
-    #[cfg(target_os = "macos")]
-    if !is_main_thread() {
-        return std::ptr::null_mut();
-    }
-    let Some(bytes) = snapshot_json_bytes() else {
-        return std::ptr::null_mut();
-    };
-    CString::new(bytes).map_or(std::ptr::null_mut(), CString::into_raw)
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        #[cfg(target_os = "macos")]
+        if !is_main_thread() {
+            return std::ptr::null_mut();
+        }
+        let Some(bytes) = snapshot_json_bytes() else {
+            return std::ptr::null_mut();
+        };
+        CString::new(bytes).map_or(std::ptr::null_mut(), CString::into_raw)
+    }))
+    .unwrap_or(std::ptr::null_mut())
 }
 
 /// Free a string returned by `gpui_macos_platform_views_snapshot_json`.
@@ -585,12 +588,14 @@ pub extern "C" fn gpui_macos_platform_views_snapshot_json() -> *mut c_char {
 /// `ptr` must be null or a live pointer from that function, freed once.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn gpui_macos_platform_views_free_string(ptr: *mut c_char) {
-    if ptr.is_null() {
-        return;
-    }
-    // SAFETY: per this function's contract the pointer came from
-    // `CString::into_raw` in `gpui_macos_platform_views_snapshot_json`.
-    drop(unsafe { CString::from_raw(ptr) });
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if ptr.is_null() {
+            return;
+        }
+        // SAFETY: per this function's contract the pointer came from
+        // `CString::into_raw` in `gpui_macos_platform_views_snapshot_json`.
+        drop(unsafe { CString::from_raw(ptr) });
+    }));
 }
 
 #[cfg(test)]

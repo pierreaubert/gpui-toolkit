@@ -1016,6 +1016,10 @@ impl AccessibilityTree {
         self.order.retain(|id| self.nodes.contains_key(id));
         self.last_seen
             .retain(|id, seen| *seen == generation && self.nodes.contains_key(id));
+        self.entity_partitions.retain(|_, ids| {
+            ids.retain(|id| self.nodes.contains_key(id));
+            !ids.is_empty()
+        });
         self.frame_active = false;
     }
 
@@ -1056,6 +1060,10 @@ impl AccessibilityTree {
                 };
                 if self.nodes.remove(&evicted).is_some() {
                     self.last_seen.remove(&evicted);
+                    self.entity_partitions.retain(|_, ids| {
+                        ids.retain(|entry| entry != &evicted);
+                        !ids.is_empty()
+                    });
                     break;
                 }
             }
@@ -1202,6 +1210,10 @@ impl AccessibilityTree {
         self.nodes = replacement;
         self.order = order;
         self.last_seen.retain(|id, _| self.nodes.contains_key(id));
+        self.entity_partitions.retain(|_, ids| {
+            ids.retain(|id| self.nodes.contains_key(id));
+            !ids.is_empty()
+        });
         patches
     }
 }
@@ -1745,5 +1757,66 @@ mod tests {
         assert_eq!(tree.len(), 1);
         assert!(tree.get(&ElementId::Name("first".into())).is_none());
         assert_eq!(tree.nodes_in_order()[0].label.as_ref(), "second");
+    }
+
+    #[gpui::test]
+    fn entity_partitions_prunes_stale_and_evicted_ids(cx: &mut gpui::TestAppContext) {
+        use gpui::AppContext;
+
+        let entity_frame = cx.new(|_| ()).entity_id();
+        let entity_evict = cx.new(|_| ()).entity_id();
+        let node = |id: &'static str| AccessibilityNode {
+            element_id: ElementId::Name(id.into()),
+            label: id.into(),
+            props: AriaProps::with_role(AriaRole::Button),
+        };
+
+        let mut tree = AccessibilityTree::new();
+        tree.begin_frame();
+        tree.register_for_entity(entity_frame, node("keep"));
+        tree.register_for_entity(entity_frame, node("stale"));
+        tree.end_frame();
+        assert_eq!(
+            tree.entity_partitions.get(&entity_frame).map(Vec::len),
+            Some(2)
+        );
+
+        tree.begin_frame();
+        tree.register_for_entity(entity_frame, node("keep"));
+        tree.end_frame();
+        assert_eq!(
+            tree.entity_partitions
+                .get(&entity_frame)
+                .map(Vec::as_slice),
+            Some(&[ElementId::Name("keep".into())][..])
+        );
+
+        tree.begin_frame();
+        tree.end_frame();
+        assert!(
+            !tree.entity_partitions.contains_key(&entity_frame),
+            "empty entity partition must be removed after end_frame"
+        );
+
+        let mut capped_tree = AccessibilityTree::new();
+        capped_tree.register_for_entity(entity_evict, node("victim"));
+        assert!(capped_tree.entity_partitions.contains_key(&entity_evict));
+
+        for i in 0..super::MAX_ACCESSIBILITY_TREE_NODES {
+            capped_tree.register(AccessibilityNode {
+                element_id: ElementId::Name(format!("fill-{i}").into()),
+                label: "fill".into(),
+                props: AriaProps::with_role(AriaRole::Button),
+            });
+        }
+
+        assert!(
+            capped_tree.get(&ElementId::Name("victim".into())).is_none(),
+            "oldest node must be evicted once capacity is exceeded"
+        );
+        assert!(
+            !capped_tree.entity_partitions.contains_key(&entity_evict),
+            "FIFO eviction must prune evicted IDs from entity_partitions"
+        );
     }
 }

@@ -15,6 +15,7 @@
 //! parent.child(panel)
 //! ```
 
+use crate::accessibility::{AccessibilityExt, AccessibilityNode, AriaProps, AriaRole, AriaState};
 use crate::animation::Spring;
 use crate::mobile::{MomentumScroller, VelocityTracker};
 use crate::theme::ThemeExt;
@@ -24,7 +25,7 @@ use gpui::prelude::{
 };
 use gpui::{
     AnyElement, App, AppContext, Context, ElementId, Entity, FocusHandle, KeyDownEvent,
-    MouseButton, Pixels, Rgba, WeakEntity, Window, div, px,
+    MouseButton, Pixels, Rgba, SharedString, WeakEntity, Window, div, px,
 };
 use rustc_hash::FxHashMap;
 use std::cell::RefCell;
@@ -76,6 +77,8 @@ pub struct SwipePanel {
     restore_focus_to: Option<FocusHandle>,
     content: Option<AnyElement>,
     on_state_change: Option<Box<dyn Fn(SwipePanelState, &mut Window, &mut App) + 'static>>,
+    aria_label: Option<SharedString>,
+    aria_role: Option<AriaRole>,
 }
 
 impl std::fmt::Debug for SwipePanel {
@@ -92,6 +95,8 @@ impl std::fmt::Debug for SwipePanel {
             .field("has_restore_focus_to", &self.restore_focus_to.is_some())
             .field("has_content", &self.content.is_some())
             .field("has_on_state_change", &self.on_state_change.is_some())
+            .field("aria_label", &self.aria_label)
+            .field("aria_role", &self.aria_role)
             .finish()
     }
 }
@@ -111,6 +116,8 @@ impl SwipePanel {
             restore_focus_to: None,
             content: None,
             on_state_change: None,
+            aria_label: None,
+            aria_role: None,
         }
     }
 
@@ -174,6 +181,18 @@ impl SwipePanel {
         handler: impl Fn(SwipePanelState, &mut Window, &mut App) + 'static,
     ) -> Self {
         self.on_state_change = Some(Box::new(handler));
+        self
+    }
+
+    /// Set an explicit accessible label.
+    pub fn aria_label(mut self, label: impl Into<SharedString>) -> Self {
+        self.aria_label = Some(label.into());
+        self
+    }
+
+    /// Override the default ARIA role (`Region`).
+    pub fn aria_role(mut self, role: AriaRole) -> Self {
+        self.aria_role = Some(role);
         self
     }
 
@@ -625,6 +644,19 @@ impl Render for SwipePanelEntity {
 
 impl RenderOnce for SwipePanel {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let is_expanded = self.state == SwipePanelState::Expanded;
+        let is_hidden = self.state == SwipePanelState::Collapsed;
+        cx.register_accessible(AccessibilityNode {
+            element_id: self.id.clone(),
+            label: self
+                .aria_label
+                .clone()
+                .unwrap_or_else(|| "Swipe panel".into()),
+            props: AriaProps::with_role(self.aria_role.unwrap_or(AriaRole::Region))
+                .state(AriaState::Expanded(is_expanded))
+                .maybe_state(is_hidden, AriaState::Hidden),
+        });
+
         let id = self.id.clone();
         let state = self.state;
         let entity: Entity<SwipePanelEntity> = SWIPE_PANEL_ENTITIES.with(|map| {

@@ -789,3 +789,26 @@ fn debug_report_handles_infinite_cross_axis() {
         "infinite cross axis should not produce overflow"
     );
 }
+
+#[test]
+fn as_map_and_into_tree_keep_first_preorder_node_on_duplicate_ids() {
+    let solved = SolvedNode {
+        id: "root",
+        width: 100.0,
+        height: 40.0,
+        visible: true,
+        active_tier: None,
+        collapse_label: None,
+        resolved_axis: Some(Axis::Horizontal),
+        divider_size: 0.0,
+        children: vec![
+            solved_slot("dup", 25.0, 40.0),
+            solved_slot("dup", 75.0, 40.0),
+        ],
+    };
+
+    assert_eq!(solved.find("dup").unwrap().width, 25.0);
+    assert_eq!(solved.as_map().get("dup").unwrap().width, 25.0);
+    let tree = solved.into_tree();
+    assert_eq!(tree.find("dup").unwrap().width(), 25.0);
+}

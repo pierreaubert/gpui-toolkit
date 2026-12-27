@@ -123,7 +123,7 @@ impl<'a> SolvedNode<'a> {
     }
 
     fn collect_into_map<'b>(&'b self, map: &mut HashMap<&'b str, &'b SolvedNode<'a>>) {
-        map.insert(self.id, self);
+        map.entry(self.id).or_insert(self);
         for child in &self.children {
             child.collect_into_map(map);
         }
@@ -185,7 +185,7 @@ fn collect_into_tree<'a>(
     index: &mut HashMap<&'a str, NodeIndex>,
 ) -> NodeIndex {
     let idx = NodeIndex(nodes.len());
-    index.insert(node.id, idx);
+    index.entry(node.id).or_insert(idx);
     nodes.push(SolvedNodeData {
         id: node.id,
         width: node.width,

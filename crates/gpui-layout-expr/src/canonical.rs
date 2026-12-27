@@ -120,9 +120,10 @@ fn write_escaped_quoted(out: &mut String, text: &str) {
 
 /// Writes an attr value directly into `out`, quoting it only when needed for reparsing.
 fn write_attr_value(out: &mut String, value: &str) {
-    if value
-        .bytes()
-        .any(|b| matches!(b, b' ' | b'\t' | b']' | b'"'))
+    if value.is_empty()
+        || value
+            .bytes()
+            .any(|b| matches!(b, b' ' | b'\t' | b']' | b'"'))
     {
         out.push('"');
         write_escaped_quoted(out, value);
@@ -277,11 +278,22 @@ mod tests {
             "D > Tx\"Hi \\\"there\\\"\"",
             "V > (B\"a\" + B\"b\")*2",
             "I#n[label=\"A B\" value=x]",
+            "I#n[label=\"\"]",
+            "I#n[label=\"\" placeholder=\"\"]",
             "V*2",
             "V[g6] > (Hd\"Analytics\"[level=2] + H[g2] > Tx.lg\"$42k\")",
             "V[spacing=lg] > Tx.sm\"Hi\"[weight=bold muted]",
         ] {
             assert!(round_trip(text), "{text}");
         }
+    }
+
+    #[test]
+    fn canonicalizes_empty_attr_values_with_quotes() {
+        let nodes = parse_layout("I#n[label=\"\"]").unwrap();
+        let canonical = canonical_layout(&nodes);
+        assert_eq!(canonical, "I#n[label=\"\"]");
+        let reparsed = parse_layout(&canonical).unwrap();
+        assert_eq!(reparsed[0].attrs[0].value.as_deref(), Some(""));
     }
 }

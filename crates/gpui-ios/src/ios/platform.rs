@@ -18,6 +18,16 @@ use std::{
     sync::Arc,
 };
 
+#[inline]
+fn is_main_thread() -> bool {
+    unsafe extern "C" {
+        fn pthread_main_np() -> std::ffi::c_int;
+    }
+    // SAFETY: `pthread_main_np` is a thread-safe Darwin libSystem query taking
+    // no arguments and returning non-zero on the main thread.
+    unsafe { pthread_main_np() != 0 }
+}
+
 pub struct IosPlatform {
     background_executor: BackgroundExecutor,
     foreground_executor: ForegroundExecutor,
@@ -161,6 +171,10 @@ impl Platform for IosPlatform {
     }
 
     fn window_appearance(&self) -> WindowAppearance {
+        if !is_main_thread() {
+            log::warn!("GPUI iOS: window_appearance called off main thread; returning Light");
+            return WindowAppearance::Light;
+        }
         unsafe {
             let style: i64 = {
                 let app: *mut Object = msg_send![class!(UIApplication), sharedApplication];
@@ -179,6 +193,10 @@ impl Platform for IosPlatform {
     }
 
     fn open_url(&self, url: &str) {
+        if !is_main_thread() {
+            log::warn!("GPUI iOS: open_url called off main thread; ignoring");
+            return;
+        }
         unsafe {
             let url_string = super::ns_string_from_str(url);
             let url: *mut Object = msg_send![class!(NSURL), URLWithString: url_string];
@@ -297,6 +315,10 @@ impl Platform for IosPlatform {
     }
 
     fn write_to_clipboard(&self, item: ClipboardItem) {
+        if !is_main_thread() {
+            log::warn!("GPUI iOS: write_to_clipboard called off main thread; ignoring");
+            return;
+        }
         unsafe {
             let pasteboard: *mut Object = msg_send![class!(UIPasteboard), generalPasteboard];
             if let Some(text) = item.text() {
@@ -307,6 +329,10 @@ impl Platform for IosPlatform {
     }
 
     fn read_from_clipboard(&self) -> Option<ClipboardItem> {
+        if !is_main_thread() {
+            log::warn!("GPUI iOS: read_from_clipboard called off main thread; returning None");
+            return None;
+        }
         unsafe {
             let pasteboard: *mut Object = msg_send![class!(UIPasteboard), generalPasteboard];
             let string: *mut Object = msg_send![pasteboard, string];

@@ -112,25 +112,54 @@ fn is_component_name(name: &str) -> bool {
 ///
 /// Prefers `<module>.rs` with `<module>/` companions; falls back to a
 /// `<module>/` directory module (`mod.rs` plus siblings, copied
-/// recursively so licenses travel with the code).
+/// recursively so licenses travel with the code). Symlinks are refused.
 fn collect_module_sources(
     ui_kit: &Path,
     module: &str,
 ) -> Result<Vec<(PathBuf, PathBuf)>, ToolkitError> {
     let flat = ui_kit.join("src").join(format!("{module}.rs"));
-    if flat.is_file() {
-        let mut sources = vec![(flat, PathBuf::from(format!("{module}.rs")))];
-        let companions = ui_kit.join("src").join(module);
-        if companions.is_dir() {
-            collect_dir_sources(&companions, &PathBuf::from(module), &mut sources)?;
+    if let Ok(meta) = flat.symlink_metadata() {
+        if meta.file_type().is_symlink() {
+            return Err(ToolkitError::new(
+                ErrorCode::NoSource,
+                format!("refusing to follow symlink '{}'", flat.display()),
+            ));
         }
-        return Ok(sources);
+        if meta.is_file() {
+            let mut sources = vec![(flat, PathBuf::from(format!("{module}.rs")))];
+            let companions = ui_kit.join("src").join(module);
+            if let Ok(comp_meta) = companions.symlink_metadata() {
+                if comp_meta.file_type().is_symlink() {
+                    return Err(ToolkitError::new(
+                        ErrorCode::NoSource,
+                        format!("refusing to follow symlink '{}'", companions.display()),
+                    ));
+                }
+                if comp_meta.is_dir() {
+                    collect_dir_sources(&companions, &PathBuf::from(module), &mut sources)?;
+                }
+            }
+            return Ok(sources);
+        }
     }
     let dir = ui_kit.join("src").join(module);
-    if dir.join("mod.rs").is_file() {
-        let mut sources = Vec::new();
-        collect_dir_sources(&dir, &PathBuf::from(module), &mut sources)?;
-        return Ok(sources);
+    if let Ok(dir_meta) = dir.symlink_metadata() {
+        if dir_meta.file_type().is_symlink() {
+            return Err(ToolkitError::new(
+                ErrorCode::NoSource,
+                format!("refusing to follow symlink '{}'", dir.display()),
+            ));
+        }
+        if dir_meta.is_dir()
+            && dir
+                .join("mod.rs")
+                .symlink_metadata()
+                .is_ok_and(|m| m.is_file())
+        {
+            let mut sources = Vec::new();
+            collect_dir_sources(&dir, &PathBuf::from(module), &mut sources)?;
+            return Ok(sources);
+        }
     }
     Err(ToolkitError::new(
         ErrorCode::NoSource,
@@ -141,6 +170,9 @@ fn collect_module_sources(
 }
 
 /// Recursively collects files as (absolute, relative) pairs.
+///
+/// Uses [`std::fs::DirEntry::file_type`] and refuses symlinks so cycles
+/// or paths escaping the checkout cannot be followed.
 fn collect_dir_sources(
     dir: &Path,
     relative: &Path,
@@ -164,13 +196,34 @@ fn collect_dir_sources(
     for entry in entries {
         let path = entry.path();
         let rel = relative.join(entry.file_name());
-        if path.is_dir() {
+        let file_type = entry.file_type().map_err(|error| {
+            ToolkitError::new(
+                ErrorCode::NoSource,
+                format!("cannot inspect '{}': {error}", path.display()),
+            )
+        })?;
+        if file_type.is_symlink() {
+            return Err(ToolkitError::new(
+                ErrorCode::NoSource,
+                format!("refusing to follow symlink '{}'", path.display()),
+            ));
+        }
+        if file_type.is_dir() {
             collect_dir_sources(&path, &rel, sources)?;
-        } else if path.is_file() {
+        } else if file_type.is_file() {
             sources.push((path, rel));
         }
     }
     Ok(())
+}
+
+/// Resolves the gap-report URL from discovered `toolkit.toml`, falling back to the package repository.
+fn resolve_issues_url(dir: &Path) -> String {
+    crate::config::discover_config(dir)
+        .and_then(|path| crate::config::read_config_file(&path).ok())
+        .and_then(|loaded| loaded.config.project.issues_url)
+        .filter(|url| !url.trim().is_empty())
+        .unwrap_or_else(|| format!("{}/issues", env!("CARGO_PKG_REPOSITORY")))
 }
 
 /// Ejects one component from an explicit checkout root.
@@ -208,7 +261,7 @@ pub fn eject_component_from_root(
     let mut files = Vec::with_capacity(sources.len());
     for (_, relative) in &sources {
         let target = dir.join(relative);
-        if target.exists() {
+        if target.symlink_metadata().is_ok() {
             return Err(ToolkitError::new(
                 ErrorCode::FileExists,
                 format!("refusing to overwrite '{}'", target.display()),
@@ -217,7 +270,9 @@ pub fn eject_component_from_root(
     }
     for (absolute, relative) in &sources {
         let target = dir.join(relative);
-        if let Some(parent) = target.parent() {
+        if let Some(parent) = target.parent()
+            && !parent.as_os_str().is_empty()
+        {
             std::fs::create_dir_all(parent).map_err(|error| {
                 ToolkitError::new(
                     ErrorCode::WriteFailed,
@@ -253,7 +308,7 @@ pub fn eject_component_from_root(
         component: name.to_owned(),
         dir: dir.to_path_buf(),
         files,
-        issues_url: format!("{}/issues", env!("CARGO_PKG_REPOSITORY")),
+        issues_url: resolve_issues_url(dir),
     })
 }
 

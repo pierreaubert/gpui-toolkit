@@ -215,22 +215,25 @@ impl IosWindow {
                     continue;
                 };
 
-                if changes.label_changed
-                    && let Some(label) = node.label.as_deref()
-                {
-                    let label = super::super::ns_string_from_str(label);
+                if changes.label_changed {
+                    let label: *mut Object = match node.label.as_deref() {
+                        Some(label) => super::super::ns_string_from_str(label),
+                        None => std::ptr::null_mut(),
+                    };
                     let _: () = msg_send![element, setAccessibilityLabel: label];
                 }
-                if changes.hint_changed
-                    && let Some(hint) = node.hint.as_deref()
-                {
-                    let hint = super::super::ns_string_from_str(hint);
+                if changes.hint_changed {
+                    let hint: *mut Object = match node.hint.as_deref() {
+                        Some(hint) => super::super::ns_string_from_str(hint),
+                        None => std::ptr::null_mut(),
+                    };
                     let _: () = msg_send![element, setAccessibilityHint: hint];
                 }
-                if changes.value_changed
-                    && let Some(value) = accessibility_value_for_node(node)
-                {
-                    let value = super::super::ns_string_from_str(&value);
+                if changes.value_changed {
+                    let value: *mut Object = match accessibility_value_for_node(node) {
+                        Some(value) => super::super::ns_string_from_str(&value),
+                        None => std::ptr::null_mut(),
+                    };
                     let _: () = msg_send![element, setAccessibilityValue: value];
                 }
                 if changes.frame_changed {

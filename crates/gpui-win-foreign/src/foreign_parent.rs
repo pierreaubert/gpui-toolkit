@@ -613,7 +613,8 @@ pub extern "C" fn gpui_win_set_hovered(context: *mut WinContext, is_hovered: u8)
 
 /// Realtime health counters: frames dropped on a gone child window and
 /// host ticks coalesced by the frame throttle. Each out-pointer is
-/// optional; a null context leaves all outputs untouched.
+/// optional; a null, stale, unresolved, or wrong-thread context leaves all
+/// outputs untouched.
 ///
 /// # Safety
 ///
@@ -636,13 +637,14 @@ pub unsafe extern "C" fn gpui_win_frame_stats(
         let Some(editor_id) = editor_id_of(context) else {
             return;
         };
-        let (dropped_frames, coalesced_frames) = with_editor(editor_id, |editor| {
+        let Some((dropped_frames, coalesced_frames)) = with_editor(editor_id, |editor| {
             (
                 editor.dropped_frames.load(Ordering::Relaxed),
                 editor.scheduler.coalesced(),
             )
-        })
-        .unwrap_or((0, 0));
+        }) else {
+            return;
+        };
         if !dropped.is_null() {
             // SAFETY: `dropped` is null-checked; the host passes a writable
             // out counter.
@@ -678,4 +680,24 @@ pub extern "C" fn gpui_win_child_hwnd(context: *mut WinContext) -> *mut c_void {
         })
         .unwrap_or(std::ptr::null_mut())
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn frame_stats_leaves_outputs_untouched_for_null_and_unresolved_tokens() {
+        let _ = UI_THREAD.set(std::thread::current().id());
+        let (mut dropped, mut coalesced) = (19usize, 23usize);
+        // SAFETY: null and opaque tokens are never dereferenced; out pointers are valid.
+        unsafe {
+            gpui_win_frame_stats(std::ptr::null_mut(), &raw mut dropped, &raw mut coalesced);
+            assert_eq!((dropped, coalesced), (19, 23));
+
+            let forged = 0xDEAD_BEEF_usize as *mut WinContext;
+            gpui_win_frame_stats(forged, &raw mut dropped, &raw mut coalesced);
+            assert_eq!((dropped, coalesced), (19, 23));
+        }
+    }
 }

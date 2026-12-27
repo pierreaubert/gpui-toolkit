@@ -104,17 +104,17 @@ pub const AU_SAFETY_BOUNDARIES: &[AuSafetyBoundary] = &[
     },
     AuSafetyBoundary {
         id: "global-au-window-pointer",
-        area: "Global AuWindow pointer used by render/input FFI",
+        area: "Multi-instance AuWindow lease registry used by render/input FFI",
         source: "window/au_window_ptr.rs",
-        invariant: "The pointer is registered after boxing, closed during destroy, and dereferenced only through leased `with_au_window()` calls on the main thread; context destruction defers until active leases drain.",
-        current_gate: "Covered by the explicit lifetime invariant and destroy path; host validation must still exercise destroy/recreate.",
+        invariant: "Each boxed `AuWindow` is registered in thread-local `AU_WINDOWS` under a non-reused `EditorHandle`, closed during destroy, and dereferenced only through leased `with_au_window_handle()` calls on the main thread; context destruction defers until active leases drain.",
+        current_gate: "Covered by the explicit lifetime invariant, multi-instance tests, and destroy path; host validation must still exercise destroy/recreate.",
         status: AuSafetyStatus::HostValidationRequired,
     },
     AuSafetyBoundary {
         id: "ffi-context-lifecycle",
         area: "C ABI create/destroy context ownership",
         source: "ffi.rs",
-        invariant: "`gpui_au_create` returns a boxed `AuContext`, null-checks FFI inputs, keeps GPUI's AppCell alive, and `gpui_au_destroy` drops exactly that box (deferred past active window leases). All exports are `unsafe` with documented contracts and run inside `ffi_boundary`.",
+        invariant: "`gpui_au_create` registers an `AuContext` in thread-local `AU_CONTEXTS` (`OwnedEditorRegistry`) and returns an opaque non-reused `EditorHandle` token cast to `*mut AuContext`, null-checks FFI inputs, keeps GPUI's AppCell alive, and `gpui_au_destroy` closes that token and drops the context (deferred past active window leases). All exports are `unsafe` with documented contracts and run inside `ffi_boundary`.",
         current_gate: "Root-view and context helpers are unit-tested; AU host validation must cover repeated create/destroy.",
         status: AuSafetyStatus::HostValidationRequired,
     },
@@ -130,9 +130,9 @@ pub const AU_SAFETY_BOUNDARIES: &[AuSafetyBoundary] = &[
         id: "parameter-tree-realtime-safety",
         area: "AUParameterTree lock-free value path",
         source: "params.rs",
-        invariant: "Parameter values are atomics, so audio-thread value get/set never locks the parameter table. With observers registered, set_value additionally clones the observer list under the observer lock on the setter thread — real-time callers must not set while observers exist. Observer fan-out runs on the setter thread and must not re-enter the tree.",
-        current_gate: "Covered by `params::tests` (clamp, NaN, duplicate/unknown ids, observer tokens); Swift must still validate observer threading.",
-        status: AuSafetyStatus::Audited,
+        invariant: "Parameter values are atomics, so audio-thread value get/set never locks the parameter table; however `ParamTreeTable::get` falls back to a blocking `Mutex` above 256 simultaneous live instances, and with observers registered `set_value` locks and clones the observer list on the setter thread (real-time callers must not set while observers exist, and observer fan-out must not re-enter the tree).",
+        current_gate: "Covered by `params::tests` (clamp, NaN, duplicate/unknown ids, observer tokens); follow-up required to eliminate blocking audio-thread fallbacks and validate Swift observer threading.",
+        status: AuSafetyStatus::FollowUpRequired,
     },
     AuSafetyBoundary {
         id: "fullstate-roundtrip-persistence",
@@ -240,6 +240,10 @@ mod tests {
                 .iter()
                 .any(|boundary| boundary.id == "global-au-window-pointer")
         );
+        assert!(blocking.iter().any(|boundary| {
+            boundary.id == "parameter-tree-realtime-safety"
+                && boundary.status == AuSafetyStatus::FollowUpRequired
+        }));
         assert!(
             blocking
                 .iter()

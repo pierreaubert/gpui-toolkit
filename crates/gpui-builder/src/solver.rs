@@ -22,5 +22,5 @@ mod solve;
 mod tests;
 mod types;
 
-pub use misc::TextMeasureCache;
+pub use misc::{TextMeasureCache, TextMeasureCacheStats};
 pub use solve::*;

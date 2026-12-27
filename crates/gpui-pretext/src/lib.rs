@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 /// gpui-pretext: High-performance text measurement and multiline layout.
 ///
 /// Rust port of [chenglou/pretext](https://github.com/chenglou/pretext).

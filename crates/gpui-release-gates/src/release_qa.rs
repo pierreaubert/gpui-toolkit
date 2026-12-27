@@ -84,18 +84,27 @@ pub struct PlatformCapabilityMatrix {
     pub platforms: &'static [PlatformCapability],
 }
 
+fn platform_is_release_ready(platform: &PlatformCapability) -> bool {
+    let evidence = platform.evidence;
+    platform.blocker.is_none()
+        && evidence.ci_compile
+        && evidence.runtime_smoke
+        && evidence.visual_diff
+        && evidence.native_accessibility
+        && evidence.performance
+}
+
 impl PlatformCapabilityMatrix {
     /// True only when every applicable platform has all release evidence.
     pub fn all_release_ready(self) -> bool {
-        self.platforms.iter().all(|platform| {
-            let evidence = platform.evidence;
-            platform.blocker.is_none()
-                && evidence.ci_compile
-                && evidence.runtime_smoke
-                && evidence.visual_diff
-                && evidence.native_accessibility
-                && evidence.performance
-        })
+        self.platforms.iter().all(platform_is_release_ready)
+    }
+
+    /// Return platforms that are not yet release-ready.
+    pub fn blocking_entries(self) -> impl Iterator<Item = &'static PlatformCapability> {
+        self.platforms
+            .iter()
+            .filter(|platform| !platform_is_release_ready(platform))
     }
 
     /// Render capability declarations and evidence without conflating them.
@@ -191,6 +200,13 @@ impl ReleaseQaMatrix {
         self.gates
             .iter()
             .all(|gate| gate.status == ReleaseQaStatus::Passed)
+    }
+
+    /// Return release QA gates whose status is not [`ReleaseQaStatus::Passed`].
+    pub fn blocking_entries(self) -> impl Iterator<Item = &'static ReleaseQaGate> {
+        self.gates
+            .iter()
+            .filter(|gate| gate.status != ReleaseQaStatus::Passed)
     }
 
     /// Render the matrix as Markdown for release notes.
@@ -743,5 +759,95 @@ mod tests {
         assert!(markdown.contains("dependency_hygiene_report"));
         assert!(markdown.contains("passed advisories"));
         assert!(markdown.contains("review every warning"));
+    }
+
+    #[test]
+    fn release_qa_matrix_blocking_entries_lists_non_passed_gates() {
+        let matrix = release_qa_matrix();
+        let blocking = matrix.blocking_entries().collect::<Vec<_>>();
+
+        assert!(!blocking.is_empty());
+        assert!(
+            blocking
+                .iter()
+                .all(|gate| gate.status != ReleaseQaStatus::Passed)
+        );
+        assert!(blocking.iter().any(|gate| gate.id == "macos-desktop"));
+        assert!(blocking.iter().any(|gate| gate.id == "screen-reader-qa"));
+        assert!(
+            !blocking
+                .iter()
+                .any(|gate| gate.id == "workspace-all-targets")
+        );
+
+        const ALL_PASSED: &[ReleaseQaGate] = &[ReleaseQaGate {
+            id: "only-passed",
+            area: "Workspace",
+            command: "cargo check",
+            status: ReleaseQaStatus::Passed,
+            evidence: "Passed.",
+            release_requirement: "Keep green.",
+        }];
+        let mut passed_matrix = matrix;
+        passed_matrix.gates = ALL_PASSED;
+        assert!(passed_matrix.all_passed());
+        assert!(passed_matrix.blocking_entries().next().is_none());
+    }
+
+    #[test]
+    fn platform_matrix_blocking_entries_lists_unready_platforms() {
+        let matrix = platform_capability_matrix();
+        let blocking = matrix.blocking_entries().collect::<Vec<_>>();
+        assert_eq!(blocking.len(), matrix.platforms.len());
+
+        const MIXED_PLATFORMS: &[PlatformCapability] = &[
+            PlatformCapability {
+                id: "ready-platform",
+                platform: "Ready",
+                tier: "A",
+                pointer: PlatformCapabilityStatus::Supported,
+                touch: PlatformCapabilityStatus::NotApplicable,
+                text_input: PlatformCapabilityStatus::Supported,
+                accessibility: PlatformCapabilityStatus::Supported,
+                evidence: PlatformEvidence {
+                    ci_compile: true,
+                    runtime_smoke: true,
+                    visual_diff: true,
+                    native_accessibility: true,
+                    performance: true,
+                },
+                blocker: None,
+            },
+            PlatformCapability {
+                id: "missing-perf",
+                platform: "Missing Perf",
+                tier: "A",
+                pointer: PlatformCapabilityStatus::Supported,
+                touch: PlatformCapabilityStatus::NotApplicable,
+                text_input: PlatformCapabilityStatus::Supported,
+                accessibility: PlatformCapabilityStatus::Supported,
+                evidence: PlatformEvidence {
+                    ci_compile: true,
+                    runtime_smoke: true,
+                    visual_diff: true,
+                    native_accessibility: true,
+                    performance: false,
+                },
+                blocker: None,
+            },
+        ];
+        let mut mixed = matrix;
+        mixed.platforms = MIXED_PLATFORMS;
+        assert!(!mixed.all_release_ready());
+        let mixed_blocking = mixed
+            .blocking_entries()
+            .map(|platform| platform.id)
+            .collect::<Vec<_>>();
+        assert_eq!(mixed_blocking, ["missing-perf"]);
+
+        let mut ready = matrix;
+        ready.platforms = &MIXED_PLATFORMS[..1];
+        assert!(ready.all_release_ready());
+        assert!(ready.blocking_entries().next().is_none());
     }
 }

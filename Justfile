@@ -245,8 +245,8 @@ qa-python-rustdoc-inventory:
 # two GPUI-free packages, which pass package verification.
 [group('qa')]
 qa-release-contract: qa-api
-	{{cargo}} package -p gpui-layout-expr
-	{{cargo}} package -p gpui-profiler
+	{{cargo}} package --locked -p gpui-layout-expr
+	{{cargo}} package --locked -p gpui-profiler
 
 # Build release assets locally. This never tags, pushes, publishes,
 # signs, or uploads; those remain explicit maintainer actions.

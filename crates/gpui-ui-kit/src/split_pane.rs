@@ -13,13 +13,15 @@
 //! ```
 
 use crate::ComponentTheme;
+use crate::accessibility::{AccessibilityExt, AccessibilityNode, AriaProps, AriaRole};
 use crate::i18n::LayoutDirection;
 use crate::theme::ThemeExt;
 use gpui::prelude::{
     InteractiveElement, IntoElement, ParentElement, RenderOnce, StatefulInteractiveElement, Styled,
 };
 use gpui::{
-    AnyElement, App, Div, ElementId, MouseButton, Pixels, Rgba, Stateful, Window, div, px, relative,
+    AnyElement, App, Div, ElementId, MouseButton, Pixels, Rgba, SharedString, Stateful, Window,
+    div, px, relative,
 };
 use gpui_design::DesignSystem;
 use rustc_hash::FxHashMap;
@@ -71,6 +73,8 @@ thread_local! {
     static SPLIT_PANE_DRAG_STATES: RefCell<FxHashMap<ElementId, SplitPaneDragState>> = RefCell::new(FxHashMap::default());
 }
 
+const MAX_SPLIT_PANE_DRAG_STATES: usize = 1024;
+
 /// A split pane component with a draggable divider
 #[derive(gpui::IntoElement)]
 pub struct SplitPane {
@@ -85,6 +89,8 @@ pub struct SplitPane {
     on_resize: Option<Rc<dyn Fn(f32, &mut Window, &mut App) + 'static>>,
     design: Option<Arc<DesignSystem>>,
     layout_direction: LayoutDirection,
+    aria_label: Option<SharedString>,
+    aria_role: Option<AriaRole>,
 }
 
 impl SplitPane {
@@ -102,6 +108,8 @@ impl SplitPane {
             on_resize: None,
             design: None,
             layout_direction: LayoutDirection::default(),
+            aria_label: None,
+            aria_role: None,
         }
     }
 
@@ -167,6 +175,18 @@ impl SplitPane {
     /// Set an explicit design system override.
     pub fn design(mut self, design: impl Into<Arc<DesignSystem>>) -> Self {
         self.design = Some(design.into());
+        self
+    }
+
+    /// Set an explicit accessible label.
+    pub fn aria_label(mut self, label: impl Into<SharedString>) -> Self {
+        self.aria_label = Some(label.into());
+        self
+    }
+
+    /// Override the default ARIA role (`Group`).
+    pub fn aria_role(mut self, role: AriaRole) -> Self {
+        self.aria_role = Some(role);
         self
     }
 
@@ -282,7 +302,17 @@ impl SplitPane {
                     event.position.y.into()
                 };
                 SPLIT_PANE_DRAG_STATES.with(|states| {
-                    states.borrow_mut().insert(
+                    let mut states = states.borrow_mut();
+                    if !states.contains_key(&id) {
+                        while states.len() >= MAX_SPLIT_PANE_DRAG_STATES {
+                            if let Some(key) = states.keys().next().cloned() {
+                                states.remove(&key);
+                            } else {
+                                break;
+                            }
+                        }
+                    }
+                    states.insert(
                         id.clone(),
                         SplitPaneDragState {
                             start_pos: pos,
@@ -358,6 +388,15 @@ impl SplitPane {
 
 impl RenderOnce for SplitPane {
     fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
+        cx.register_accessible(AccessibilityNode {
+            element_id: self.id.clone(),
+            label: self
+                .aria_label
+                .clone()
+                .unwrap_or_else(|| "Split pane".into()),
+            props: AriaProps::with_role(self.aria_role.unwrap_or(AriaRole::Group)),
+        });
+
         let global_theme = cx.theme();
         let theme = SplitPaneTheme::from(global_theme);
         let design = crate::design::resolve_design(self.design.clone(), cx);

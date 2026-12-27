@@ -811,6 +811,9 @@ impl AdapterCompute {
                 false,
             )?;
 
+        if segments_size > MAX_STAGING_BATCH_BYTES {
+            return Err(());
+        }
         let batch_levels = ((MAX_STAGING_BATCH_BYTES / segments_size.max(1)) as usize)
             .clamp(1, levels.len());
         let batch_staging_size = segments_size
@@ -1085,6 +1088,9 @@ impl AdapterCompute {
                 true,
             )?;
 
+        if output_size > MAX_STAGING_BATCH_BYTES {
+            return Err(());
+        }
         let band_count = levels.len() - 1;
         let batch_bands = ((MAX_STAGING_BATCH_BYTES / output_size.max(1)) as usize)
             .clamp(1, band_count);

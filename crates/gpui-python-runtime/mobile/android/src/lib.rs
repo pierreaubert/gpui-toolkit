@@ -167,54 +167,72 @@ mod imp {
         Ok(())
     }
 
+    /// FFI panic guard, mirroring `gpui-python-mobile-ios` so a Rust panic
+    /// never unwinds across the Android native ABI.
+    fn ffi_guard<F, R>(f: F) -> R
+    where
+        F: FnOnce() -> R + std::panic::UnwindSafe,
+        R: Default,
+    {
+        match std::panic::catch_unwind(f) {
+            Ok(result) => result,
+            Err(_) => {
+                log::error!("[Android] FFI call panicked; returning default");
+                R::default()
+            }
+        }
+    }
+
     #[unsafe(no_mangle)]
     pub fn android_main(app: AndroidApp) {
-        android_logger::init_once(
-            android_logger::Config::default()
-                .with_max_level(log::LevelFilter::Info)
-                .with_tag("gpui-python-mobile"),
-        );
-        gpui_android::android::jni::install_panic_hook();
-
-        let Some(internal) = app.internal_data_path() else {
-            log::error!("android_main: internal_data_path() returned None");
-            return;
-        };
-        let bundle_root = internal.join("gpui-python-bundle");
-        if let Err(error) = std::fs::create_dir_all(&bundle_root) {
-            log::error!(
-                "android_main: cannot create {}: {error}",
-                bundle_root.display()
+        ffi_guard(std::panic::AssertUnwindSafe(move || {
+            android_logger::init_once(
+                android_logger::Config::default()
+                    .with_max_level(log::LevelFilter::Info)
+                    .with_tag("gpui-python-mobile"),
             );
-            return;
-        }
-        if let Err(error) = extract_bundle(&app, &bundle_root) {
-            log::error!("android_main: bundle extraction failed: {error}");
-            return;
-        }
-        let script = bundle_root.join("app/main_app.py");
-        let python_paths = vec![bundle_root.join("app")];
+            gpui_android::android::jni::install_panic_hook();
 
-        // Point CPython at the extracted home once per process before the
-        // interpreter or GPUI background threads exist; recreated activities
-        // reuse the already-running process environment without racing `set_var`.
-        let python_home = bundle_root.join("python");
-        let data_dir = internal.clone();
-        INIT_PYTHON_ENV.call_once(move || {
-            // SAFETY: Executed at most once on the initial `android_main` entry
-            // before GPUI worker threads or the CPython session thread spawn.
-            unsafe {
-                std::env::set_var("PYTHONHOME", python_home);
-                std::env::set_var("PYTHONDONTWRITEBYTECODE", "1");
-                std::env::set_var("GPUI_TOOLKIT_DATA_DIR", data_dir);
+            let Some(internal) = app.internal_data_path() else {
+                log::error!("android_main: internal_data_path() returned None");
+                return;
+            };
+            let bundle_root = internal.join("gpui-python-bundle");
+            if let Err(error) = std::fs::create_dir_all(&bundle_root) {
+                log::error!(
+                    "android_main: cannot create {}: {error}",
+                    bundle_root.display()
+                );
+                return;
             }
-        });
+            if let Err(error) = extract_bundle(&app, &bundle_root) {
+                log::error!("android_main: bundle extraction failed: {error}");
+                return;
+            }
+            let script = bundle_root.join("app/main_app.py");
+            let python_paths = vec![bundle_root.join("app")];
 
-        // GPUI runs on the first android_main call only; recreated
-        // activities hand their surface to it and state is preserved.
-        gpui_android::run_android_app(app, move |cx: &mut App| {
-            crate::showcase::run_embedded_app(cx, script.clone(), python_paths.clone());
-        });
+            // Point CPython at the extracted home once per process before the
+            // interpreter or GPUI background threads exist; recreated activities
+            // reuse the already-running process environment without racing `set_var`.
+            let python_home = bundle_root.join("python");
+            let data_dir = internal.clone();
+            INIT_PYTHON_ENV.call_once(move || {
+                // SAFETY: Executed at most once on the initial `android_main` entry
+                // before GPUI worker threads or the CPython session thread spawn.
+                unsafe {
+                    std::env::set_var("PYTHONHOME", python_home);
+                    std::env::set_var("PYTHONDONTWRITEBYTECODE", "1");
+                    std::env::set_var("GPUI_TOOLKIT_DATA_DIR", data_dir);
+                }
+            });
+
+            // GPUI runs on the first android_main call only; recreated
+            // activities hand their surface to it and state is preserved.
+            gpui_android::run_android_app(app, move |cx: &mut App| {
+                crate::showcase::run_embedded_app(cx, script.clone(), python_paths.clone());
+            });
+        }));
     }
 }
 

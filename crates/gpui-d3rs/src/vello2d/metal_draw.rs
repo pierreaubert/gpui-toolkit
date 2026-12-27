@@ -1,3 +1,5 @@
+#![allow(unsafe_code)]
+
 //! True zero-copy macOS Metal vello backend.
 //!
 //! Renders [`ChartScene`](crate::vello2d::ChartScene) via a shared headless

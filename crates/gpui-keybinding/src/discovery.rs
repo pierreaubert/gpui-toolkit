@@ -259,14 +259,42 @@ fn documented_bindings_content_hash(bindings: &[DocumentedKeybinding]) -> u64 {
     let mut hash = 0xcbf2_9ce4_8422_2325_u64;
     hash = hash_word(hash, u64::try_from(bindings.len()).unwrap_or(u64::MAX));
     for b in bindings {
-        hash = hash_bytes_fast(hash, b.key.as_bytes());
-        hash = hash_bytes_fast(
-            hash,
-            b.raw_key_spec.as_deref().unwrap_or_default().as_bytes(),
-        );
-        hash = hash_bytes_fast(hash, b.description.as_bytes());
-        hash = hash_category(hash, &b.category);
-        hash = hash_bytes_fast(hash, b.normalized_context().unwrap_or_default().as_bytes());
+        hash = hash_binding(hash, b);
+    }
+    hash
+}
+
+#[inline]
+fn hash_binding(mut hash: u64, b: &DocumentedKeybinding) -> u64 {
+    hash = hash_bytes_fast(hash, b.key.as_bytes());
+    hash = hash_bytes_fast(
+        hash,
+        b.raw_key_spec.as_deref().unwrap_or_default().as_bytes(),
+    );
+    hash = hash_bytes_fast(hash, b.description.as_bytes());
+    hash = hash_category(hash, &b.category);
+    hash = hash_bytes_fast(hash, b.normalized_context().unwrap_or_default().as_bytes());
+    hash
+}
+
+/// Lightweight O(1) content fingerprint for revision-keyed slice caches.
+///
+/// Samples slice length plus first, middle, and last bindings without
+/// allocating so allocator address reuse across distinct slices sharing
+/// `(ptr, len, revision)` cannot silently return stale hints.
+fn bindings_revision_fingerprint(bindings: &[DocumentedKeybinding]) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+    hash = hash_word(hash, u64::try_from(bindings.len()).unwrap_or(u64::MAX));
+    if let Some(first) = bindings.first() {
+        hash = hash_binding(hash, first);
+    }
+    if bindings.len() > 2 {
+        hash = hash_binding(hash, &bindings[bindings.len() / 2]);
+    }
+    if bindings.len() > 1
+        && let Some(last) = bindings.last()
+    {
+        hash = hash_binding(hash, last);
     }
     hash
 }
@@ -310,6 +338,7 @@ type KeybindingHintsRcCache = FifoMap<(usize, usize), HintsRcCacheEntry>;
 
 struct HintsRevisionCacheEntry {
     revision: u64,
+    fingerprint: u64,
     prefixes: HintPrefixCache,
 }
 type KeybindingHintsRevisionCache = FifoMap<(usize, usize), HintsRevisionCacheEntry>;
@@ -624,12 +653,13 @@ pub fn keybinding_hints_cached_with_revision(
 ) -> Rc<[KeybindingHint]> {
     let prefix_normalized = normalize_chord_prefix(prefix);
     let slice_key = slice_identity_key(bindings);
+    let fingerprint = bindings_revision_fingerprint(bindings);
 
     HINTS_REV_CACHE.with(|cache| {
         if let Some(cached) = cache
             .borrow()
             .get(&slice_key)
-            .filter(|entry| entry.revision == revision)
+            .filter(|entry| entry.revision == revision && entry.fingerprint == fingerprint)
             .and_then(|entry| entry.prefixes.get(prefix_normalized.as_ref()))
         {
             return Rc::clone(cached);
@@ -642,11 +672,13 @@ pub fn keybinding_hints_cached_with_revision(
             let entry = cache.get_mut_or_insert_bounded(slice_key, MAX_HINT_BINDING_SETS, || {
                 HintsRevisionCacheEntry {
                     revision,
+                    fingerprint,
                     prefixes: FifoMap::new(),
                 }
             });
-            if entry.revision != revision {
+            if entry.revision != revision || entry.fingerprint != fingerprint {
                 entry.revision = revision;
+                entry.fingerprint = fingerprint;
                 entry.prefixes.clear();
             }
             entry.prefixes.insert_bounded(
@@ -1780,6 +1812,33 @@ mod tests {
         let c = keybinding_hints_cached_with_revision(&docs, 2, "ctrl-k");
         assert!(!Rc::ptr_eq(&a, &c));
         assert!(c.iter().any(|hint| hint.raw_key_spec == "ctrl-x"));
+    }
+
+    #[test]
+    fn keybinding_hints_cached_with_revision_prevents_same_address_aba_stale_hits() {
+        clear_discovery_caches();
+        let mut docs = vec![
+            DocumentedKeybinding::new("Ctrl+K Ctrl+S", "Save all", KeybindingCategory::FileOps)
+                .with_raw_key_spec("ctrl-k ctrl-s"),
+            DocumentedKeybinding::new("Ctrl+K Ctrl+C", "Comment", KeybindingCategory::Editing)
+                .with_raw_key_spec("ctrl-k ctrl-c"),
+        ];
+
+        let first = keybinding_hints_cached_with_revision(&docs, 1, "ctrl-k");
+        assert!(first.iter().any(|hint| hint.raw_key_spec == "ctrl-s"));
+
+        // Overwrite in place at the exact same `(ptr, len)` while keeping
+        // `revision == 1` (simulating allocator pointer reuse across slices).
+        docs[0] = DocumentedKeybinding::new("Ctrl+K Ctrl+Q", "Quit", KeybindingCategory::System)
+            .with_raw_key_spec("ctrl-k ctrl-q");
+
+        let second = keybinding_hints_cached_with_revision(&docs, 1, "ctrl-k");
+        assert!(!Rc::ptr_eq(&first, &second));
+        assert!(second.iter().any(|hint| hint.raw_key_spec == "ctrl-q"));
+        assert!(!second.iter().any(|hint| hint.raw_key_spec == "ctrl-s"));
+
+        let third = keybinding_hints_cached_with_revision(&docs, 1, "ctrl-k");
+        assert!(Rc::ptr_eq(&second, &third));
     }
 
     #[test]

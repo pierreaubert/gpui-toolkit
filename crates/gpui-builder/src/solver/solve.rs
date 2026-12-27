@@ -427,7 +427,9 @@ fn solve_tree_container<'a>(
     // Reserve the container node first so children are stored after it in
     // pre-order DFS order.
     let container_idx = NodeIndex(storage.nodes.len());
-    storage.index.insert(container.id, container_idx);
+    // Match recursive `SolvedNode::find`: duplicate ids resolve to the first
+    // node in pre-order traversal rather than a later container overwriting it.
+    storage.index.entry(container.id).or_insert(container_idx);
     storage.nodes.push(SolvedNodeData {
         id: container.id,
         width,
@@ -1673,5 +1675,39 @@ mod tests {
 
         let solved = solve(&root, 200.0, 50.0, &LayoutPreferences::default());
         assert_eq!(solved.find("label").unwrap().width, 30.0);
+    }
+
+    #[test]
+    fn duplicate_container_id_keeps_first_preorder_node_and_stats_type_is_exported() {
+        let nested_children = [simple_slot("leaf", Sizing::flex(0.0))];
+        let children = [
+            simple_slot("dup", Sizing::Fixed(30.0)),
+            LayoutNode::Container(ContainerNode {
+                id: "dup",
+                axis: Axis::Horizontal,
+                auto_axis: None,
+                sizing: Sizing::flex(0.0),
+                children: &nested_children,
+                divider_size: 0.0,
+            }),
+        ];
+        let root = LayoutNode::Container(ContainerNode {
+            id: "root",
+            axis: Axis::Horizontal,
+            auto_axis: None,
+            sizing: Sizing::flex(0.0),
+            children: &children,
+            divider_size: 0.0,
+        });
+        let prefs = LayoutPreferences::default();
+
+        let recursive = solve(&root, 100.0, 50.0, &prefs);
+        let flat = solve_tree(&root, 100.0, 50.0, &prefs);
+        assert_eq!(recursive.find("dup").unwrap().width, 30.0);
+        assert_eq!(flat.find("dup").unwrap().width(), 30.0);
+
+        let cache = crate::TextMeasureCache::new();
+        let stats: crate::TextMeasureCacheStats = cache.stats();
+        assert_eq!(stats.retained_bytes, 0);
     }
 }

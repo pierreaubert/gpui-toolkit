@@ -2,7 +2,7 @@
 
 * **Author:** Pierre F. Aubert and contributors
 * **Date:** 2026-12-27
-* **Version:** 1.0.0
+* **Version:** 1.0.1
 * **Feature:** [specs/005-charts-2d-and-d3/spec.md](../spec.md)
 
 ## Content and SDK contract quality { #content-quality }
@@ -23,7 +23,7 @@
 ## Readiness for planning { #readiness }
 
 - [x] Scenarios P1 and P2 have independent headless, allocation-contract, visual, and Metal QA verification targets
-- [x] Ready for `$speckit-plan` when scheduling Partition `005` remediation work (`GAP-001` `wasm32` readback guards, `GAP-002` `Weak` cache keys in `MeshPlotState`, `GAP-003` all-variant `MeshPlot` baselines, or `GAP-004` `express`/`acoustics` capability and visual-manifest tracking)
+- [x] Ready for `$speckit-plan` when scheduling remaining Partition `005` remediation work (`GAP-003` all-variant `MeshPlot` baselines, `GAP-004` `express`/`acoustics` capability, `to_svg`/`accessibility_summary`, and visual-manifest tracking, `GAP-005` version skew/`not(test)` exclusions, and `GAP-006` stale READMEs, with `GAP-001` and `GAP-002` resolved)
 
 ---
 

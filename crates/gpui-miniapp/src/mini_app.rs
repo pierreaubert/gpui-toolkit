@@ -214,7 +214,7 @@ impl MiniApp {
             }
 
             // Create window (shared with `run_multi`).
-            if !Self::open_window(cx, &config_rc, build_view) {
+            if Self::open_window(cx, &config_rc, build_view).is_none() {
                 #[cfg(not(target_family = "wasm"))]
                 cx.quit();
                 return;
@@ -277,7 +277,10 @@ impl MiniApp {
         let configs = Rc::new(normalized);
         let build_view = Rc::new(std::cell::RefCell::new(build_view));
         let launch = move |cx: &mut App| {
-            Self::register_close_handler(cx, &configs[0], |_, _| {});
+            let window_configs: Rc<
+                std::cell::RefCell<std::collections::HashMap<WindowId, Rc<MiniAppConfig>>>,
+            > = Rc::new(std::cell::RefCell::new(std::collections::HashMap::new()));
+            Self::register_multi_close_handler(cx, Rc::clone(&window_configs));
 
             // Initialize theme state if enabled
             if configs[0].with_theme {
@@ -315,7 +318,13 @@ impl MiniApp {
             let mut failed = false;
             for (index, config) in configs.iter().enumerate() {
                 let factory = Rc::clone(&build_view);
-                if !Self::open_window(cx, config, move |cx| factory.borrow_mut()(cx, index)) {
+                if let Some(window_id) =
+                    Self::open_window(cx, config, move |cx| factory.borrow_mut()(cx, index))
+                {
+                    window_configs
+                        .borrow_mut()
+                        .insert(window_id, Rc::clone(config));
+                } else {
                     failed = true;
                 }
             }
@@ -409,8 +418,8 @@ impl MiniApp {
     }
 
     /// Open one native window for `config`, rendering `build_view` inside a
-    /// `MiniAppShell`. Returns false (after logging) when the window fails.
-    fn open_window<V, F>(cx: &mut App, config: &MiniAppConfig, build_view: F) -> bool
+    /// `MiniAppShell`. Returns `None` (after logging) when the window fails.
+    fn open_window<V, F>(cx: &mut App, config: &MiniAppConfig, build_view: F) -> Option<WindowId>
     where
         V: Render + 'static,
         F: FnOnce(&mut App) -> Entity<V> + 'static,
@@ -430,7 +439,7 @@ impl MiniApp {
 
         let scrollable = config.scrollable;
         let follow_system_theme = config.with_theme && config.follow_system_theme;
-        if let Err(e) = cx.open_window(
+        match cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 window_min_size,
@@ -467,10 +476,12 @@ impl MiniApp {
                 })
             },
         ) {
-            eprintln!("MiniApp window error: {e:?}");
-            return false;
+            Ok(handle) => Some((*handle).window_id()),
+            Err(e) => {
+                eprintln!("MiniApp window error: {e:?}");
+                None
+            }
         }
-        true
     }
 
     /// Apply the shared native-window CLI overrides to a configuration.
@@ -527,6 +538,26 @@ impl MiniApp {
         config
     }
 
+    /// Persist session state for `config` if `config.state_file` is set.
+    fn save_window_state(cx: &App, config: &MiniAppConfig) {
+        let Some(path) = config.state_file.as_deref() else {
+            return;
+        };
+        let theme = cx
+            .try_global::<ThemeState>()
+            .map_or(config.initial_theme, |state| state.theme.variant);
+        let follow = cx
+            .try_global::<ThemeState>()
+            .map_or(config.follow_system_theme, |state| state.follow_system);
+        let language = cx
+            .try_global::<I18nState>()
+            .map_or(config.initial_language, |state| state.language);
+        let snapshot = MiniAppState::snapshot(config.width, config.height, theme, follow, language);
+        if let Err(error) = save_miniapp_state(path, &snapshot) {
+            eprintln!("MiniApp state save error: {error}");
+        }
+    }
+
     /// Register the window-close observer: snapshot session state to
     /// [`MiniAppConfig::state_file`] (when set), then invoke `on_close`.
     ///
@@ -534,39 +565,31 @@ impl MiniApp {
     /// shell lives for the lifetime of the app, so the subscription is
     /// intentionally leaked — the same pattern as the wasm `run_embedded`
     /// handle kept alive below.
-    fn register_close_handler<H>(cx: &mut App, config: &MiniAppConfig, on_close: H)
+    fn register_close_handler<H>(cx: &mut App, config: &Rc<MiniAppConfig>, on_close: H)
     where
         H: FnMut(&mut App, WindowId) + 'static,
     {
-        let state_file = config.state_file.clone();
-        let fallback_theme = config.initial_theme;
-        let fallback_follow = config.follow_system_theme;
-        let fallback_language = config.initial_language;
-        let fallback_size = (config.width, config.height);
+        let config = Rc::clone(config);
         let mut on_close = on_close;
         std::mem::forget(cx.on_window_closed(move |cx: &mut App, window_id| {
-            if let Some(path) = state_file.as_deref() {
-                let theme = cx
-                    .try_global::<ThemeState>()
-                    .map_or(fallback_theme, |state| state.theme.variant);
-                let follow = cx
-                    .try_global::<ThemeState>()
-                    .map_or(fallback_follow, |state| state.follow_system);
-                let language = cx
-                    .try_global::<I18nState>()
-                    .map_or(fallback_language, |state| state.language);
-                let snapshot = MiniAppState::snapshot(
-                    fallback_size.0,
-                    fallback_size.1,
-                    theme,
-                    follow,
-                    language,
-                );
-                if let Err(error) = save_miniapp_state(path, &snapshot) {
-                    eprintln!("MiniApp state save error: {error}");
-                }
-            }
+            Self::save_window_state(cx, &config);
             on_close(cx, window_id);
+        }));
+    }
+
+    /// Register a multi-window close observer that saves each closed window's
+    /// own [`MiniAppConfig`] state instead of overwriting `configs[0]`.
+    fn register_multi_close_handler(
+        cx: &mut App,
+        window_configs: Rc<
+            std::cell::RefCell<std::collections::HashMap<WindowId, Rc<MiniAppConfig>>>,
+        >,
+    ) {
+        std::mem::forget(cx.on_window_closed(move |cx: &mut App, window_id| {
+            let config = window_configs.borrow_mut().remove(&window_id);
+            if let Some(config) = config {
+                Self::save_window_state(cx, &config);
+            }
         }));
     }
 

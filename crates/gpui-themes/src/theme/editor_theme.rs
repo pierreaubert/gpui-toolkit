@@ -3,7 +3,7 @@ use super::accessibility_palette::AccessibilityPalette;
 use super::built_in_theme_preset::BuiltInThemePreset;
 use super::community_theme_bundle::CommunityThemeBundle;
 use super::default::default_design_language;
-use super::misc::{contrast_ratio, relative_luminance, rust_identifier};
+use super::misc::{MAX_THEME_JSON_BYTES, contrast_ratio, relative_luminance, rust_identifier};
 use super::types::AccentSource;
 use super::types::EQCurveColors;
 use super::types::GraphColors;
@@ -1115,10 +1115,14 @@ impl EditorTheme {
 
     /// Load theme from JSON string
     pub fn from_json(json: &str) -> Result<Self, serde_json::Error> {
+        if json.len() > MAX_THEME_JSON_BYTES {
+            return Err(serde::de::Error::custom(format!(
+                "theme JSON exceeds maximum allowed size of {MAX_THEME_JSON_BYTES} bytes ({} bytes)",
+                json.len()
+            )));
+        }
         let theme: Self = serde_json::from_str(json)?;
-        theme
-            .validate()
-            .map_err(serde::de::Error::custom)?;
+        theme.validate().map_err(serde::de::Error::custom)?;
         Ok(theme)
     }
 
@@ -1385,6 +1389,12 @@ pub fn {}() -> EditorTheme {{
 
     /// Validate theme invariants.
     pub fn validate(&self) -> Result<(), String> {
+        if self.name.trim().is_empty() {
+            return Err("theme name must not be empty".to_string());
+        }
+        if !self.separator_size.is_finite() {
+            return Err("separator_size must be finite".to_string());
+        }
         if self.band_colors.is_empty() {
             return Err("band_colors must not be empty".to_string());
         }

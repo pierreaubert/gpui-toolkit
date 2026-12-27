@@ -3,7 +3,11 @@ use super::types::StoryPropValue;
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::io::Read as _;
 use std::path::Path;
+
+/// Maximum size in bytes accepted when loading a `*.story.json` document (4 MiB).
+pub const MAX_STORY_JSON_BYTES: u64 = 4 * 1024 * 1024;
 
 /// Persisted designer/story state.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -35,8 +39,29 @@ impl StoryDocument {
     }
 
     pub fn load_story_json(path: &Path) -> Result<Self> {
-        let input =
-            std::fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
+        let file =
+            std::fs::File::open(path).with_context(|| format!("read {}", path.display()))?;
+        if let Ok(meta) = file.metadata()
+            && meta.len() > MAX_STORY_JSON_BYTES
+        {
+            bail!(
+                "story document {} exceeds maximum size of {MAX_STORY_JSON_BYTES} bytes ({} bytes)",
+                path.display(),
+                meta.len()
+            );
+        }
+        let mut bytes = Vec::new();
+        file.take(MAX_STORY_JSON_BYTES + 1)
+            .read_to_end(&mut bytes)
+            .with_context(|| format!("read {}", path.display()))?;
+        if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > MAX_STORY_JSON_BYTES {
+            bail!(
+                "story document {} exceeds maximum size of {MAX_STORY_JSON_BYTES} bytes",
+                path.display()
+            );
+        }
+        let input = String::from_utf8(bytes)
+            .with_context(|| format!("read {} as UTF-8", path.display()))?;
         serde_json::from_str(&input).with_context(|| format!("parse {}", path.display()))
     }
 }
@@ -60,4 +85,39 @@ pub fn load_story_documents(dir: &Path) -> Result<Vec<StoryDocument>> {
         }
     }
     Ok(docs)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{MAX_STORY_JSON_BYTES, StoryDocument};
+    use crate::ComponentStory;
+
+    #[test]
+    fn load_story_json_rejects_oversized_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("huge.story.json");
+        let oversized = vec![b' '; usize::try_from(MAX_STORY_JSON_BYTES).unwrap() + 1];
+        std::fs::write(&path, oversized).unwrap();
+
+        let err = StoryDocument::load_story_json(&path).unwrap_err();
+        assert!(
+            err.to_string().contains("exceeds maximum size"),
+            "unexpected error: {err:#}"
+        );
+    }
+
+    #[test]
+    fn load_story_json_round_trips_valid_document() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("button.story.json");
+        let doc = StoryDocument::new(ComponentStory::new(
+            "ui-kit.button",
+            "gpui-ui-kit",
+            "Button",
+            "Primary button",
+        ));
+        doc.save_story_json(&path).unwrap();
+        let loaded = StoryDocument::load_story_json(&path).unwrap();
+        assert_eq!(loaded, doc);
+    }
 }

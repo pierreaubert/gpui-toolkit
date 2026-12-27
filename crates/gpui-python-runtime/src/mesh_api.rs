@@ -23,6 +23,31 @@ use gpui_mesh::{Association, DataSet, Field};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+/// Maximum serialized JSON payload accepted by `mesh_api` entry points (64 MiB).
+pub const MAX_MESH_API_JSON_BYTES: usize = 64 * 1024 * 1024;
+/// Maximum base64-encoded mesh payload accepted before decoding (64 MiB).
+pub const MAX_MESH_API_BASE64_BYTES: usize = 64 * 1024 * 1024;
+
+fn parse_request_json(json: &str) -> Result<Value, String> {
+    if json.len() > MAX_MESH_API_JSON_BYTES {
+        return Err(format!(
+            "mesh API JSON request exceeds maximum of {MAX_MESH_API_JSON_BYTES} bytes (got {})",
+            json.len()
+        ));
+    }
+    serde_json::from_str(json).map_err(|e| e.to_string())
+}
+
+fn decode_bounded_base64(encoded: &str) -> Result<Vec<u8>, String> {
+    if encoded.len() > MAX_MESH_API_BASE64_BYTES {
+        return Err(format!(
+            "base64 mesh payload exceeds maximum of {MAX_MESH_API_BASE64_BYTES} bytes (got {})",
+            encoded.len()
+        ));
+    }
+    gpui_dataset_transformation::decode_base64(encoded)
+}
+
 /// Parses one dataset spec (`structured` grid + `fields`) into a [`DataSet`].
 ///
 /// # Errors
@@ -345,7 +370,7 @@ fn apply_cell_run(
 ///
 /// Returns a message for malformed JSON or any failing op.
 pub fn mesh_filters(request_json: &str) -> Result<String, String> {
-    let request: Value = serde_json::from_str(request_json).map_err(|e| e.to_string())?;
+    let request = parse_request_json(request_json)?;
     let mut dataset = dataset_from_spec(request.get("dataset").unwrap_or(&Value::Null))?;
     if let Some(ops) = request.get("ops").and_then(Value::as_array) {
         dataset = apply_ops(dataset, ops)?;
@@ -357,13 +382,12 @@ pub fn mesh_filters(request_json: &str) -> Result<String, String> {
 /// string when valid, else the problem description.
 #[must_use]
 pub fn mesh_problem(spec_json: &str) -> String {
-    let parsed: Result<Value, _> = serde_json::from_str(spec_json);
-    match parsed {
+    match parse_request_json(spec_json) {
         Ok(value) => match dataset_from_spec(value.get("dataset").unwrap_or(&value)) {
             Ok(_) => String::new(),
             Err(message) => message,
         },
-        Err(e) => e.to_string(),
+        Err(message) => message,
     }
 }
 
@@ -373,7 +397,7 @@ pub fn mesh_problem(spec_json: &str) -> String {
 ///
 /// Returns a message for malformed JSON or integration failures.
 pub fn mesh_streamlines(request_json: &str) -> Result<String, String> {
-    let request: Value = serde_json::from_str(request_json).map_err(|e| e.to_string())?;
+    let request = parse_request_json(request_json)?;
     let dataset = dataset_from_spec(request.get("dataset").unwrap_or(&Value::Null))?;
     let field = request
         .get("velocity_field")
@@ -419,7 +443,7 @@ fn usize_field(op: &Value, key: &str) -> Option<usize> {
 ///
 /// Returns a message for malformed JSON or any failing op.
 pub fn mesh_geometry(request_json: &str) -> Result<String, String> {
-    let request: Value = serde_json::from_str(request_json).map_err(|e| e.to_string())?;
+    let request = parse_request_json(request_json)?;
     let mut dataset = dataset_from_spec(request.get("dataset").unwrap_or(&Value::Null))?;
     if let Some(ops) = request.get("ops").and_then(Value::as_array) {
         dataset = apply_ops(dataset, ops)?;
@@ -437,7 +461,7 @@ pub fn mesh_geometry(request_json: &str) -> Result<String, String> {
 ///
 /// Returns a message for malformed JSON or advection failures.
 pub fn mesh_particles(request_json: &str) -> Result<String, String> {
-    let request: Value = serde_json::from_str(request_json).map_err(|e| e.to_string())?;
+    let request = parse_request_json(request_json)?;
     let specs = request
         .get("series")
         .and_then(Value::as_array)
@@ -535,7 +559,7 @@ fn dataset_geometry(dataset: &DataSet) -> Value {
 ///
 /// Returns a message for malformed JSON or a missing field.
 pub fn mesh_statistics(request_json: &str) -> Result<String, String> {
-    let request: Value = serde_json::from_str(request_json).map_err(|e| e.to_string())?;
+    let request = parse_request_json(request_json)?;
     let dataset = dataset_from_spec(request.get("dataset").unwrap_or(&Value::Null))?;
     let field = request
         .get("field")
@@ -571,7 +595,7 @@ pub fn mesh_statistics(request_json: &str) -> Result<String, String> {
 ///
 /// Returns a message for malformed JSON or computation failures.
 pub fn mesh_ftle(request_json: &str) -> Result<String, String> {
-    let request: Value = serde_json::from_str(request_json).map_err(|e| e.to_string())?;
+    let request = parse_request_json(request_json)?;
     let specs = request
         .get("series")
         .and_then(Value::as_array)
@@ -702,7 +726,7 @@ fn f64_field(op: &Value, key: &str) -> Result<f64, String> {
 /// Returns a message for malformed JSON, bad base64, an unknown format,
 /// or unparseable file contents.
 pub fn mesh_read(request_json: &str) -> Result<String, String> {
-    let request: Value = serde_json::from_str(request_json).map_err(|e| e.to_string())?;
+    let request = parse_request_json(request_json)?;
     let format = request
         .get("format")
         .and_then(Value::as_str)
@@ -711,7 +735,7 @@ pub fn mesh_read(request_json: &str) -> Result<String, String> {
         .get("data_b64")
         .and_then(Value::as_str)
         .ok_or("request is missing 'data_b64'")?;
-    let bytes = gpui_dataset_transformation::decode_base64(encoded)?;
+    let bytes = decode_bounded_base64(encoded)?;
     let dataset = read_dataset_bytes(&bytes, format)?;
     Ok(serde_json::to_string(&dataset_geometry(&dataset)).unwrap_or_default())
 }
@@ -726,7 +750,7 @@ pub fn mesh_read(request_json: &str) -> Result<String, String> {
 /// Returns a message for malformed JSON, an invalid spec, an unknown
 /// format, an invalid dataset, or a serialisation failure.
 pub fn mesh_write(request_json: &str) -> Result<String, String> {
-    let request: Value = serde_json::from_str(request_json).map_err(|e| e.to_string())?;
+    let request = parse_request_json(request_json)?;
     let format = request
         .get("format")
         .and_then(Value::as_str)
@@ -755,7 +779,7 @@ pub fn mesh_write(request_json: &str) -> Result<String, String> {
 /// Returns a message for malformed JSON, unresolvable files, or parse
 /// failures.
 pub fn mesh_read_pvd(request_json: &str) -> Result<String, String> {
-    let request: Value = serde_json::from_str(request_json).map_err(|e| e.to_string())?;
+    let request = parse_request_json(request_json)?;
     let xml = request
         .get("pvd")
         .and_then(Value::as_str)
@@ -765,7 +789,7 @@ pub fn mesh_read_pvd(request_json: &str) -> Result<String, String> {
         files
             .get(name)
             .and_then(Value::as_str)
-            .and_then(|encoded| gpui_dataset_transformation::decode_base64(encoded).ok())
+            .and_then(|encoded| decode_bounded_base64(encoded).ok())
     })?;
     let steps: Vec<Value> = series.steps.iter().map(dataset_geometry).collect();
     Ok(
@@ -1101,5 +1125,32 @@ mod tests {
                 .contains("nope")
         );
         assert!(!mesh_problem("{\"dataset\": {\"structured\": {\"dims\": [0, 2, 2]}}}").is_empty());
+    }
+
+    #[test]
+    fn oversized_json_and_base64_inputs_are_rejected_before_parsing() {
+        let oversized_json = " ".repeat(MAX_MESH_API_JSON_BYTES + 1);
+        let filter_err = mesh_filters(&oversized_json).unwrap_err();
+        assert!(
+            filter_err.contains("exceeds maximum"),
+            "unexpected mesh_filters error: {filter_err}"
+        );
+        let read_err = mesh_read(&oversized_json).unwrap_err();
+        assert!(
+            read_err.contains("exceeds maximum"),
+            "unexpected mesh_read error: {read_err}"
+        );
+        let problem = mesh_problem(&oversized_json);
+        assert!(
+            problem.contains("exceeds maximum"),
+            "unexpected mesh_problem message: {problem}"
+        );
+
+        let oversized_b64 = "A".repeat(MAX_MESH_API_BASE64_BYTES + 1);
+        let b64_err = decode_bounded_base64(&oversized_b64).unwrap_err();
+        assert!(
+            b64_err.contains("exceeds maximum"),
+            "unexpected base64 error: {b64_err}"
+        );
     }
 }

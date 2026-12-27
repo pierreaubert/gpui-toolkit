@@ -66,7 +66,7 @@ pub struct InitReceipt {
 ///
 /// Returns [`ErrorCode::InvalidArgument`] when `dir` is missing or not a
 /// directory, when `agents_file` is not a plain file name, or when an
-/// existing managed block has no closing marker. Returns
+/// existing managed block has no closing marker or reversed markers. Returns
 /// [`ErrorCode::CatalogLoad`] when the story registry cannot build and
 /// [`ErrorCode::WriteFailed`] when the file cannot be read or written.
 ///
@@ -170,6 +170,15 @@ fn splice_catalog_block(
             ),
         ));
     };
+    if end < begin {
+        return Err(ToolkitError::new(
+            ErrorCode::InvalidArgument,
+            format!(
+                "'{}' has reversed managed catalog markers (closing marker before opening marker)",
+                path.display()
+            ),
+        ));
+    }
     let end = end + CATALOG_END.len();
     let mut content = String::with_capacity(previous.len() + block.len());
     content.push_str(previous[..begin].trim_end());

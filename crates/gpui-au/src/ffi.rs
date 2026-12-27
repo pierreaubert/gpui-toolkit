@@ -1069,7 +1069,8 @@ pub unsafe extern "C" fn gpui_au_save_state(
 
 /// Realtime health counters: frames dropped on a busy renderer and
 /// display-link ticks coalesced by the frame throttle. Each out-pointer is
-/// optional; a null context leaves all outputs untouched.
+/// optional; a null, stale, unresolved, or wrong-thread context leaves all
+/// outputs untouched.
 /// # Safety
 ///
 /// `context` must be null or a live context from `gpui_au_create`;
@@ -1085,12 +1086,11 @@ pub unsafe extern "C" fn gpui_au_frame_stats(
         if context.is_null() {
             return;
         }
-        let (dropped_frames, coalesced_frames) = {
-            with_context_window(context, |window| {
-                (window.dropped_frames(), window.coalesced_frames())
-            })
-        }
-        .unwrap_or((0, 0));
+        let Some((dropped_frames, coalesced_frames)) = with_context_window(context, |window| {
+            (window.dropped_frames(), window.coalesced_frames())
+        }) else {
+            return;
+        };
         if !dropped.is_null() {
             // SAFETY: `dropped` is null-checked; the host passes a writable
             // out counter.
@@ -1303,6 +1303,48 @@ mod tests {
             assert_eq!(bounds_b_after.size.width, px(1024.0));
 
             gpui_au_destroy(ctx_b);
+        }
+    }
+
+    #[test]
+    fn frame_stats_leaves_outputs_untouched_for_unresolved_stale_or_wrong_thread_context() {
+        let parameters = Arc::new(AuParameterTree::with_default_plugin_params());
+        let window = Rc::new(crate::AuWindow::without_view_with_parameters(Arc::clone(
+            &parameters,
+        )));
+        let handle =
+            crate::window::register_au_window_instance(&window).expect("test editor handle");
+        clear_last_opened_instance();
+        let ctx = register_au_context(AuContext {
+            _plugin_type: "stats-test".to_owned(),
+            window_handle: Some(handle),
+            parameters,
+            _app_cell: window,
+        });
+
+        // SAFETY: `ctx` is a valid opaque token; forged tokens are never dereferenced.
+        unsafe {
+            // Forged/unresolved non-null token must leave out-pointers untouched.
+            let forged = 0xDEAD_BEEF_usize as *mut AuContext;
+            let (mut dropped, mut coalesced) = (41usize, 42usize);
+            gpui_au_frame_stats(forged, &raw mut dropped, &raw mut coalesced);
+            assert_eq!((dropped, coalesced), (41, 42));
+
+            // Wrong-thread lookup of a live token must leave out-pointers untouched.
+            let addr = ctx as usize;
+            std::thread::spawn(move || {
+                let (mut d, mut c) = (77usize, 88usize);
+                gpui_au_frame_stats(addr as *mut AuContext, &raw mut d, &raw mut c);
+                assert_eq!((d, c), (77, 88));
+            })
+            .join()
+            .expect("wrong-thread frame_stats check");
+
+            // Destroy `ctx`; the stale token must also leave out-pointers untouched.
+            gpui_au_destroy(ctx);
+            let (mut dropped, mut coalesced) = (91usize, 92usize);
+            gpui_au_frame_stats(ctx, &raw mut dropped, &raw mut coalesced);
+            assert_eq!((dropped, coalesced), (91, 92));
         }
     }
 

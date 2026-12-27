@@ -31,7 +31,7 @@ impl TuiAnsiPalette {
     }
 
     pub fn to_editor_theme(&self) -> EditorTheme {
-        let mut theme = if relative_luminance(self.background) >= 0.5 {
+        let mut theme = if relative_luminance(self.background) >= 0.1791 {
             EditorTheme::light()
         } else {
             EditorTheme::dark()

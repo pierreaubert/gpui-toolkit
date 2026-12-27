@@ -216,7 +216,14 @@ impl RadiationBalloon3D {
     pub fn build_dataset(&self, theta_rad: &[f64], phi_rad: &[f64], spl_db: &[f64]) -> DataSet {
         let nt = theta_rad.len();
         let np = phi_rad.len();
-        if nt < 2 || np < 3 || spl_db.len() != nt * np {
+        let Some(total_verts) = nt.checked_mul(np) else {
+            return DataSet::surface("radiation-balloon", Vec::new(), &[]);
+        };
+        if nt < 2
+            || np < 3
+            || spl_db.len() != total_verts
+            || u32::try_from(total_verts).is_err()
+        {
             return DataSet::surface("radiation-balloon", Vec::new(), &[]);
         }
 
@@ -224,8 +231,8 @@ impl RadiationBalloon3D {
         let floor = peak - self.dynamic_range_db.max(1.0);
         let span = self.dynamic_range_db.max(1.0);
 
-        let mut positions = Vec::with_capacity(nt * np);
-        let mut values = Vec::with_capacity(nt * np);
+        let mut positions = Vec::with_capacity(total_verts);
+        let mut values = Vec::with_capacity(total_verts);
         for (ti, &theta) in theta_rad.iter().enumerate() {
             let (st, ct) = theta.sin_cos();
             for (pi, &phi) in phi_rad.iter().enumerate() {
@@ -242,14 +249,22 @@ impl RadiationBalloon3D {
             }
         }
 
-        let mut tris = Vec::with_capacity((nt - 1) * np * 2);
+        let tri_cap = (nt - 1)
+            .checked_mul(np)
+            .and_then(|n| n.checked_mul(2))
+            .unwrap_or(0);
+        let mut tris = Vec::with_capacity(tri_cap);
         for ti in 0..(nt - 1) {
             for pi in 0..np {
                 let pi_next = (pi + 1) % np;
-                let a = (ti * np + pi) as u32;
-                let b = (ti * np + pi_next) as u32;
-                let c = ((ti + 1) * np + pi_next) as u32;
-                let d = ((ti + 1) * np + pi) as u32;
+                let (Ok(a), Ok(b), Ok(c), Ok(d)) = (
+                    u32::try_from(ti * np + pi),
+                    u32::try_from(ti * np + pi_next),
+                    u32::try_from((ti + 1) * np + pi_next),
+                    u32::try_from((ti + 1) * np + pi),
+                ) else {
+                    return DataSet::surface("radiation-balloon", Vec::new(), &[]);
+                };
                 tris.push([a, b, c]);
                 tris.push([a, c, d]);
             }
@@ -343,7 +358,7 @@ mod tests {
         assert!(lic.iter().all(|v| v.is_finite() && (0.0..=1.0).contains(v)));
     }
 
-    #[cfg(feature = "gpu")]
+    #[cfg(all(feature = "gpu", not(target_family = "wasm")))]
     #[test]
     fn glyph_and_lic_wgsl_compile_on_real_wgpu_device() {
         let instance = wgpu::Instance::default();

@@ -1,5 +1,5 @@
 use super::editor_theme::EditorTheme;
-use super::misc::{Color, contrast_ratio};
+use super::misc::{Color, contrast_ratio, readable_text_color};
 
 /// Minimum contrast ratio for WCAG AA normal text.
 pub const WCAG_AA_MIN_RATIO: f32 = 4.5;
@@ -99,7 +99,9 @@ impl EditorTheme {
     /// All failing WCAG AA pairings checked by [`EditorTheme::validate_accessibility`],
     /// each with the nearest passing foreground suggestion.
     ///
-    /// Returns an empty vec when the theme passes validation.
+    /// Returns an empty vec when the theme passes validation. If preserving a
+    /// translucent foreground's alpha cannot reach WCAG AA, the suggestion
+    /// falls back to the nearest opaque passing foreground (or black/white).
     pub fn accessibility_issues(&self) -> Vec<ContrastIssue> {
         let pairs: [(&'static str, Color, Color); 3] = [
             (
@@ -117,7 +119,13 @@ impl EditorTheme {
                 if ratio >= WCAG_AA_MIN_RATIO {
                     return None;
                 }
-                nearest_passing_color(foreground, background).map(|suggested| ContrastIssue {
+                let suggested = nearest_passing_color(foreground, background)
+                    .or_else(|| {
+                        let opaque = Color::new(foreground.r, foreground.g, foreground.b, 255);
+                        nearest_passing_color(opaque, background)
+                    })
+                    .unwrap_or_else(|| readable_text_color(background));
+                Some(ContrastIssue {
                     pair,
                     ratio,
                     suggested,
@@ -143,14 +151,30 @@ impl EditorTheme {
             || contrast_ratio(self.text_primary, self.surface) < WCAG_AA_MIN_RATIO)
             && let Some(fixed_text) =
                 nearest_passing_color_all(self.text_primary, &[self.background, self.surface])
+                    .or_else(|| {
+                        let opaque = Color::new(
+                            self.text_primary.r,
+                            self.text_primary.g,
+                            self.text_primary.b,
+                            255,
+                        );
+                        nearest_passing_color_all(opaque, &[self.background, self.surface])
+                    })
         {
             self.text_primary = fixed_text;
         }
-        if contrast_ratio(self.text_on_accent, self.accent) < WCAG_AA_MIN_RATIO
-            && let Some(fixed_accent_text) =
-                nearest_passing_color(self.text_on_accent, self.accent)
-        {
-            self.text_on_accent = fixed_accent_text;
+        if contrast_ratio(self.text_on_accent, self.accent) < WCAG_AA_MIN_RATIO {
+            self.text_on_accent = nearest_passing_color(self.text_on_accent, self.accent)
+                .or_else(|| {
+                    let opaque = Color::new(
+                        self.text_on_accent.r,
+                        self.text_on_accent.g,
+                        self.text_on_accent.b,
+                        255,
+                    );
+                    nearest_passing_color(opaque, self.accent)
+                })
+                .unwrap_or_else(|| readable_text_color(self.accent));
         }
         self
     }

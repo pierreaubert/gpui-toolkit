@@ -307,3 +307,50 @@ fn clipped_total_width_never_exceeds_available() {
         "total_width should equal sum of visible widths"
     );
 }
+
+#[test]
+fn negative_and_nan_available_width_clamp_to_zero() {
+    let chassis = loudness_chassis();
+    for width in [-100.0_f32, -0.0, f32::NEG_INFINITY, f32::NAN] {
+        let solved = chassis.solve(width);
+        assert_eq!(solved.total_width, 0.0, "width={width}");
+        assert!(solved.section("mid").unwrap().visible);
+        assert!(!solved.section("output").unwrap().visible);
+        for s in &solved.sections {
+            assert!(
+                s.width.is_finite() && s.width >= 0.0,
+                "invalid section width {} for available_width={width}",
+                s.width
+            );
+            assert_eq!(s.width, 0.0);
+        }
+    }
+}
+
+#[test]
+fn chassis_scratch_buffers_are_trimmed_after_oversized_solve() {
+    use super::chassis_layout::{MAX_CHASSIS_SCRATCH_CAPACITY, chassis_scratch_capacities};
+
+    let section_count = MAX_CHASSIS_SCRATCH_CAPACITY + 512;
+    let sections = (0..section_count)
+        .map(|i| section(&format!("s{i}"), "S", 10.0, 20.0, 0.5))
+        .collect();
+    let chassis = ChassisLayout::new(
+        HeaderSpec {
+            brand_mark: String::new(),
+            title: String::new(),
+            subtitle: String::new(),
+        },
+        sections,
+    );
+    let solved = chassis.solve(500.0);
+    assert_eq!(solved.sections.len(), section_count);
+
+    let (vis_cap, width_cap, idx_cap) = chassis_scratch_capacities();
+    assert!(vis_cap <= MAX_CHASSIS_SCRATCH_CAPACITY, "vis_cap={vis_cap}");
+    assert!(
+        width_cap <= MAX_CHASSIS_SCRATCH_CAPACITY,
+        "width_cap={width_cap}"
+    );
+    assert!(idx_cap <= MAX_CHASSIS_SCRATCH_CAPACITY, "idx_cap={idx_cap}");
+}

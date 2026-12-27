@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 
 /// Metadata wrapper for shareable JSON theme files.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CommunityThemeManifest {
     #[serde(default = "default_community_theme_schema_version")]
     pub schema_version: u32,

@@ -186,12 +186,22 @@ pub fn subdivide_curvilinear_surface(
             FieldData::Complex(v) => v.iter().flat_map(|c| c.iter().copied()).collect(),
         })
         .collect();
+    let mut point_valid_buffers: Vec<Option<Vec<bool>>> = point_fields
+        .iter()
+        .map(|f| f.valid.as_ref().map(|mask| mask.to_vec()))
+        .collect();
 
     let append_interpolated = |weights: &[f64],
                                nodes: &[u32],
                                positions: &mut Vec<[f64; 3]>,
-                               point_buffers: &mut [Vec<f64>]|
-     -> u32 {
+                               point_buffers: &mut [Vec<f64>],
+                               point_valid_buffers: &mut [Option<Vec<bool>>]|
+     -> Result<u32, MeshError> {
+        let new_idx = u32::try_from(positions.len()).map_err(|_| MeshError::ResourceLimit {
+            resource: "subdivided vertex count",
+            requested: positions.len() as u64,
+            limit: u64::from(u32::MAX),
+        })?;
         let mut pos = [0.0_f64; 3];
         for (&w, &ni) in weights.iter().zip(nodes) {
             let p = dataset.positions[ni as usize];
@@ -199,50 +209,88 @@ pub fn subdivide_curvilinear_surface(
             pos[1] += w * p[1];
             pos[2] += w * p[2];
         }
-        let new_idx = positions.len() as u32;
         positions.push(pos);
         for (fi, field) in point_fields.iter().enumerate() {
+            let entry_valid = if let Some(valid_buf) = &mut point_valid_buffers[fi] {
+                let ok = weights
+                    .iter()
+                    .zip(nodes)
+                    .all(|(&w, &ni)| w == 0.0 || field.is_valid(ni as usize));
+                valid_buf.push(ok);
+                ok
+            } else {
+                true
+            };
             match &field.data {
                 FieldData::Scalar(vals) => {
-                    let s: f64 = weights
-                        .iter()
-                        .zip(nodes)
-                        .map(|(&w, &ni)| w * vals[ni as usize])
-                        .sum();
+                    let s = if entry_valid {
+                        weights
+                            .iter()
+                            .zip(nodes)
+                            .filter(|&(&w, _)| w != 0.0)
+                            .map(|(&w, &ni)| w * vals[ni as usize])
+                            .sum()
+                    } else {
+                        f64::NAN
+                    };
                     point_buffers[fi].push(s);
                 }
                 FieldData::Vector(vals) => {
-                    let mut v = [0.0_f64; 3];
-                    for (&w, &ni) in weights.iter().zip(nodes) {
-                        let c = vals[ni as usize];
-                        v[0] += w * c[0];
-                        v[1] += w * c[1];
-                        v[2] += w * c[2];
-                    }
+                    let v = if entry_valid {
+                        let mut acc = [0.0_f64; 3];
+                        for (&w, &ni) in weights.iter().zip(nodes) {
+                            if w == 0.0 {
+                                continue;
+                            }
+                            let c = vals[ni as usize];
+                            acc[0] += w * c[0];
+                            acc[1] += w * c[1];
+                            acc[2] += w * c[2];
+                        }
+                        acc
+                    } else {
+                        [f64::NAN; 3]
+                    };
                     point_buffers[fi].extend_from_slice(&v);
                 }
                 FieldData::Tensor(vals) => {
-                    let mut t = [0.0_f64; 6];
-                    for (&w, &ni) in weights.iter().zip(nodes) {
-                        let c = vals[ni as usize];
-                        for k in 0..6 {
-                            t[k] += w * c[k];
+                    let t = if entry_valid {
+                        let mut acc = [0.0_f64; 6];
+                        for (&w, &ni) in weights.iter().zip(nodes) {
+                            if w == 0.0 {
+                                continue;
+                            }
+                            let c = vals[ni as usize];
+                            for k in 0..6 {
+                                acc[k] += w * c[k];
+                            }
                         }
-                    }
+                        acc
+                    } else {
+                        [f64::NAN; 6]
+                    };
                     point_buffers[fi].extend_from_slice(&t);
                 }
                 FieldData::Complex(vals) => {
-                    let mut c_out = [0.0_f64; 2];
-                    for (&w, &ni) in weights.iter().zip(nodes) {
-                        let c = vals[ni as usize];
-                        c_out[0] += w * c[0];
-                        c_out[1] += w * c[1];
-                    }
+                    let c_out = if entry_valid {
+                        let mut acc = [0.0_f64; 2];
+                        for (&w, &ni) in weights.iter().zip(nodes) {
+                            if w == 0.0 {
+                                continue;
+                            }
+                            let c = vals[ni as usize];
+                            acc[0] += w * c[0];
+                            acc[1] += w * c[1];
+                        }
+                        acc
+                    } else {
+                        [f64::NAN; 2]
+                    };
                     point_buffers[fi].extend_from_slice(&c_out);
                 }
             }
         }
-        new_idx
+        Ok(new_idx)
     };
 
     let mut out_cells: Vec<(CellType, Vec<u32>)> = Vec::new();
@@ -266,7 +314,13 @@ pub fn subdivide_curvilinear_surface(
                             4.0 * xi * eta,
                             4.0 * eta * l0,
                         ];
-                        grid[i][j] = append_interpolated(&w, nodes, &mut positions, &mut point_buffers);
+                        grid[i][j] = append_interpolated(
+                            &w,
+                            nodes,
+                            &mut positions,
+                            &mut point_buffers,
+                            &mut point_valid_buffers,
+                        )?;
                     }
                 }
                 for i in 0..n_sub {
@@ -320,7 +374,13 @@ pub fn subdivide_curvilinear_surface(
                                 0.5 * (1.0 - xi) * (1.0 - eta * eta),
                             ]
                         };
-                        grid[i][j] = append_interpolated(&w, nodes, &mut positions, &mut point_buffers);
+                        grid[i][j] = append_interpolated(
+                            &w,
+                            nodes,
+                            &mut positions,
+                            &mut point_buffers,
+                            &mut point_valid_buffers,
+                        )?;
                     }
                 }
                 for i in 0..n_sub {
@@ -375,6 +435,7 @@ pub fn subdivide_curvilinear_surface(
         };
         f.unit = orig_field.unit.clone();
         f.label = orig_field.label.clone();
+        f.valid = point_valid_buffers[fi].take().map(Into::into);
         out = out.with_field(f);
     }
     for field in &dataset.cell_data {
@@ -401,6 +462,10 @@ fn remap_cell_field(field: &Field, parent_cells: &[usize]) -> Field {
     .on_cells();
     remapped.unit = field.unit.clone();
     remapped.label = field.label.clone();
+    remapped.valid = field
+        .valid
+        .as_ref()
+        .map(|mask| parent_cells.iter().map(|&c| mask[c]).collect::<Vec<_>>().into());
     remapped
 }
 

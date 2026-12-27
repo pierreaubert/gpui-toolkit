@@ -349,11 +349,15 @@ pub fn build_manifest(command: &Command) -> Manifest {
 /// Process exit codes shared by every command.
 ///
 /// Mirrors `src/main.rs` plus clap usage errors: 0 succeeds, 1 fails
-/// (including doctor reports with failures), 2 rejects the invocation.
+/// (including doctor failures, `upgrade --detect` findings, and stale
+/// `theme build --check` outputs), 2 rejects the invocation.
 fn exit_codes() -> Vec<ManifestExitCode> {
     [
         (0, "success"),
-        (1, "command failed, or doctor reported failures"),
+        (
+            1,
+            "command failed, doctor reported failures, upgrade --detect found patterns, or theme build --check found stale output",
+        ),
         (2, "usage error: invalid flags or arguments"),
     ]
     .into_iter()

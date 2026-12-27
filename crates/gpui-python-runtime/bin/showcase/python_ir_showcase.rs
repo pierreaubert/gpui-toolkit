@@ -7896,8 +7896,9 @@ pub struct PythonIrShowcase {
     last_mesh_patch_id: Option<String>,
     table_scrolls: HashMap<String, UniformListScrollHandle>,
     // Node addresses are stable within a committed app. Every app replacement
-    // clears this cache before those addresses can be reused.
-    table_rows: HashMap<*const TableNode, Rc<TableRows>>,
+    // clears this cache before those addresses can be reused, and keying by
+    // (pointer, offset, count) ensures changed slice bounds never return stale rows.
+    table_rows: HashMap<(*const TableNode, usize, usize), Rc<TableRows>>,
     /// Dataset-backed tables retain a host-owned row window offset. Resource
     /// data stays in Arrow frames; moving this offset never patches Python IR.
     dataset_table_offsets: HashMap<String, usize>,
@@ -7911,7 +7912,7 @@ pub struct PythonIrShowcase {
     table_column_widths: Rc<RefCell<HashMap<(String, String), f32>>>,
     table_resize: Rc<RefCell<Option<TableResize>>>,
     job_log_scrolls: HashMap<String, UniformListScrollHandle>,
-    superseded_requests: HashSet<String>,
+    superseded_requests: BoundedRequestSet,
     /// Cancellation flags for bounded host telemetry streams. The sender runs
     /// off the render thread and communicates only through the session pipe.
     profiler_subscriptions: HashMap<String, Arc<AtomicBool>>,
@@ -7938,6 +7939,76 @@ pub struct PythonIrShowcase {
     dev_api_bounds: Rc<RefCell<HashMap<String, Bounds<Pixels>>>>,
     custom_slot_renderer: Option<CustomSlotRenderer>,
     chromeless_embedded: bool,
+}
+
+const MAX_SUPERSEDED_REQUESTS: usize = 1024;
+
+/// Bounded FIFO-evicting set of superseded request IDs so unmatched
+/// `Superseded` messages cannot grow host memory without bound.
+struct BoundedRequestSet {
+    set: HashSet<String>,
+    order: VecDeque<String>,
+    capacity: usize,
+}
+
+impl BoundedRequestSet {
+    fn new(capacity: usize) -> Self {
+        Self {
+            set: HashSet::new(),
+            order: VecDeque::new(),
+            capacity,
+        }
+    }
+
+    fn insert(&mut self, id: String) {
+        if self.capacity == 0 || !self.set.insert(id.clone()) {
+            return;
+        }
+        self.order.push_back(id);
+        while self.set.len() > self.capacity {
+            if let Some(oldest) = self.order.pop_front() {
+                self.set.remove(&oldest);
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn remove(&mut self, id: &str) -> bool {
+        if self.set.remove(id) {
+            if let Some(pos) = self.order.iter().position(|item| item == id) {
+                self.order.remove(pos);
+            }
+            true
+        } else {
+            false
+        }
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.set.len()
+    }
+
+    #[cfg(test)]
+    fn contains(&self, id: &str) -> bool {
+        self.set.contains(id)
+    }
+}
+
+/// Validates URLs accepted by the `open_url` host effect: allows only
+/// `http://`, `https://`, and `mailto:` schemes with non-empty targets and
+/// rejects ASCII control characters (`< 0x20` or `0x7F`).
+fn is_allowed_external_url(url: &str) -> bool {
+    if url.is_empty() || url.bytes().any(|byte| byte < 0x20 || byte == 0x7F) {
+        return false;
+    }
+    let has_scheme = |prefix: &str| {
+        url.len() > prefix.len()
+            && url.is_char_boundary(prefix.len())
+            && url[..prefix.len()].eq_ignore_ascii_case(prefix)
+    };
+    has_scheme("http://") || has_scheme("https://") || has_scheme("mailto:")
 }
 
 #[derive(Clone)]
@@ -8023,7 +8094,7 @@ impl PythonIrShowcase {
             table_column_widths: Rc::new(RefCell::new(HashMap::new())),
             table_resize: Rc::new(RefCell::new(None)),
             job_log_scrolls: HashMap::new(),
-            superseded_requests: HashSet::new(),
+            superseded_requests: BoundedRequestSet::new(MAX_SUPERSEDED_REQUESTS),
             profiler_subscriptions: HashMap::new(),
             applied_miniapp_shell: None,
             observed_miniapp_theme: None,
@@ -8150,7 +8221,9 @@ impl PythonIrShowcase {
                 }
             }
             PythonMessage::MeshFrame(frame) => {
-                let _ = self.apply_mesh_frame_message(frame);
+                if let Err(error) = self.apply_mesh_frame_message(frame) {
+                    self.load_error = Some(error);
+                }
             }
             PythonMessage::ResourceFrame(frame) => {
                 if let Err(error) = self.audio_frames.ingest(frame) {
@@ -8161,8 +8234,11 @@ impl PythonIrShowcase {
                 resource_id,
                 generation,
             } => {
-                let _ = self.session_state.drop_resource(&resource_id, generation);
-                self.release_runtime_resource(&resource_id, generation);
+                if let Err(error) = self.session_state.drop_resource(&resource_id, generation) {
+                    self.load_error = Some(error.to_string());
+                } else {
+                    self.release_runtime_resource(&resource_id, generation);
+                }
             }
             _ => {}
         }
@@ -8180,11 +8256,16 @@ impl PythonIrShowcase {
         offset: usize,
         count: usize,
     ) -> Rc<TableRows> {
-        Rc::clone(
-            self.table_rows
-                .entry(std::ptr::from_ref(node))
-                .or_insert_with(|| Rc::new(TableRows::new(node, offset, count))),
-        )
+        let ptr = std::ptr::from_ref(node);
+        let key = (ptr, offset, count);
+        if let Some(cached) = self.table_rows.get(&key) {
+            return Rc::clone(cached);
+        }
+        self.table_rows
+            .retain(|(existing_ptr, _, _), _| *existing_ptr != ptr);
+        let rows = Rc::new(TableRows::new(node, offset, count));
+        self.table_rows.insert(key, Rc::clone(&rows));
+        rows
     }
 
     fn install_loaded_session(
@@ -18882,10 +18963,17 @@ impl PythonIrShowcase {
                 ),
             },
             "open_url" => match arguments.get("url").and_then(Value::as_str) {
-                Some(url) => {
+                Some(url) if is_allowed_external_url(url) => {
                     cx.open_url(url);
                     self.send_effect_result(request_id, serde_json::json!({"ok": true}));
                 }
+                Some(_) => self.send_effect_result(
+                    request_id,
+                    serde_json::json!({
+                        "ok": false,
+                        "error": "open_url only allows http://, https://, and mailto: URLs without control characters",
+                    }),
+                ),
                 None => self.send_effect_result(
                     request_id,
                     serde_json::json!({"ok": false, "error": "open_url requires url"}),
@@ -19151,8 +19239,6 @@ impl PythonIrShowcase {
                 collect_mesh_plot_resource_refs(&next_app_value, &mut next_resource_refs)
             {
                 self.record_patch_error(&patch, Some(&next_app_value), error);
-            } else if let Err(error) = self.sync_mesh_plot_resource_refs(next_resource_refs) {
-                self.record_patch_error(&patch, Some(&next_app_value), error);
             } else {
                 let next_app = match PythonAppIr::from_patched_value(&next_app_value) {
                     Ok(app) => app,
@@ -19161,6 +19247,10 @@ impl PythonIrShowcase {
                         return;
                     }
                 };
+                if let Err(error) = self.sync_mesh_plot_resource_refs(next_resource_refs) {
+                    self.record_patch_error(&patch, Some(&next_app_value), error);
+                    return;
+                }
                 self.last_mesh_patch_id.clone_from(&patch.request_id);
                 self.session_state = next_state;
                 self.clear_patch_errors(&patch, Some(&next_app_value));

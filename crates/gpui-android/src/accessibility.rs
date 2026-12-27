@@ -278,15 +278,25 @@ pub(crate) fn perform_action(node_id: u64, action_code: i32) -> bool {
     let Some(callbacks) = callbacks else {
         return false;
     };
-    (callbacks.action)(ActionRequest {
-        action,
-        target_tree: TreeId::ROOT,
-        target_node: NodeId(node_id),
-        data: None,
-    });
-    let mut state = state().lock();
-    if state.callbacks.is_none() {
-        state.callbacks = Some(callbacks);
+    struct RestoreCallbacks(Option<A11yCallbacks>);
+    impl Drop for RestoreCallbacks {
+        fn drop(&mut self) {
+            if let Some(callbacks) = self.0.take() {
+                let mut state = state().lock();
+                if state.callbacks.is_none() {
+                    state.callbacks = Some(callbacks);
+                }
+            }
+        }
+    }
+    let guard = RestoreCallbacks(Some(callbacks));
+    if let Some(callbacks) = guard.0.as_ref() {
+        (callbacks.action)(ActionRequest {
+            action,
+            target_tree: TreeId::ROOT,
+            target_node: NodeId(node_id),
+            data: None,
+        });
     }
     true
 }

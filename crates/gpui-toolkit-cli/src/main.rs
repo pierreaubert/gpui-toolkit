@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! `gpui-toolkit` command-line interface.
 //!
 //! Thin wrapper over [`gpui_toolkit_cli`]: parses arguments, runs one

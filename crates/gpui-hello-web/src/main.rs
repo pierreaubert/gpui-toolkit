@@ -7,6 +7,7 @@
 //! logs CSS-pixel size changes to the devtools console. Both follow the
 //! boot-error fallback style: every DOM step is optional, so a missing handle
 //! degrades gracefully.
+#![cfg_attr(not(target_family = "wasm"), forbid(unsafe_code))]
 #![cfg_attr(target_family = "wasm", no_main)]
 
 //! Boot-failure text shared by the wasm entry point and native unit tests.

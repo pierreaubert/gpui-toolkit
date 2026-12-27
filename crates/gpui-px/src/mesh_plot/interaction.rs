@@ -15,7 +15,7 @@ use d3rs::mesh::{MeshBounds, MeshBvh, RevolveSpec, RevolvedMesh};
 #[cfg(feature = "gpu-3d")]
 use std::cell::RefCell;
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 use web_time::Instant;
 
@@ -168,32 +168,78 @@ pub(crate) struct RetainedMeshLod {
     full_restore_time_ns: u64,
 }
 
+/// ABA-safe cache identity wrapping a [`Weak`] slice handle.
+///
+/// Two keys match only when they address the same backing allocation and that
+/// allocation is still live (`strong_count() > 0`), preventing false cache hits
+/// if a dropped buffer's address is later reused by the allocator.
+struct WeakSliceKey<T: ?Sized>(Weak<T>);
+
+impl<T: ?Sized> Clone for WeakSliceKey<T> {
+    fn clone(&self) -> Self {
+        Self(self.0.clone())
+    }
+}
+
+impl<T: ?Sized> WeakSliceKey<T> {
+    fn from_arc(arc: &Arc<T>) -> Self {
+        Self(Arc::downgrade(arc))
+    }
+
+    fn matches_arc(&self, arc: &Arc<T>) -> bool {
+        self.0.strong_count() > 0 && Weak::ptr_eq(&self.0, &Arc::downgrade(arc))
+    }
+}
+
+impl<T: ?Sized> PartialEq for WeakSliceKey<T> {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.strong_count() > 0
+            && other.0.strong_count() > 0
+            && Weak::ptr_eq(&self.0, &other.0)
+    }
+}
+
+fn opt_weak_matches_arc<T: ?Sized>(key: Option<&WeakSliceKey<T>>, arc: Option<&Arc<T>>) -> bool {
+    match (key, arc) {
+        (None, None) => true,
+        (Some(k), Some(a)) => k.matches_arc(a),
+        _ => false,
+    }
+}
+
 type RetainedContourOutput = (Rc<Vec<ContourBand>>, Rc<Vec<IsolineSegment>>);
 
 #[cfg(feature = "gpu-3d")]
 type RetainedRevolve = (
     u64,
-    usize,
-    usize,
+    WeakSliceKey<[[f64; 3]]>,
+    WeakSliceKey<[[u32; 3]]>,
     RevolveSpec,
     Rc<RevolvedMesh>,
     Rc<MeshBvh>,
 );
 
 #[cfg(feature = "gpu-3d")]
-type RetainedRevolvedField = (u64, u64, usize, Option<usize>, Rc<ScalarField>);
+type RetainedRevolvedField = (
+    u64,
+    u64,
+    WeakSliceKey<[f64]>,
+    Option<WeakSliceKey<[bool]>>,
+    Rc<ScalarField>,
+);
 
-/// Prepared marching-triangle output owned by a live plot instance. Pointer
+/// Prepared marching-triangle output owned by a live plot instance. Weak slice
 /// identities complement host revisions so direct native builders cannot reuse
-/// contours after replacing an Arc-backed field without updating its revision.
+/// contours after replacing an Arc-backed field without updating its revision
+/// or suffer allocator-reuse ABA false hits.
 #[derive(Clone)]
 struct RetainedContours {
     geometry_revision: u64,
     field_revision: u64,
-    positions_ptr: usize,
-    triangles_ptr: usize,
-    field_values_ptr: Option<usize>,
-    valid_ptr: Option<usize>,
+    positions_key: WeakSliceKey<[[f64; 3]]>,
+    triangles_key: WeakSliceKey<[[u32; 3]]>,
+    field_values_key: Option<WeakSliceKey<[f64]>>,
+    valid_key: Option<WeakSliceKey<[bool]>>,
     association: Option<ScalarAssociation>,
     horizontal: CoordinateAxis,
     vertical: CoordinateAxis,
@@ -210,10 +256,10 @@ struct RetainedContours {
 pub(crate) struct ContourPreparationKey {
     geometry_revision: u64,
     field_revision: u64,
-    positions_ptr: usize,
-    triangles_ptr: usize,
-    field_values_ptr: Option<usize>,
-    valid_ptr: Option<usize>,
+    positions_key: WeakSliceKey<[[f64; 3]]>,
+    triangles_key: WeakSliceKey<[[u32; 3]]>,
+    field_values_key: Option<WeakSliceKey<[f64]>>,
+    valid_key: Option<WeakSliceKey<[bool]>>,
     association: Option<ScalarAssociation>,
     horizontal: CoordinateAxis,
     vertical: CoordinateAxis,
@@ -230,10 +276,10 @@ pub(crate) struct ContourPreparationKey {
 pub(crate) struct RevolvePreparationKey {
     geometry_revision: u64,
     field_revision: u64,
-    positions_ptr: usize,
-    triangles_ptr: usize,
-    field_values_ptr: Option<usize>,
-    valid_ptr: Option<usize>,
+    positions_key: WeakSliceKey<[[f64; 3]]>,
+    triangles_key: WeakSliceKey<[[u32; 3]]>,
+    field_values_key: Option<WeakSliceKey<[f64]>>,
+    valid_key: Option<WeakSliceKey<[bool]>>,
     spec: RevolveSpec,
 }
 
@@ -374,8 +420,8 @@ pub struct MeshPlotState {
         u64,
         CoordinateAxis,
         CoordinateAxis,
-        usize,
-        usize,
+        WeakSliceKey<[[f64; 3]]>,
+        WeakSliceKey<[[u32; 3]]>,
         Rc<TriGridIndex>,
     )>,
     retained_contours: Option<RetainedContours>,
@@ -641,17 +687,15 @@ impl MeshPlotState {
         range: Option<[f64; 2]>,
     ) -> Option<RetainedContourOutput> {
         let cached = self.retained_contours.as_ref()?;
-        let values_ptr = field.map(|field| field.values.as_ptr() as usize);
-        let valid_ptr = field
-            .and_then(|field| field.valid.as_ref())
-            .map(|valid| valid.as_ptr() as usize);
+        let values_arc = field.map(|field| &field.values);
+        let valid_arc = field.and_then(|field| field.valid.as_ref());
         let association = field.map(|field| field.association);
         (cached.geometry_revision == self.geometry_revision.max(1)
             && cached.field_revision == self.field_revision
-            && cached.positions_ptr == mesh.positions.as_ptr() as usize
-            && cached.triangles_ptr == mesh.triangles.as_ptr() as usize
-            && cached.field_values_ptr == values_ptr
-            && cached.valid_ptr == valid_ptr
+            && cached.positions_key.matches_arc(&mesh.positions)
+            && cached.triangles_key.matches_arc(&mesh.triangles)
+            && opt_weak_matches_arc(cached.field_values_key.as_ref(), values_arc)
+            && opt_weak_matches_arc(cached.valid_key.as_ref(), valid_arc)
             && cached.association == association
             && cached.horizontal == horizontal
             && cached.vertical == vertical
@@ -676,12 +720,12 @@ impl MeshPlotState {
         self.retained_contours = Some(RetainedContours {
             geometry_revision: self.geometry_revision.max(1),
             field_revision: self.field_revision,
-            positions_ptr: mesh.positions.as_ptr() as usize,
-            triangles_ptr: mesh.triangles.as_ptr() as usize,
-            field_values_ptr: field.map(|field| field.values.as_ptr() as usize),
-            valid_ptr: field
+            positions_key: WeakSliceKey::from_arc(&mesh.positions),
+            triangles_key: WeakSliceKey::from_arc(&mesh.triangles),
+            field_values_key: field.map(|field| WeakSliceKey::from_arc(&field.values)),
+            valid_key: field
                 .and_then(|field| field.valid.as_ref())
-                .map(|valid| valid.as_ptr() as usize),
+                .map(WeakSliceKey::from_arc),
             association: field.map(|field| field.association),
             horizontal,
             vertical,
@@ -704,12 +748,12 @@ impl MeshPlotState {
         ContourPreparationKey {
             geometry_revision: self.geometry_revision.max(1),
             field_revision: self.field_revision,
-            positions_ptr: mesh.positions.as_ptr() as usize,
-            triangles_ptr: mesh.triangles.as_ptr() as usize,
-            field_values_ptr: field.map(|field| field.values.as_ptr() as usize),
-            valid_ptr: field
+            positions_key: WeakSliceKey::from_arc(&mesh.positions),
+            triangles_key: WeakSliceKey::from_arc(&mesh.triangles),
+            field_values_key: field.map(|field| WeakSliceKey::from_arc(&field.values)),
+            valid_key: field
                 .and_then(|field| field.valid.as_ref())
-                .map(|valid| valid.as_ptr() as usize),
+                .map(WeakSliceKey::from_arc),
             association: field.map(|field| field.association),
             horizontal,
             vertical,
@@ -774,8 +818,6 @@ impl MeshPlotState {
         vertical: CoordinateAxis,
     ) -> Rc<TriGridIndex> {
         let revision = self.geometry_revision.max(1);
-        let positions_ptr = mesh.positions.as_ptr() as usize;
-        let triangles_ptr = mesh.triangles.as_ptr() as usize;
         if let Some((
             cached_revision,
             cached_horizontal,
@@ -787,8 +829,8 @@ impl MeshPlotState {
             && *cached_revision == revision
             && *cached_horizontal == horizontal
             && *cached_vertical == vertical
-            && *cached_positions == positions_ptr
-            && *cached_triangles == triangles_ptr
+            && cached_positions.matches_arc(&mesh.positions)
+            && cached_triangles.matches_arc(&mesh.triangles)
         {
             return index.clone();
         }
@@ -798,8 +840,8 @@ impl MeshPlotState {
             revision,
             horizontal,
             vertical,
-            positions_ptr,
-            triangles_ptr,
+            WeakSliceKey::from_arc(&mesh.positions),
+            WeakSliceKey::from_arc(&mesh.triangles),
             index.clone(),
         ));
         index
@@ -832,12 +874,12 @@ impl MeshPlotState {
         RevolvePreparationKey {
             geometry_revision: self.geometry_revision.max(1),
             field_revision: self.field_revision,
-            positions_ptr: mesh.positions.as_ptr() as usize,
-            triangles_ptr: mesh.triangles.as_ptr() as usize,
-            field_values_ptr: field.map(|field| field.values.as_ptr() as usize),
-            valid_ptr: field
+            positions_key: WeakSliceKey::from_arc(&mesh.positions),
+            triangles_key: WeakSliceKey::from_arc(&mesh.triangles),
+            field_values_key: field.map(|field| WeakSliceKey::from_arc(&field.values)),
+            valid_key: field
                 .and_then(|field| field.valid.as_ref())
-                .map(|valid| valid.as_ptr() as usize),
+                .map(WeakSliceKey::from_arc),
             spec: spec.clone(),
         }
     }
@@ -901,20 +943,21 @@ impl MeshPlotState {
         let bvh = Rc::new(prepared.bvh);
         self.retained_revolve = Some((
             key.geometry_revision,
-            key.positions_ptr,
-            key.triangles_ptr,
+            key.positions_key.clone(),
+            key.triangles_key.clone(),
             key.spec.clone(),
             revolved,
             bvh,
         ));
-        self.retained_revolved_field = prepared.field.map(|field| {
-            (
+        self.retained_revolved_field = prepared.field.and_then(|field| {
+            let values_key = key.field_values_key.clone()?;
+            Some((
                 key.geometry_revision,
                 key.field_revision,
-                key.field_values_ptr.unwrap_or_default(),
-                key.valid_ptr,
+                values_key,
+                key.valid_key.clone(),
                 Rc::new(field),
-            )
+            ))
         });
         true
     }
@@ -929,22 +972,21 @@ impl MeshPlotState {
         field: Option<&ScalarField>,
     ) -> bool {
         let geometry_ready = self.retained_revolve.as_ref().is_some_and(
-            |(revision, positions_ptr, triangles_ptr, cached_spec, _, _)| {
+            |(revision, positions_key, triangles_key, cached_spec, _, _)| {
                 *revision == self.geometry_revision.max(1)
-                    && *positions_ptr == mesh.positions.as_ptr() as usize
-                    && *triangles_ptr == mesh.triangles.as_ptr() as usize
+                    && positions_key.matches_arc(&mesh.positions)
+                    && triangles_key.matches_arc(&mesh.triangles)
                     && cached_spec == spec
             },
         );
         geometry_ready
             && field.is_none_or(|field| {
                 self.retained_revolved_field.as_ref().is_some_and(
-                    |(geometry, field_revision, values_ptr, valid_ptr, _)| {
+                    |(geometry, field_revision, values_key, valid_key, _)| {
                         *geometry == self.geometry_revision.max(1)
                             && *field_revision == self.field_revision
-                            && *values_ptr == field.values.as_ptr() as usize
-                            && *valid_ptr
-                                == field.valid.as_ref().map(|valid| valid.as_ptr() as usize)
+                            && values_key.matches_arc(&field.values)
+                            && opt_weak_matches_arc(valid_key.as_ref(), field.valid.as_ref())
                     },
                 )
             })
@@ -960,11 +1002,11 @@ impl MeshPlotState {
         spec: &RevolveSpec,
     ) -> Result<(Rc<RevolvedMesh>, Rc<MeshBvh>), d3rs::mesh::MeshValidationError> {
         let revision = self.geometry_revision.max(1);
-        if let Some((cached_revision, positions_ptr, triangles_ptr, cached_spec, revolved, bvh)) =
+        if let Some((cached_revision, positions_key, triangles_key, cached_spec, revolved, bvh)) =
             &self.retained_revolve
             && *cached_revision == revision
-            && *positions_ptr == mesh.positions.as_ptr() as usize
-            && *triangles_ptr == mesh.triangles.as_ptr() as usize
+            && positions_key.matches_arc(&mesh.positions)
+            && triangles_key.matches_arc(&mesh.triangles)
             && cached_spec == spec
         {
             return Ok((revolved.clone(), bvh.clone()));
@@ -973,8 +1015,8 @@ impl MeshPlotState {
         let bvh = Rc::new(MeshBvh::try_build(&revolved.mesh)?);
         self.retained_revolve = Some((
             revision,
-            mesh.positions.as_ptr() as usize,
-            mesh.triangles.as_ptr() as usize,
+            WeakSliceKey::from_arc(&mesh.positions),
+            WeakSliceKey::from_arc(&mesh.triangles),
             spec.clone(),
             revolved.clone(),
             bvh.clone(),
@@ -996,14 +1038,12 @@ impl MeshPlotState {
         let (revolved, _) = self.revolved_bvh_for(mesh, spec)?;
         let geometry_revision = self.geometry_revision.max(1);
         let field_revision = self.field_revision;
-        let values_ptr = field.values.as_ptr() as usize;
-        let valid_ptr = field.valid.as_ref().map(|valid| valid.as_ptr() as usize);
         if let Some((cached_geometry, cached_field, cached_values, cached_valid, derived)) =
             &self.retained_revolved_field
             && *cached_geometry == geometry_revision
             && *cached_field == field_revision
-            && *cached_values == values_ptr
-            && *cached_valid == valid_ptr
+            && cached_values.matches_arc(&field.values)
+            && opt_weak_matches_arc(cached_valid.as_ref(), field.valid.as_ref())
         {
             return Ok(derived.clone());
         }
@@ -1011,8 +1051,8 @@ impl MeshPlotState {
         self.retained_revolved_field = Some((
             geometry_revision,
             field_revision,
-            values_ptr,
-            valid_ptr,
+            WeakSliceKey::from_arc(&field.values),
+            field.valid.as_ref().map(WeakSliceKey::from_arc),
             derived.clone(),
         ));
         Ok(derived)

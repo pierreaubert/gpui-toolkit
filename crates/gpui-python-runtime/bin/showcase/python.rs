@@ -723,10 +723,28 @@ pub struct InProcessHostHandle {
     wake: PythonSessionWake,
 }
 
+/// Computes an inbound byte-budget charge for an in-process message from its
+/// serialized control JSON plus any `#[serde(skip)]` binary payload bytes.
+fn in_process_message_charge(message: &PythonMessage) -> usize {
+    let payload_bytes = match message {
+        PythonMessage::ResourceFrame(frame) => frame.payload.len(),
+        PythonMessage::DatasetFrame(frame) => frame.payload.len(),
+        PythonMessage::MappedDatasetFrame(frame) => frame
+            .payload
+            .as_ref()
+            .map_or(frame.byte_length, |payload| payload.len()),
+        PythonMessage::MeshFrame(frame) => frame.payload.len(),
+        _ => 0,
+    };
+    let serialized_bytes = serde_json::to_vec(message).map_or(0, |bytes| bytes.len());
+    inbound_charge(serialized_bytes, payload_bytes)
+}
+
 impl InProcessHostHandle {
     /// Queues `message` for the attached [`PythonIrShowcase`] and wakes GPUI's foreground task.
     pub fn send(&self, message: PythonMessage) -> Result<(), String> {
-        if send_inbound(&self.tx, &self.inbound, &self.wake, 256, Ok(message)) {
+        let charge = in_process_message_charge(&message);
+        if send_inbound(&self.tx, &self.inbound, &self.wake, charge, Ok(message)) {
             Ok(())
         } else {
             Err("in-process host session is closed".into())
@@ -2429,5 +2447,33 @@ for line in sys.stdin:
             interval = next_idle_poll_interval(interval);
         }
         assert_eq!(interval, OUTBOUND_IDLE_POLL_MAX);
+    }
+
+    #[test]
+    fn in_process_send_charges_real_message_and_payload_bytes() {
+        let (session, handle) = new_in_process_session(|_| {});
+        let payload = vec![0xAB_u8; 4096];
+        let checksum = gpui_python_runtime::dataset_frames::DatasetFrame::checksum(&payload);
+        let frame = gpui_python_runtime::dataset_frames::DatasetFrame {
+            resource_id: "res".into(),
+            generation: 1,
+            sequence: 0,
+            chunk_count: 1,
+            byte_length: payload.len(),
+            schema_fingerprint: "fp".into(),
+            checksum,
+            payload,
+        };
+        let message = PythonMessage::DatasetFrame(frame);
+        let expected_charge = in_process_message_charge(&message);
+        assert!(
+            expected_charge > 4096 + 256,
+            "charge must reflect binary payload and header bytes, got {expected_charge}"
+        );
+        handle.send(message).expect("send in-process message");
+        assert_eq!(handle.inbound.outstanding_bytes(), expected_charge);
+        let received = session.try_recv();
+        assert!(matches!(received, Some(Ok(PythonMessage::DatasetFrame(_)))));
+        assert_eq!(handle.inbound.outstanding_bytes(), 0);
     }
 }

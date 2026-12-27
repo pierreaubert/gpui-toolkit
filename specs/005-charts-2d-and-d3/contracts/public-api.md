@@ -2,12 +2,12 @@
 
 * **Author:** Pierre F. Aubert and contributors
 * **Date:** 2026-12-27
-* **Version:** 1.0.0
+* **Version:** 1.0.1
 * **Partition:** `005-charts-2d-and-d3`
 
 ## Core D3 primitives and renderer selection contract (`gpui-d3rs`) { #d3rs-contract }
 
-`crates/gpui-d3rs` exports library target `d3rs` (`version = "0.12.1"`, `publish = false`, license `ISC`) with 38 always-compiled pure-Rust modules and 6 feature-gated GPU or GPUI modules. Ordinary 2D marks default to Vello when `vello-gpui` is active, and fall back to the legacy path otherwise.
+`crates/gpui-d3rs` exports library target `d3rs` (`version = "0.12.1"`, `publish = false`, license `ISC`, `#![deny(unsafe_code)]`) with 38 always-compiled pure-Rust modules (36 algorithmic modules plus 2 helper/metadata modules, `examples` and `feature_parity`) and 6 feature-gated GPU or GPUI modules. Ordinary 2D marks default to Vello when `vello-gpui` is active, and fall back to the legacy path otherwise.
 
 ```rust
 // d3rs::render2d
@@ -82,7 +82,7 @@ pub struct FieldRevision(pub u64);
 
 ## Plotly Express chart builders, streaming, export, and accessibility contract (`gpui-px`) { #px-contract }
 
-`crates/gpui-px` (`version = "0.12.0"`, `publish = false`) exposes 13 core chart constructors, 22 `express::*` builders, and 6 `acoustics::*` multi-panel charts above `d3rs` and `gpui-ui-kit`. Every builder validates data before GPUI element construction or deterministic Scalable Vector Graphics ([SVG](#glossary-svg)) export, and exposes a structured `ChartAccessibilitySummary`.
+`crates/gpui-px` (`version = "0.12.0"`, `publish = false`, `#![forbid(unsafe_code)]`) exposes 13 core chart constructors, 22 `express::*` builders, and 6 `acoustics::*` multi-panel charts above `d3rs` and `gpui-ui-kit`. Core and `express::*` builders validate data before GPUI element construction or deterministic Scalable Vector Graphics ([SVG](#glossary-svg)) export, and expose a structured `ChartAccessibilitySummary` (`acoustics::*` builders do not yet implement `to_svg()` or `accessibility_summary()`).
 
 ```rust
 // Core chart builders (feature = "gpui"; surface3d also requires "gpu-3d")
@@ -143,6 +143,24 @@ impl LineChart {
     pub fn accessibility_summary(&self) -> ChartAccessibilitySummary;
 }
 
+// MeshPlot static PNG export (feature = "gpui")
+impl MeshPlot {
+    pub fn to_png(&self, scale: f32) -> Result<Vec<u8>, ChartError>;
+}
+
+// Express chart common trait and multi-panel FacetGrid (gpui_px::express)
+pub trait ExpressChart: IntoElement + Clone {
+    fn to_svg(&self) -> String;
+    fn to_svg_sized(&self, width: f32, height: f32) -> Result<String, ChartError>;
+    fn accessibility_summary(&self) -> ChartAccessibilitySummary;
+}
+
+pub struct FacetGrid { /* multi-panel small-multiples grid */ }
+impl FacetGrid {
+    pub fn to_svg(&self) -> String;
+    pub fn accessibility_summary(&self) -> ChartAccessibilitySummary;
+}
+
 // Release QA reports
 pub const CHART_CAPABILITY_SCHEMA_VERSION: u32 = 1;
 pub const CHART_CAPABILITY_REPORT_TYPE: &str = "gpui-px-chart-capabilities";
@@ -151,9 +169,9 @@ pub const CHART_VISUAL_REGRESSION_REPORT_TYPE: &str = "gpui-px-visual-regression
 pub const INTERACTION_QA_SCHEMA_VERSION: u32 = 1;
 pub const INTERACTION_QA_REPORT_TYPE: &str = "gpui-px-interaction-qa";
 
-pub const fn chart_capability_report() -> ChartCapabilityReport;
-pub fn chart_visual_regression_manifest() -> ChartVisualRegressionManifest;
-pub const fn interaction_qa_report() -> InteractionQaReport;
+pub const fn chart_capability_report() -> ChartCapabilityReport;         // all_release_ready(), to_markdown_table()
+pub fn chart_visual_regression_manifest() -> ChartVisualRegressionManifest; // capture_count(), expected_capture_count(), validate_unique_capture_ids(), chart_families(), captures_for_family(), to_markdown_table()
+pub const fn interaction_qa_report() -> InteractionQaReport;             // app_bridge_entries(), state_helpers_ready(), to_markdown_table()
 ```
 
 ## Unsafe boundary and WebAssembly constraints { #safety-and-wasm }
@@ -220,7 +238,7 @@ First-party `unsafe` Rust in Partition `005` is restricted by `scripts/qa_unsafe
 | `crates/gpui-d3rs/src/gpu2d/device.rs` | WASM async GPU init | Uses `wasm_bindgen_futures::spawn_local` and `thread_local!` on `wasm32`; never invokes `pollster::block_on`. |
 | `crates/gpui-d3rs/src/mesh/gpu/compute.rs` | Native-only compute | Gated by `cfg(all(feature = "gpu-compute", not(target_family = "wasm")))`; Windows DX12 returns `None` for CPU reference fallback. |
 | `crates/gpui-d3rs/src/vello2d/gpu_snapshot.rs` | Native-only snapshot readback | Gated by `cfg(all(feature = "vello", feature = "gpu-2d", not(target_family = "wasm")))`. |
-| `crates/gpui-d3rs/src/gpu3d/renderer/surface3_drenderer.rs` and `sphere_gallery_renderer.rs` | Open WASM gap (`GAP-001`) | `shared_or_new_device` is WASM-safe, but synchronous `device.poll(PollType::Wait)` readback methods remain compiled on `wasm32`. |
+| `crates/gpui-d3rs/src/gpu3d/renderer/surface3_drenderer.rs` and `sphere_gallery_renderer.rs` | Native-only readback (`GAP-001` resolved) | `shared_or_new_device` and blocking `device.poll(PollType::Wait)` / `rx.recv_timeout` readback bodies are gated behind `cfg(not(target_family = "wasm"))` and return `None` on `wasm32`. |
 
 ## Annex D: Glossary and acronyms { #annex-d-glossary }
 

@@ -196,12 +196,22 @@ pub fn android_foreign_create_with<V: Render + 'static>(
         log::error!("GPUI Android foreign: editor id space exhausted");
         return 0;
     };
+    struct PendingForeignGuard;
+    impl Drop for PendingForeignGuard {
+        fn drop(&mut self) {
+            PENDING_FOREIGN.with(|pending| {
+                *pending.borrow_mut() = None;
+            });
+        }
+    }
+
     PENDING_FOREIGN.with(|pending| {
         *pending.borrow_mut() = Some(PendingForeign {
             editor_id,
             window: std::sync::Arc::clone(&window),
         });
     });
+    let _pending_guard = PendingForeignGuard;
 
     let app = gpui::Application::with_platform(platform);
     // The foreign `run()` invokes the launch callback synchronously, so
@@ -279,10 +289,17 @@ pub fn android_foreign_request_frame(editor_id: u64) {
         return;
     }
     // Converge any debounced resize before drawing.
-    editor
-        .policy
-        .debounce
-        .poll(|(width, height)| editor.window.reconfigure_surface(width, height));
+    let mut surface_reconfigured = false;
+    editor.policy.debounce.poll(|(width, height)| {
+        surface_reconfigured = editor.window.reconfigure_surface(width, height);
+        surface_reconfigured
+    });
+    if surface_reconfigured {
+        editor.window.mark_dirty();
+    }
+    if !editor.window.needs_render() {
+        return;
+    }
     if !editor.policy.throttle.should_forward() {
         return;
     }
@@ -302,6 +319,7 @@ pub fn android_foreign_resize(editor_id: u64, width: i32, height: i32, scale: f3
     editor
         .window
         .resize_foreign(width.max(1), height.max(1), scale, &editor.policy.debounce);
+    editor.window.mark_dirty();
 }
 
 /// Report host focus changes. Transition-guarded inside the window.

@@ -121,7 +121,7 @@ pub enum Commands {
         /// Write the source into this directory instead of printing it.
         #[arg(long, value_name = "DIR")]
         out: Option<PathBuf>,
-        /// Output file name; defaults to `<id>.rs`.
+        /// Output file name; defaults to `<id_with_underscores>.rs`.
         #[arg(long, value_name = "FILE", requires = "out")]
         file: Option<String>,
     },
@@ -524,9 +524,15 @@ pub fn run_command_with_format(
             } => {
                 if *check {
                     let checked = theme_check(preset, out, file.as_deref())?;
-                    format_output(format, cli.dense, 0, THEME_CHECK_TYPE, &checked, || {
-                        render_theme_check_text(&checked)
-                    })
+                    let exit_code = i32::from(!checked.up_to_date);
+                    format_output(
+                        format,
+                        cli.dense,
+                        exit_code,
+                        THEME_CHECK_TYPE,
+                        &checked,
+                        || render_theme_check_text(&checked),
+                    )
                 } else {
                     let build = theme_build(preset, out, file.as_deref())?;
                     format_output(format, cli.dense, 0, THEME_BUILD_TYPE, &build, || {

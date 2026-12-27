@@ -1,3 +1,4 @@
+use super::types::AnalyzeBudgetError;
 use std::borrow::Cow;
 
 fn is_normalized_normal_whitespace(text: &str) -> bool {
@@ -72,4 +73,103 @@ pub fn normalize_whitespace_pre_wrap(text: &str) -> Cow<'_, str> {
     } else {
         Cow::Borrowed(text)
     }
+}
+
+pub(super) fn normalize_whitespace_normal_bounded<'a, F: FnMut() -> bool>(
+    text: &'a str,
+    max_graphemes: usize,
+    cancelled: &mut F,
+) -> Result<Cow<'a, str>, AnalyzeBudgetError> {
+    if cancelled() {
+        return Err(AnalyzeBudgetError::Cancelled);
+    }
+    if is_normalized_normal_whitespace(text) {
+        return Ok(Cow::Borrowed(text));
+    }
+
+    let initial_cap = text
+        .len()
+        .min(max_graphemes.saturating_mul(4).max(64))
+        .min(64 * 1024);
+    let mut result = String::with_capacity(initial_cap);
+    let mut in_ws = false;
+    let mut ascii_only = true;
+    for (idx, ch) in text.chars().enumerate() {
+        if (idx & 4095) == 4095 && cancelled() {
+            return Err(AnalyzeBudgetError::Cancelled);
+        }
+        if !ch.is_ascii() {
+            ascii_only = false;
+        }
+        if ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r' || ch == '\x0C' {
+            in_ws = true;
+        } else {
+            if in_ws && !result.is_empty() {
+                result.push(' ');
+            }
+            in_ws = false;
+            result.push(ch);
+            // Every ASCII char followed by another ASCII char (no '\r') is a
+            // distinct extended grapheme cluster, so `max_graphemes + 2` ASCII
+            // bytes guarantees at least `max_graphemes + 1` final graphemes.
+            if ascii_only && result.len() > max_graphemes.saturating_add(1) {
+                return Err(AnalyzeBudgetError::GraphemesExceeded {
+                    limit: max_graphemes,
+                    actual: result.len() - 1,
+                });
+            }
+        }
+    }
+    Ok(Cow::Owned(result))
+}
+
+pub(super) fn normalize_whitespace_pre_wrap_bounded<'a, F: FnMut() -> bool>(
+    text: &'a str,
+    max_graphemes: usize,
+    cancelled: &mut F,
+) -> Result<Cow<'a, str>, AnalyzeBudgetError> {
+    if cancelled() {
+        return Err(AnalyzeBudgetError::Cancelled);
+    }
+    if !text.as_bytes().iter().any(|&b| b == b'\r' || b == 0x0C) {
+        return Ok(Cow::Borrowed(text));
+    }
+
+    let initial_cap = text
+        .len()
+        .min(max_graphemes.saturating_mul(4).max(64))
+        .min(64 * 1024);
+    let mut result = String::with_capacity(initial_cap);
+    let mut chars = text.chars().peekable();
+    let mut ascii_only = true;
+    let mut idx = 0usize;
+    while let Some(ch) = chars.next() {
+        if (idx & 4095) == 4095 && cancelled() {
+            return Err(AnalyzeBudgetError::Cancelled);
+        }
+        idx += 1;
+        if !ch.is_ascii() {
+            ascii_only = false;
+        }
+        if ch == '\r' {
+            while chars.peek() == Some(&'\r') {
+                chars.next();
+            }
+            if chars.peek() == Some(&'\n') {
+                chars.next();
+            }
+            result.push('\n');
+        } else if ch == '\x0C' {
+            result.push('\n');
+        } else {
+            result.push(ch);
+        }
+        if ascii_only && result.len() > max_graphemes.saturating_add(1) {
+            return Err(AnalyzeBudgetError::GraphemesExceeded {
+                limit: max_graphemes,
+                actual: result.len() - 1,
+            });
+        }
+    }
+    Ok(Cow::Owned(result))
 }

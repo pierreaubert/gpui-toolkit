@@ -49,13 +49,28 @@ thread_local! {
     static DRAG_MOVED_STATES: RefCell<HashSet<ElementId>> = RefCell::new(HashSet::new());
 }
 
+const MAX_DRAG_STATES: usize = 1024;
+
 /// Store drag state for an element (call on `mouse_down`)
 pub fn store_drag_state(element_key: ElementId, start_pos: f32, start_value: f64) {
     DRAG_MOVED_STATES.with(|states| {
         states.borrow_mut().remove(&element_key);
     });
     DRAG_STATES.with(|states| {
-        states.borrow_mut().insert(
+        let mut states = states.borrow_mut();
+        if !states.contains_key(&element_key) {
+            while states.len() >= MAX_DRAG_STATES {
+                if let Some(evicted) = states.keys().next().cloned() {
+                    states.remove(&evicted);
+                    DRAG_MOVED_STATES.with(|moved| {
+                        moved.borrow_mut().remove(&evicted);
+                    });
+                } else {
+                    break;
+                }
+            }
+        }
+        states.insert(
             element_key,
             DragState {
                 start_pos,
@@ -71,7 +86,17 @@ pub fn store_drag_state(element_key: ElementId, start_pos: f32, start_value: f64
 /// callers that construct it directly in interaction tests.
 pub fn mark_drag_moved(element_key: &ElementId) {
     DRAG_MOVED_STATES.with(|states| {
-        states.borrow_mut().insert(element_key.clone());
+        let mut states = states.borrow_mut();
+        if !states.contains(element_key) {
+            while states.len() >= MAX_DRAG_STATES {
+                if let Some(evicted) = states.iter().next().cloned() {
+                    states.remove(&evicted);
+                } else {
+                    break;
+                }
+            }
+        }
+        states.insert(element_key.clone());
     });
 }
 

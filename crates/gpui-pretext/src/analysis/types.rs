@@ -1,3 +1,11 @@
+/// Internal budget/cancellation error returned by bounded text analysis.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AnalyzeBudgetError {
+    GraphemesExceeded { limit: usize, actual: usize },
+    SegmentsExceeded { limit: usize, actual: usize },
+    Cancelled,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct RangeSeg {
     pub(super) start: usize,

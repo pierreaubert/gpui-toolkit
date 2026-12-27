@@ -4,6 +4,7 @@
 //! audio, plugins, playback, and meters. General-purpose controls stay in
 //! `gpui-ui-kit`.
 
+#![forbid(unsafe_code)]
 #![allow(clippy::type_complexity)]
 #![allow(clippy::wrong_self_convention)]
 

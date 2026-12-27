@@ -87,8 +87,8 @@ pub use solved::{
     OwnedSolvedNode, SolvedNode, SolvedNodeData, SolvedNodeRef, SolvedTree, SolvedTreeMap,
 };
 pub use solver::{
-    RetainedLayoutSolver, TextMeasureCache, solve, solve_tree, solve_tree_into,
-    solve_tree_into_with_cache, solve_tree_with_cache, solve_with_cache,
+    RetainedLayoutSolver, TextMeasureCache, TextMeasureCacheStats, solve, solve_tree,
+    solve_tree_into, solve_tree_into_with_cache, solve_tree_with_cache, solve_with_cache,
 };
 pub use state::{
     LayoutAction, LayoutCollapsedState, LayoutPreferenceSnapshot, LayoutRatioOverride, LayoutState,

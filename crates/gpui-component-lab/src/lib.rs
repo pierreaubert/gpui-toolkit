@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 #![allow(clippy::duplicate_mod)]
 //! Prop-driven component lab data model for gpui-toolkit.
 

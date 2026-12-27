@@ -12,13 +12,14 @@
 //! ```
 
 use crate::ComponentTheme;
+use crate::accessibility::{AccessibilityExt, AccessibilityNode, AriaProps, AriaRole};
 use crate::theme::ThemeExt;
 use gpui::prelude::{
     InteractiveElement, IntoElement, ParentElement, RenderOnce, StatefulInteractiveElement, Styled,
 };
 use gpui::{
-    AnyElement, App, Div, ElementId, FocusHandle, KeyDownEvent, MouseButton, Pixels, Rgba, Window,
-    div,
+    AnyElement, App, Div, ElementId, FocusHandle, KeyDownEvent, MouseButton, Pixels, Rgba,
+    SharedString, Window, div,
 };
 use std::rc::Rc;
 
@@ -73,6 +74,8 @@ pub struct Popover {
     focus_handle: Option<FocusHandle>,
     restore_focus_to: Option<FocusHandle>,
     on_close: Option<Box<dyn Fn(&mut Window, &mut App) + 'static>>,
+    aria_label: Option<SharedString>,
+    aria_role: Option<AriaRole>,
 }
 
 impl Popover {
@@ -88,6 +91,8 @@ impl Popover {
             focus_handle: None,
             restore_focus_to: None,
             on_close: None,
+            aria_label: None,
+            aria_role: None,
         }
     }
 
@@ -139,6 +144,18 @@ impl Popover {
     /// Set close handler
     pub fn on_close(mut self, handler: impl Fn(&mut Window, &mut App) + 'static) -> Self {
         self.on_close = Some(Box::new(handler));
+        self
+    }
+
+    /// Set an explicit accessible label
+    pub fn aria_label(mut self, label: impl Into<SharedString>) -> Self {
+        self.aria_label = Some(label.into());
+        self
+    }
+
+    /// Override the default ARIA role (`Dialog`)
+    pub fn aria_role(mut self, role: AriaRole) -> Self {
+        self.aria_role = Some(role);
         self
     }
 
@@ -244,6 +261,15 @@ impl Popover {
 
 impl RenderOnce for Popover {
     fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
+        cx.register_accessible(AccessibilityNode {
+            element_id: self.id.clone(),
+            label: self
+                .aria_label
+                .clone()
+                .unwrap_or_else(|| "Popover".into()),
+            props: AriaProps::with_role(self.aria_role.unwrap_or(AriaRole::Dialog)),
+        });
+
         let global_theme = cx.theme();
         let theme = PopoverTheme::from(global_theme);
         self.build_with_theme(&theme)

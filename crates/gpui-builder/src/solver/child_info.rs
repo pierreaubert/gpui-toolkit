@@ -115,6 +115,13 @@ impl IndexList {
     }
 }
 
+fn child_min_size(child: &ChildInfo, node: &LayoutNode<'_>) -> f32 {
+    match node.sizing() {
+        Sizing::Text { min, .. } => child.computed_text_size.unwrap_or(min),
+        sizing => sizing.min_size(),
+    }
+}
+
 pub(super) fn allocate_main_axis(
     children: &mut [ChildInfo],
     nodes: &[LayoutNode<'_>],
@@ -156,7 +163,7 @@ pub(super) fn allocate_main_axis(
         0.0
     };
 
-    let space_after_fixed = (available - unconditional_fixed - initial_divider_space).max(0.0);
+    let unclamped_space = available - unconditional_fixed - initial_divider_space;
 
     // Pass B: Sum minimums of all non-unconditional-fixed visible children
     // (collapsible Fixed/Text + Fractional + Flex)
@@ -170,11 +177,14 @@ pub(super) fn allocate_main_axis(
                         Sizing::Fixed(_) | Sizing::Text { .. }
                     ))
         })
-        .map(|c| nodes[c.node_index].sizing().min_size())
+        .map(|c| child_min_size(c, &nodes[c.node_index]))
         .sum();
 
-    // Pass C: Priority-based collapse if minimums exceed remaining
-    if total_minimums > space_after_fixed {
+    // Pass C: Priority-based collapse if minimums exceed remaining.
+    // Keep `current_space` unclamped during collapse so an initial deficit
+    // (`unconditional_fixed + initial_divider_space > available`) is not
+    // masked by `.max(0.0)` when reclaimed dividers are added back.
+    if total_minimums > unclamped_space {
         // Order candidates once by the collapse key (priority ascending,
         // later siblings first on ties). Priorities do not change while
         // collapsing, so one sort yields the identical sequence that
@@ -197,14 +207,14 @@ pub(super) fn allocate_main_axis(
                 .then_with(|| b.cmp(&a))
         });
         let mut current_minimums = total_minimums;
-        let mut current_space = space_after_fixed;
+        let mut current_space = unclamped_space;
         let mut visible_count = initial_visible;
         for &idx in candidates.as_slice() {
             if current_minimums <= current_space {
                 break;
             }
             children[idx].solver_collapsed = true;
-            current_minimums -= nodes[children[idx].node_index].sizing().min_size();
+            current_minimums -= child_min_size(&children[idx], &nodes[children[idx].node_index]);
             if visible_count > 1 {
                 current_space += divider_size;
             }
@@ -847,5 +857,63 @@ mod tests {
         distribute_remaining(&mut children, &nodes, 100.0, Axis::Horizontal, &prefs);
         assert!((children[0].allocated_size - 60.0).abs() < 1e-5);
         assert!((children[1].allocated_size - 40.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn collapsible_text_uses_computed_text_size_for_collapse_budget() {
+        struct DummyMeasure;
+        impl gpui_pretext::TextMeasure for DummyMeasure {
+            fn measure_width(&self, text: &str) -> f64 {
+                text.len() as f64 * 10.0
+            }
+        }
+        static MEASURE: DummyMeasure = DummyMeasure;
+
+        let nodes = [
+            fixed("anchor", 80.0),
+            LayoutNode::Slot(SlotNode {
+                id: "label",
+                sizing: Sizing::Text {
+                    text: "abcdef",
+                    measure: &MEASURE,
+                    line_height: 20.0,
+                    min: 0.0,
+                },
+                priority: 0.2,
+                collapsible: true,
+                display_tiers: &[],
+                collapse_label: Some("Label"),
+            }),
+        ];
+        let prefs = LayoutPreferences::default();
+        let mut children = infos(2);
+        children[1].computed_text_size = Some(60.0);
+
+        // 100 - 80 fixed = 20 remaining < 60 measured text width, so the
+        // collapsible text node must collapse instead of overflowing.
+        allocate_main_axis(&mut children, &nodes, 100.0, 0.0, Axis::Horizontal, &prefs);
+        assert!(!children[0].solver_collapsed);
+        assert!(children[1].solver_collapsed);
+        assert_eq!(children[0].allocated_size, 80.0);
+        assert_eq!(children[1].allocated_size, 0.0);
+    }
+
+    #[test]
+    fn collapse_tracks_unclamped_deficit_before_clamping_remaining() {
+        // 100 available - 100 unconditional fixed - 40 initial dividers = -40.
+        // Collapsing only `low` reclaims 20 divider space (still -20), so
+        // `mid` must also collapse rather than surviving on a false +20
+        // space caused by clamping `-40` to `0` before Pass C.
+        let nodes = [
+            fixed("anchor", 100.0),
+            collapsible_fixed("mid", 10.0, 0.5),
+            collapsible_fixed("low", 10.0, 0.2),
+        ];
+        let prefs = LayoutPreferences::default();
+        let mut children = infos(3);
+        allocate_main_axis(&mut children, &nodes, 100.0, 20.0, Axis::Horizontal, &prefs);
+        assert!(!children[0].solver_collapsed);
+        assert!(children[1].solver_collapsed);
+        assert!(children[2].solver_collapsed);
     }
 }

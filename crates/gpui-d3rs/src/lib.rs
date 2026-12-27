@@ -1,3 +1,4 @@
+#![deny(unsafe_code)]
 #![allow(
     clippy::too_many_arguments,
     reason = "chart geometry APIs mirror plotting formulas and canvas-style primitives"
