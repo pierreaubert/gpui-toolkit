@@ -5,7 +5,7 @@
 //! may be split into several frames; the store validates the complete shape
 //! only after all chunks have arrived.
 
-#[cfg(feature = "showcase")]
+#[cfg(feature = "host-view")]
 use d3rs::mesh::{ScalarField, TriangleMesh};
 use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
@@ -591,9 +591,9 @@ struct DecodedMeshCache {
     fields: HashMap<MeshKey, Arc<[f64]>>,
     masks: HashMap<MeshKey, Arc<[bool]>>,
     ids: HashMap<MeshKey, Arc<[u64]>>,
-    #[cfg(feature = "showcase")]
+    #[cfg(feature = "host-view")]
     triangle_meshes: HashMap<u64, Arc<TriangleMesh>>,
-    #[cfg(feature = "showcase")]
+    #[cfg(feature = "host-view")]
     scalar_fields: HashMap<u64, Arc<ScalarField>>,
 }
 
@@ -648,7 +648,7 @@ impl MeshFrameStore {
     }
 
     /// Retain a fully validated mesh object across declarative host rebuilds.
-    #[cfg(feature = "showcase")]
+    #[cfg(feature = "host-view")]
     pub(crate) fn cached_triangle_mesh(
         &self,
         key: u64,
@@ -667,7 +667,7 @@ impl MeshFrameStore {
     }
 
     /// Retain a complete scalar field across declarative host rebuilds.
-    #[cfg(feature = "showcase")]
+    #[cfg(feature = "host-view")]
     pub(crate) fn cached_scalar_field(
         &self,
         key: u64,
@@ -1064,7 +1064,7 @@ impl MeshFrameStore {
         decoded.ids.remove(key);
         // Complete objects may combine several resource generations. Any
         // resource retirement invalidates these small bounded object caches.
-        #[cfg(feature = "showcase")]
+        #[cfg(feature = "host-view")]
         {
             decoded.triangle_meshes.clear();
             decoded.scalar_fields.clear();
@@ -1612,7 +1612,7 @@ mod tests {
         assert_eq!(stats.references, 0);
     }
 
-    #[cfg(feature = "showcase")]
+    #[cfg(feature = "host-view")]
     #[test]
     fn complete_mesh_and_field_objects_are_reused_by_identity() {
         use d3rs::mesh::ScalarAssociation;

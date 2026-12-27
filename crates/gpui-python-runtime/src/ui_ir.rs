@@ -197,7 +197,11 @@ impl PythonAppIr {
             }
         }
         let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
-        let mut stack: Vec<&UiNode> = self.sections.iter().map(|section| &section.content).collect();
+        let mut stack: Vec<&UiNode> = self
+            .sections
+            .iter()
+            .map(|section| &section.content)
+            .collect();
         while let Some(node) = stack.pop() {
             if let Some(id) = node.node_id()
                 && !seen.insert(id)
@@ -742,6 +746,7 @@ pub enum UiNode {
     #[serde(rename = "scene2d")]
     Scene2D(Scene2DWidgetNode),
     MeshPlot(MeshPlotNode),
+    CustomSlot(CustomSlotNode),
 }
 
 /// Structural caps for untrusted IR: every container validation path
@@ -855,6 +860,7 @@ impl UiNode {
             Self::Scene3d(node) => Some(node.id.as_str()),
             Self::Scene2D(node) => Some(node.id.as_str()),
             Self::MeshPlot(node) => Some(node.id.as_str()),
+            Self::CustomSlot(node) => Some(node.id.as_str()),
         }
     }
 
@@ -970,7 +976,8 @@ impl UiNode {
             | Self::PxChartV2(_)
             | Self::Scene3d(_)
             | Self::Scene2D(_)
-            | Self::MeshPlot(_) => {}
+            | Self::MeshPlot(_)
+            | Self::CustomSlot(_) => {}
         }
     }
 
@@ -1037,6 +1044,7 @@ impl UiNode {
             Self::Scene3d(node) => node.validate(),
             Self::Scene2D(node) => node.validate(),
             Self::MeshPlot(node) => node.validate(),
+            Self::CustomSlot(node) => node.validate(),
             Self::TextInput(node) => node.validate(),
             Self::NumberInput(node) => node.validate(),
             Self::Slider(node) => node.validate(),
@@ -1098,6 +1106,44 @@ pub struct SimpleNode {
     pub id: Option<String>,
     pub width: Option<f32>,
     pub height: Option<f32>,
+}
+
+/// Host-rendered custom extension slot (for example an embedded editor pane,
+/// sanitized HTML view, or live PTY terminal inside an embedding application).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct CustomSlotNode {
+    pub id: String,
+    pub slot_kind: String,
+    #[serde(default)]
+    pub props: serde_json::Map<String, Value>,
+    pub width: Option<f32>,
+    pub height: Option<f32>,
+}
+
+impl CustomSlotNode {
+    fn validate(&self) -> Result<(), UiIrError> {
+        if self.id.trim().is_empty() {
+            return Err(UiIrError::InvalidPatch {
+                message: "custom_slot requires a non-empty id".into(),
+            });
+        }
+        if self.slot_kind.trim().is_empty() {
+            return Err(UiIrError::InvalidPatch {
+                message: format!("custom_slot {:?} requires a non-empty slot_kind", self.id),
+            });
+        }
+        if self.width.is_some_and(|w| !w.is_finite() || w <= 0.0)
+            || self.height.is_some_and(|h| !h.is_finite() || h <= 0.0)
+        {
+            return Err(UiIrError::InvalidPatch {
+                message: format!(
+                    "custom_slot {:?} width and height must be positive finite numbers",
+                    self.id
+                ),
+            });
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -1339,6 +1385,7 @@ impl FormNode {
 fn child_contains_id(node: &UiNode, target: &str) -> bool {
     match node {
         UiNode::MeshPlot(_) => false,
+        UiNode::CustomSlot(slot) => slot.id == target,
         UiNode::Scene2D(scene) => scene.id == target,
         UiNode::Vstack(stack) | UiNode::Hstack(stack) | UiNode::Wrap(stack) => stack
             .children
@@ -5363,7 +5410,10 @@ mod tests {
         })
         .expect("first match must be patched");
         assert_eq!(hits, 1, "the callback must run exactly once");
-        assert_eq!(tree["sections"][0]["content"]["children"][0]["text"], "patched");
+        assert_eq!(
+            tree["sections"][0]["content"]["children"][0]["text"],
+            "patched"
+        );
         assert_eq!(tree["sections"][0]["content"]["children"][1]["text"], "b");
 
         let err = with_node_mut(&mut tree, "absent", |_| Ok(())).unwrap_err();
@@ -7816,6 +7866,33 @@ mod tests {
                 child_ids: Vec::new(),
             }])
             .is_err()
+        );
+    }
+
+    #[test]
+    fn custom_slot_validates_and_patches_transactionally() {
+        let mut app = app_with_content(serde_json::json!({
+            "kind": "custom_slot",
+            "id": "editor-pane-1",
+            "slot_kind": "editor-buffer",
+            "props": { "buffer": "*scratch*", "read_only": false },
+            "height": 320.0
+        }));
+        app.validate().expect("custom_slot validates");
+        app.apply_patch_ops(&[crate::session::PatchOp::Set {
+            id: "editor-pane-1".into(),
+            property: "height".into(),
+            value: serde_json::json!(480.0),
+        }])
+        .expect("custom_slot patch succeeds");
+        let UiNode::CustomSlot(slot) = &app.sections[0].content else {
+            panic!("expected CustomSlot node");
+        };
+        assert_eq!(slot.slot_kind, "editor-buffer");
+        assert_eq!(slot.height, Some(480.0));
+        assert_eq!(
+            slot.props.get("buffer").and_then(Value::as_str),
+            Some("*scratch*")
         );
     }
 }

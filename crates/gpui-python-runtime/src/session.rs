@@ -827,9 +827,11 @@ pub fn parse_python_message(line: &[u8], max_bytes: usize) -> Result<PythonMessa
     // A snapshot must be a valid app before any host renders it;
     // patches are validated transactionally at apply time.
     if let PythonMessage::Snapshot { app_ir } = &message {
-        app_ir.validate().map_err(|error| SessionError::MalformedMessage {
-            message: format!("invalid app snapshot: {error}"),
-        })?;
+        app_ir
+            .validate()
+            .map_err(|error| SessionError::MalformedMessage {
+                message: format!("invalid app snapshot: {error}"),
+            })?;
     }
     Ok(message)
 }

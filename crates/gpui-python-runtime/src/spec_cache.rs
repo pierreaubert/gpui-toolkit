@@ -321,9 +321,8 @@ fn parse_optional_camera_and_interactions(
     };
     let interactions = match value.get("interactions") {
         None => Vec::new(),
-        Some(interactions_value) => {
-            Vec::<InteractionMode>::deserialize(interactions_value).map_err(|err| err.to_string())?
-        }
+        Some(interactions_value) => Vec::<InteractionMode>::deserialize(interactions_value)
+            .map_err(|err| err.to_string())?,
     };
     Ok((camera, interactions))
 }
@@ -341,9 +340,8 @@ fn parse_scene_camera_and_interactions(
     };
     let interactions = match value.get("interactions") {
         None => Vec::new(),
-        Some(interactions_value) => {
-            Vec::<InteractionMode>::deserialize(interactions_value).map_err(|err| err.to_string())?
-        }
+        Some(interactions_value) => Vec::<InteractionMode>::deserialize(interactions_value)
+            .map_err(|err| err.to_string())?,
     };
     Ok((camera, interactions))
 }
@@ -807,7 +805,11 @@ mod tests {
                 "z": { "values": [1.0, 2.0, 3.0, 4.0], "width": 2, "height": 2 }
             }]
         });
-        let children_ptr = cache.parse_scene("scene", &scene).unwrap().children.as_ptr();
+        let children_ptr = cache
+            .parse_scene("scene", &scene)
+            .unwrap()
+            .children
+            .as_ptr();
         scene["camera"]["azimuth_deg"] = serde_json::json!(75.0);
         let updated_scene = cache.parse_scene("scene", &scene).unwrap();
         assert_eq!(

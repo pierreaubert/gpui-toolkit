@@ -140,7 +140,10 @@ impl TableRows {
 
     /// Return the visible display text as `SharedString` slices without
     /// cloning raw JSON `Value` arrays on every rendered frame.
-    pub(super) fn display_row(&self, index: usize) -> Option<(Cow<'_, str>, Rc<[SharedString]>, bool)> {
+    pub(super) fn display_row(
+        &self,
+        index: usize,
+    ) -> Option<(Cow<'_, str>, Rc<[SharedString]>, bool)> {
         match &self.rows {
             Rows::Legacy { offset, rows } => rows.get(index).map(|cells| {
                 (

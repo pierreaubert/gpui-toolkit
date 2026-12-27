@@ -9728,14 +9728,21 @@ mod tests {
         assert_err(resolve_sequential_scale(None, Some("NoSuchScheme")));
         assert_err(resolve_sequential_scale(None, None));
         assert_err(resolve_sequential_scale(Some(vec![]), Some("Viridis")));
-        assert_err(resolve_diverging_scale(None, None, None, Some("NoSuchScheme")));
+        assert_err(resolve_diverging_scale(
+            None,
+            None,
+            None,
+            Some("NoSuchScheme"),
+        ));
         assert_err(resolve_diverging_scale(None, None, None, None));
         assert_err(resolve_diverging_scale(Some(vec![]), None, None, None));
     }
 
     #[test]
     fn px_kind_lookups_reject_unknown_names() {
-        for kind in ["viridis", "plasma", "inferno", "magma", "heat", "coolwarm", "greys"] {
+        for kind in [
+            "viridis", "plasma", "inferno", "magma", "heat", "coolwarm", "greys",
+        ] {
             assert_ok(px_color_scale(kind));
         }
         assert_err(px_color_scale("Viridis"));

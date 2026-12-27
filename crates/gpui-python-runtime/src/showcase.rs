@@ -1,4 +1,4 @@
-#![cfg(feature = "showcase")]
+#![cfg(feature = "host-view")]
 
 //! Showcase helpers shared with the `gpui-python-showcase` binary.
 

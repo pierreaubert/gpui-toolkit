@@ -969,7 +969,13 @@ impl Scene2DCache {
             };
             let mut count = 0;
             let mut subtree = HashSet::new();
-            validate_node(node, group_depth, parent_transform, &mut count, &mut subtree)?;
+            validate_node(
+                node,
+                group_depth,
+                parent_transform,
+                &mut count,
+                &mut subtree,
+            )?;
             let mut ids = Vec::with_capacity(count);
             collect_node_ids(std::slice::from_ref(node), &mut ids);
             for id in ids {
@@ -1146,7 +1152,7 @@ fn apply_patch_metadata(scene: &mut Scene2DScene, patch: &Scene2DPatch) {
 ///
 /// # Errors
 /// Returns an error when `scene.version` does not match `SCENE2D_SCHEMA_VERSION`.
-#[cfg(feature = "showcase")]
+#[cfg(feature = "host-view")]
 pub fn scene2d_to_ui_kit(scene: &Scene2DScene) -> Result<gpui_ui_kit::Scene2DScene, String> {
     use gpui_ui_kit::scene2d as ui;
 
@@ -2544,7 +2550,7 @@ print(json.dumps(app.to_spec(), separators=(",", ":")))
         assert_eq!(cache.scene(), Some(&previous));
     }
 
-    #[cfg(feature = "showcase")]
+    #[cfg(feature = "host-view")]
     #[test]
     fn python_snapshot_and_text_limits_match_native_toolkit_validation() {
         let snapshot = serde_json::json!({
@@ -2650,7 +2656,7 @@ print(json.dumps(app.to_spec(), separators=(",", ":")))
         );
     }
 
-    #[cfg(feature = "showcase")]
+    #[cfg(feature = "host-view")]
     #[test]
     fn direct_scene2d_to_ui_kit_matches_json_roundtrip() {
         let scene = Scene2DScene {

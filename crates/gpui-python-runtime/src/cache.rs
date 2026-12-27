@@ -342,7 +342,7 @@ pub(crate) fn hash_json_value(value: &Value, hasher: &mut impl Hasher) {
     }
 }
 
-#[cfg(feature = "showcase")]
+#[cfg(feature = "host-view")]
 pub(crate) fn structural_fingerprint(value: &Value) -> u64 {
     let mut hasher = DefaultHasher::new();
     hash_json_value(value, &mut hasher);

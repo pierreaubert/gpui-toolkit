@@ -52,10 +52,19 @@ impl PresentationState {
 #[derive(Clone)]
 pub struct PresentationStore {
     state: Arc<Mutex<PresentationState>>,
-    updates: mpsc::Sender<PresentationState>,
+    updates: Option<mpsc::Sender<PresentationState>>,
 }
 
 impl PresentationStore {
+    /// Creates an ephemeral in-memory presentation store with zero disk I/O or background threads.
+    #[must_use]
+    pub fn in_memory() -> Self {
+        Self {
+            state: Arc::new(Mutex::new(PresentationState::default())),
+            updates: None,
+        }
+    }
+
     pub fn open() -> Self {
         let path = state_path();
         let state = fs::read(&path)
@@ -74,7 +83,7 @@ impl PresentationStore {
         });
         Self {
             state: Arc::new(Mutex::new(state)),
-            updates,
+            updates: Some(updates),
         }
     }
 
@@ -110,7 +119,9 @@ impl PresentationStore {
             return;
         };
         change(&mut state);
-        let _ = self.updates.send(state.clone());
+        if let Some(ref updates) = self.updates {
+            let _ = updates.send(state.clone());
+        }
     }
 }
 

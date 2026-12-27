@@ -1,3 +1,4 @@
+#![recursion_limit = "512"]
 #![deny(unsafe_code)]
 #![deny(unsafe_op_in_unsafe_fn)]
 
@@ -7,6 +8,8 @@
 //! Rust owns validation, retained-resource dirty classification, and the
 //! renderer-facing adapters. Raw `wgpu` objects stay behind `gpui-d3rs`.
 
+extern crate self as gpui_python_runtime;
+
 pub mod audio_stream;
 mod cache;
 pub mod dataset_frames;
@@ -15,15 +18,17 @@ pub mod embedded;
 mod error;
 #[cfg(feature = "gpui")]
 pub mod gpui_adapter;
+#[cfg(feature = "host-view")]
+pub mod host_view;
 pub mod mesh_api;
 pub mod mesh_frames;
 pub mod meshplot;
-#[cfg(feature = "showcase")]
+#[cfg(feature = "host-view")]
 pub mod native_mesh_plot;
 pub mod scene2d;
 mod scene3d;
 pub mod session;
-#[cfg(feature = "showcase")]
+#[cfg(feature = "host-view")]
 pub mod showcase;
 pub mod spec_cache;
 pub mod ui_ir;
@@ -66,4 +71,7 @@ pub use spec_cache::{
     DEFAULT_TYPED_SPEC_CACHE_MAX_ENTRIES, SCENE3D_SPEC_SCHEMA_VERSION, scene3d_spec_schema_version,
     validate_scene3d_spec_schema_version,
 };
-pub use ui_ir::{MeshPlotNode, PYTHON_APP_IR_SCHEMA_VERSION, PythonAppIr, UiIrError};
+pub use ui_ir::{
+    CustomSlotNode, MeshPlotNode, PYTHON_APP_IR_SCHEMA_VERSION, PythonAppIr, UiIrError, UiNode,
+    UiSection,
+};

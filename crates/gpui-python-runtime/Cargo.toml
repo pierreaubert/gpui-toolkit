@@ -28,7 +28,7 @@ gpu-2d = ["gpui-d3rs?/gpu-2d", "gpui-px?/gpu-2d"]
 gpu-3d = ["gpui-d3rs?/gpu-3d", "gpui-px?/gpu-3d"]
 gpu-metal = ["gpui-d3rs?/gpu-metal", "gpui-px?/gpu-metal"]
 reqwest = ["gpui-px?/reqwest"]
-showcase = [
+host-view = [
     "gpui",
     "dep:gpui-design",
     "dep:gpui-design-tools",
@@ -38,7 +38,6 @@ showcase = [
     "dep:gpui-pretext",
     "dep:gpui-builder",
     "dep:gpui-audio-kit",
-    "dep:gpui-miniapp",
     "dep:gpui-px",
     "dep:gpui-ui-kit",
     "dep:security-framework",
@@ -47,6 +46,10 @@ showcase = [
     "gpu-3d",
     "gpu-metal",
     "gpui-px/gpui",
+]
+showcase = [
+    "host-view",
+    "dep:gpui-miniapp",
 ]
 native-qa = [
     "showcase",

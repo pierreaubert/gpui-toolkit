@@ -1,8 +1,8 @@
 //! Bounded binary Arrow-IPC frames for revisioned dataset resources.
 use arrow_array::{
-    Array, BooleanArray, Float32Array, Float64Array, Int8Array, Int16Array, Int32Array,
-    Int64Array, LargeStringArray, RecordBatch, StringArray, StringViewArray, UInt8Array,
-    UInt16Array, UInt32Array, UInt64Array,
+    Array, BooleanArray, Float32Array, Float64Array, Int8Array, Int16Array, Int32Array, Int64Array,
+    LargeStringArray, RecordBatch, StringArray, StringViewArray, UInt8Array, UInt16Array,
+    UInt32Array, UInt64Array,
 };
 use arrow_cast::display::{ArrayFormatter, FormatOptions};
 use arrow_ipc::reader::StreamReader;
@@ -2366,10 +2366,7 @@ impl DatasetFrameStore {
                             let array = batch.column(index).as_ref();
                             Ok(AggColumn::Numeric(array, NumericColumn::try_new(array)?))
                         }
-                        (
-                            DatasetAggregationOp::First | DatasetAggregationOp::Last,
-                            Some(field),
-                        ) => {
+                        (DatasetAggregationOp::First | DatasetAggregationOp::Last, Some(field)) => {
                             let index = batch
                                 .schema()
                                 .index_of(field)
@@ -2952,7 +2949,9 @@ impl DatasetFrameStore {
                 let label = series_column
                     .as_ref()
                     .or(color_column.as_ref())
-                    .map_or(Cow::Borrowed("Series"), |column| column.value_cow(row_index));
+                    .map_or(Cow::Borrowed("Series"), |column| {
+                        column.value_cow(row_index)
+                    });
                 if label.trim().is_empty() {
                     continue;
                 }
@@ -3157,7 +3156,9 @@ impl DatasetFrameStore {
                 let label = series_column
                     .as_ref()
                     .or(color_column.as_ref())
-                    .map_or(Cow::Borrowed("Series"), |column| column.value_cow(row_index));
+                    .map_or(Cow::Borrowed("Series"), |column| {
+                        column.value_cow(row_index)
+                    });
                 if label.trim().is_empty() {
                     continue;
                 }
@@ -3552,15 +3553,9 @@ impl DenseDtype {
             }
             Self::U16 => f64::from(u16::from_le_bytes([bytes[0], bytes[1]])),
             Self::I16 => f64::from(i16::from_le_bytes([bytes[0], bytes[1]])),
-            Self::U32 => f64::from(u32::from_le_bytes([
-                bytes[0], bytes[1], bytes[2], bytes[3],
-            ])),
-            Self::I32 => f64::from(i32::from_le_bytes([
-                bytes[0], bytes[1], bytes[2], bytes[3],
-            ])),
-            Self::F32 => f64::from(f32::from_le_bytes([
-                bytes[0], bytes[1], bytes[2], bytes[3],
-            ])),
+            Self::U32 => f64::from(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])),
+            Self::I32 => f64::from(i32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])),
+            Self::F32 => f64::from(f32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])),
             Self::U64 => u64::from_le_bytes([
                 bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
             ]) as f64,
@@ -4650,23 +4645,39 @@ mod tests {
         let batch = RecordBatch::try_from_iter(vec![
             (
                 "x",
-                Arc::new(Float64Array::from(vec![Some(1.5), None, Some(3.25), Some(2.0)]))
-                    as ArrayRef,
+                Arc::new(Float64Array::from(vec![
+                    Some(1.5),
+                    None,
+                    Some(3.25),
+                    Some(2.0),
+                ])) as ArrayRef,
             ),
             (
                 "y",
-                Arc::new(Float32Array::from(vec![Some(10.0), Some(20.0), Some(30.0), Some(40.0)]))
-                    as ArrayRef,
+                Arc::new(Float32Array::from(vec![
+                    Some(10.0),
+                    Some(20.0),
+                    Some(30.0),
+                    Some(40.0),
+                ])) as ArrayRef,
             ),
             (
                 "flag",
-                Arc::new(BooleanArray::from(vec![Some(true), Some(true), Some(false), Some(true)]))
-                    as ArrayRef,
+                Arc::new(BooleanArray::from(vec![
+                    Some(true),
+                    Some(true),
+                    Some(false),
+                    Some(true),
+                ])) as ArrayRef,
             ),
             (
                 "label",
-                Arc::new(StringArray::from(vec![Some("a"), Some("b"), Some("c"), Some("d")]))
-                    as ArrayRef,
+                Arc::new(StringArray::from(vec![
+                    Some("a"),
+                    Some("b"),
+                    Some("c"),
+                    Some("d"),
+                ])) as ArrayRef,
             ),
         ])
         .unwrap();
@@ -4698,10 +4709,7 @@ mod tests {
             .preview_rows_sorted("events", &["label".into()], None, "x", false, 0, 4)
             .unwrap()
             .unwrap();
-        assert_eq!(
-            sorted,
-            vec![vec!["b"], vec!["a"], vec!["d"], vec!["c"]]
-        );
+        assert_eq!(sorted, vec![vec!["b"], vec!["a"], vec!["d"], vec!["c"]]);
         let cached_second = store
             .decoded_batches(store.frames.get("events").unwrap())
             .unwrap();

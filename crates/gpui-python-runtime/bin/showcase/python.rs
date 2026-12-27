@@ -595,6 +595,7 @@ struct MmapSessionConfig {
 /// is left detached if it ignores both `shutdown` and pipe close).
 enum SessionSupervision {
     Child(std::process::Child),
+    InProcess,
     #[cfg(all(
         feature = "embedded",
         any(test, target_os = "ios", target_os = "tvos", target_os = "android")
@@ -610,6 +611,7 @@ impl SessionSupervision {
     fn wait_exited(&mut self, timeout: Duration) -> bool {
         let deadline = Instant::now() + timeout;
         match self {
+            Self::InProcess => true,
             Self::Child(child) => loop {
                 match child.try_wait() {
                     Ok(Some(_)) => return true,
@@ -642,7 +644,7 @@ impl SessionSupervision {
 /// Supervised persistent Python session. Stdout and stderr are drained on
 /// helper threads, so neither a chatty application nor a stalled GPUI frame
 /// can block the interpreter on a full pipe.
-pub(super) struct PythonSession {
+pub struct PythonSession {
     supervision: Arc<Mutex<SessionSupervision>>,
     outbound: PythonOutboundWriter,
     messages: Receiver<InboundMessage>,
@@ -662,7 +664,7 @@ pub(super) struct PythonSession {
 /// executor. A notification coalesces messages; the entity drains the actual
 /// bounded channel on the foreground task.
 #[derive(Clone)]
-pub(super) struct PythonSessionWake {
+pub struct PythonSessionWake {
     notified: Arc<std::sync::atomic::AtomicBool>,
     waker: Arc<Mutex<Option<Waker>>>,
 }
@@ -708,8 +710,80 @@ impl Future for PythonSessionWake {
 /// receiver remains owned by `PythonSession`, while controls can emit events
 /// from their `'static` callback closures.
 #[derive(Clone)]
-pub(super) struct PythonEventSink {
+pub struct PythonEventSink {
     outbound: PythonOutboundWriter,
+}
+
+/// Handle used by an in-process embedding host (such as `rele-gpui`'s Elisp runtime)
+/// to push snapshots, patches, Arrow datasets, and 3D mesh frames into [`PythonIrShowcase`].
+#[derive(Clone)]
+pub struct InProcessHostHandle {
+    tx: SyncSender<InboundMessage>,
+    inbound: Arc<InboundBudget>,
+    wake: PythonSessionWake,
+}
+
+impl InProcessHostHandle {
+    /// Queues `message` for the attached [`PythonIrShowcase`] and wakes GPUI's foreground task.
+    pub fn send(&self, message: PythonMessage) -> Result<(), String> {
+        if send_inbound(&self.tx, &self.inbound, &self.wake, 256, Ok(message)) {
+            Ok(())
+        } else {
+            Err("in-process host session is closed".into())
+        }
+    }
+}
+
+struct InProcessCallbackWriter<F> {
+    buffer: Vec<u8>,
+    callback: F,
+}
+
+impl<F: Fn(HostMessage) + Send + 'static> Write for InProcessCallbackWriter<F> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.buffer.extend_from_slice(buf);
+        while let Some(newline_pos) = self.buffer.iter().position(|&b| b == b'\n') {
+            let line: Vec<u8> = self.buffer.drain(..=newline_pos).collect();
+            if let Ok(msg) = serde_json::from_slice::<HostMessage>(&line) {
+                (self.callback)(msg);
+            }
+        }
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Creates a lightweight in-process [`PythonSession`] and [`InProcessHostHandle`] pair
+/// without spawning any external Python child process.
+pub fn new_in_process_session(
+    on_host_message: impl Fn(HostMessage) + Send + Sync + 'static,
+) -> (PythonSession, InProcessHostHandle) {
+    let (tx, rx) = mpsc::sync_channel(MAX_INBOUND_MESSAGES);
+    let inbound = Arc::new(InboundBudget::new(MAX_INBOUND_BYTES));
+    let wake = PythonSessionWake::new();
+    let outbound = PythonOutboundWriter::with_writer(InProcessCallbackWriter {
+        buffer: Vec::with_capacity(1024),
+        callback: on_host_message,
+    });
+    let handle = InProcessHostHandle {
+        tx,
+        inbound: inbound.clone(),
+        wake: wake.clone(),
+    };
+    let session = PythonSession {
+        supervision: Arc::new(Mutex::new(SessionSupervision::InProcess)),
+        outbound,
+        messages: rx,
+        inbound,
+        pending: Arc::new(Mutex::new(VecDeque::new())),
+        stderr: Arc::new(Mutex::new(StderrLog::default())),
+        wake,
+        resource_directory: Arc::new(Mutex::new(None)),
+    };
+    (session, handle)
 }
 
 impl PythonEventSink {
@@ -1492,6 +1566,7 @@ fn complete_python_session_handshake(
 
 /// Validate the initial snapshot through the same persistent-session
 /// handshake used by the interactive host.
+#[cfg(feature = "showcase")]
 pub(super) fn load_python_app_blocking() -> Result<PythonAppIr, Box<dyn Error + Send + Sync>> {
     let (app, _session) = load_python_session_blocking()?;
     Ok(app)

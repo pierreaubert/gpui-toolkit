@@ -73,12 +73,12 @@ use gpui_python_runtime::ui_ir::{
     AccordionNode, AlertNode, AppShellNode, AspectRatioNode, AudioControlNode, AudioMeterNode,
     AudioSpectrumNode, BadgeNode, BlockquoteNode, BooleanInputNode, BreadcrumbsNode, ButtonNode,
     CalendarNode, CardNode, CarouselNode, CenterNode, ChatNode, CitationNode, ColorPickerNode,
-    ConfirmDialogNode, ContextMenuNode, DateRangeInputNode, DateTimeInputNode, DialogNode,
-    EmptyStateNode, FieldNode, FieldStatusNode, FileInputNode, FormNode, GridNode, HoverCardNode,
-    LayerNode, LightboxNode, ListEditorNode, ListNode, MarkdownNode, MenuBarNode, MenuItemNode,
-    MenuNode, MeshPlotNode, MetadataListNode, MiniAppShellConfig, MobileNavNode, NumberInputNode,
-    PaginationNode, PathInputNode, PopoverNode, ProgressNode, PxChartV2Node, PythonAppIr,
-    ResizableNode, Scene2DWidgetNode, Scene3dNode, SectionHeaderNode, SelectNode,
+    ConfirmDialogNode, ContextMenuNode, CustomSlotNode, DateRangeInputNode, DateTimeInputNode,
+    DialogNode, EmptyStateNode, FieldNode, FieldStatusNode, FileInputNode, FormNode, GridNode,
+    HoverCardNode, LayerNode, LightboxNode, ListEditorNode, ListNode, MarkdownNode, MenuBarNode,
+    MenuItemNode, MenuNode, MeshPlotNode, MetadataListNode, MiniAppShellConfig, MobileNavNode,
+    NumberInputNode, PaginationNode, PathInputNode, PopoverNode, ProgressNode, PxChartV2Node,
+    PythonAppIr, ResizableNode, Scene2DWidgetNode, Scene3dNode, SectionHeaderNode, SelectNode,
     SelectableCardNode, SimpleNode, SkeletonNode, SliderNode, SpinnerNode, StackNode, StepperNode,
     TableNode, TableV2Node, TabsNode, TextInputNode, TextNode, ThinkingOrbNode, TimeInputNode,
     TimestampNode, ToastNode, TokenizerNode, TooltipNode, TopNavNode, UiNode, VisuallyHiddenNode,
@@ -7828,7 +7828,13 @@ impl TableCellCache {
     }
 }
 
-pub(super) struct PythonIrShowcase {
+/// Host callback rendering a [`CustomSlotNode`] (such as an embedded editor pane,
+/// sanitized HTML view, or PTY terminal) directly inside the `PythonIrShowcase` tree.
+pub type CustomSlotRenderer = Rc<
+    dyn Fn(&CustomSlotNode, &Theme, &DesignSystem, &mut Context<PythonIrShowcase>) -> AnyElement,
+>;
+
+pub struct PythonIrShowcase {
     app: Option<PythonAppIr>,
     /// JSON form of the committed app, retained for patch/resource bookkeeping.
     /// Render code continues to use the typed IR above.
@@ -7930,6 +7936,8 @@ pub(super) struct PythonIrShowcase {
     qa_pointer_task: Option<Task<()>>,
     dev_api_task: Option<Task<()>>,
     dev_api_bounds: Rc<RefCell<HashMap<String, Bounds<Pixels>>>>,
+    custom_slot_renderer: Option<CustomSlotRenderer>,
+    chromeless_embedded: bool,
 }
 
 #[derive(Clone)]
@@ -8044,10 +8052,12 @@ impl PythonIrShowcase {
             qa_pointer_task: None,
             dev_api_task: None,
             dev_api_bounds: Rc::new(RefCell::new(HashMap::new())),
+            custom_slot_renderer: None,
+            chromeless_embedded: false,
         }
     }
 
-    pub(super) fn new_ready(
+    pub fn new_ready(
         cx: &mut Context<Self>,
         presentation: PresentationStore,
         app: PythonAppIr,
@@ -8056,6 +8066,106 @@ impl PythonIrShowcase {
         let mut showcase = Self::new_empty(presentation);
         showcase.install_loaded_session(app, session, cx);
         showcase
+    }
+
+    /// Creates an embedded in-process [`PythonIrShowcase`] ready for inline node rendering and resource ingestion.
+    pub fn new_in_process_empty(
+        cx: &mut Context<Self>,
+        session: super::python::PythonSession,
+    ) -> Self {
+        let mut showcase = Self::new_empty(PresentationStore::in_memory());
+        showcase.chromeless_embedded = true;
+        showcase.scene2d_event_sink = Some(session.event_sink());
+        showcase.session = Some(session);
+        showcase.start_session_updates(cx);
+        showcase
+    }
+
+    /// Creates an embedded in-process [`PythonIrShowcase`] without outer showcase chrome or disk state.
+    pub fn new_in_process(
+        cx: &mut Context<Self>,
+        app: PythonAppIr,
+        session: super::python::PythonSession,
+    ) -> Self {
+        let mut showcase = Self::new_empty(PresentationStore::in_memory());
+        showcase.chromeless_embedded = true;
+        showcase.install_loaded_session(app, session, cx);
+        showcase
+    }
+
+    /// Installs or clears the custom-slot callback invoked for [`UiNode::CustomSlot`].
+    pub fn set_custom_slot_renderer(&mut self, renderer: Option<CustomSlotRenderer>) {
+        self.custom_slot_renderer = renderer;
+    }
+
+    /// Controls whether outer showcase navigation/window chrome is omitted.
+    pub fn set_chromeless_embedded(&mut self, chromeless: bool) {
+        self.chromeless_embedded = chromeless;
+    }
+
+    /// Selects the active section ID for rendering.
+    pub fn set_current_section(&mut self, section_id: impl Into<String>) {
+        let next = section_id.into();
+        if self.current_section != next {
+            self.current_section = next;
+        }
+    }
+
+    /// Returns the currently selected section ID.
+    #[must_use]
+    pub fn current_section(&self) -> &str {
+        &self.current_section
+    }
+
+    /// Returns the committed [`PythonAppIr`], if present.
+    #[must_use]
+    pub fn app_ir(&self) -> Option<&PythonAppIr> {
+        self.app.as_ref()
+    }
+
+    /// Returns the most recent load or patch error, if any.
+    #[must_use]
+    pub fn load_error(&self) -> Option<&str> {
+        self.load_error.as_deref()
+    }
+
+    /// Clears any recorded load/patch error.
+    pub fn clear_load_error(&mut self) {
+        self.load_error = None;
+    }
+
+    /// Synchronously applies an in-process [`PythonMessage`] (snapshot, patch, dataset, mesh, or audio frame).
+    pub fn apply_direct_message(&mut self, message: PythonMessage) {
+        match message {
+            PythonMessage::Snapshot { app_ir } => self.apply_snapshot_message(app_ir),
+            PythonMessage::Patch(patch) => self.apply_patch_message(patch),
+            PythonMessage::ResourceDescriptor(descriptor) => {
+                if let Err(error) = self.session_state.apply_resource_descriptor(&descriptor) {
+                    self.load_error = Some(error.to_string());
+                }
+            }
+            PythonMessage::DatasetFrame(frame) => {
+                if let Err(error) = self.dataset_frames.ingest(frame) {
+                    self.load_error = Some(error.to_string());
+                }
+            }
+            PythonMessage::MeshFrame(frame) => {
+                let _ = self.apply_mesh_frame_message(frame);
+            }
+            PythonMessage::ResourceFrame(frame) => {
+                if let Err(error) = self.audio_frames.ingest(frame) {
+                    self.load_error = Some(error.to_string());
+                }
+            }
+            PythonMessage::DropResource {
+                resource_id,
+                generation,
+            } => {
+                let _ = self.session_state.drop_resource(&resource_id, generation);
+                self.release_runtime_resource(&resource_id, generation);
+            }
+            _ => {}
+        }
     }
 
     fn commit_app(&mut self, app: PythonAppIr, app_value: Option<Value>) {
@@ -9068,7 +9178,7 @@ impl PythonIrShowcase {
         }
     }
 
-    pub(super) fn render_node(
+    pub fn render_node(
         &mut self,
         node: &UiNode,
         theme: &Theme,
@@ -9126,6 +9236,7 @@ impl PythonIrShowcase {
             UiNode::Scene2D(node) => self.render_scene2d(node, theme, ds),
             UiNode::Scene3d(node) => self.render_scene3d(node, theme, ds, cx),
             UiNode::MeshPlot(node) => self.render_meshplot(node, theme, ds, cx, true),
+            UiNode::CustomSlot(node) => self.render_custom_slot(node, theme, ds, cx),
             UiNode::TextInput(node) if !node.presentation.visible => div().into_any_element(),
             UiNode::TextInput(node) => self.render_text_input(node, theme, ds, cx),
             UiNode::NumberInput(node) if !node.presentation.visible => div().into_any_element(),
@@ -9229,6 +9340,35 @@ impl PythonIrShowcase {
             );
         }
         self.present_form_control(picker.into_any_element(), &node.presentation, theme, ds)
+    }
+
+    fn render_custom_slot(
+        &mut self,
+        node: &CustomSlotNode,
+        theme: &Theme,
+        ds: &DesignSystem,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        if let Some(renderer) = self.custom_slot_renderer.clone() {
+            return renderer(node, theme, ds, cx);
+        }
+        apply_size(
+            div()
+                .flex()
+                .items_center()
+                .justify_center()
+                .border_1()
+                .border_color(theme.border)
+                .rounded(px(ds.corners.md))
+                .bg(theme.surface)
+                .p(px(ds.spacing.control_padding_x))
+                .text_size(px(ds.typography.small_size))
+                .text_color(theme.text_muted)
+                .child(format!("CustomSlot {} ({})", node.id, node.slot_kind)),
+            node.width,
+            node.height,
+        )
+        .into_any_element()
     }
 
     pub(super) fn render_stack(
@@ -18993,9 +19133,7 @@ impl PythonIrShowcase {
             self.load_error = Some("patch before snapshot".into());
             return;
         };
-        if let Err(error) =
-            PythonAppIr::apply_patch_ops_to_value(&mut next_app_value, &patch.ops)
-        {
+        if let Err(error) = PythonAppIr::apply_patch_ops_to_value(&mut next_app_value, &patch.ops) {
             self.record_patch_error(&patch, Some(&next_app_value), error.to_string());
         } else if let Err(error) = validate_mesh_plot_resources(
             &next_app_value,
@@ -19019,11 +19157,7 @@ impl PythonIrShowcase {
                 let next_app = match PythonAppIr::from_patched_value(&next_app_value) {
                     Ok(app) => app,
                     Err(error) => {
-                        self.record_patch_error(
-                            &patch,
-                            Some(&next_app_value),
-                            error.to_string(),
-                        );
+                        self.record_patch_error(&patch, Some(&next_app_value), error.to_string());
                         return;
                     }
                 };
@@ -19033,26 +19167,23 @@ impl PythonIrShowcase {
                 for operation in &patch.ops {
                     match operation {
                         PatchOp::ClearMeshPlotSelection { plot_id, .. } => {
-                            let runtime_id =
-                                mesh_plot_spec_id_for_node(&next_app_value, plot_id)
-                                    .unwrap_or_else(|| plot_id.clone());
+                            let runtime_id = mesh_plot_spec_id_for_node(&next_app_value, plot_id)
+                                .unwrap_or_else(|| plot_id.clone());
                             if let Some(state) = self.mesh_plot_states.get(&runtime_id) {
                                 state.borrow_mut().clear_selection();
                             }
                         }
                         PatchOp::ResetMeshPlotViewport { plot_id, .. } => {
-                            let runtime_id =
-                                mesh_plot_spec_id_for_node(&next_app_value, plot_id)
-                                    .unwrap_or_else(|| plot_id.clone());
+                            let runtime_id = mesh_plot_spec_id_for_node(&next_app_value, plot_id)
+                                .unwrap_or_else(|| plot_id.clone());
                             if let Some(state) = self.mesh_plot_states.get(&runtime_id) {
                                 state.borrow_mut().interaction.reset_zoom();
                             }
                         }
                         #[cfg(feature = "gpu-3d")]
                         PatchOp::ResetMeshPlotCamera { plot_id, .. } => {
-                            let runtime_id =
-                                mesh_plot_spec_id_for_node(&next_app_value, plot_id)
-                                    .unwrap_or_else(|| plot_id.clone());
+                            let runtime_id = mesh_plot_spec_id_for_node(&next_app_value, plot_id)
+                                .unwrap_or_else(|| plot_id.clone());
                             if let Some(state) = self.mesh_plot_states.get(&runtime_id) {
                                 state.borrow_mut().orbit_reset();
                             }
@@ -19070,9 +19201,10 @@ impl PythonIrShowcase {
                 // serde-defaulted fields; normalize only in that case so later
                 // PatchOp::Set checks stay consistent, while hot property/scene
                 // patches move `next_app_value` directly without re-serializing.
-                let has_structural_insert = patch.ops.iter().any(|op| {
-                    matches!(op, PatchOp::Insert { .. } | PatchOp::Replace { .. })
-                });
+                let has_structural_insert = patch
+                    .ops
+                    .iter()
+                    .any(|op| matches!(op, PatchOp::Insert { .. } | PatchOp::Replace { .. }));
                 let committed_app_value = if has_structural_insert {
                     serde_json::to_value(&next_app).ok()
                 } else {
@@ -19569,6 +19701,48 @@ fn dispatch_scene2d_inputs(
 
 impl Render for PythonIrShowcase {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.chromeless_embedded {
+            self.drain_session(cx);
+            let theme = cx.theme();
+            let ds = cx.design();
+            if let Some(error) = self.load_error.clone() {
+                return div()
+                    .size_full()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .bg(theme.background)
+                    .p(px(ds.spacing.card_padding))
+                    .child(self.render_error(&error, &theme, &ds));
+            }
+            let viewport = window.viewport_size();
+            self.scene2d_available_width = (viewport.width.as_f32() - 32.0).max(120.0);
+            self.scene2d_available_height = (viewport.height.as_f32() - 64.0).max(120.0);
+            let Some(app) = self.app.take() else {
+                return div().size_full().bg(theme.background);
+            };
+            let selected_section = app
+                .sections
+                .iter()
+                .find(|section| section.id == self.current_section)
+                .or_else(|| app.sections.first());
+            let content = match selected_section {
+                Some(sec) => self.render_node(&sec.content, &theme, &ds, cx),
+                None => div().into_any_element(),
+            };
+            self.app = Some(app);
+            return div()
+                .size_full()
+                .relative()
+                .flex()
+                .flex_col()
+                .min_w_0()
+                .min_h_0()
+                .bg(theme.background)
+                .text_color(theme.text_primary)
+                .child(content)
+                .children(self.render_effect_ui(&theme, &ds, cx));
+        }
         self.start_dev_api(window, cx);
         self.observe_presentation(window, cx);
         self.observe_window_activation(window, cx);
