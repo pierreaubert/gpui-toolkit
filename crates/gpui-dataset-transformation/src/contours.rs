@@ -91,6 +91,30 @@ fn extract_cell(
                 [nodes[0], nodes[2], nodes[3]],
             ]
         }
+        CellType::Tri6 if nodes.len() == 6 => vec![
+            [nodes[0], nodes[3], nodes[5]],
+            [nodes[3], nodes[1], nodes[4]],
+            [nodes[5], nodes[4], nodes[2]],
+            [nodes[3], nodes[4], nodes[5]],
+        ],
+        CellType::Quad8 if nodes.len() == 8 => vec![
+            [nodes[0], nodes[4], nodes[7]],
+            [nodes[4], nodes[1], nodes[5]],
+            [nodes[5], nodes[2], nodes[6]],
+            [nodes[6], nodes[3], nodes[7]],
+            [nodes[4], nodes[5], nodes[7]],
+            [nodes[5], nodes[6], nodes[7]],
+        ],
+        CellType::Quad9 if nodes.len() == 9 => vec![
+            [nodes[0], nodes[4], nodes[8]],
+            [nodes[4], nodes[1], nodes[5]],
+            [nodes[4], nodes[5], nodes[8]],
+            [nodes[8], nodes[5], nodes[2]],
+            [nodes[8], nodes[2], nodes[6]],
+            [nodes[7], nodes[8], nodes[6]],
+            [nodes[7], nodes[6], nodes[3]],
+            [nodes[0], nodes[8], nodes[7]],
+        ],
         _ => Vec::new(),
     };
     let mut segments = Vec::new();

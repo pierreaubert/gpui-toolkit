@@ -25,6 +25,8 @@ struct GeometryIdentity {
     connectivity: SliceId,
     scalar: Option<ScalarSourceId>,
     wireframe: bool,
+    curvilinear_subdivisions: Option<usize>,
+    phasor_id: Option<(SliceId, Option<(SliceId, SliceId)>)>,
     scalar_transport: crate::scalar::ScalarIdentity,
 }
 
@@ -91,6 +93,8 @@ impl GeometryIdentity {
             && self.offsets == other.offsets
             && self.connectivity == other.connectivity
             && self.wireframe == other.wireframe
+            && self.curvilinear_subdivisions == other.curvilinear_subdivisions
+            && self.phasor_id == other.phasor_id
     }
 
     pub(crate) fn scalar_association(self) -> Option<Association> {
@@ -122,6 +126,54 @@ impl GeometryIdentity {
                 valid: field.valid.as_ref().map(arc_id),
             }
         });
+        let curvilinear_subdivisions = actor
+            .dataset
+            .cells
+            .types
+            .iter()
+            .any(|kind| {
+                matches!(
+                    kind,
+                    gpui_mesh::CellType::Tri6
+                        | gpui_mesh::CellType::Quad8
+                        | gpui_mesh::CellType::Quad9
+                )
+            })
+            .then_some(actor.curvilinear_subdivisions.max(1));
+        let phasor_id = if let Some(name) = &actor.phasor_field {
+            let FieldData::Complex(vals) = &actor
+                .dataset
+                .field(Association::Point, name)
+                .ok_or_else(|| SceneError::FieldNotFound(name.clone()))?
+                .data
+            else {
+                return Err(SceneError::FieldNotFound(name.clone()));
+            };
+            let disp = if let Some((re_n, im_n)) = &actor.harmonic_displacement_fields {
+                let FieldData::Vector(re_v) = &actor
+                    .dataset
+                    .field(Association::Point, re_n)
+                    .ok_or_else(|| SceneError::FieldNotFound(re_n.clone()))?
+                    .data
+                else {
+                    return Err(SceneError::FieldNotFound(re_n.clone()));
+                };
+                let FieldData::Vector(im_v) = &actor
+                    .dataset
+                    .field(Association::Point, im_n)
+                    .ok_or_else(|| SceneError::FieldNotFound(im_n.clone()))?
+                    .data
+                else {
+                    return Err(SceneError::FieldNotFound(im_n.clone()));
+                };
+                Some((arc_id(re_v), arc_id(im_v)))
+            } else {
+                None
+            };
+            Some((arc_id(vals), disp))
+        } else {
+            None
+        };
         Ok(Self {
             positions: arc_id(&actor.dataset.positions),
             cell_types: arc_id(&actor.dataset.cells.types),
@@ -129,6 +181,8 @@ impl GeometryIdentity {
             connectivity: arc_id(&actor.dataset.cells.connectivity),
             scalar,
             wireframe: actor.wireframe,
+            curvilinear_subdivisions,
+            phasor_id,
             scalar_transport: crate::scalar::ScalarTransport::of(actor)?.identity(),
         })
     }
@@ -243,6 +297,8 @@ impl SceneRevision {
                 (None, None) => {}
                 (Some((identity, _, pattern)), Some(geometry)) => {
                     if !identity.same_topology(geometry.identity)
+                        || identity.curvilinear_subdivisions.is_some()
+                        || identity.phasor_id.is_some()
                         || identity.scalar_transport != geometry.identity.scalar_transport
                         || identity.scalar_association() != Some(Association::Point)
                         || *pattern != Some(geometry.scalar_pattern)
@@ -285,6 +341,9 @@ pub(crate) struct ChunkTopology {
     pub(crate) normals: Vec<f32>,
     pub(crate) indices: Vec<u32>,
     pub(crate) edges: Vec<u32>,
+    pub(crate) phasors: Vec<f32>,
+    pub(crate) disp_re: Vec<f32>,
+    pub(crate) disp_im: Vec<f32>,
 }
 
 /// One retained scene chunk: `Arc`-shared static topology buffers plus
@@ -313,6 +372,9 @@ impl From<GpuChunk> for RetainedChunk {
                 normals: chunk.normals,
                 indices: chunk.indices,
                 edges: chunk.edges,
+                phasors: chunk.phasors,
+                disp_re: chunk.disp_re,
+                disp_im: chunk.disp_im,
             }),
             scalars: chunk.scalars,
         }
@@ -321,7 +383,13 @@ impl From<GpuChunk> for RetainedChunk {
 
 impl RetainedChunk {
     pub(crate) fn byte_len(&self) -> u64 {
-        ((self.positions.len() + self.normals.len() + self.scalars.len()) * 4
+        ((self.positions.len()
+            + self.normals.len()
+            + self.scalars.len()
+            + self.phasors.len()
+            + self.disp_re.len()
+            + self.disp_im.len())
+            * 4
             + (self.indices.len() + self.edges.len()) * 4) as u64
     }
 }
@@ -522,6 +590,8 @@ impl PreparationCache {
             // bucket: the bucket key still contains the old scalar Arc.
             let mut computed_pattern = None;
             let scalar_reuse = if compatible.is_none()
+                && identity.curvilinear_subdivisions.is_none()
+                && identity.phasor_id.is_none()
                 && identity.scalar_association() == Some(Association::Point)
             {
                 let mut found = None;

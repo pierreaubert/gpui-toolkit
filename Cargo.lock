@@ -3019,6 +3019,7 @@ dependencies = [
  "gpui-profiler",
  "gpui-px",
  "gpui-scaffolder",
+ "gpui-scene3d",
  "gpui-themes",
  "gpui-ui-kit",
  "libc",

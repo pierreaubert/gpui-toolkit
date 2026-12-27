@@ -34,6 +34,11 @@ fn xdmf_code(kind: CellType) -> u32 {
         CellType::Pyramid => 7,
         CellType::Wedge => 8,
         CellType::Hexahedron => 9,
+        CellType::Tri6 => 36,
+        CellType::Quad8 => 37,
+        CellType::Tet10 => 38,
+        CellType::Pri18 => 40,
+        CellType::Quad9 => 41,
     }
 }
 
@@ -48,6 +53,11 @@ fn from_xdmf_code(code: u32) -> Option<CellType> {
         7 => CellType::Pyramid,
         8 => CellType::Wedge,
         9 => CellType::Hexahedron,
+        36 => CellType::Tri6,
+        37 => CellType::Quad8,
+        38 => CellType::Tet10,
+        40 => CellType::Pri18,
+        41 => CellType::Quad9,
         _ => return None,
     })
 }

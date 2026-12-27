@@ -237,6 +237,43 @@ impl Camera {
         }
     }
 
+    /// Computes a world-space picking ray `(origin, unit_dir)` from normalized
+    /// viewport coordinates `u_norm` (left=0..right=1) and `v_norm` (top=0..bottom=1).
+    #[must_use]
+    pub fn pick_ray(&self, u_norm: f32, v_norm: f32, aspect: f32) -> ([f64; 3], [f64; 3]) {
+        let ndc_x = 2.0 * f64::from(u_norm) - 1.0;
+        let ndc_y = 1.0 - 2.0 * f64::from(v_norm);
+        let eye = self.eye();
+        let r = self.right().map(f64::from);
+        let u = self.up().map(f64::from);
+        let f = self.forward().map(f64::from);
+        let safe_aspect = f64::from(aspect.max(1.0e-6));
+        match self.projection {
+            Projection::Perspective { fov_y } => {
+                let tan_y = (f64::from(fov_y) * 0.5).tan();
+                let tan_x = tan_y * safe_aspect;
+                let dx = f[0] + ndc_x * tan_x * r[0] + ndc_y * tan_y * u[0];
+                let dy = f[1] + ndc_x * tan_x * r[1] + ndc_y * tan_y * u[1];
+                let dz = f[2] + ndc_x * tan_x * r[2] + ndc_y * tan_y * u[2];
+                let len = (dx * dx + dy * dy + dz * dz).sqrt().max(1.0e-18);
+                (eye, [dx / len, dy / len, dz / len])
+            }
+            Projection::Orthographic { half_height } => {
+                let half_h = f64::from(half_height);
+                let half_w = half_h * safe_aspect;
+                let origin = [
+                    eye[0] + ndc_x * half_w * r[0] + ndc_y * half_h * u[0],
+                    eye[1] + ndc_x * half_w * r[1] + ndc_y * half_h * u[1],
+                    eye[2] + ndc_x * half_w * r[2] + ndc_y * half_h * u[2],
+                ];
+                let len = (f[0] * f[0] + f[1] * f[1] + f[2] * f[2])
+                    .sqrt()
+                    .max(1.0e-18);
+                (origin, [f[0] / len, f[1] / len, f[2] / len])
+            }
+        }
+    }
+
     /// World-space view matrix, column-major.
     ///
     /// For large coordinates use [`Self::view_matrix_relative_to`] and local

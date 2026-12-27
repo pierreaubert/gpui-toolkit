@@ -11,18 +11,23 @@
 
 // Rust guideline compliant 2026-02-21
 
+pub mod acoustic_visuals;
 pub mod animate;
 pub mod camera;
 mod clipping;
 #[cfg(feature = "gpui")]
 pub mod element;
+#[cfg(feature = "gpui")]
+pub use element::{SceneCamera, SceneElement, ScenePick, fitted_camera};
 #[cfg(feature = "gpui-gpu")]
 mod gpu_element;
 #[cfg(feature = "gpu")]
 pub mod gpu_render;
 pub mod legend;
 pub mod limits;
+pub mod marching_tets;
 pub mod movie;
+pub mod picking;
 pub mod prepare;
 #[cfg(any(feature = "gpui", test))]
 mod presentation;
@@ -35,17 +40,30 @@ pub mod shaders;
 pub mod transfer;
 pub mod volume;
 
+#[doc(inline)]
+pub use acoustic_visuals::{
+    BALLOON_WGSL, GLYPH_WGSL, LIC_WGSL, RadiationBalloon3D, compute_lic_2d,
+};
 pub use animate::Player;
 pub use camera::{Camera, Projection};
 #[cfg(feature = "gpu")]
-pub use gpu_render::{GpuAttachments, GpuRenderError, GpuRenderer, GpuScene, GpuTarget};
+pub use gpu_render::{
+    GlyphInstanceData, GpuAttachments, GpuGlyphSet, GpuRadiationBalloon, GpuRenderError,
+    GpuRenderer, GpuScene, GpuTarget, GpuVolumeSlice,
+};
 pub use legend::{
-    Annotation, ColorBar, ColorBarLayout, Rect, draw_axis_triad, draw_colorbar, layout_colorbar,
-    nice_ticks,
+    Annotation, ColorBar, ColorBarHandle, ColorBarHandles, ColorBarLayout, Rect, draw_axis_triad,
+    draw_colorbar, draw_colorbar_with_handles, layout_colorbar, nice_ticks,
 };
 #[doc(inline)]
 pub use limits::{GpuUploadLimits, RenderLimits};
+#[doc(inline)]
+pub use marching_tets::{
+    ExtractedSurface, MARCHING_TETS_WGSL, extract_capped_box_cutaway, extract_marching_tets_surface,
+};
 pub use movie::{MovieError, TimedFrame, frame_rate, validate_frames};
+#[doc(inline)]
+pub use picking::{MeshBvh, PICKING_ID_WGSL, RayHit, VirtualMicProbe};
 pub use prepare::{GpuChunk, prepare_chunks, prepare_chunks_with_limits};
 pub use raster::{Frame, render, render_into, render_into_with_limits, render_with_limits};
 #[doc(inline)]

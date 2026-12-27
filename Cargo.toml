@@ -115,6 +115,7 @@ gpui-px = { path = "crates/gpui-px", version = "0.12", default-features = false 
 gpui-python-runtime = { path = "crates/gpui-python-runtime", version = "0.12" }
 gpui-release-gates = { path = "crates/gpui-release-gates", version = "0.12" }
 gpui-scaffolder = { path = "crates/gpui-scaffolder", version = "0.12" }
+gpui-scene3d = { path = "crates/gpui-scene3d", version = "0.12" }
 gpui-showcase = { path = "crates/gpui-showcase", version = "0.12" }
 gpui-themes = { path = "crates/gpui-themes", version = "0.12" }
 gpui-ui-kit = { path = "crates/gpui-ui-kit", version = "0.12" }

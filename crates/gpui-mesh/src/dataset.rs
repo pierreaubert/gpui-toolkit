@@ -28,6 +28,16 @@ pub enum CellType {
     Pyramid,
     /// Variable-node polygon (3 or more nodes, planar surface cell).
     Polygon,
+    /// 6-node quadratic triangle (`[v0, v1, v2, e01, e12, e20]`).
+    Tri6,
+    /// 8-node serendipity quadratic quad (`[v0..v3, e01, e12, e23, e30]`).
+    Quad8,
+    /// 9-node biquadratic Lagrangian quad (`[v0..v3, e01, e12, e23, e30, center]`).
+    Quad9,
+    /// 10-node quadratic tetrahedron (`[v0..v3, e01, e12, e20, e03, e13, e23]`).
+    Tet10,
+    /// 18-node biquadratic triangular prism (`[v0..v5, 6 tri edges, 3 vert edges, 3 quad face centers]`).
+    Pri18,
 }
 
 impl CellType {
@@ -38,8 +48,8 @@ impl CellType {
         match self {
             Self::Vertex => 0,
             Self::Line => 1,
-            Self::Triangle | Self::Quad | Self::Polygon => 2,
-            Self::Tetra | Self::Hexahedron | Self::Wedge | Self::Pyramid => 3,
+            Self::Triangle | Self::Quad | Self::Polygon | Self::Tri6 | Self::Quad8 | Self::Quad9 => 2,
+            Self::Tetra | Self::Hexahedron | Self::Wedge | Self::Pyramid | Self::Tet10 | Self::Pri18 => 3,
         }
     }
 
@@ -55,6 +65,11 @@ impl CellType {
             Self::Hexahedron => 8,
             Self::Wedge => 6,
             Self::Pyramid => 5,
+            Self::Tri6 => 6,
+            Self::Quad8 => 8,
+            Self::Quad9 => 9,
+            Self::Tet10 => 10,
+            Self::Pri18 => 18,
             // Variable: validated as >= 3 nodes instead of a fixed count.
             Self::Polygon => 0,
         }
@@ -65,14 +80,48 @@ impl CellType {
     pub fn is_volume(self) -> bool {
         matches!(
             self,
-            Self::Tetra | Self::Hexahedron | Self::Wedge | Self::Pyramid
+            Self::Tetra
+                | Self::Hexahedron
+                | Self::Wedge
+                | Self::Pyramid
+                | Self::Tet10
+                | Self::Pri18
         )
     }
 
     /// Whether this is a surface (2D) cell.
     #[must_use]
     pub fn is_surface(self) -> bool {
-        matches!(self, Self::Triangle | Self::Quad | Self::Polygon)
+        matches!(
+            self,
+            Self::Triangle
+                | Self::Quad
+                | Self::Polygon
+                | Self::Tri6
+                | Self::Quad8
+                | Self::Quad9
+        )
+    }
+
+    /// Whether this is a higher-order curvilinear cell.
+    #[must_use]
+    pub const fn is_quadratic(self) -> bool {
+        matches!(
+            self,
+            Self::Tri6 | Self::Quad8 | Self::Quad9 | Self::Tet10 | Self::Pri18
+        )
+    }
+
+    /// Corner vertex count (excluding midside/face/bubble nodes).
+    #[must_use]
+    pub fn corner_count(self) -> usize {
+        match self {
+            Self::Tri6 => 3,
+            Self::Quad8 | Self::Quad9 => 4,
+            Self::Tet10 => 4,
+            Self::Pri18 => 6,
+            other => other.node_count(),
+        }
     }
 }
 

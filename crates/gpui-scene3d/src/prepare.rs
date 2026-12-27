@@ -36,13 +36,25 @@ pub struct GpuChunk {
     pub indices: Vec<u32>,
     /// Canonical unique wireframe edge pairs derived from `indices`, when requested.
     pub edges: Vec<u32>,
+    /// Optional packed `[re, im]` phasor pairs (`2` floats per vertex).
+    pub phasors: Vec<f32>,
+    /// Optional real harmonic displacement vectors (`3` floats per vertex).
+    pub disp_re: Vec<f32>,
+    /// Optional imaginary harmonic displacement vectors (`3` floats per vertex).
+    pub disp_im: Vec<f32>,
 }
 
 impl GpuChunk {
     /// Total GPU byte size of the chunk buffers.
     #[must_use]
     pub fn byte_len(&self) -> u64 {
-        ((self.positions.len() + self.normals.len() + self.scalars.len()) * 4
+        ((self.positions.len()
+            + self.normals.len()
+            + self.scalars.len()
+            + self.phasors.len()
+            + self.disp_re.len()
+            + self.disp_im.len())
+            * 4
             + (self.indices.len() + self.edges.len()) * 4) as u64
     }
 
@@ -384,17 +396,32 @@ pub(crate) fn prepare_chunks_with_bounds_and_limits(
     max_triangles: usize,
     limits: gpui_mesh::SurfaceExtractionLimits,
 ) -> Result<PreparedChunks, SceneError> {
-    let checked = actor.dataset.validated()?;
+    let has_curvilinear = actor.dataset.cells.types.iter().any(|kind| {
+        matches!(
+            kind,
+            gpui_mesh::CellType::Tri6 | gpui_mesh::CellType::Quad8 | gpui_mesh::CellType::Quad9
+        )
+    });
+    let subdivided = if has_curvilinear {
+        Some(gpui_mesh::subdivide_curvilinear_surface(
+            &actor.dataset,
+            actor.curvilinear_subdivisions.max(1),
+        )?)
+    } else {
+        None
+    };
+    let active_dataset = subdivided.as_ref().unwrap_or(&actor.dataset);
+    let checked = active_dataset.validated()?;
     let dataset = checked.as_dataset();
     let bounds = dataset.bounds();
     let origin = bounds.map_or([0.0; 3], |b| b.center());
-    let scalar_lookup: Option<(Association, &[f64])> = if let Some(pair) = actor.scalars() {
-        Some(pair)
+    let scalar_lookup: Option<(Association, &[f64])> = if let Some((assoc, name)) = &actor.field {
+        let field = dataset
+            .field(*assoc, name)
+            .and_then(gpui_mesh::Field::as_scalar)
+            .ok_or_else(|| SceneError::FieldNotFound(name.clone()))?;
+        Some((*assoc, field))
     } else {
-        if actor.field.is_some() {
-            let name = actor.field.as_ref().map_or_default(|(_, n)| n.clone());
-            return Err(SceneError::FieldNotFound(name));
-        }
         None
     };
     if dataset.cells.types.iter().all(|kind| kind.dimension() < 2) {
@@ -456,6 +483,11 @@ pub(crate) fn prepare_chunks_with_bounds_and_limits(
                 &chunk.indices,
                 split_orig,
             )?;
+            let (phasors, disp_re, disp_im) =
+                extract_phasor_attributes(actor, dataset, point_ids, split_orig)?;
+            chunk.phasors = phasors;
+            chunk.disp_re = disp_re;
+            chunk.disp_im = disp_im;
         }
         return Ok((bounds, out, out_point_ids));
     }
@@ -499,6 +531,9 @@ pub(crate) fn prepare_chunks_with_bounds_and_limits(
                 scalar_domain: transport.domain(),
                 indices,
                 edges,
+                phasors: Vec::new(),
+                disp_re: Vec::new(),
+                disp_im: Vec::new(),
             });
             out_point_ids.push(chunk.point_ids.into());
             Ok::<(), SceneError>(())
@@ -513,8 +548,82 @@ pub(crate) fn prepare_chunks_with_bounds_and_limits(
             &chunk.indices,
             &[],
         )?;
+        let (phasors, disp_re, disp_im) =
+            extract_phasor_attributes(actor, dataset, point_ids, &[])?;
+        chunk.phasors = phasors;
+        chunk.disp_re = disp_re;
+        chunk.disp_im = disp_im;
     }
     Ok((bounds, out, out_point_ids))
+}
+
+type HarmonicAttributeBuffers = (Vec<f32>, Vec<f32>, Vec<f32>);
+
+fn extract_phasor_attributes(
+    actor: &Actor,
+    dataset: &gpui_mesh::DataSet,
+    orig_point_ids: &[u32],
+    split_orig: &[u32],
+) -> Result<HarmonicAttributeBuffers, SceneError> {
+    let Some(phasor_name) = &actor.phasor_field else {
+        return Ok((Vec::new(), Vec::new(), Vec::new()));
+    };
+    let phasor_vals = dataset
+        .field(Association::Point, phasor_name)
+        .and_then(|f| match &f.data {
+            gpui_mesh::FieldData::Complex(c) => Some(c.as_ref()),
+            _ => None,
+        })
+        .ok_or_else(|| SceneError::FieldNotFound(phasor_name.clone()))?;
+    let disp_pair = if let Some((re_name, im_name)) = &actor.harmonic_displacement_fields {
+        let re = dataset
+            .field(Association::Point, re_name)
+            .and_then(|f| match &f.data {
+                gpui_mesh::FieldData::Vector(v) => Some(v.as_ref()),
+                _ => None,
+            })
+            .ok_or_else(|| SceneError::FieldNotFound(re_name.clone()))?;
+        let im = dataset
+            .field(Association::Point, im_name)
+            .and_then(|f| match &f.data {
+                gpui_mesh::FieldData::Vector(v) => Some(v.as_ref()),
+                _ => None,
+            })
+            .ok_or_else(|| SceneError::FieldNotFound(im_name.clone()))?;
+        Some((re, im))
+    } else {
+        None
+    };
+
+    let total = orig_point_ids.len() + split_orig.len();
+    let mut phasors = Vec::with_capacity(total * 2);
+    let mut disp_re = Vec::with_capacity(total * 3);
+    let mut disp_im = Vec::with_capacity(total * 3);
+    let push_point = |point: usize,
+                      phasors: &mut Vec<f32>,
+                      disp_re: &mut Vec<f32>,
+                      disp_im: &mut Vec<f32>| {
+        let c = phasor_vals[point];
+        phasors.push(c[0] as f32);
+        phasors.push(c[1] as f32);
+        if let Some((re, im)) = disp_pair {
+            let r = re[point];
+            let m = im[point];
+            disp_re.extend_from_slice(&[r[0] as f32, r[1] as f32, r[2] as f32]);
+            disp_im.extend_from_slice(&[m[0] as f32, m[1] as f32, m[2] as f32]);
+        } else {
+            disp_re.extend_from_slice(&[0.0; 3]);
+            disp_im.extend_from_slice(&[0.0; 3]);
+        }
+    };
+    for &p in orig_point_ids {
+        push_point(p as usize, &mut phasors, &mut disp_re, &mut disp_im);
+    }
+    for &local in split_orig {
+        let p = orig_point_ids[local as usize] as usize;
+        push_point(p, &mut phasors, &mut disp_re, &mut disp_im);
+    }
+    Ok((phasors, disp_re, disp_im))
 }
 
 /// Finalizes per-vertex normals for a chunk from `NormalAccumulator` directly in one linear pass,
@@ -730,6 +839,9 @@ fn cell_chunk(
             scalar_domain: transport.domain(),
             indices: chunk.indices,
             edges,
+            phasors: Vec::new(),
+            disp_re: Vec::new(),
+            disp_im: Vec::new(),
         },
         chunk.point_ids,
         split_orig,
@@ -1172,5 +1284,30 @@ mod tests {
         assert!(chunk_count > 1);
         assert!(matches!(multi, NormalAccumulator::MultiChunk { .. }));
         assert_eq!(multi.allocated_slots(), 488);
+    }
+
+    #[test]
+    fn curvilinear_tri6_actor_subdivides_during_scene_preparation() {
+        let positions = vec![
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [0.5, 0.0, 0.25],
+            [0.5, 0.5, 0.25],
+            [0.0, 0.5, 0.25],
+        ];
+        let ds = DataSet::new(
+            "curved_tri6",
+            positions,
+            gpui_mesh::Cells::from_cells(&[(gpui_mesh::CellType::Tri6, &[0, 1, 2, 3, 4, 5][..])]),
+        )
+        .with_field(Field::scalar("spl", vec![80.0, 82.0, 84.0, 81.0, 83.0, 82.0]));
+        let actor = Actor::new(ds)
+            .coloured_by("spl", crate::TransferFunction::viridis([75.0, 90.0]))
+            .curvilinear_subdivisions(4);
+        let chunks = prepare_chunks(&actor, 1000).unwrap();
+        assert_eq!(chunks.len(), 1);
+        assert_eq!(chunks[0].triangle_count(), 16);
+        assert!(chunks[0].positions.iter().any(|v| *v > 0.05));
     }
 }

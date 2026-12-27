@@ -22,6 +22,11 @@ fn vtk_code(kind: CellType) -> u32 {
         CellType::Wedge => 13,
         CellType::Pyramid => 14,
         CellType::Polygon => 7,
+        CellType::Tri6 => 22,
+        CellType::Quad8 => 23,
+        CellType::Tet10 => 24,
+        CellType::Quad9 => 28,
+        CellType::Pri18 => 32,
     }
 }
 
@@ -36,6 +41,11 @@ fn from_vtk_code(code: u32) -> Option<CellType> {
         13 => CellType::Wedge,
         14 => CellType::Pyramid,
         7 => CellType::Polygon,
+        22 => CellType::Tri6,
+        23 => CellType::Quad8,
+        24 => CellType::Tet10,
+        28 => CellType::Quad9,
+        32 => CellType::Pri18,
         _ => return None,
     })
 }

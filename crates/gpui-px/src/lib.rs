@@ -162,6 +162,15 @@
 //! ```
 
 #[cfg(feature = "gpui")]
+pub mod acoustics;
+#[cfg(feature = "gpui")]
+pub use acoustics::{
+    BeamwidthContour, BodePlot, CampbellDiagram, ContourPlotData, CsdWaterfallChart,
+    DirectivitySonogram, MultiTierOverlay, SonogramRenderMode, WaveletDecayChart,
+    compute_group_delay_ms, extract_beamwidth_contours, group_delay_audibility_threshold_ms,
+    map_sonogram_x_to_frequency_hz, unwrap_phase_deg,
+};
+#[cfg(feature = "gpui")]
 pub use area::{AreaChart, area};
 #[cfg(feature = "gpui")]
 pub use bar::{BarChart, BarTheme, bar};

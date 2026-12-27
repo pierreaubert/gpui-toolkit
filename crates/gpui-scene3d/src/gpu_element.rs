@@ -3,7 +3,7 @@
 // Rust guideline compliant 2026-02-21
 
 use crate::presentation::RenderKey;
-use crate::{Camera, GpuRenderError, GpuRenderer, GpuScene, GpuTarget, Scene, SceneError};
+use crate::{Camera, GpuAttachments, GpuRenderError, GpuRenderer, GpuScene, GpuTarget, Scene, SceneError};
 use gpui::{Bounds, Pixels};
 use gpui_wgpu::{WgpuContext, WgpuCustomDraw, WgpuCustomDrawAdapter};
 use std::cell::RefCell;
@@ -33,6 +33,28 @@ fn same_positions(left: &Scene, right: &Scene) -> bool {
     }
 }
 
+#[cfg(not(target_family = "wasm"))]
+#[derive(Clone)]
+pub(crate) struct ScenePickHandle(std::rc::Weak<SceneDraw>);
+
+#[cfg(not(target_family = "wasm"))]
+impl ScenePickHandle {
+    pub(crate) fn pick_pixel(&self, pixel: [u32; 2]) -> Option<(usize, u32)> {
+        let draw = self.0.upgrade()?;
+        let state = draw.state.borrow();
+        let input = state.input.as_ref()?;
+        let resources = state.resources.as_ref()?;
+        if !input.gpu_supported {
+            return None;
+        }
+        resources
+            .renderer
+            .pick_pixel(&resources.scene, &input.camera, input.size, pixel)
+            .ok()
+            .flatten()
+    }
+}
+
 pub(crate) struct RegisteredSceneDraw {
     id: gpui::CustomDrawId,
     draw: Rc<SceneDraw>,
@@ -49,6 +71,11 @@ impl RegisteredSceneDraw {
 
     pub(crate) fn id(&self) -> gpui::CustomDrawId {
         self.id
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) fn pick_handle(&self) -> ScenePickHandle {
+        ScenePickHandle(Rc::downgrade(&self.draw))
     }
 
     pub(crate) fn update(
@@ -309,6 +336,7 @@ struct Resources {
     sampler: wgpu::Sampler,
     texture: wgpu::BindGroup,
     quad: Option<([f32; 24], wgpu::Buffer)>,
+    volume_slices: Vec<(crate::GpuVolumeSlice, Option<crate::ClipPlane>)>,
     rendered_revision: Option<u64>,
 }
 
@@ -423,6 +451,7 @@ impl Resources {
             sampler,
             texture,
             quad: None,
+            volume_slices: Vec::new(),
             rendered_revision: None,
         })
     }
@@ -545,6 +574,39 @@ impl WgpuCustomDraw for SceneDraw {
                 failed.camera_sensitive = true;
                 *failure = Some(failed);
                 return;
+            }
+            resource.volume_slices.clear();
+            for actor in input.scene.actors.iter().filter(|a| a.visible) {
+                let has_tets = actor.dataset.cells.types.iter().any(|t| {
+                    matches!(t, gpui_mesh::CellType::Tetra | gpui_mesh::CellType::Tet10)
+                });
+                if has_tets
+                    && let Some((gpui_mesh::Association::Point, field_name)) = &actor.field
+                    && let Some(tf) = actor.active_transfer()
+                    && !actor.clip_planes.is_empty()
+                    && let Ok(vol_slice) = resource.renderer.upload_marching_tets_volume(
+                        &actor.dataset,
+                        field_name,
+                        actor.dataset.cell_count().saturating_mul(2).max(64),
+                        tf,
+                    )
+                {
+                    let plane = actor.clip_planes.first().copied();
+                    let _ = resource.renderer.render_marching_tets(
+                        encoder,
+                        &vol_slice,
+                        &input.camera,
+                        GpuAttachments {
+                            color: resource.target.color_view(),
+                            depth: resource.target.depth_view(),
+                            size: [resource.target.width, resource.target.height],
+                            load: wgpu::LoadOp::Load,
+                        },
+                        plane,
+                        0.0,
+                    );
+                    resource.volume_slices.push((vol_slice, plane));
+                }
             }
             resource.rendered_revision = Some(input.revision);
         }

@@ -17,6 +17,39 @@ const COOLWARM: [ColorStop; 3] = [
     (0.5, [0.865, 0.865, 0.865, 1.0]),
     (1.0, [0.706, 0.016, 0.150, 1.0]),
 ];
+const CIVIDIS: [ColorStop; 5] = [
+    (0.0, [0.000, 0.135, 0.305, 1.0]),
+    (0.25, [0.257, 0.306, 0.422, 1.0]),
+    (0.5, [0.489, 0.485, 0.471, 1.0]),
+    (0.75, [0.733, 0.678, 0.424, 1.0]),
+    (1.0, [0.993, 0.906, 0.144, 1.0]),
+];
+const TURBO: [ColorStop; 7] = [
+    (0.0, [0.190, 0.072, 0.232, 1.0]),
+    (0.166, [0.275, 0.406, 0.869, 1.0]),
+    (0.333, [0.104, 0.784, 0.761, 1.0]),
+    (0.5, [0.562, 0.935, 0.354, 1.0]),
+    (0.666, [0.968, 0.761, 0.143, 1.0]),
+    (0.833, [0.922, 0.314, 0.056, 1.0]),
+    (1.0, [0.479, 0.016, 0.011, 1.0]),
+];
+const RDBU: [ColorStop; 5] = [
+    (0.0, [0.020, 0.188, 0.380, 1.0]),
+    (0.25, [0.263, 0.576, 0.765, 1.0]),
+    (0.5, [0.969, 0.969, 0.969, 1.0]),
+    (0.75, [0.839, 0.376, 0.302, 1.0]),
+    (1.0, [0.404, 0.000, 0.122, 1.0]),
+];
+const TWILIGHT: [ColorStop; 5] = [
+    (0.0, [0.886, 0.851, 0.886, 1.0]),
+    (0.25, [0.392, 0.549, 0.796, 1.0]),
+    (0.5, [0.184, 0.078, 0.212, 1.0]),
+    (0.75, [0.698, 0.322, 0.337, 1.0]),
+    (1.0, [0.886, 0.851, 0.886, 1.0]),
+];
+
+/// High-dynamic-range LUT texel resolution for GPU color mapping.
+pub const LUT_TEXEL_COUNT_HDR: usize = 1024;
 
 #[derive(Debug, Clone)]
 enum Stops {
@@ -339,6 +372,43 @@ impl TransferFunction {
         Self::builtin(range, &COOLWARM)
     }
 
+    /// Cividis colorblind-safe perceptually uniform ramp over `range`.
+    #[must_use]
+    pub fn cividis(range: [f64; 2]) -> Self {
+        Self::builtin(range, &CIVIDIS)
+    }
+
+    /// Turbo high-contrast rainbow ramp over `range`.
+    #[must_use]
+    pub fn turbo(range: [f64; 2]) -> Self {
+        Self::builtin(range, &TURBO)
+    }
+
+    /// Zero-centered diverging Red-White-Blue ramp over `[-abs_max, +abs_max]` or `range`.
+    #[must_use]
+    pub fn rdbu(range: [f64; 2]) -> Self {
+        Self::builtin(range, &RDBU)
+    }
+
+    /// Zero-centered symmetric Red-White-Blue ramp around `0.0` with extent `abs_max`.
+    #[must_use]
+    pub fn rdbu_symmetric(abs_max: f64) -> Self {
+        let m = abs_max.abs().max(1.0e-12);
+        Self::rdbu([-m, m])
+    }
+
+    /// Cyclic phase-continuous Twilight ramp (periodic endpoints at 0 and 1).
+    #[must_use]
+    pub fn twilight(range: [f64; 2]) -> Self {
+        Self::builtin(range, &TWILIGHT)
+    }
+
+    /// Cyclic phase-continuous Twilight ramp for `[-pi, pi]` radians.
+    #[must_use]
+    pub fn twilight_phase() -> Self {
+        Self::twilight([-std::f64::consts::PI, std::f64::consts::PI])
+    }
+
     fn builtin(range: [f64; 2], stops: &'static [ColorStop]) -> Self {
         Self {
             range,
@@ -470,6 +540,64 @@ impl TransferFunction {
         }
         bytes
     }
+
+    /// 1024-texel `Rgba16Float` lookup table encoded as raw little-endian bytes (`8192` bytes).
+    ///
+    /// Eliminates 8-bit banding on high-dynamic-range acoustic SPL and phase maps while remaining
+    /// natively filterable on Metal, Vulkan, DX12, and WebGPU adapters.
+    #[must_use]
+    pub fn lut_rgba16f_bytes(&self) -> Vec<u8> {
+        let Ok(prepared) = self.prepare() else {
+            return vec![0; LUT_TEXEL_COUNT_HDR * 8];
+        };
+        let mut bytes = Vec::with_capacity(LUT_TEXEL_COUNT_HDR * 8);
+        for i in 0..LUT_TEXEL_COUNT_HDR {
+            let t = f64::from(i as u32) / (LUT_TEXEL_COUNT_HDR - 1) as f64;
+            let color = if self.log_scale {
+                let [lo, hi] = self.range;
+                let value = if lo.is_sign_negative() == hi.is_sign_negative() {
+                    lo + (hi - lo) * t
+                } else {
+                    lo * (1.0 - t) + hi * t
+                };
+                prepared.map(value)
+            } else {
+                prepared.map_linear_position(t)
+            };
+            for c in color {
+                bytes.extend_from_slice(&f32_to_f16_bits(c.clamp(0.0, 1.0)).to_le_bytes());
+            }
+        }
+        bytes
+    }
+}
+
+/// Convert finite `f32` in `[0, 1]` or general float cleanly to IEEE-754 binary16 bits without `unsafe`.
+#[inline]
+#[must_use]
+pub fn f32_to_f16_bits(value: f32) -> u16 {
+    let bits = value.to_bits();
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    let exp = ((bits >> 23) & 0xff) as i32;
+    let frac = bits & 0x007f_ffff;
+    if exp == 255 {
+        if frac != 0 {
+            return sign | 0x7e00;
+        }
+        return sign | 0x7c00;
+    }
+    let unbiased = exp - 127 + 15;
+    if unbiased >= 31 {
+        return sign | 0x7c00;
+    }
+    if unbiased <= 0 {
+        if unbiased < -10 {
+            return sign;
+        }
+        let m = (frac | 0x0080_0000) >> (1 - unbiased);
+        return sign | ((m + 0x1000) >> 13) as u16;
+    }
+    sign | ((unbiased as u16) << 10) | ((frac + 0x1000) >> 13) as u16
 }
 
 #[cfg(test)]

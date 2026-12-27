@@ -11,6 +11,21 @@ struct MaterialKey {
     transfer: Option<TransferFunction>,
     opacity: f32,
     clip_planes: Vec<ClipPlane>,
+    harmonic_bits: (u32, u8, u32, u32, u32),
+}
+
+fn harmonic_bits_for(actor: &crate::Actor) -> (u32, u8, u32, u32, u32) {
+    if actor.phasor_field.is_some() || actor.harmonic_displacement_fields.is_some() {
+        (
+            actor.harmonic_params.phase_rad.to_bits(),
+            actor.harmonic_params.mode as u8,
+            actor.harmonic_params.warp_scale.to_bits(),
+            actor.harmonic_params.spl_floor_db.to_bits(),
+            actor.harmonic_params.p_ref_pa.to_bits(),
+        )
+    } else {
+        (0, 0, 0, 0, 0)
+    }
 }
 
 impl MaterialKey {
@@ -19,6 +34,7 @@ impl MaterialKey {
             && self.transfer.as_ref() == actor.active_transfer()
             && self.opacity == actor.opacity
             && self.clip_planes == actor.clip_planes
+            && self.harmonic_bits == harmonic_bits_for(actor)
     }
 }
 
@@ -83,6 +99,7 @@ impl RenderKey {
                     transfer: actor.active_transfer().cloned(),
                     opacity: actor.opacity,
                     clip_planes: actor.clip_planes.clone(),
+                    harmonic_bits: harmonic_bits_for(actor),
                 })
                 .collect(),
         })
@@ -198,6 +215,33 @@ mod tests {
         mapped.actors[0].color = [f32::NAN; 4];
         mapped.validate_render_state().unwrap();
         assert!(mapped_key.matches(&mapped, camera, [16, 16]).unwrap());
+
+        // Active harmonic_params must invalidate RenderKey::matches when phase/warp change.
+        let phasor_ds = DataSet::surface(
+            "phasor",
+            vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
+            &[[0, 1, 2]],
+        )
+        .with_field(Field::complex("p", vec![[1.0, 0.0]; 3]));
+        let mut harmonic_scene = Scene::new().with_actor(
+            Actor::new(phasor_ds).phasor_by(
+                "p",
+                TransferFunction::viridis([-1.0, 1.0]),
+                crate::shaders::HarmonicUniformParams {
+                    phase_rad: 0.0,
+                    mode: crate::shaders::ComplexDisplayMode::Instantaneous,
+                    warp_scale: 0.0,
+                    ..Default::default()
+                },
+            ),
+        );
+        let h_key = RenderKey::new(&harmonic_scene, camera, [16, 16]).unwrap();
+        assert!(h_key.matches(&harmonic_scene, camera, [16, 16]).unwrap());
+        harmonic_scene.actors[0].harmonic_params.phase_rad = 1.25;
+        assert!(!h_key.matches(&harmonic_scene, camera, [16, 16]).unwrap());
+        harmonic_scene.actors[0].harmonic_params.phase_rad = 0.0;
+        harmonic_scene.actors[0].harmonic_params.warp_scale = 2.0;
+        assert!(!h_key.matches(&harmonic_scene, camera, [16, 16]).unwrap());
     }
 
     #[test]
