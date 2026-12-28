@@ -1,6 +1,6 @@
 [package]
 name = "gpui-ui-kit"
-version = "0.12.2"
+version.workspace = true
 authors.workspace = true
 edition.workspace = true
 rust-version.workspace = true

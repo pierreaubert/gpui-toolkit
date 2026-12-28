@@ -1,9 +1,12 @@
 # GPUI Toolkit Tutorial
 
+* **Date:** 2026-12-28
+* **Version:** 0.12.0
+
 Build **Toolkit Counter**, a native window with a count and an **Increment**
 button. You will create an app, change its UI and behavior, run it, and produce
 an artifact you can share. Choose [Rust](#1-scaffold-an-app) or
-[Python](#12-python-runtime-demo); both implement the same interaction.
+[Python](#12-python-runtime-demo). Both implement the same interaction.
 
 - [Set up your tools](#before-you-start)
 - [Understand the CLI and scaffolder](#which-command-does-what)
@@ -14,7 +17,7 @@ an artifact you can share. Choose [Rust](#1-scaffold-an-app) or
 - [Give an agent a reproducible workflow](#agent-workflow)
 
 Sections 3–11 are optional next steps for themes, layouts, charts, and design
-handoff. Finish the counter first; you do not need every toolkit crate.
+handoff. Finish the counter first. You do not need every toolkit crate.
 
 ## Before you start
 
@@ -50,7 +53,7 @@ rustup show
 ```
 
 Unless a step says otherwise, commands run from this checkout root. The first
-Cargo build downloads dependencies and compiles the native renderer; allow
+Cargo build downloads dependencies and compiles the native renderer, so allow
 more time than for later incremental builds.
 
 ## Which command does what?
@@ -74,7 +77,7 @@ cargo run -p gpui-toolkit-cli -- component ui-kit.button --props
 `cargo run -p gpui-toolkit-cli -- ...` runs the binary named `gpui-toolkit`.
 Arguments after `--` go to that binary. To use the shorter command from any
 directory, install it with `cargo install --path crates/gpui-toolkit-cli`, then
-run `gpui-toolkit --help`. The CLI is optional for running the counter; it is
+run `gpui-toolkit --help`. The CLI is optional for running the counter, and it is
 useful when you start adding components. More commands are in
 [section 15](#15-drive-it-from-the-cli).
 
@@ -105,28 +108,15 @@ projects/
 ```
 
 The generator also writes a project README. The `default` template creates the
-Rust app in this section; `--template python-mobile` instead creates a
+Rust app in this section, whereas `--template python-mobile` instead creates a
 Python-authored iOS/Android project (covered at the end of the mobile section).
 The development CLI's component/page templates are separate.
 `--no-ios --no-android` omits mobile hosts when you only need desktop.
-The generator refuses to overwrite a populated directory; choose a new name
+The generator refuses to overwrite a populated directory. Choose a new name
 when repeating this exercise.
 
-### Align the GPUI dependency
-
-This checkout's generator currently emits an upstream Zed GPUI dependency,
-while the toolkit crates use the renamed GPUI fork. Before building, replace
-**only the `gpui = ...` line** under `[dependencies]` in the generated
-`Cargo.toml` with the value from `[workspace.dependencies]` in the checkout's
-`Cargo.toml`. For this revision it is:
-
-```toml
-gpui = { package = "sotf-gpui-toolkit-gpui", git = "https://github.com/pierreaubert/sotf-3rdparties", version = "0.2.3", default-features = false }
-```
-
-Keep the generated local toolkit paths, platform dependencies, and compatibility
-pins. This makes your view and the toolkit use the same GPUI types. After an
-upgrade, use the current checkout's dependency value instead of an older snippet.
+The generator already pins `gpui` (`sotf-gpui-toolkit-gpui`) and `[patch.crates-io]`
+to match this workspace checkout while keeping local toolkit paths.
 
 Now, from `toolkit-counter/`:
 
@@ -216,8 +206,8 @@ cargo run
 ```
 
 You should see **Count: 0**. Click **Increment** three times: the text becomes
-**Count: 3**. Close and reopen the app: it starts at zero again. State lives in
-the view; persistence is a separate feature you can add later.
+**Count: 3**. Close and reopen the app: it starts at zero again. State stays in
+the view, and persistence is a separate feature you can add later.
 
 The event handler updates the model and calls `cx.notify()` to request another
 render. `on_click_event` accepts `cx.listener`, which reconnects the click to
@@ -477,13 +467,13 @@ When adding a component:
 ## 12. Python Runtime Demo
 
 This path builds the same counter with Python declarations. Python owns state
-and handles events; a Rust/GPUI host draws the native desktop window. You do
+and handles events, while a Rust/GPUI host draws the native desktop window. You do
 not need to write Rust when using a compatible wheel with a bundled host.
 
 ### Install and create the app
 
 Use the matching checkout's Python sources for this tutorial. This checkout
-is 0.11.2; do not silently mix APIs from another release. From the **checkout root**, create a
+is 0.12.0, so do not mix APIs from another release. From the **checkout root**, create a
 sibling directory, separate from the Rust project:
 
 ```bash
@@ -497,15 +487,20 @@ python -c "import gpui_toolkit; print(gpui_toolkit.__version__)"
 ```
 
 This makes the declarations importable without a package build. The final
-command should print `0.11.2`. IR inspection works immediately; to open a
+command should print `0.12.0`. IR inspection works immediately. To open a
 window, build the native host using [the source steps](#python-source-fallback)
 after creating `counter.py` below.
 
 When a matching wheel is available for your platform, you can instead install
-`gpui-toolkit==0.11.2` in the environment and omit `PYTHONPATH`. Check host
-availability with `python -c "from gpui_toolkit.app import _host_binary; print(_host_binary())"`.
+`gpui-toolkit==0.12.0` in the environment and omit `PYTHONPATH`. Check host
+availability with:
+
+```bash
+python -c "from gpui_toolkit.app import _host_binary; print(_host_binary())"
+```
+
 This private helper is a diagnostic, not an API for application code. A path
-means a host was found; `None` means you need the source-built host. Installing
+means a host was found, whereas `None` means you need the source-built host. Installing
 declarations alone does not supply a renderer.
 
 Create **`counter.py`** in this directory:
@@ -570,7 +565,7 @@ find the same virtual environment's packages. On PowerShell, set it with
 
 The button's action reaches `on_action`. Acknowledge the event, update Python
 state, then patch the text node using its stable `id`. The patch's property
-is `text`; `request_id=event.id` connects the update to the originating event.
+is `text`, and `request_id=event.id` connects the update to the originating event.
 To change the app, edit the heading or button label and restart the script.
 For a larger dashboard with charts and a theme picker, continue with the
 [Python dashboard tutorial](crates/gpui-python-runtime/python/tutorial/README.md).
@@ -590,7 +585,7 @@ python ../toolkit-counter-python/counter.py
 ```
 
 Adjust the final script path if you created it elsewhere. On Windows the host
-ends in `.exe`; on PowerShell use `$env:PYTHONPATH`, `$env:GPUI_PYTHON`, and
+ends in `.exe`. On PowerShell use `$env:PYTHONPATH`, `$env:GPUI_PYTHON`, and
 `$env:GPUI_TOOLKIT_HOST` assignments instead of `export`. `PYTHONPATH` deliberately
 uses the matching checkout's declarations, so source-only UI validation can
 also run before the host build succeeds.
@@ -598,7 +593,7 @@ also run before the host build succeeds.
 ## Build and distribute
 
 A release build is the next step after the counter works. Build on each target
-platform; a macOS executable is not a Windows or Linux executable.
+platform, because a macOS executable is not a Windows or Linux executable.
 
 ### Rust desktop
 
@@ -643,14 +638,14 @@ copying the package and host separately. For an offline wheel handoff, download
 it on the intended platform (this command requires that release to exist):
 
 ```bash
-python -m pip download --only-binary=:all: --dest wheelhouse gpui-toolkit==0.11.2
+python -m pip download --only-binary=:all: --dest wheelhouse gpui-toolkit==0.12.0
 ```
 
 Copy `counter.py` and `wheelhouse/` to the destination. There, in a new activated
 virtual environment:
 
 ```bash
-python -m pip install --no-index --find-links wheelhouse gpui-toolkit==0.11.2
+python -m pip install --no-index --find-links wheelhouse gpui-toolkit==0.12.0
 GPUI_PYTHON="$(command -v python)" python counter.py
 ```
 
@@ -660,14 +655,14 @@ host from the matching checkout using the fallback's Cargo command with
 `GPUI_TOOLKIT_HOST` to its absolute installed path. Native libraries must also
 be available on the destination. A wheel or Rust extension by itself is not a
 standalone application installer. A one-click app additionally needs a bundled
-Python runtime, a launcher, assets, and platform packaging/signing; no automatic
+Python runtime, a launcher, assets, and platform packaging or signing. No automatic
 Python application packager is supplied by this tutorial.
 
 ## 13. Mobile Extension
 
 The Rust counter shares `src/app.rs` with its mobile hosts. These builds need
 platform SDKs and signing setup in addition to Rust. Generated Rust mobile
-applications use the default scaffold template below; Python-authored mobile
+applications use the default scaffold template below. Python-authored mobile
 apps use the separate `python-mobile` template at the end of this section and
 embed CPython in the native host instead of spawning a desktop child process.
 
@@ -723,7 +718,7 @@ xcrun simctl launch booted com.example.toolkit.counter
 
 The scaffold's simulator recipe targets ARM64. For Intel Macs, adapt the Rust
 target and Xcode architecture before using it. Device builds appear under
-`ios/build/Release-iphoneos/`; an App Store/TestFlight release additionally needs
+`ios/build/Release-iphoneos/`. An App Store/TestFlight release additionally needs
 an Xcode archive, provisioning, and export. A built `.app` is not an App Store
 submission.
 
@@ -744,7 +739,7 @@ adb shell monkey -p com.example.toolkit.counter -c android.intent.category.LAUNC
 Use an ARM64 device/emulator for this scaffold. `just android-apk` builds and
 stages `libtoolkit_counter.so`, then Gradle creates the debug APK. Install and
 launch it to check the counter. Public distribution requires a release signing
-configuration and an appropriately signed APK/AAB; the debug APK is for local
+configuration and an appropriately signed APK/AAB. The debug APK is for local
 testing. Adjust bundle/application identifiers before publishing your own app.
 
 ### Build a Python mobile app
@@ -766,9 +761,9 @@ just android-apk
 
 The generated `gpui-mobile.toml` owns the app name, bundle identifier, entry
 point, and version shared by iOS and Android. Keep mobile Python inside the
-supported subset: widgets, patches, datasets, and charts; pure-Python modules
-beside `main_app.py`; no subprocesses, runtime downloads, compiled third-party
-wheels, or assumptions about a writable current directory. The toolkit's
+supported subset (widgets, patches, datasets, and charts) and place any extra
+pure-Python modules beside `main_app.py`. Avoid subprocesses, runtime downloads,
+compiled third-party wheels, or assumptions about a writable current directory. The toolkit's
 compiled `_native` extension is cross-built by the staging recipes. Start with
 the [mobile host guide](crates/gpui-python-runtime/mobile/README.md), then use
 the [store checklist](crates/gpui-python-runtime/mobile/STORE.md) for signing,
@@ -791,7 +786,7 @@ Use this loop for most feature work:
 
 The `gpui-toolkit` binary wraps the catalog, templates, themes, health
 checks, and layout tools in one place. All examples below run from the
-workspace root; substitute the installed binary once you run
+workspace root. Substitute the installed binary once you run
 `cargo install --path crates/gpui-toolkit-cli`. Append `--json` to any
 command for a typed `{apiVersion, type, data}` envelope, or `--dense`
 for token-efficient output.
@@ -933,7 +928,7 @@ let _hero = VStack::new()
 ```
 
 The macro form drops the imports, the constructor names, the auto id,
-and the closing-paren accounting; on invalid input the build fails at
+and the closing-paren accounting. On invalid input the build fails at
 the offending token instead of mid-frame.
 
 When a stock component almost fits, eject its source into your tree and
@@ -947,7 +942,7 @@ cargo run -p gpui-toolkit-cli -- eject Button --into ../toolkit-counter/src/vend
 ## Agent workflow
 
 When asked to build an app, deliver a runnable project and an exact launch
-command. Use this sequence from the checkout root; replace the example
+command. Use this sequence from the checkout root, and replace the example
 project path with the user's destination. Follow the repository's own
 approval and contribution rules.
 
@@ -965,24 +960,25 @@ approval and contribution rules.
    Parse the `{apiVersion, type, data}` envelope and the manifest's response
    types. Branch on `type` and `ERR_*` codes, not prose. Success exits 0,
    operational failures exit 1, and CLI usage errors exit 2. A page template
-   is a starting fragment; inspect it before integrating it into the app.
-3. For Rust, preview and generate the project as in section 1. Align the
-   GPUI dependency with this checkout and preserve the generated exports.
-   For Python, create the script and confirm native-host availability as
-   in section 12; the Rust scaffolder does not generate Python projects.
+   is a starting fragment. Inspect it before integrating it into the app.
+3. For Rust, preview and generate the project as in section 1 and preserve the
+   generated exports (`gpui-scaffolder` already aligns the `gpui` dependency
+   with this checkout). For Python desktop scripts, create the script and
+   confirm native-host availability as in section 12. For Python mobile apps,
+   generate a project with `cargo run -p gpui-scaffolder -- <app-name> --output-dir .. --template python-mobile`.
 4. Once a project directory exists, initialize its agent catalog:
 
    ```bash
    cargo run -p gpui-toolkit-cli -- init --dir ../toolkit-counter --json
    ```
 
-   This writes a managed catalog block in the project's `AGENTS.md`; it
-   preserves text outside the block. It does not create the runnable app.
+   This writes a managed catalog block in the project's `AGENTS.md` while
+   preserving text outside the block. It does not create the runnable app.
    For Python, pass the Python project directory instead.
 5. Implement one observable interaction using the documented APIs. Check
    from the generated Rust directory with `cargo check`, or inspect Python
    with `GPUI_TOOLKIT_DUMP_IR=1 python counter.py`. Launch the native window
-   and exercise the interaction; JSON output alone does not prove rendering.
+   and exercise the interaction, because JSON output alone does not prove rendering.
 6. From the toolkit checkout, run diagnostics when investigating toolkit
    health, and inspect the typed result and exit code:
 
@@ -990,13 +986,13 @@ approval and contribution rules.
    cargo run -p gpui-toolkit-cli -- doctor --json
    ```
 
-   `doctor` diagnoses this toolkit checkout; use the generated application's
+   `doctor` diagnoses this toolkit checkout. Use the generated application's
    own Cargo commands to verify the application.
 7. Build the release artifact using the distribution section. Report the
    working directory, exact launch command, resulting artifact paths, and
    what was actually verified. Name any missing SDK or host and the next
    action needed. Distinguish a release executable, a debug APK, and a signed
-   installer; do not report one as another.
+   installer, and do not report one as another.
 
 A useful agent request is:
 

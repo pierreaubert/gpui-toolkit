@@ -1,4 +1,4 @@
-# gpui-d3rs (lib: `d3rs`, version: 0.11.4)
+# gpui-d3rs (lib: `d3rs`, version: 0.12.0)
 
 D3.js-inspired GPU-accelerated plotting library for GPUI.
 
@@ -11,7 +11,7 @@ D3.js-inspired GPU-accelerated plotting library for GPUI.
 - Spinorama speaker measurement visualization
 - Delaunay triangulation
 - Force-directed graphs
-- Read `GPUI.md` at the project root before working on GPUI code
+- Read `../../gpui-skill.md` and `../../AGENTS.md` at the workspace root before working on GPUI code
 
 ## Features
 

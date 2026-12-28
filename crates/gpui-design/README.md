@@ -9,7 +9,8 @@ Defines shape, spacing, interaction, and animation rules that vary per platform 
 | Preset | Platform | Key traits |
 |--------|----------|------------|
 | `DesignSystem::neutral()` | Cross-platform default | Generic `system-ui` font with platform-neutral spacing and controls |
-| `DesignSystem::apple_hig()` | macOS 26 / iOS | Liquid Glass-inspired floating controls, continuous rounded corners, 44px touch targets, fluid spring motion |
+| `DesignSystem::macos()` | macOS desktop | AppKit-aligned 28px touch targets, 13pt base font, continuous rounded corners |
+| `DesignSystem::apple_hig()` | iOS / Apple HIG | Liquid Glass-inspired floating controls, continuous rounded corners, 44px touch targets, fluid spring motion |
 | `DesignSystem::material3()` | Android / ChromeOS | 48px touch targets, card separators, Roboto |
 | `DesignSystem::fluent()` | Windows 11 | 4px control corners, 8px overlay corners, compact Mica/Acrylic-inspired elevation, Segoe UI Variable |
 | `DesignSystem::adwaita()` | GNOME / GTK / Libadwaita | Adwaita Sans, broad rounded controls, accessible pointer/touch sizing |
@@ -44,7 +45,7 @@ let spring  = ds.animation.prefer_spring;     // false (Neutral), true (Apple)
 Enable the `gpui` feature for `DesignSystemState` global and `DesignExt` trait:
 
 ```toml
-gpui-design = { version = "0.6", features = ["gpui"] }
+gpui-design = { path = "../gpui-toolkit/crates/gpui-design", version = "0.12.0", features = ["gpui"] }
 ```
 
 ```rust
@@ -61,7 +62,7 @@ fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoE
 }
 ```
 
-`MiniApp` (from `gpui-ui-kit`) automatically sets the `DesignSystemState` global on startup.
+`MiniApp` (from `gpui-miniapp`) automatically sets the `DesignSystemState` global on startup.
 
 ## Design System vs Theme
 

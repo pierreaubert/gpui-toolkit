@@ -1,6 +1,6 @@
 [package]
 name = "gpui-au"
-version = "0.12.1"
+version.workspace = true
 edition = "2024"
 rust-version.workspace = true
 repository.workspace = true

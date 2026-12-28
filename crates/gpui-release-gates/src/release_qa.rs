@@ -331,7 +331,7 @@ const RELEASE_QA_GATES: &[ReleaseQaGate] = &[
         area: "Crate publishing",
         command: "gpui_release_gates::publish_plan() and cargo publish --dry-run per selected public crate",
         status: ReleaseQaStatus::Passed,
-        evidence: "Wave-1 crates `gpui-layout-expr` and `gpui-profiler` package cleanly at 0.11.8 with zero GPUI or git dependencies; `gpui-ui-kit-macros`, `gpui-pretext`, `gpui-design`, and `gpui-builder` are explicitly sequenced into deferred waves, and GPUI-dependent crates remain source-tag beta.",
+        evidence: "Wave-1 crates `gpui-layout-expr` and `gpui-profiler` package cleanly at 0.12.0 with zero GPUI or git dependencies; `gpui-ui-kit-macros`, `gpui-pretext`, `gpui-design`, and `gpui-builder` are explicitly sequenced into deferred waves, and GPUI-dependent crates remain source-tag beta.",
         release_requirement: "Publish only the reviewed wave-1 crates (`gpui-layout-expr`, `gpui-profiler`), then rerun deferred packages in dependency order; do not imply a registry path for GPUI-dependent crates.",
     },
     ReleaseQaGate {
@@ -537,7 +537,7 @@ pub const fn platform_capability_matrix() -> PlatformCapabilityMatrix {
     PlatformCapabilityMatrix {
         schema_version: PLATFORM_CAPABILITY_MATRIX_SCHEMA_VERSION,
         report_type: PLATFORM_CAPABILITY_MATRIX_REPORT_TYPE,
-        reviewed_on: "2026-12-10",
+        reviewed_on: "2026-12-28",
         platforms: PLATFORM_CAPABILITIES,
     }
 }
@@ -552,7 +552,7 @@ pub const fn release_qa_matrix() -> ReleaseQaMatrix {
     ReleaseQaMatrix {
         schema_version: RELEASE_QA_MATRIX_SCHEMA_VERSION,
         report_type: RELEASE_QA_MATRIX_REPORT_TYPE,
-        reviewed_on: "2026-12-10",
+        reviewed_on: "2026-12-28",
         gates: RELEASE_QA_GATES,
     }
 }
@@ -572,7 +572,7 @@ mod tests {
 
         assert_eq!(matrix.schema_version, RELEASE_QA_MATRIX_SCHEMA_VERSION);
         assert_eq!(matrix.report_type, RELEASE_QA_MATRIX_REPORT_TYPE);
-        assert_eq!(matrix.reviewed_on, "2026-12-10");
+        assert_eq!(matrix.reviewed_on, "2026-12-28");
         assert!(!matrix.gates.is_empty());
 
         for gate in matrix.gates {
@@ -593,7 +593,7 @@ mod tests {
             PLATFORM_CAPABILITY_MATRIX_SCHEMA_VERSION
         );
         assert_eq!(matrix.report_type, PLATFORM_CAPABILITY_MATRIX_REPORT_TYPE);
-        assert_eq!(matrix.reviewed_on, "2026-12-10");
+        assert_eq!(matrix.reviewed_on, "2026-12-28");
 
         for (index, platform) in matrix.platforms.iter().enumerate() {
             assert!(!platform.id.is_empty());
@@ -749,6 +749,8 @@ mod tests {
         let markdown = release_qa_matrix().to_markdown_table();
 
         assert!(markdown.contains(RELEASE_QA_MATRIX_REPORT_TYPE));
+        assert!(markdown.contains("0.12.0"));
+        assert!(!markdown.contains("0.11.8"));
         assert!(markdown.contains("cargo check --workspace --all-targets"));
         assert!(markdown.contains("screen-reader-qa"));
         assert!(markdown.contains("apple-host-contracts"));

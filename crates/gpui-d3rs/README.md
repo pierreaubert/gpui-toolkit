@@ -6,7 +6,7 @@ native GPUI rendering.
 
 [![Crates.io](https://img.shields.io/crates/v/gpui-d3rs)](https://crates.io/crates/gpui-d3rs)
 [![Documentation](https://docs.rs/gpui-d3rs/badge.svg)](https://docs.rs/gpui-d3rs)
-[![License](https://img.shields.io/crates/l/gpui-d3rs)](https://github.com/pierreaubert/soft/gpui-d3rs)
+[![License](https://img.shields.io/crates/l/gpui-d3rs)](https://github.com/pierreaubert/gpui-toolkit)
 
 ## Overview
 
@@ -160,8 +160,8 @@ Add to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-gpui-d3rs = "0.8"
-gpui = { version="0.2.2", git = "https://github.com/zed-industries/zed.git" }
+gpui-d3rs = { git = "https://github.com/pierreaubert/gpui-toolkit", version = "0.12.0" }
+gpui = { package = "sotf-gpui-toolkit-gpui", git = "https://github.com/pierreaubert/sotf-3rdparties", rev = "e2bd32ed1594103ad31a77b79ae078ff0cf8f395", version = "0.2.3", default-features = false }
 ```
 
 ### Basic Example - Linear Scale
@@ -413,16 +413,16 @@ cargo clippy --all-targets
 | d3-color | ✅ Complete | RGB, HSL with interpolation |
 | d3-contour | ✅ Complete | Marching squares, density estimation |
 | d3-delaunay | ✅ Complete | Delaunay triangulation, Voronoi |
-| d3-dispatch | ❌ Not needed | Use GPUI's event system |
+| d3-dispatch | ✅ Complete | `d3rs::dispatch` callback dispatch alongside GPUI's event system |
 | d3-drag | ✅ Complete | Checked renderer-independent drag state for GPUI host events |
 | d3-dsv | ✅ Complete | CSV/TSV parsing (via d3-fetch) |
 | d3-ease | ✅ Complete | All standard easing functions |
 | d3-fetch | ✅ Complete | CSV, TSV, JSON loading |
-| d3-force | 🚧 Planned | Force-directed graphs |
+| d3-force | ✅ Complete | Force-directed graphs (`d3rs::force`) |
 | d3-format | ✅ Complete | Number formatting, SI prefixes |
 | d3-geo | ✅ Complete | Projections, paths, graticules |
 | Cartesian grids | ✅ Complete | Checked renderer-independent vertical/horizontal line and dot layout |
-| d3-hierarchy | 🚧 Planned | Tree layouts |
+| d3-hierarchy | ✅ Complete | Tree, treemap, partition, cluster, and pack layouts (`d3rs::hierarchy`) |
 | d3-interpolate | ✅ Complete | Number, color, transform, zoom |
 | Chart legends | ✅ Complete | Checked renderer-independent title, row/column, symbol, and label layout |
 | d3-path | ✅ Integrated | Path rendering via GPUI |
@@ -430,7 +430,7 @@ cargo clippy --all-targets
 | d3-quadtree | ✅ Complete | 2D spatial indexing |
 | d3-random | ✅ Complete | Random number generators |
 | d3-scale | ✅ Complete | Linear, log scales |
-| d3-scale-chromatic | 🚧 Planned | Color schemes |
+| d3-scale-chromatic | ✅ Complete | Sequential, diverging, and categorical color schemes (`d3rs::color`) |
 | d3-selection | ✅ Complete | Keyed and index-based enter/update/exit joins; GPUI owns DOM-like mutation |
 | d3-shape | ✅ Complete | Lines, areas, arcs, pies, symbols |
 | Chart text layout | ✅ Complete | Checked renderer-independent line, baseline, anchor, wrapping, and rotated-bounds geometry |
@@ -473,7 +473,7 @@ and attach the Criterion artifacts when claiming performance readiness.
 
 ## Contributing
 
-Contributions are welcome! Please see [CONTRIBUTING.md](CONTRIBUTING.md) for guidelines.
+Contributions are welcome! Please see [CONTRIBUTING.md](../../CONTRIBUTING.md) for guidelines.
 
 ## License
 

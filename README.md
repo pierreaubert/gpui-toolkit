@@ -1,5 +1,8 @@
 # gpui-toolkit
 
+* **Date:** 2026-12-28
+* **Version:** 0.12.0
+
 Libraries, examples, and tooling for building GPUI applications with native
 `div()`-based rendering, reusable components, charting primitives, design
 tokens, working on all platforms: macOS, Linux, Windows, iOS, tvOS, Android
@@ -19,7 +22,7 @@ and WASM.
 
 ### Five-minute quickstart
 
-From a clone of this repository (Rust stable plus your platform SDK; see the
+From a clone of this repository (Rust stable plus your platform SDK, see the
 tutorial for the full prerequisites):
 
 ```bash
@@ -45,12 +48,12 @@ just preflight       # validate the Python declarations on the desktop
 just ios-sim         # or: just android-apk
 ```
 
-That is the whole loop — generate, run, package. Everything below and in the
+That is the whole loop: generate, run, package. Everything below and in the
 [tutorial](TUTORIAL.md) expands on it.
 
 The tutorial explains prerequisites, the difference between `gpui-toolkit`
 (the catalog and development CLI) and `gpui-scaffolder` (the project generator),
-and [what to distribute](TUTORIAL.md#build-and-distribute). Start with desktop;
+and [what to distribute](TUTORIAL.md#build-and-distribute). Start with desktop, while
 [mobile builds](TUTORIAL.md#13-mobile-extension) cover both the Rust app and
 Python apps packaged with embedded CPython hosts.
 
@@ -97,7 +100,7 @@ functions, clip planes and transparency, volume raycasting, WGSL shaders,
 1080p PNG/MP4 movies, an interactive viewer with a live cutting plane).
 From Python, `gpui_toolkit.mesh` builds structured grids and runs the
 same filters natively. Demos include a PC-fan airflow, an optimised
-speaker port, and a necking bar; see `crates/gpui-scene3d/README.md`.
+speaker port, and a necking bar. See `crates/gpui-scene3d/README.md`.
 
 ## Explore the toolkit
 
@@ -119,13 +122,13 @@ directivity, contours, and interactive 3D surface and sphere views.
 
 [Browse the generated snapshot gallery and live WASM demos →](https://gpui-toolkit.spinorama.org/)
 
-The gallery is built with `just demo-site`; `just wasm-gallery` additionally
+The gallery is built with `just demo-site`, and `just wasm-gallery` additionally
 captures every query-addressable section in the showcase applications.
 
 This is pre-1.0 software with a deliberately narrow crates.io surface. The
 first registry wave is `gpui-layout-expr` and `gpui-profiler` (with
 `gpui-ui-kit-macros` and `gpui-pretext` queued for wave 2 once wave-1
-predecessors land on crates.io); GPUI-dependent crates are distributed as
+predecessors land on crates.io), while GPUI-dependent crates are distributed as
 source beta. See [RELEASE.md](./RELEASE.md) for exact lanes and guarantees.
 
 ## Examples
@@ -183,7 +186,6 @@ Two open source examples:
 | Path | Purpose |
 | --- | --- |
 | [figma/](./crates/figma/) | Figma-to-GPUI design-system rules and Code Connect mappings. |
-| [MIGRATION.md](./MIGRATION.md) | Migration notes for moving toolkit code out of the larger SOTF workspace. |
 | [CONTRIBUTING.md](./CONTRIBUTING.md) | Contribution, testing, public API, and vendored-code workflow. |
 | [SECURITY.md](./SECURITY.md) | Supported versions and private vulnerability reporting. |
 | [SUPPORT.md](./SUPPORT.md) | Support scope and issue-report requirements. |
@@ -193,13 +195,13 @@ Two open source examples:
 
 ## GPUI Version
 
-This workspace is currently on the `0.11.x` GPUI toolkit line and vendors GPUI
+This workspace is currently on the `0.12.x` GPUI toolkit line and vendors GPUI
 from Zed `v1.25.2`, as recorded in the GPUI snapshot provenance.
 
 The workspace uses local path dependencies for toolkit crates and git
 dependencies on the consolidated `sotf-3rdparties` snapshot repository for
 the history-free vendored GPUI platform crates (mirrored at
-`../sotf-3rdparties/gpui/crates/` in a full checkout); the source-origin
+`../sotf-3rdparties/gpui/crates/` in a full checkout). The source-origin
 gate rejects dependencies that still resolve from `zed-industries/zed.git`.
 
 ## Common Commands
@@ -225,7 +227,7 @@ just qa-gpui-obvious
 
 The full QA suite is `just qa`. It runs coverage, property tests, visual
 checks, performance sampling, and the existing smoke tests.
-On Linux it runs host and WGPU checks; macOS adds the Apple-specific visual and
+On Linux it runs host and WGPU checks, whereas macOS adds the Apple-specific visual and
 Metal lanes. Windows and Apple targets are not run on Linux.
 
 Common commands:
@@ -244,7 +246,7 @@ Performance baselines are selected by OS, architecture, CPU, GPU, and Rust
 host triple. The repository includes the existing macOS M4 Pro baseline and a
 Linux x86-64 Threadripper baseline. Comparisons require matching benchmark
 configuration and Rust compiler series. An unrecognized machine fails with an
-instruction to capture its own baseline; it never overwrites another host's.
+instruction to capture its own baseline, and it never overwrites another host's.
 
 Update the committed performance baseline after intentional improvements:
 
@@ -257,9 +259,9 @@ including on a Windows 11 x86-64 machine. Commit the generated JSON under
 `qa/perf/baselines/`. Capture on an idle machine, review the source revision and
 dirty-worktree metadata, and rerun `just qa-perf` to verify the comparison.
 
-See [`qa.md`](./qa.md) for the detailed coverage and non-regression plan, and
-[`docs/safety.md`](./docs/safety.md) for the enforced unsafe-Rust boundaries
-and review requirements.
+See [`SPECS.md`](./SPECS.md#annex-b-workspace-verification-lanes) for the
+workspace verification lanes, and [`reviews/safety.md`](./reviews/safety.md)
+for the enforced unsafe-Rust boundaries and review requirements.
 
 If the pinned Rust toolchain is unavailable locally, use an installed toolchain
 explicitly:
@@ -320,13 +322,13 @@ cargo install --path crates/gpui-toolkit-cli
 
 Every command honors `--json` with a typed `{apiVersion, type, data}`
 envelope and stable `ERR_*` error codes, so agents can drive the CLI
-without scraping `--help`; `manifest --json` describes every command,
+without scraping `--help`. `manifest --json` describes every command,
 its response types and exit codes, flags, and examples in one payload.
 `--dense` switches to token-efficient output. The companion `layout!`
 proc macro (in `gpui-ui-kit-macros`) expands the same layout
 expressions at compile time. Projects customize the CLI with a
 `toolkit.toml` file (custom layout components, tracker URL, extra
-upgrade rules); `doctor` reports whether it parses. See
+upgrade rules), and `doctor` reports whether it parses. See
 [TUTORIAL.md](./TUTORIAL.md) for a guided walkthrough.
 
 ## Demos
@@ -346,7 +348,7 @@ Individual recipes are available as `just demo-ui-kit`, `just demo-d3rs`,
 `just demo-px`, `just demo-builder`, `just demo-component-lab`,
 `just demo-audio-kit`, `just demo-python`, and `just demo-themes`.
 
-The Spinorama demos live in the sibling AutoEQ workspace. Build them there
+The Spinorama demos are maintained in the sibling AutoEQ workspace. Build them there
 with `just demo-d3rs-spinorama` or `just demo-px-spinorama`.
 
 ## Examples
@@ -383,7 +385,7 @@ not impose a native capture backend or operating-system permission model.
 
 ## iOS
 
-The iOS showcase lives in [crates/gpui-showcase/ios](./crates/gpui-showcase/ios/).
+The iOS showcase resides in [crates/gpui-showcase/ios](./crates/gpui-showcase/ios/).
 It builds the Rust static library and links it into the bundled Swift
 `GPUIShowcase.xcodeproj`.
 
@@ -436,7 +438,7 @@ the Rust library artifacts and copy them next to the mobile showcase assets.
 
 ## Android
 
-The Android showcase lives in
+The Android showcase resides in
 [crates/gpui-showcase/android](./crates/gpui-showcase/android/). It builds
 the Rust shared library with cargo-ndk and links it into the Gradle host
 app (`org.spinorama.gpui.showcase`). Install the prerequisites first:
@@ -467,7 +469,7 @@ just android-run
 `just qa-android-emulator` additionally drives the installed app on an
 emulator: navigation, pixel capture, and native accessibility-tree
 export. SDK/NDK/Java homes default to the Homebrew command-line tools,
-NDK 27.2.12479018, and the Android Studio runtime; override with
+NDK 27.2.12479018, and the Android Studio runtime. Override them with
 `ANDROID_HOME`/`ANDROID_SDK_ROOT`, `ANDROID_NDK_VERSION`, and
 `JAVA_HOME`.
 

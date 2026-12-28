@@ -148,7 +148,13 @@ fn lookup_preset(id: &str) -> Result<BuiltInThemePreset, ToolkitError> {
 /// intermediate `serde_json::Value` maps.
 #[derive(Serialize)]
 struct StyleDictionaryDocument<'a> {
-    color: Vec<StyleDictionaryEntry<'a>>,
+    presets: [StyleDictionaryPreset<'a>; 1],
+}
+
+#[derive(Serialize)]
+struct StyleDictionaryPreset<'a> {
+    preset_id: &'a str,
+    tokens: Vec<StyleDictionaryEntry<'a>>,
 }
 
 #[derive(Serialize)]
@@ -156,7 +162,6 @@ struct StyleDictionaryEntry<'a> {
     name: &'a str,
     path: &'a [String],
     value: &'a str,
-    #[serde(rename = "type")]
     token_type: &'a str,
 }
 
@@ -167,15 +172,18 @@ fn render_preset(preset: BuiltInThemePreset) -> Result<(String, usize), ToolkitE
     let tokens = theme.style_dictionary_tokens();
     let token_count = tokens.len();
     let doc = StyleDictionaryDocument {
-        color: tokens
-            .iter()
-            .map(|token| StyleDictionaryEntry {
-                name: &token.name,
-                path: &token.path,
-                value: &token.value,
-                token_type: &token.token_type,
-            })
-            .collect(),
+        presets: [StyleDictionaryPreset {
+            preset_id: preset.id(),
+            tokens: tokens
+                .iter()
+                .map(|token| StyleDictionaryEntry {
+                    name: &token.name,
+                    path: &token.path,
+                    value: &token.value,
+                    token_type: &token.token_type,
+                })
+                .collect(),
+        }],
     };
     let json = serde_json::to_string_pretty(&doc)
         .map_err(|error| ToolkitError::new(ErrorCode::Unknown, error.to_string()))?;

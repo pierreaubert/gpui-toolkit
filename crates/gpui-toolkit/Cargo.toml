@@ -16,19 +16,26 @@ workspace = true
 
 [features]
 default = ["ui", "release-gates"]
+layout-expr = ["dep:gpui-layout-expr"]
 ui = [
     "dep:gpui-builder",
     "dep:gpui-design",
     "dep:gpui-keybinding",
+    "layout-expr",
     "dep:gpui-pretext",
     "dep:gpui-ui-kit",
     "dep:gpui-ui-kit-macros",
 ]
 audio = ["ui", "dep:gpui-audio-kit"]
 charts-core = ["dep:gpui-d3rs", "dep:gpui-px"]
+mesh = ["dep:gpui-mesh"]
+dataset-transformation = ["mesh", "dep:gpui-dataset-transformation"]
+scene3d = ["mesh", "dep:gpui-scene3d"]
+charts-3d = ["mesh", "dataset-transformation", "scene3d"]
 charts = [
     "ui",
     "charts-core",
+    "charts-3d",
     "gpui-d3rs/default",
     "gpui-px/default",
 ]
@@ -44,6 +51,7 @@ design-tools = ["dep:gpui-design-tools"]
 scaffolder = ["dep:gpui-scaffolder"]
 component-lab = ["dep:gpui-component-lab"]
 python-runtime = ["dep:gpui-python-runtime"]
+toolkit-cli = ["dep:gpui-toolkit-cli"]
 tooling = [
     "profiler",
     "miniapp",
@@ -51,32 +59,65 @@ tooling = [
     "scaffolder",
     "component-lab",
     "python-runtime",
+    "toolkit-cli",
 ]
 au = ["dep:gpui-au"]
 ios = ["dep:gpui-ios"]
-platform = ["au", "ios"]
+android = ["dep:gpui-android"]
+foreign-parent = ["dep:gpui-foreign-parent"]
+macos-platform-view = ["dep:gpui-macos-platform-view"]
+linux-foreign = ["dep:gpui-linux-foreign"]
+win-foreign = ["dep:gpui-win-foreign"]
+web-foreign = ["dep:gpui-web-foreign"]
+platform = [
+    "au",
+    "ios",
+    "android",
+    "foreign-parent",
+    "macos-platform-view",
+    "linux-foreign",
+    "win-foreign",
+    "web-foreign",
+]
 release-gates = ["dep:gpui-release-gates"]
 all = ["core", "tooling", "platform", "release-gates"]
 
 [dependencies]
 gpui-release-gates = { workspace = true, optional = true }
+gpui-android = { workspace = true, optional = true }
 gpui-audio-kit = { workspace = true, optional = true }
 gpui-builder = { workspace = true, optional = true }
 gpui-component-lab = { workspace = true, optional = true }
 gpui-d3rs = { workspace = true, default-features = false, optional = true }
+gpui-dataset-transformation = { workspace = true, optional = true }
 gpui-design = { workspace = true, optional = true }
 gpui-design-tools = { workspace = true, optional = true }
+gpui-foreign-parent = { workspace = true, optional = true }
 gpui-ios = { workspace = true, optional = true }
 gpui-keybinding = { workspace = true, optional = true }
+gpui-layout-expr = { workspace = true, optional = true }
+gpui-mesh = { workspace = true, optional = true }
 gpui-miniapp = { workspace = true, optional = true }
 gpui-pretext = { workspace = true, optional = true }
 gpui-profiler = { workspace = true, optional = true }
 gpui-px = { workspace = true, default-features = false, optional = true }
 gpui-python-runtime = { workspace = true, optional = true }
 gpui-scaffolder = { workspace = true, optional = true }
+gpui-scene3d = { workspace = true, default-features = false, optional = true }
 gpui-themes = { workspace = true, optional = true }
+gpui-toolkit-cli = { workspace = true, optional = true }
 gpui-ui-kit = { workspace = true, optional = true }
 gpui-ui-kit-macros = { workspace = true, optional = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 gpui-au = { workspace = true, optional = true }
+gpui-macos-platform-view = { workspace = true, optional = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+gpui-linux-foreign = { workspace = true, optional = true }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+gpui-win-foreign = { workspace = true, optional = true }
+
+[target.'cfg(target_family = "wasm")'.dependencies]
+gpui-web-foreign = { workspace = true, optional = true }

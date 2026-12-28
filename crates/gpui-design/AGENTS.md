@@ -1,7 +1,7 @@
 # gpui-design
 
-Platform-adaptive design system (Apple HIG, Material 3, Fluent, Adwaita,
-Breeze, Carbon, and Neutral).
+Platform-adaptive design system (Neutral, macOS, Apple HIG, Material 3,
+Fluent, Adwaita, Breeze, and Carbon).
 
 ## Architecture
 
@@ -22,9 +22,9 @@ Pure data types only — no rendering code, no framework dependencies. Platform 
 
 ## Key Public API
 
-- `DesignSystem::{neutral, apple_hig, material3, fluent, adwaita, breeze, carbon}()` — preset constructors
+- `DesignSystem::{neutral, macos, apple_hig, material3, fluent, adwaita, breeze, carbon}()` — preset constructors
 - `DesignSystem::platform_default()` — auto-selects based on `target_os`
-- `DesignLanguage` enum — all seven preset languages
+- `DesignLanguage` enum — all eight preset languages
 - With `gpui` feature: `DesignSystemState` global + `DesignExt` trait (`cx.design()`)
 
 ## Features
@@ -41,6 +41,6 @@ cargo check -p gpui-design --features gpui
 ## Important Notes
 
 - Design System handles shape/spacing/animation; Theme handles colors — the two are independent
-- `MiniApp` (from `gpui-ui-kit`) automatically sets `DesignSystemState` on startup
+- `MiniApp` (from `gpui-miniapp`) automatically sets `DesignSystemState` on startup
 - All values are `f32` pixel values, ready for direct use in GPUI `px()` calls
 - Serializable via serde for persistence

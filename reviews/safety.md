@@ -12,20 +12,32 @@ and other audited dependencies may use unsafe code internally.
 ## Audited boundaries
 
 Unsafe Rust is permitted only where first-party code translates between Rust
-and a native platform ABI. The current directory boundaries are:
+and a native platform ABI. The current 8 directory boundaries are:
 
 - `crates/gpui-android/`
 - `crates/gpui-au/`
 - `crates/gpui-ios/`
+- `crates/gpui-linux-foreign/`
 - `crates/gpui-showcase/android/`
 - `crates/gpui-showcase/ios/`
 - `crates/gpui-showcase/tvos/`
+- `crates/gpui-win-foreign/`
 
-The macOS camera authorization shim in
-`crates/gpui-ui-kit/examples/qr_debug/misc.rs` is the only file-level
-exception. `crates/gpui-scaffolder/src/lib.rs` may contain FFI attributes as
-generated source text, but its executable code remains protected by
-`#![forbid(unsafe_code)]`.
+The 9 file-level FFI, Metal interop, AppKit, and `mmap` boundaries are:
+
+- `crates/gpui-d3rs/src/mesh/gpu/metal_backend.rs`
+- `crates/gpui-d3rs/src/vello2d/metal_draw.rs`
+- `crates/gpui-foreign-parent/src/ffi.rs`
+- `crates/gpui-macos-platform-view/src/lib.rs`
+- `crates/gpui-macos-platform-view/src/host.rs`
+- `crates/gpui-macos-platform-view/examples/below_gpui.rs`
+- `crates/gpui-python-runtime/mobile/android/src/lib.rs`
+- `crates/gpui-python-runtime/mobile/ios/src/lib.rs`
+- `crates/gpui-python-runtime/src/dataset_frames.rs`
+
+`crates/gpui-scaffolder/src/lib.rs` is allowlisted only as a generated-template
+text entry so it can emit FFI attributes as Rust source strings while its own
+executable code stays protected by `#![forbid(unsafe_code)]`.
 
 The executable allowlist in `scripts/qa_unsafe_policy.py` is authoritative.
 Keeping it narrower than an entire product or utility crate makes additions

@@ -676,7 +676,10 @@ fn test_style_dictionary_tokens_round_trip() {
 
     let json = theme.to_style_dictionary_json().unwrap();
     let value: serde_json::Value = serde_json::from_str(&json).unwrap();
-    let colors = value.get("color").and_then(|c| c.as_array()).unwrap();
+    let presets = value.get("presets").and_then(|p| p.as_array()).unwrap();
+    assert_eq!(presets.len(), 1);
+    assert_eq!(presets[0]["preset_id"], "nord");
+    let colors = presets[0].get("tokens").and_then(|c| c.as_array()).unwrap();
     assert_eq!(colors.len(), tokens.len());
     for entry in colors {
         let name = entry.get("name").and_then(|n| n.as_str()).unwrap();
@@ -686,13 +689,13 @@ fn test_style_dictionary_tokens_round_trip() {
             token.value
         );
         assert_eq!(
-            entry.get("type").and_then(|v| v.as_str()).unwrap(),
+            entry.get("token_type").and_then(|v| v.as_str()).unwrap(),
             token.token_type
         );
     }
-    let back: Vec<super::token_export::ThemeDesignToken> =
-        serde_json::from_value(serde_json::json!(tokens)).unwrap();
-    assert_eq!(back, tokens);
+    let roundtrip_tokens: Vec<super::token_export::ThemeDesignToken> =
+        serde_json::from_value(presets[0]["tokens"].clone()).unwrap();
+    assert_eq!(roundtrip_tokens, tokens);
 }
 
 #[test]
@@ -882,7 +885,10 @@ fn test_style_dictionary_json_includes_alpha_hex_and_matches_tokens() {
     theme.accent = Color::new(0x12, 0x34, 0x56, 0x80);
     let json = theme.to_style_dictionary_json().unwrap();
     let doc: serde_json::Value = serde_json::from_str(&json).unwrap();
-    let colors = doc["color"].as_array().unwrap();
+    let presets = doc["presets"].as_array().unwrap();
+    assert_eq!(presets.len(), 1);
+    assert_eq!(presets[0]["preset_id"], "dark");
+    let colors = presets[0]["tokens"].as_array().unwrap();
     let tokens = theme.style_dictionary_tokens();
     assert_eq!(colors.len(), tokens.len());
     let accent = colors
@@ -890,7 +896,76 @@ fn test_style_dictionary_json_includes_alpha_hex_and_matches_tokens() {
         .find(|entry| entry["name"] == "color.accent")
         .unwrap();
     assert_eq!(accent["value"], "#12345680");
-    assert_eq!(accent["type"], "color");
+    assert_eq!(accent["token_type"], "color");
+}
+
+#[test]
+fn test_style_dictionary_json_interoperates_with_design_tools() {
+    use gpui_design_tools::{
+        DesignTokenFormat, diff_design_tokens, import_design_tokens, validate_design_tokens,
+    };
+
+    for &preset in BuiltInThemePreset::all() {
+        let json = EditorTheme::preset(preset)
+            .to_style_dictionary_json()
+            .unwrap();
+        let imported =
+            import_design_tokens(&json, DesignTokenFormat::StyleDictionaryJson).unwrap();
+        assert_eq!(imported.preset_count, 1);
+        assert_eq!(imported.token_count, 20);
+        assert_eq!(imported.raw["presets"][0]["preset_id"], preset.id());
+
+        let report =
+            validate_design_tokens(&json, DesignTokenFormat::StyleDictionaryJson, false).unwrap();
+        assert!(
+            report.passed,
+            "validation failed for {}: {:?}",
+            preset.id(),
+            report.findings
+        );
+        assert_eq!(report.preset_count, 1);
+        assert_eq!(report.token_count, 20);
+    }
+
+    let base = EditorTheme::dark();
+    let old_json = base.to_style_dictionary_json().unwrap();
+    let unchanged =
+        diff_design_tokens(&old_json, &old_json, DesignTokenFormat::StyleDictionaryJson).unwrap();
+    assert!(unchanged.is_empty());
+
+    let mut modified = base;
+    modified.accent = Color::from_hex(0xff5500);
+    let new_json = modified.to_style_dictionary_json().unwrap();
+    let diff =
+        diff_design_tokens(&old_json, &new_json, DesignTokenFormat::StyleDictionaryJson).unwrap();
+    assert!(diff.is_breaking());
+    assert!(diff.added.is_empty());
+    assert!(diff.removed.is_empty());
+    assert_eq!(diff.changed.len(), 1);
+    assert_eq!(diff.changed[0].id, "dark/color.accent");
+    assert_eq!(diff.changed[0].new_value, "#ff5500");
+
+    // Blank, punctuation-only, and non-ASCII names still emit a valid non-empty preset_id.
+    for (raw_name, expected_id) in [
+        ("", "custom-theme"),
+        ("   ", "custom-theme"),
+        ("!!!", "custom-theme"),
+        ("🎨", "custom-theme"),
+        ("My Custom Theme", "my-custom-theme"),
+    ] {
+        let mut custom = EditorTheme::dark();
+        custom.name = raw_name.to_string();
+        let json = custom.to_style_dictionary_json().unwrap();
+        let imported =
+            import_design_tokens(&json, DesignTokenFormat::StyleDictionaryJson).unwrap();
+        assert_eq!(imported.preset_count, 1);
+        assert_eq!(imported.token_count, 20);
+        assert_eq!(imported.raw["presets"][0]["preset_id"], expected_id);
+
+        let report =
+            validate_design_tokens(&json, DesignTokenFormat::StyleDictionaryJson, false).unwrap();
+        assert!(report.passed);
+    }
 }
 
 #[test]

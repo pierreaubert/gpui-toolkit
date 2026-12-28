@@ -55,8 +55,8 @@ object with this schema:
   "report_type": "gpui-design-token-validation",
   "passed": true,
   "findings": [],
-  "preset_count": 4,
-  "token_count": 128,
+  "preset_count": 8,
+  "token_count": 520,
   "conformance_markdown": ""
 }
 ```

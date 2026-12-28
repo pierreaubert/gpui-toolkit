@@ -2588,7 +2588,7 @@ dependencies = [
 
 [[package]]
 name = "gpui-au"
-version = "0.12.1"
+version = "0.12.0"
 dependencies = [
  "anyhow",
  "core-foundation 0.10.1",
@@ -2612,7 +2612,7 @@ dependencies = [
 
 [[package]]
 name = "gpui-audio-kit"
-version = "0.12.1"
+version = "0.12.0"
 dependencies = [
  "criterion",
  "gpui-d3rs",
@@ -2668,7 +2668,7 @@ dependencies = [
 
 [[package]]
 name = "gpui-d3rs"
-version = "0.12.1"
+version = "0.12.0"
 dependencies = [
  "approx",
  "bytemuck",
@@ -2730,7 +2730,7 @@ dependencies = [
 
 [[package]]
 name = "gpui-design"
-version = "0.12.2"
+version = "0.12.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -2817,7 +2817,7 @@ version = "0.12.0"
 
 [[package]]
 name = "gpui-linux-foreign"
-version = "0.12.1"
+version = "0.12.0"
 dependencies = [
  "gpui-foreign-parent",
  "log",
@@ -3051,7 +3051,7 @@ dependencies = [
 
 [[package]]
 name = "gpui-scene3d"
-version = "0.12.1"
+version = "0.12.0"
 dependencies = [
  "bytemuck",
  "criterion",
@@ -3135,9 +3135,10 @@ dependencies = [
 
 [[package]]
 name = "gpui-themes"
-version = "0.12.1"
+version = "0.12.0"
 dependencies = [
  "gpui-design",
+ "gpui-design-tools",
  "gpui-miniapp",
  "gpui-ui-kit",
  "serde",
@@ -3149,15 +3150,22 @@ dependencies = [
 name = "gpui-toolkit"
 version = "0.12.0"
 dependencies = [
+ "gpui-android",
  "gpui-au",
  "gpui-audio-kit",
  "gpui-builder",
  "gpui-component-lab",
  "gpui-d3rs",
+ "gpui-dataset-transformation",
  "gpui-design",
  "gpui-design-tools",
+ "gpui-foreign-parent",
  "gpui-ios",
  "gpui-keybinding",
+ "gpui-layout-expr",
+ "gpui-linux-foreign",
+ "gpui-macos-platform-view",
+ "gpui-mesh",
  "gpui-miniapp",
  "gpui-pretext",
  "gpui-profiler",
@@ -3165,9 +3173,13 @@ dependencies = [
  "gpui-python-runtime",
  "gpui-release-gates",
  "gpui-scaffolder",
+ "gpui-scene3d",
  "gpui-themes",
+ "gpui-toolkit-cli",
  "gpui-ui-kit",
  "gpui-ui-kit-macros",
+ "gpui-web-foreign",
+ "gpui-win-foreign",
 ]
 
 [[package]]
@@ -3188,7 +3200,7 @@ dependencies = [
 
 [[package]]
 name = "gpui-ui-kit"
-version = "0.12.2"
+version = "0.12.0"
 dependencies = [
  "block2 0.6.2",
  "criterion",

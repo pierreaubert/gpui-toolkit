@@ -1,6 +1,8 @@
+use super::built_in_theme_preset::BuiltInThemePreset;
 use super::editor_theme::EditorTheme;
-use super::misc::Color;
+use super::misc::{Color, slugify_theme_name};
 use serde::{Deserialize, Serialize, Serializer};
+use std::borrow::Cow;
 use std::fmt::{self, Write as _};
 
 /// A single design token in Style Dictionary shape.
@@ -86,13 +88,18 @@ struct StyleDictionaryJsonEntry {
     name: ColorTokenName,
     path: [&'static str; 2],
     value: HexColor,
-    #[serde(rename = "type")]
     token_type: &'static str,
 }
 
 #[derive(Serialize)]
+struct StyleDictionaryJsonPreset {
+    preset_id: Cow<'static, str>,
+    tokens: [StyleDictionaryJsonEntry; 20],
+}
+
+#[derive(Serialize)]
 struct StyleDictionaryJsonDoc {
-    color: [StyleDictionaryJsonEntry; 20],
+    presets: [StyleDictionaryJsonPreset; 1],
 }
 
 /// MUI-style token alias (`alias` -> theme field key).
@@ -194,6 +201,12 @@ impl EditorTheme {
     /// Serialize core tokens as Style Dictionary JSON without intermediate
     /// `serde_json::Value` trees or per-token heap allocations.
     pub fn to_style_dictionary_json(&self) -> Result<String, serde_json::Error> {
+        let preset_id = BuiltInThemePreset::from_id(&self.name)
+            .map(BuiltInThemePreset::id)
+            .map_or_else(
+                || Cow::Owned(slugify_theme_name(&self.name)),
+                Cow::Borrowed,
+            );
         let pairs = self.sorted_core_token_pairs();
         let entries = pairs.map(|(key, color)| StyleDictionaryJsonEntry {
             name: ColorTokenName(key),
@@ -201,7 +214,12 @@ impl EditorTheme {
             value: HexColor(color),
             token_type: "color",
         });
-        serde_json::to_string_pretty(&StyleDictionaryJsonDoc { color: entries })
+        serde_json::to_string_pretty(&StyleDictionaryJsonDoc {
+            presets: [StyleDictionaryJsonPreset {
+                preset_id,
+                tokens: entries,
+            }],
+        })
     }
 
     /// Export core colors as CSS custom properties under `:root`.

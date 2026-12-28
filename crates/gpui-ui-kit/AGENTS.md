@@ -1,8 +1,8 @@
-# gpui-ui-kit (lib: `gpui_ui_kit`, version: 0.11.3)
+# gpui-ui-kit (lib: `gpui_ui_kit`, version: 0.12.0)
 
 Reusable UI component library for the GPUI framework.
 
-Read `GPUI.md` at the project root before working on GPUI code.
+Read `../../gpui-skill.md` and `../../AGENTS.md` at the workspace root before working on GPUI code.
 
 ## Key Components
 

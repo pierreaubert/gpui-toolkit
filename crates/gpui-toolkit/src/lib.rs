@@ -10,20 +10,33 @@
 //! (`publish = false`; see `gpui-release-gates` docs for the publish story).
 //! Its feature sets define the public boundary used by release QA:
 //!
-//! - `ui` (default): UI components, design, layout, text, and keybindings.
+//! - `ui` (default): UI components, design, layout, `layout-expr`, text, and
+//!   keybindings (`layout-expr` is also available standalone).
 //! - `release-gates` (default): re-exports the dependency-free
 //!   `gpui-release-gates` metadata; omitted under `default-features = false`.
-//! - `audio`, `charts`, `charts-core`, and `themes`: opt-in product surfaces.
-//!   `charts-core` exposes `gpui-d3rs` and `gpui-px` without GPU/Vello/3D
-//!   defaults; `charts` retains the full WGPU-backed defaults.
+//! - `audio`, `charts`, `charts-core`, `charts-3d`, and `themes`: opt-in
+//!   product surfaces. `charts-core` exposes `gpui-d3rs` and `gpui-px` without
+//!   GPU/Vello/3D defaults; `charts-3d` exposes `mesh` (`gpui-mesh`),
+//!   `dataset-transformation` (`gpui-dataset-transformation`), and `scene3d`
+//!   (`gpui-scene3d` with default features disabled); `charts` retains the full
+//!   WGPU-backed 2D/3D defaults.
 //! - `core`: compatibility aggregate containing `ui`, `audio`, `charts`, and
 //!   `themes`.
 //! - `profiler`, `miniapp`, `design-tools`, `scaffolder`, `component-lab`,
-//!   and `python-runtime`: individual opt-in support crates, also grouped
-//!   under the backwards-compatible `tooling` umbrella.
-//! - `au` (macOS-only) and `ios`: target-specific platform integration crates,
-//!   also grouped under `platform`.
+//!   `python-runtime`, and `toolkit-cli`: individual opt-in support crates,
+//!   also grouped under the backwards-compatible `tooling` umbrella.
+//! - `au` (macOS), `ios`, `android`, `foreign-parent`, `macos-platform-view`
+//!   (macOS), `linux-foreign` (Linux), `win-foreign` (Windows), and
+//!   `web-foreign` (WASM): platform and foreign-parent integration crates,
+//!   grouped under `platform`.
 //! - `all`: every aggregate feature.
+//!
+//! Application shells (`gpui-hello-web`, `gpui-showcase`) and mobile host
+//! wrappers (`gpui-showcase-ios`, `gpui-showcase-tvos`,
+//! `gpui-showcase-android`, `gpui-python-mobile-ios`,
+//! `gpui-python-mobile-android`) are binary/host-bundle crates rather than
+//! reusable Rust libraries and remain intentionally excluded from
+//! `gpui-toolkit` re-exports.
 //!
 //! Release-QA metadata (`crate_stability_manifest`, `release_qa_matrix`, …)
 //! lives in [`gpui_release_gates`](https://github.com/pierreaubert/gpui-toolkit)
@@ -104,6 +117,8 @@ pub use gpui_release_gates::{
     VendoredPatchStatus, sotf_third_parties_dir, vendored_patch_manifest, vendored_patches,
 };
 
+#[cfg(feature = "android")]
+pub use gpui_android;
 #[cfg(all(feature = "au", target_os = "macos"))]
 pub use gpui_au;
 #[cfg(feature = "audio")]
@@ -114,16 +129,26 @@ pub use gpui_builder;
 pub use gpui_component_lab;
 #[cfg(feature = "charts-core")]
 pub extern crate d3rs as gpui_d3rs;
+#[cfg(feature = "dataset-transformation")]
+pub use gpui_dataset_transformation;
 #[cfg(feature = "ui")]
 pub use gpui_design;
 #[cfg(feature = "design-tools")]
 pub use gpui_design_tools;
-
+#[cfg(feature = "foreign-parent")]
+pub use gpui_foreign_parent;
 #[cfg(feature = "ios")]
 pub use gpui_ios;
-
 #[cfg(feature = "ui")]
 pub use gpui_keybinding;
+#[cfg(feature = "layout-expr")]
+pub use gpui_layout_expr;
+#[cfg(all(feature = "linux-foreign", target_os = "linux"))]
+pub use gpui_linux_foreign;
+#[cfg(all(feature = "macos-platform-view", target_os = "macos"))]
+pub use gpui_macos_platform_view;
+#[cfg(feature = "mesh")]
+pub use gpui_mesh;
 #[cfg(feature = "miniapp")]
 pub use gpui_miniapp;
 #[cfg(feature = "ui")]
@@ -136,9 +161,17 @@ pub use gpui_px;
 pub use gpui_python_runtime;
 #[cfg(feature = "scaffolder")]
 pub use gpui_scaffolder;
+#[cfg(feature = "scene3d")]
+pub use gpui_scene3d;
 #[cfg(feature = "themes")]
 pub use gpui_themes;
+#[cfg(feature = "toolkit-cli")]
+pub use gpui_toolkit_cli;
 #[cfg(feature = "ui")]
 pub use gpui_ui_kit;
 #[cfg(feature = "ui")]
 pub use gpui_ui_kit_macros;
+#[cfg(all(feature = "web-foreign", target_family = "wasm"))]
+pub use gpui_web_foreign;
+#[cfg(all(feature = "win-foreign", target_os = "windows"))]
+pub use gpui_win_foreign;

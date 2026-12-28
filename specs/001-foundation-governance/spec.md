@@ -1,9 +1,9 @@
 # Specification: Foundation, profiling, and release governance
 
 * **Author:** Pierre F. Aubert and contributors
-* **Date:** 2026-12-27
-* **Version:** 1.0.1
-* **Status:** Baseline (reverse-engineered at `3a6f15ee`, workspace `0.12.0`, Workstream 1 remediation applied)
+* **Date:** 2026-12-28
+* **Version:** 1.0.2
+* **Status:** Baseline (reverse-engineered at `3a6f15ee`, workspace `0.12.0`, Track 1 `011` remediation applied)
 * **Partition / branch:** `001-foundation-governance`
 * **Owning crates:** `crates/gpui-profiler`, `crates/gpui-release-gates`, `crates/gpui-toolkit`
 * **Companion workspace files:** `Cargo.toml`, `rust-toolchain.toml`, `deny.toml`, `RELEASE.md`, `scripts/qa_unsafe_policy.py`
@@ -123,9 +123,9 @@ Detailed signatures, schema version constants, feature matrices, and allowlist p
 
 ### Known gaps and audit backlog { #known-gaps }
 
-- **GAP-001 (`P1`, version metadata drift):** Commit `09c6b3cb` bumped `[workspace.package]` version to `0.12.0` and `Cargo.toml` moved `sotf-3rdparties` to `e2bd32ed1594103ad31a77b79ae078ff0cf8f395`, while individual crate manifests exhibit `0.12.1` (`gpui-au`, `gpui-audio-kit`, `gpui-d3rs`, `gpui-linux-foreign`, `gpui-scene3d`, `gpui-themes`) and `0.12.2` (`gpui-design`, `gpui-ui-kit`) version skew and `crates/gpui-release-gates/src/{publish_plan,release_packaging,release_notes,release_qa,dependency_hygiene}.rs` plus `README.md` ("`0.11.x` GPUI toolkit line") still record `0.11.8` evidence dated `2026-12-10`.
-- **GAP-002 (`P1`, aggregate facade omissions):** `CRATE_STABILITY_MANIFEST` in `crates/gpui-release-gates/src/stability.rs` tracks 33 workspace crates, whereas `crates/gpui-toolkit/src/lib.rs` re-exports only 19 crates under `--features all`, omitting `gpui-mesh`, `gpui-dataset-transformation`, `gpui-scene3d`, `gpui-layout-expr`, `gpui-toolkit-cli`, `gpui-android`, `gpui-macos-platform-view`, `gpui-foreign-parent`, `gpui-linux-foreign`, `gpui-win-foreign`, and `gpui-web-foreign` without an explicit facade exclusion note per omitted library.
-- **GAP-003 (`P2`, unsafe-policy documentation drift):** `reviews/safety.md` (and broken `README.md` links referencing `qa.md` and `docs/safety.md`) lists only 6 FFI directories and 1 file exception, whereas the executable authority `scripts/qa_unsafe_policy.py` allowlists 8 directories, 9 files, and 1 generated-template file. (`#![forbid(unsafe_code)]` is now enforced in `gpui-profiler`, `gpui-release-gates`, `gpui-toolkit`, and `gpui-ui-kit`.)
+- **GAP-001 (`Resolved` via Track 1 / Feature `011`, previously `P1` version metadata drift):** All 38 workspace members now inherit `version.workspace = true` (`0.12.0`), `crates/gpui-release-gates/src/{publish_plan,release_packaging,release_notes,release_qa,dependency_hygiene}.rs` refresh `reviewed_on` to `"2026-12-28"` with `0.12.0` evidence, and `README.md` tracks the `0.12.x` line.
+- **GAP-002 (`Resolved` via Track 1 / Feature `011`, previously `P1` aggregate facade omissions):** `crates/gpui-toolkit/Cargo.toml` and `crates/gpui-toolkit/src/lib.rs` now re-export all 30 library crates tracked in `CRATE_STABILITY_MANIFEST` (adding `gpui-mesh`, `gpui-dataset-transformation`, `gpui-scene3d`, `gpui-layout-expr`, `gpui-toolkit-cli`, `gpui-android`, `gpui-macos-platform-view`, `gpui-foreign-parent`, `gpui-linux-foreign`, `gpui-win-foreign`, and `gpui-web-foreign`) and document excluded app/host-wrapper crates (`gpui-hello-web`, `gpui-showcase`, mobile hosts).
+- **GAP-003 (`Resolved` via Track 1 / Feature `011`, previously `P2` unsafe-policy documentation drift):** `reviews/safety.md` now matches the 8 FFI directories, 9 audited files, and 1 generated-template entry in `scripts/qa_unsafe_policy.py`, and broken `README.md` links (`./qa.md`, `./docs/safety.md`, `./MIGRATION.md`) are resolved.
 - **GAP-004 (`P2`, `ThreadAllocProbe` thread-pool retention):** `crates/gpui-profiler/src/alloc_count.rs` provides `forget_current_thread()` and `tracked_thread_count()`, but callers on short-lived thread pools without exit hooks still accumulate one `ThreadProbeState` entry per distinct `ThreadId` for the lifetime of a shared `ThreadAllocProbe`.
 - **GAP-005 (`P2`, deferred registry wave blockers):** `gpui-ui-kit-macros` (`publish = false`) cannot pass `cargo publish --dry-run` until wave-1 `gpui-layout-expr` is uploaded to `crates.io`, `gpui-pretext` awaits `gpui-profiler` on `crates.io`, and `gpui-design` requires splitting out its optional `gpui` feature (or publishing `sotf-gpui-toolkit-gpui`) before wave-2/3 publication.
 - **GAP-006 (`P2`, workspace lint ratchet backlog):** Root `Cargo.toml` globally suppresses 33 Rust and Clippy lints (`float_cmp` at 82 sites, `map_err_ignore` at 70 sites, `allow_attributes_without_reason` at 115 sites, `missing_debug_implementations` at ~280 sites) pending per-crate triage and codemod ratcheting.
