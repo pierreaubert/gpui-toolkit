@@ -16,36 +16,8 @@ use gpui::{
     Pixels, Rems, Rgba, SharedString, Stateful, Window, div, px, rems,
 };
 use gpui_design::DesignSystem;
-use rustc_hash::FxHashMap;
-use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::Arc;
-
-// Thread-local FocusHandle registry for IconButton, mirroring the pattern
-// in `button.rs`. See its module-level comment for rationale; in short:
-// `RenderOnce` allocates a fresh handle every render, so we cache by id
-// here to keep IconButton Tab-reachable across re-renders.
-const MAX_ICON_BUTTON_FOCUS_HANDLES: usize = 1024;
-
-thread_local! {
-    static ICON_BUTTON_FOCUS_HANDLES: RefCell<FxHashMap<ElementId, FocusHandle>> =
-        RefCell::new(FxHashMap::default());
-}
-
-fn icon_button_focus_handle(id: &ElementId, cx: &mut App) -> FocusHandle {
-    ICON_BUTTON_FOCUS_HANDLES.with(|handles| {
-        let mut handles = handles.borrow_mut();
-        while handles.len() > MAX_ICON_BUTTON_FOCUS_HANDLES {
-            if let Some(key) = handles.keys().next().cloned() {
-                handles.remove(&key);
-            }
-        }
-        handles
-            .entry(id.clone())
-            .or_insert_with(|| cx.focus_handle())
-            .clone()
-    })
-}
 
 /// Theme colors for icon button styling
 #[derive(Debug, Clone, ComponentTheme)]
@@ -457,7 +429,7 @@ impl IconButton {
 }
 
 impl RenderOnce for IconButton {
-    fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         // Register in accessibility tree
         let fallback_label = match &self.content {
             IconContent::Text(text) => text.clone(),
@@ -477,11 +449,18 @@ impl RenderOnce for IconButton {
         // callers bypass focus registration just like they bypass accessibility
         // registration today (per gpui-ui-kit/CLAUDE.md).
         let mut this = self;
-        let focus_handle = this
-            .focus_handle
-            .take()
-            .unwrap_or_else(|| icon_button_focus_handle(&this.id, cx))
-            .tab_stop(!this.disabled);
+        let focus_handle = match this.focus_handle.take() {
+            Some(handle) => handle,
+            None => window
+                .use_keyed_state(
+                    ElementId::from((this.id.clone(), "icon-button-focus")),
+                    cx,
+                    |_, cx| cx.focus_handle(),
+                )
+                .read(cx)
+                .clone(),
+        }
+        .tab_stop(!this.disabled);
         let disabled = this.disabled;
         let on_click_for_kbd = this.on_click.clone();
         let design = crate::design::resolve_design(this.design.clone(), cx);

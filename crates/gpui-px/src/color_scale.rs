@@ -91,6 +91,23 @@ impl ColorScale {
             Self::Custom(_) => 0,
         }
     }
+
+    /// Sample 256 evenly spaced RGBA stops across `[0.0, 1.0]` for GPU 1D LUT
+    /// textures and buffers. Non-finite channel values are sanitized to `0.0`.
+    #[must_use]
+    pub fn sample_lut_rgba_f32(&self) -> [[f32; 4]; 256] {
+        let sanitize = |v: f32| if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 };
+        std::array::from_fn(|i| {
+            let t = f64::from(i as u32) / 255.0;
+            let c = self.map(t);
+            [
+                sanitize(c.r),
+                sanitize(c.g),
+                sanitize(c.b),
+                sanitize(c.a),
+            ]
+        })
+    }
     /// Create a custom color scale from a function.
     ///
     /// The function should map values in [0, 1] to colors.
@@ -583,6 +600,29 @@ mod tests {
                         pair[1]
                     );
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn sample_lut_rgba_f32_samples_256_stops_and_preserves_colormap_index() {
+        let custom = ColorScale::custom(|t| {
+            D3Color::from_rgb_f32(t as f32, 0.25, 1.0 - t as f32)
+        });
+        assert_eq!(custom.to_colormap_index(), 0);
+        assert_eq!(ColorScale::Turbo.to_colormap_index(), 8);
+
+        let custom_lut = custom.sample_lut_rgba_f32();
+        assert!((custom_lut[0][0] - 0.0).abs() < 1e-6);
+        assert!((custom_lut[0][1] - 0.25).abs() < 1e-6);
+        assert!((custom_lut[0][2] - 1.0).abs() < 1e-6);
+        assert!((custom_lut[255][0] - 1.0).abs() < 1e-6);
+        assert!((custom_lut[255][2] - 0.0).abs() < 1e-6);
+
+        for scale in [ColorScale::Viridis, ColorScale::Turbo, ColorScale::Sinebow] {
+            let lut = scale.sample_lut_rgba_f32();
+            for rgba in lut {
+                assert!(rgba.iter().all(|c| c.is_finite() && (0.0..=1.0).contains(c)));
             }
         }
     }

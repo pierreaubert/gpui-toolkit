@@ -161,9 +161,9 @@ pub fn render_offscreen(
                     if !value.is_finite() {
                         continue;
                     }
-                    colormap(
+                    sample_color(
                         ((value - range[0]) / range_span).clamp(0.0, 1.0),
-                        state.color.colormap,
+                        &state.color,
                     )
                 } else if let Some(values) = &upload.values_f32 {
                     let values = [
@@ -185,9 +185,9 @@ pub fn render_offscreen(
                     }
                     let value =
                         values[0] * weights[0] + values[1] * weights[1] + values[2] * weights[2];
-                    colormap(
+                    sample_color(
                         ((value - range[0]) / range_span).clamp(0.0, 1.0),
-                        state.color.colormap,
+                        &state.color,
                     )
                 } else {
                     [150, 160, 175]
@@ -505,6 +505,27 @@ fn clipped_pixel_range(values: [f32; 3], extent: u32) -> Option<(u32, u32)> {
     (lo <= hi).then_some((lo, hi))
 }
 
+fn sample_color(t: f32, color: &super::MeshColorConfig) -> [u8; 3] {
+    if let Some(lut) = color.custom_lut.as_deref() {
+        sample_lut_rgb(lut, t)
+    } else {
+        colormap(t, color.colormap)
+    }
+}
+
+fn sample_lut_rgb(lut: &super::MeshColorLut, t: f32) -> [u8; 3] {
+    let pos = t.clamp(0.0, 1.0) * 255.0;
+    let lo = (pos as usize).min(254);
+    let frac = pos - lo as f32;
+    let a = lut[lo];
+    let b = lut[lo + 1];
+    [0, 1, 2].map(|c| {
+        let v = a[c] + (b[c] - a[c]) * frac;
+        let clamped = if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 };
+        (clamped * 255.0).round() as u8
+    })
+}
+
 fn colormap(t: f32, map_id: u32) -> [u8; 3] {
     let rgb = match map_id {
         // D7 (bugs-20251215.md): viridis/plasma/inferno sample the
@@ -773,5 +794,39 @@ mod tests {
         assert!((i32::from(mid[0]) - 35).abs() <= 1, "viridis mid R: {mid:?}");
         assert!((i32::from(mid[1]) - 145).abs() <= 1, "viridis mid G: {mid:?}");
         assert!((i32::from(mid[2]) - 140).abs() <= 1, "viridis mid B: {mid:?}");
+    }
+
+    #[test]
+    fn offscreen_renderer_linearly_interpolates_custom_lut() {
+        let lut: super::super::MeshColorLut = std::array::from_fn(|i| {
+            let t = i as f32 / 255.0;
+            [t, 0.25, 1.0 - t, 1.0]
+        });
+        let config = super::super::MeshColorConfig {
+            colormap: 0,
+            custom_lut: Some(Arc::new(lut)),
+            ..super::super::MeshColorConfig::default()
+        };
+
+        assert_eq!(sample_color(0.0, &config), [0, 64, 255]);
+        assert_eq!(sample_color(1.0, &config), [255, 64, 0]);
+        let mid = sample_color(0.5 / 255.0, &config);
+        assert!(mid[0] <= 1 && mid[1] == 64 && mid[2] >= 254, "unexpected mid {mid:?}");
+
+        // Verify render_offscreen uses custom_lut instead of falling back to Viridis (map_id=0).
+        let mut cell_upload = triangle_upload();
+        cell_upload.values_f32 = None;
+        cell_upload.cell_values_f32 = Some(vec![1.0]);
+        let state = MeshSceneState {
+            upload: Some(cell_upload),
+            color: config,
+            ..MeshSceneState::default()
+        };
+        let image = render_offscreen(state.upload.as_ref(), &state, 32, 32);
+        let filled = image
+            .pixels()
+            .find(|p| p.0[3] == 255)
+            .expect("custom_lut triangle should render opaque pixels");
+        assert_eq!(filled.0, [255, 64, 0, 255]);
     }
 }

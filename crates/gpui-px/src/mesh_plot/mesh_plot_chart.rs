@@ -254,14 +254,12 @@ struct MeshPlotElement {
     plot: MeshPlot,
 }
 
-#[cfg(feature = "gpu-2d")]
 #[derive(Clone)]
 enum VelloColorScaleKey {
     Builtin(u8),
     Custom(Arc<dyn Fn(f64) -> d3rs::color::D3Color + Send + Sync>),
 }
 
-#[cfg(feature = "gpu-2d")]
 impl PartialEq for VelloColorScaleKey {
     fn eq(&self, other: &Self) -> bool {
         match (self, other) {
@@ -323,11 +321,22 @@ impl PartialEq for VelloChartContentKey {
     }
 }
 
-#[cfg(feature = "gpu-2d")]
 fn vello_color_scale_key(scale: &ColorScale) -> VelloColorScaleKey {
     match scale {
         ColorScale::Custom(mapper) => VelloColorScaleKey::Custom(Arc::clone(mapper)),
         builtin => VelloColorScaleKey::Builtin(builtin.to_colormap_index() as u8),
+    }
+}
+
+#[cfg_attr(not(any(feature = "gpu-2d", feature = "gpu-3d")), allow(dead_code))]
+fn custom_lut_for_scale(scale: &ColorScale) -> Option<Arc<d3rs::mesh::gpu::MeshColorLut>> {
+    if matches!(
+        scale,
+        ColorScale::Viridis | ColorScale::Plasma | ColorScale::Inferno
+    ) {
+        None
+    } else {
+        Some(Arc::new(scale.sample_lut_rgba_f32()))
     }
 }
 
@@ -421,6 +430,12 @@ impl RenderOnce for MeshPlotElement {
                 (Some(previous), Some(next)) => Rc::ptr_eq(previous, next),
                 _ => false,
             };
+            if plot.cached_color_lut.is_none()
+                && let Some(cached) = live.plot.cached_color_lut.as_ref()
+                && cached.0 == vello_color_scale_key(&plot.color_scale)
+            {
+                plot.cached_color_lut = Some(cached.clone());
+            }
             if shares_retained_state {
                 let (geometry_changed, field_changed) =
                     mesh_plot_resource_domains_changed(&live.plot, &plot);
@@ -568,6 +583,7 @@ pub struct MeshPlot {
     /// eliminates redundant per-frame `field.values` scans across validation,
     /// accessibility metadata, and color-range resolution.
     cached_field_range: Option<CachedFieldRange>,
+    cached_color_lut: Option<(VelloColorScaleKey, Option<Arc<d3rs::mesh::gpu::MeshColorLut>>)>,
     #[cfg(all(feature = "gpu-2d", any(not(test), feature = "native-qa")))]
     retained_2d_draw_owner: Option<Rc<Mesh2dDrawOwner>>,
     #[cfg(all(
@@ -935,7 +951,21 @@ impl MeshPlot {
     }
     pub fn color_scale(mut self, scale: ColorScale) -> Self {
         self.color_scale = scale;
+        self.cached_color_lut = None;
         self
+    }
+
+    #[cfg_attr(not(any(feature = "gpu-2d", feature = "gpu-3d")), allow(dead_code))]
+    fn resolve_custom_lut(&mut self) -> Option<Arc<d3rs::mesh::gpu::MeshColorLut>> {
+        let key = vello_color_scale_key(&self.color_scale);
+        if let Some((cached_key, cached_lut)) = &self.cached_color_lut
+            && *cached_key == key
+        {
+            return cached_lut.clone();
+        }
+        let lut = custom_lut_for_scale(&self.color_scale);
+        self.cached_color_lut = Some((key, lut.clone()));
+        lut
     }
     pub fn color_range(mut self, range: ColorRange) -> Self {
         self.color_range = range;
@@ -1666,7 +1696,8 @@ impl MeshPlot {
                     (state.geometry_revision.max(1), state.field_revision)
                 });
 
-        let retained_state = build_retained_scene_state(
+        let custom_lut = self.resolve_custom_lut();
+        let retained_state = build_retained_scene_state_with_lut(
             retained_2d_scene,
             &prep.mesh,
             prep.field.as_ref(),
@@ -1683,6 +1714,7 @@ impl MeshPlot {
             prep.value_range,
             geometry_revision,
             field_revision,
+            custom_lut,
         );
 
         if let Some(state) = prep.interaction_state.as_ref()
@@ -2419,6 +2451,7 @@ impl MeshPlot {
         prep: &FramePrepare,
         revolve_preparing: bool,
     ) -> Result<Retained3dFrame, ChartError> {
+        let custom_lut = self.resolve_custom_lut();
         let mut owner = owner.borrow_mut();
         if owner.geometry_revision == 0 {
             owner.mark_resources_changed(true, prep.field.is_some());
@@ -2444,13 +2477,14 @@ impl MeshPlot {
                 // deliberately lightweight preparing representation. This
                 // avoids a hidden synchronous `revolve()` while making it
                 // clear that the final surface is still being prepared.
-                let fresh_retained_3d_state = build_retained_3d_scene_state(
+                let fresh_retained_3d_state = build_retained_3d_scene_state_with_lut(
                     &prep.mesh,
                     prep.field.as_ref(),
                     &prep.mode,
                     prep.wireframe,
                     &prep.color_scale,
                     prep.value_range,
+                    custom_lut,
                 );
                 {
                     use d3rs::mesh::gpu::{FieldRevision, GeometryRevision};
@@ -2490,7 +2524,7 @@ impl MeshPlot {
                 prep.field.as_ref(),
                 &self.view,
             )?;
-            update_retained_3d_scene_state(
+            update_retained_3d_scene_state_with_lut(
                 &retained.scene,
                 render_field.as_deref(),
                 &prep.mode,
@@ -2498,6 +2532,7 @@ impl MeshPlot {
                 &prep.color_scale,
                 prep.value_range,
                 field_revision,
+                custom_lut,
             );
             retained
                 .lod
@@ -2518,13 +2553,14 @@ impl MeshPlot {
                 prep.field.as_ref(),
                 &self.view,
             )?;
-            let fresh_retained_3d_state = build_retained_3d_scene_state(
+            let fresh_retained_3d_state = build_retained_3d_scene_state_with_lut(
                 &render_mesh,
                 render_field.as_deref(),
                 &prep.mode,
                 prep.wireframe,
                 &prep.color_scale,
                 prep.value_range,
+                custom_lut,
             );
             {
                 use d3rs::mesh::gpu::{FieldRevision, GeometryRevision};
@@ -3306,15 +3342,17 @@ impl MeshPlot {
     /// Extracted from `build_frame` so the orchestrator stays under the line budget.
     #[cfg(all(feature = "gpu-3d", not(test)))]
     fn build_fresh_3d_scene(&mut self, prep: &FramePrepare) -> Result<Retained3dFrame, ChartError> {
+        let custom_lut = self.resolve_custom_lut();
         let (render_mesh, render_field) =
             render_3d_mesh_and_field_for_view(&prep.mesh, prep.field.as_ref(), &self.view)?;
-        let fresh_retained_3d_state = build_retained_3d_scene_state(
+        let fresh_retained_3d_state = build_retained_3d_scene_state_with_lut(
             &render_mesh,
             render_field.as_ref(),
             &prep.mode,
             prep.wireframe,
             &prep.color_scale,
             prep.value_range,
+            custom_lut,
         );
         let renderer = Rc::new(d3rs::mesh::gpu::WgpuMesh3DRenderer::new(
             fresh_retained_3d_state.clone(),
@@ -3330,15 +3368,24 @@ impl MeshPlot {
         &self,
         prep: &FramePrepare,
     ) -> Result<Rc<RefCell<d3rs::mesh::gpu::MeshSceneState>>, ChartError> {
+        let custom_lut = self
+            .cached_color_lut
+            .as_ref()
+            .filter(|(key, _)| *key == vello_color_scale_key(&prep.color_scale))
+            .map_or_else(
+                || custom_lut_for_scale(&prep.color_scale),
+                |(_, lut)| lut.clone(),
+            );
         let (render_mesh, render_field) =
             render_3d_mesh_and_field_for_view(&prep.mesh, prep.field.as_ref(), &self.view)?;
-        Ok(build_retained_3d_scene_state(
+        Ok(build_retained_3d_scene_state_with_lut(
             &render_mesh,
             render_field.as_ref(),
             &prep.mode,
             prep.wireframe,
             &prep.color_scale,
             prep.value_range,
+            custom_lut,
         ))
     }
 
@@ -3728,6 +3775,7 @@ pub fn mesh_plot(mesh: TriangleMesh) -> MeshPlot {
         renderer_backend: MeshPlotBackend::default(),
         prepared_planar_frame: PlanarFrameCache::new(),
         cached_field_range: None,
+        cached_color_lut: None,
         #[cfg(all(feature = "gpu-2d", any(not(test), feature = "native-qa")))]
         retained_2d_draw_owner: None,
         #[cfg(all(
@@ -3744,7 +3792,7 @@ pub fn mesh_plot(mesh: TriangleMesh) -> MeshPlot {
     }
 }
 
-#[cfg(feature = "gpu-2d")]
+#[cfg(all(feature = "gpu-2d", test))]
 fn build_retained_scene_state(
     retained: Option<Rc<RefCell<d3rs::mesh::gpu::MeshSceneState>>>,
     mesh: &TriangleMesh,
@@ -3763,6 +3811,47 @@ fn build_retained_scene_state(
     geometry_revision: u64,
     field_revision: u64,
 ) -> Rc<RefCell<d3rs::mesh::gpu::MeshSceneState>> {
+    build_retained_scene_state_with_lut(
+        retained,
+        mesh,
+        field,
+        projected,
+        topology,
+        x_domain,
+        y_domain,
+        plot_width,
+        plot_height,
+        equal_aspect,
+        mode,
+        wireframe,
+        color_scale,
+        range,
+        geometry_revision,
+        field_revision,
+        custom_lut_for_scale(color_scale),
+    )
+}
+
+#[cfg(feature = "gpu-2d")]
+fn build_retained_scene_state_with_lut(
+    retained: Option<Rc<RefCell<d3rs::mesh::gpu::MeshSceneState>>>,
+    mesh: &TriangleMesh,
+    field: Option<&ScalarField>,
+    projected: &[[f64; 2]],
+    topology: &MeshTopology,
+    x_domain: [f64; 2],
+    y_domain: [f64; 2],
+    plot_width: f32,
+    plot_height: f32,
+    equal_aspect: bool,
+    mode: &MeshRenderMode,
+    wireframe: Wireframe,
+    color_scale: &ColorScale,
+    range: Option<[f64; 2]>,
+    geometry_revision: u64,
+    field_revision: u64,
+    custom_lut: Option<Arc<d3rs::mesh::gpu::MeshColorLut>>,
+) -> Rc<RefCell<d3rs::mesh::gpu::MeshSceneState>> {
     use d3rs::mesh::gpu::{FieldRevision, GeometryRevision, MeshColorConfig, MeshSceneState};
     use d3rs::mesh::{prepare_field, prepare_upload};
 
@@ -3776,6 +3865,7 @@ fn build_retained_scene_state(
         isoline_step: isoline_step(mode, range).unwrap_or(0.0) as f32,
         isoline_width_px: 1.0,
         unlit: true,
+        custom_lut: custom_lut.clone(),
     };
 
     if let Some(scene) = retained.as_ref() {
@@ -3860,6 +3950,7 @@ fn build_retained_scene_state(
         isoline_step: isoline_step(mode, range).unwrap_or(0.0) as f32,
         isoline_width_px: 1.0,
         unlit: true,
+        custom_lut,
     };
     if let Some(scene) = retained {
         let mut state = scene.borrow_mut();
@@ -3962,6 +4053,27 @@ pub(crate) fn build_retained_3d_scene_state(
     color_scale: &ColorScale,
     range: Option<[f64; 2]>,
 ) -> Rc<RefCell<d3rs::mesh::gpu::MeshSceneState>> {
+    build_retained_3d_scene_state_with_lut(
+        render_mesh,
+        render_field,
+        mode,
+        wireframe,
+        color_scale,
+        range,
+        custom_lut_for_scale(color_scale),
+    )
+}
+
+#[cfg(feature = "gpu-3d")]
+pub(crate) fn build_retained_3d_scene_state_with_lut(
+    render_mesh: &TriangleMesh,
+    render_field: Option<&ScalarField>,
+    mode: &MeshRenderMode,
+    wireframe: Wireframe,
+    color_scale: &ColorScale,
+    range: Option<[f64; 2]>,
+    custom_lut: Option<Arc<d3rs::mesh::gpu::MeshColorLut>>,
+) -> Rc<RefCell<d3rs::mesh::gpu::MeshSceneState>> {
     use d3rs::mesh::gpu::{FieldRevision, GeometryRevision, MeshColorConfig, MeshSceneState};
     use d3rs::mesh::{prepare_field, prepare_upload};
 
@@ -4014,11 +4126,12 @@ pub(crate) fn build_retained_3d_scene_state(
             isoline_step: isoline_step(mode, range).unwrap_or(0.0) as f32,
             isoline_width_px: 1.0,
             unlit: true,
+            custom_lut,
         },
     }))
 }
 
-#[cfg(feature = "gpu-3d")]
+#[cfg(all(feature = "gpu-3d", test))]
 fn update_retained_3d_scene_state(
     scene: &Rc<RefCell<d3rs::mesh::gpu::MeshSceneState>>,
     field: Option<&ScalarField>,
@@ -4027,6 +4140,29 @@ fn update_retained_3d_scene_state(
     color_scale: &ColorScale,
     range: Option<[f64; 2]>,
     field_revision: u64,
+) {
+    update_retained_3d_scene_state_with_lut(
+        scene,
+        field,
+        mode,
+        wireframe,
+        color_scale,
+        range,
+        field_revision,
+        custom_lut_for_scale(color_scale),
+    );
+}
+
+#[cfg(feature = "gpu-3d")]
+fn update_retained_3d_scene_state_with_lut(
+    scene: &Rc<RefCell<d3rs::mesh::gpu::MeshSceneState>>,
+    field: Option<&ScalarField>,
+    mode: &MeshRenderMode,
+    wireframe: Wireframe,
+    color_scale: &ColorScale,
+    range: Option<[f64; 2]>,
+    field_revision: u64,
+    custom_lut: Option<Arc<d3rs::mesh::gpu::MeshColorLut>>,
 ) {
     use d3rs::mesh::gpu::{FieldRevision, MeshColorConfig};
     use d3rs::mesh::prepare_field;
@@ -4052,6 +4188,7 @@ fn update_retained_3d_scene_state(
         isoline_step: isoline_step(mode, range).unwrap_or(0.0) as f32,
         isoline_width_px: 1.0,
         unlit: true,
+        custom_lut,
     };
 }
 
@@ -6590,5 +6727,31 @@ mod tests {
             state_3d.borrow().camera_fitted,
             "3D Surface3d build_frame must initialize 3D camera state"
         );
+    }
+
+    #[test]
+    fn color_scale_lut_cache_covers_non_built_in_scales_and_reuses_arc() {
+        for builtin in [ColorScale::Viridis, ColorScale::Plasma, ColorScale::Inferno] {
+            let mut plot = mesh_plot(square_mesh()).color_scale(builtin);
+            assert!(plot.resolve_custom_lut().is_none());
+        }
+
+        let custom = ColorScale::custom(|t| d3rs::color::D3Color::from_rgb_f32(t as f32, 0.5, 1.0 - t as f32));
+        for scale in [
+            ColorScale::Turbo,
+            ColorScale::Magma,
+            ColorScale::Coolwarm,
+            ColorScale::Sinebow,
+            custom,
+        ] {
+            let mut plot = mesh_plot(square_mesh()).color_scale(scale);
+            let first = plot
+                .resolve_custom_lut()
+                .expect("non-inline ColorScale must populate custom_lut");
+            let second = plot
+                .resolve_custom_lut()
+                .expect("cached lookup must return custom_lut");
+            assert!(Arc::ptr_eq(&first, &second));
+        }
     }
 }

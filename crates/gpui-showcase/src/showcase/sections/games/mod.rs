@@ -8,6 +8,7 @@ mod othello;
 use super::prelude::*;
 use chess::{ChessDifficulty, ChessGame, ChessMode};
 use gpui::{AnyElement, Subscription, WeakEntity};
+use gpui_ui_kit::{AccessibilityExt, AccessibilityScope};
 use gpui_ui_kit::scene2d::{
     GameSurface, Scene2DBrush, Scene2DColor, Scene2DEasing, Scene2DGrid, Scene2DInput,
     Scene2DInputConfig, Scene2DKeyPhase, Scene2DNode, Scene2DNodeKind, Scene2DPathCommand,
@@ -304,7 +305,12 @@ pub(crate) struct GamesShowcase {
 impl GamesShowcase {
     /// Creates an empty games host; each game and its native scene(s) are built
     /// lazily when first visited or interacted with.
-    pub(crate) fn new(_cx: &mut Context<Self>) -> Self {
+    pub(crate) fn new(cx: &mut Context<Self>) -> Self {
+        let entity_id = cx.entity_id();
+        cx.on_release(move |_, cx| {
+            cx.clear_accessible_entity(entity_id);
+        })
+        .detach();
         let active_game = super::super::initial_game_name()
             .and_then(|value| GameKind::from_name(&value))
             .unwrap_or(GameKind::Zip);
@@ -428,8 +434,12 @@ impl GamesShowcase {
             return;
         }
         self.active = active;
-        if !active && let Some(tetris) = &mut self.tetris {
-            tetris.game.release_all();
+        if !active {
+            let entity_id = cx.entity_id();
+            cx.clear_accessible_entity(entity_id);
+            if let Some(tetris) = &mut self.tetris {
+                tetris.game.release_all();
+            }
         }
         self.set_scene_suspension();
         self.sync_ticker(cx);
@@ -1667,11 +1677,12 @@ impl Render for GamesShowcase {
         }
         self.ensure_game(self.active_game);
         let handle = cx.entity().downgrade();
-        self.render_body(
+        let body = self.render_body(
             window.viewport_size().width.as_f32(),
             window.viewport_size().height.as_f32(),
             handle,
-        )
+        );
+        AccessibilityScope::new(cx.entity_id(), body)
     }
 }
 

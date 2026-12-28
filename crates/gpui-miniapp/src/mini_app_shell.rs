@@ -2,6 +2,7 @@ use gpui::prelude::FluentBuilder;
 use gpui::*;
 #[cfg(all(test, feature = "builder"))]
 use gpui_builder::{Axis, SolvedNode};
+use gpui_ui_kit::accessibility::AccessibilityScope;
 
 /// Default `MiniApp` shell that applies designer defaults and solves the content
 /// slot with gpui-builder when the default `builder` feature is enabled.
@@ -54,26 +55,29 @@ impl MiniAppShell {
 }
 
 impl Render for MiniAppShell {
-    fn render(&mut self, window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let bounds = window.bounds();
         let width: f32 = bounds.size.width.into();
         let height: f32 = bounds.size.height.into();
         let (content_width, content_height) = Self::content_size(width, height);
 
-        div().id("miniapp-shell").size_full().child(
-            div()
-                .id(if self.scrollable {
-                    "miniapp-scroll-container"
-                } else {
-                    "miniapp-content-container"
-                })
-                .w(px(content_width))
-                .h(px(content_height))
-                .when(
-                    self.scrollable,
-                    gpui::StatefulInteractiveElement::overflow_y_scroll,
-                )
-                .child(self.inner.clone()),
+        AccessibilityScope::new(
+            cx.entity_id(),
+            div().id("miniapp-shell").size_full().child(
+                div()
+                    .id(if self.scrollable {
+                        "miniapp-scroll-container"
+                    } else {
+                        "miniapp-content-container"
+                    })
+                    .w(px(content_width))
+                    .h(px(content_height))
+                    .when(
+                        self.scrollable,
+                        gpui::StatefulInteractiveElement::overflow_y_scroll,
+                    )
+                    .child(self.inner.clone()),
+            ),
         )
     }
 }

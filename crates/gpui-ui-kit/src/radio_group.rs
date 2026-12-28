@@ -22,31 +22,7 @@ use gpui::{
     div, px,
 };
 use gpui_design::DesignSystem;
-use rustc_hash::FxHashMap;
-use std::cell::RefCell;
 use std::sync::Arc;
-
-thread_local! {
-    static RADIO_GROUP_FOCUS_HANDLES: RefCell<FxHashMap<ElementId, FocusHandle>> =
-        RefCell::new(FxHashMap::default());
-}
-
-const MAX_RADIO_GROUP_FOCUS_HANDLES: usize = 1024;
-
-fn radio_group_focus_handle(id: &ElementId, cx: &mut App) -> FocusHandle {
-    RADIO_GROUP_FOCUS_HANDLES.with(|handles| {
-        let mut handles = handles.borrow_mut();
-        while handles.len() > MAX_RADIO_GROUP_FOCUS_HANDLES {
-            if let Some(key) = handles.keys().next().cloned() {
-                handles.remove(&key);
-            }
-        }
-        handles
-            .entry(id.clone())
-            .or_insert_with(|| cx.focus_handle())
-            .clone()
-    })
-}
 
 /// Theme colors for radio group styling
 #[derive(Debug, Clone, ComponentTheme)]
@@ -487,7 +463,7 @@ fn step_enabled_index(
 }
 
 impl RenderOnce for RadioGroup {
-    fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let group_label = self.aria_label.clone().unwrap_or_default();
         cx.register_accessible(AccessibilityNode {
             element_id: self.id.clone(),
@@ -500,7 +476,14 @@ impl RenderOnce for RadioGroup {
         // arrow/Space/Enter handler can fire across re-renders.
         let mut this = self;
         if this.focus_handle.is_none() {
-            let handle = radio_group_focus_handle(&this.id, cx);
+            let handle = window
+                .use_keyed_state(
+                    ElementId::from((this.id.clone(), "radio-group-focus")),
+                    cx,
+                    |_, cx| cx.focus_handle(),
+                )
+                .read(cx)
+                .clone();
             this.focus_handle = Some(handle);
         }
 

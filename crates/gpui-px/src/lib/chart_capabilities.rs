@@ -160,11 +160,11 @@ const CHART_CAPABILITY_ENTRIES: &[ChartCapabilityEntry] = &[
     ChartCapabilityEntry {
         id: "accessibility-summaries",
         capability: "Non-rendering accessibility summaries",
-        chart_families: "all public chart builders, including optional surface3d and mesh_plot",
+        chart_families: "all public chart builders, including optional surface3d, mesh_plot, and acoustics (BodePlot, CsdWaterfallChart, WaveletDecayChart, CampbellDiagram, MultiTierOverlay, DirectivitySonogram)",
         story_ids: PUBLIC_CHART_STORY_IDS,
-        test_contracts: &["accessibility summary tests", "accessibility bridge tests"],
+        test_contracts: &["accessibility summary tests", "accessibility bridge tests", "acoustics::tests"],
         status: ChartCapabilityStatus::Implemented,
-        evidence: "ChartAccessibilitySummary covers chart type, title, series labels, datum counts, finite ranges, scale types, and descriptions.",
+        evidence: "ChartAccessibilitySummary covers chart type, title, series labels, datum counts, finite ranges, scale types, and descriptions across all core, express, and 6 acoustics builders.",
         release_requirement: "Keep accessibility summary tests green and feed summaries into app-level native accessibility bridges.",
     },
     ChartCapabilityEntry {
@@ -200,11 +200,11 @@ const CHART_CAPABILITY_ENTRIES: &[ChartCapabilityEntry] = &[
     ChartCapabilityEntry {
         id: "static-export",
         capability: "Static image/vector export",
-        chart_families: "line, scatter, bar, area, pie/donut, heatmap, boxplot, treemap, isoline, contour, optional surface3d, mesh_plot",
+        chart_families: "line, scatter, bar, area, pie/donut, heatmap, boxplot, treemap, isoline, contour, optional surface3d, mesh_plot, acoustics",
         story_ids: PUBLIC_CHART_STORY_IDS,
-        test_contracts: &["static_export tests"],
+        test_contracts: &["static_export tests", "acoustics::tests"],
         status: ChartCapabilityStatus::Implemented,
-        evidence: "Line, scatter, bar, area, pie/donut, heatmap, boxplot, treemap, isoline, contour, optional surface3d, and mesh_plot builders expose deterministic vector export with validation and focused tests.",
+        evidence: "Line, scatter, bar, area, pie/donut, heatmap, boxplot, treemap, isoline, contour, optional surface3d, mesh_plot, and all 6 acoustics builders expose deterministic vector export with validation and focused tests.",
         release_requirement: "Keep static_export tests green and document broader image/PDF export as a future chart-family expansion.",
     },
     ChartCapabilityEntry {

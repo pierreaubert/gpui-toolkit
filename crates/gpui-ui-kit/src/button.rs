@@ -11,39 +11,69 @@ use gpui::prelude::{
 };
 use gpui::{
     AnyElement, App, ClickEvent, Div, ElementId, FocusHandle, KeyDownEvent, KeyboardClickEvent,
-    Rems, Rgba, ScrollAnchor, SharedString, Stateful, Window, div, px, rems,
+    Rems, Rgba, ScrollAnchor, SharedString, Stateful, Window, WindowId, div, px, rems,
 };
 use gpui_design::DesignSystem;
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::Arc;
 
 thread_local! {
+    /// Bounded pre-registration table for callers of `Button::focus_handle_for`
+    /// before a button renders; consumed into window-scoped keyed state on init.
     static BUTTON_FOCUS_HANDLES: RefCell<FxHashMap<ElementId, FocusHandle>> =
         RefCell::new(FxHashMap::default());
-    static BUTTON_SCROLL_ANCHORS: RefCell<FxHashMap<ElementId, ScrollAnchor>> =
+    static BUTTON_SCROLL_ANCHORS: RefCell<FxHashMap<(WindowId, ElementId), ScrollAnchor>> =
         RefCell::new(FxHashMap::default());
+    static BUTTON_WINDOW_CLEANUP_HOOKS: RefCell<FxHashSet<WindowId>> =
+        RefCell::new(FxHashSet::default());
 }
 
 const MAX_BUTTON_SCROLL_ANCHORS: usize = 1024;
 
-fn set_button_scroll_anchor(id: &ElementId, anchor: Option<&ScrollAnchor>) {
+struct ButtonKeyedState {
+    focus_handle: FocusHandle,
+    scroll_anchor: Option<ScrollAnchor>,
+}
+
+fn ensure_button_window_cleanup(window_id: WindowId, cx: &mut App) {
+    let needs_hook = BUTTON_WINDOW_CLEANUP_HOOKS.with(|hooks| hooks.borrow_mut().insert(window_id));
+    if needs_hook {
+        std::mem::forget(cx.on_window_closed(move |_cx, closed_id| {
+            if closed_id == window_id {
+                BUTTON_WINDOW_CLEANUP_HOOKS.with(|hooks| {
+                    hooks.borrow_mut().remove(&closed_id);
+                });
+                BUTTON_SCROLL_ANCHORS.with(|anchors| {
+                    anchors.borrow_mut().retain(|(wid, _), _| *wid != closed_id);
+                });
+            }
+        }));
+    }
+}
+
+fn set_button_scroll_anchor_for_window(
+    window_id: WindowId,
+    id: &ElementId,
+    anchor: Option<&ScrollAnchor>,
+) {
+    let key = (window_id, id.clone());
     BUTTON_SCROLL_ANCHORS.with(|anchors| {
         let mut anchors = anchors.borrow_mut();
         if let Some(anchor) = anchor {
-            if !anchors.contains_key(id) {
+            if !anchors.contains_key(&key) {
                 while anchors.len() >= MAX_BUTTON_SCROLL_ANCHORS {
-                    if let Some(key) = anchors.keys().next().cloned() {
-                        anchors.remove(&key);
+                    if let Some(evicted) = anchors.keys().next().cloned() {
+                        anchors.remove(&evicted);
                     } else {
                         break;
                     }
                 }
             }
-            anchors.insert(id.clone(), anchor.clone());
+            anchors.insert(key, anchor.clone());
         } else {
-            anchors.remove(id);
+            anchors.remove(&key);
         }
     });
 }
@@ -53,7 +83,7 @@ mod misc;
 mod types;
 
 pub use button_size::ButtonSize;
-use misc::button_focus_handle;
+use misc::{button_focus_handle, take_preregistered_button_focus_handle};
 pub use types::{ButtonTheme, ButtonVariant};
 
 /// A styled button component
@@ -443,7 +473,7 @@ impl Button {
 }
 
 impl RenderOnce for Button {
-    fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         // Register in accessibility tree
         let mut access_props = AriaProps::with_role(self.aria_role.unwrap_or(AriaRole::Button))
             .maybe_state(self.disabled, AriaState::Disabled)
@@ -461,14 +491,32 @@ impl RenderOnce for Button {
             props: access_props.clone(),
         });
 
-        // Resolve design and focus handle first, before borrowing the theme,
-        // because those operations need `&mut App`.
+        let window_id = window.window_handle().window_id();
+        ensure_button_window_cleanup(window_id, cx);
+
+        // Resolve design and keyed focus handle before borrowing the theme.
         let design = crate::design::resolve_design(self.design.clone(), cx);
+        let init_id = self.id.clone();
+        let init_anchor = self.scroll_anchor.clone();
+        let keyed_state = window.use_keyed_state(
+            ElementId::from((self.id.clone(), "button-state")),
+            cx,
+            move |_, cx| ButtonKeyedState {
+                focus_handle: take_preregistered_button_focus_handle(&init_id)
+                    .unwrap_or_else(|| cx.focus_handle()),
+                scroll_anchor: init_anchor,
+            },
+        );
+        let next_anchor = self.scroll_anchor.clone();
+        let state_handle = keyed_state.update(cx, |state, _| {
+            state.scroll_anchor = next_anchor;
+            state.focus_handle.clone()
+        });
         let focus_handle = self
             .focus_handle
-            .unwrap_or_else(|| button_focus_handle(&self.id, cx))
+            .unwrap_or(state_handle)
             .tab_stop(!self.disabled);
-        set_button_scroll_anchor(&self.id, self.scroll_anchor.as_ref());
+        set_button_scroll_anchor_for_window(window_id, &self.id, self.scroll_anchor.as_ref());
 
         let global_theme = cx.theme();
         let theme = self
@@ -480,9 +528,6 @@ impl RenderOnce for Button {
         let (px_val, py_val) = Self::padding_for_size(self.size, &design);
         let min_height = crate::ComponentSize::from(self.size).control_height_rems(&design);
 
-        // Get/create persistent focus handle for this button id so the
-        // element is Tab-reachable across re-renders. See module-level
-        // BUTTON_FOCUS_HANDLES comment for the registry pattern.
         let focus_ring_color = theme.focus_ring;
 
         let debug_id = self.id.clone();
@@ -493,7 +538,7 @@ impl RenderOnce for Button {
             // button so its own keyboard activation handler can run.
             .key_context("ToolkitButton")
             .track_focus_element(&focus_handle)
-            .on_key_down(|event: &gpui::KeyDownEvent, window, cx| {
+            .on_key_down(move |event: &gpui::KeyDownEvent, window, cx| {
                 if event.keystroke.key == "tab" {
                     if event.keystroke.modifiers.shift {
                         window.focus_prev(cx);
@@ -502,7 +547,7 @@ impl RenderOnce for Button {
                     }
                     if let Some(id) = window.focused_element_id(cx) {
                         BUTTON_SCROLL_ANCHORS.with(|anchors| {
-                            if let Some(anchor) = anchors.borrow().get(&id) {
+                            if let Some(anchor) = anchors.borrow().get(&(window_id, id)) {
                                 anchor.scroll_into_view(window, cx);
                             }
                         });
@@ -604,11 +649,23 @@ mod tests {
     #[test]
     fn rack_anchor_is_removed_when_same_button_renders_without_it() {
         let id: ElementId = "cms-graph-button".into();
+        let win_a = WindowId::from(1);
+        let win_b = WindowId::from(2);
         let anchor = ScrollAnchor::for_handle(gpui::ScrollHandle::new());
-        set_button_scroll_anchor(&id, Some(&anchor));
-        BUTTON_SCROLL_ANCHORS.with(|anchors| assert!(anchors.borrow().contains_key(&id)));
-        set_button_scroll_anchor(&id, None);
-        BUTTON_SCROLL_ANCHORS.with(|anchors| assert!(!anchors.borrow().contains_key(&id)));
+        set_button_scroll_anchor_for_window(win_a, &id, Some(&anchor));
+        set_button_scroll_anchor_for_window(win_b, &id, Some(&anchor));
+        BUTTON_SCROLL_ANCHORS.with(|anchors| {
+            let anchors = anchors.borrow();
+            assert!(anchors.contains_key(&(win_a, id.clone())));
+            assert!(anchors.contains_key(&(win_b, id.clone())));
+        });
+        set_button_scroll_anchor_for_window(win_a, &id, None);
+        BUTTON_SCROLL_ANCHORS.with(|anchors| {
+            let anchors = anchors.borrow();
+            assert!(!anchors.contains_key(&(win_a, id.clone())));
+            assert!(anchors.contains_key(&(win_b, id.clone())));
+        });
+        set_button_scroll_anchor_for_window(win_b, &id, None);
     }
 
     #[test]

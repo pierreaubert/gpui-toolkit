@@ -1,4 +1,5 @@
 use super::prelude::*;
+use gpui_ui_kit::{AccessibilityExt, AccessibilityScope};
 use std::sync::Arc;
 
 /// Showcase for the custom-painted audio surfaces. The first row deliberately
@@ -10,7 +11,12 @@ pub(crate) struct AudioVisuals {
 }
 
 impl AudioVisuals {
-    pub(crate) fn new() -> Self {
+    pub(crate) fn new(cx: &mut Context<Self>) -> Self {
+        let entity_id = cx.entity_id();
+        cx.on_release(move |_, cx| {
+            cx.clear_accessible_entity(entity_id);
+        })
+        .detach();
         Self {
             magnitudes: (0..32)
                 .map(|index| -54.0 + ((index as f32 * 0.47).sin() + 1.0) * 24.0)
@@ -94,8 +100,10 @@ impl Render for AudioVisuals {
             .size(px(60.0))
             .renderer_2d(Renderer2D::Legacy);
 
-        div()
-            .id("audio-visuals-section")
+        AccessibilityScope::new(
+            cx.entity_id(),
+            div()
+                .id("audio-visuals-section")
             .flex()
             .flex_col()
             .gap_4()
@@ -179,6 +187,7 @@ impl Render for AudioVisuals {
                                     .child(legacy_knob),
                             ),
                     ),
-            )
+            ),
+        )
     }
 }

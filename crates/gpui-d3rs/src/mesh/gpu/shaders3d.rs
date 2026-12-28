@@ -17,6 +17,8 @@ struct Uniforms {
 
 @group(0) @binding(0) var<uniform> uniforms: Uniforms;
 @group(0) @binding(1) var<storage, read> values: array<f32>;
+@group(0) @binding(2) var lut_texture: texture_1d<f32>;
+@group(0) @binding(3) var lut_sampler: sampler;
 
 struct VertexIn {
     @location(0) position: vec3<f32>,
@@ -163,21 +165,30 @@ fn finite(value: f32) -> bool {
 
 @fragment
 fn fs_main(input: VertexOut) -> @location(0) vec4<f32> {
-    if (!finite(input.value)) { discard; }
+    let is_finite = finite(input.value);
+    let span = max(uniforms.value_range.y - uniforms.value_range.x, 1e-6);
+    let safe_t = select(
+        0.0,
+        clamp((input.value - uniforms.value_range.x) / span, 0.0, 1.0),
+        is_finite,
+    );
+    let lut_color = textureSample(lut_texture, lut_sampler, (safe_t * 255.0 + 0.5) / 256.0).rgb;
+    if (!is_finite) { discard; }
     var lambert = 1.0;
     if (uniforms.params.y <= 0.5) {
         lambert = uniforms.params.z + uniforms.params.w * abs(dot(normalize(input.normal), normalize(uniforms.light_dir.xyz)));
     }
-    let normalized = clamp(
-        (input.value - uniforms.value_range.x) /
-            max(uniforms.value_range.y - uniforms.value_range.x, 1e-6),
-        0.0, 1.0);
+    let sampled = select(
+        colormap(safe_t, uniforms.params.x),
+        lut_color,
+        uniforms.params.x < 0.0,
+    );
     let base = select(
-        colormap(normalized, uniforms.params.x),
+        sampled,
         input.color.rgb,
         uniforms.value_range.w > 0.5,
     );
-    let line = isoline_alpha(normalized, uniforms.isoline.x, uniforms.isoline.y) * uniforms.isoline.z;
+    let line = isoline_alpha(safe_t, uniforms.isoline.x, uniforms.isoline.y) * uniforms.isoline.z;
     let alpha = select(
         uniforms.isoline_color.a,
         input.color.a,
@@ -343,15 +354,26 @@ float isoline_alpha(float value, float step, float width) {
     return 1.0 - smoothstep(half_width, half_width + phase_per_pixel, distance);
 }
 
-fragment float4 fs_main(VertexOut input [[stage_in]], constant Uniforms& uniforms [[buffer(0)]]) {
+float3 sample_lut(const device float4* lut, float t) {
+    float pos = clamp(t, 0.0f, 1.0f) * 255.0f;
+    uint lo = min(uint(pos), 254u);
+    float frac = pos - float(lo);
+    return mix(lut[lo].rgb, lut[lo + 1u].rgb, frac);
+}
+
+fragment float4 fs_main(
+    VertexOut input [[stage_in]],
+    constant Uniforms& uniforms [[buffer(0)]],
+    const device float4* lut [[buffer(3)]]) {
     if (isnan(input.value) || isinf(input.value)) discard_fragment();
     float lighting = 1.0;
     if (uniforms.params.y <= 0.5) {
         lighting = uniforms.params.z + uniforms.params.w * abs(dot(normalize(input.normal), normalize(uniforms.light_dir.xyz)));
     }
     float t = clamp((input.value - uniforms.value_range.x) / max(uniforms.value_range.y - uniforms.value_range.x, 1e-6), 0.0, 1.0);
+    float3 base = uniforms.params.x < 0.0 ? sample_lut(lut, t) : colormap(t, uniforms.params.x);
     float line = isoline_alpha(t, uniforms.isoline.x, uniforms.isoline.y) * uniforms.isoline.z;
-    return float4(mix(colormap(t, uniforms.params.x) * lighting, uniforms.isoline_color.rgb, line), uniforms.isoline_color.a);
+    return float4(mix(base * lighting, uniforms.isoline_color.rgb, line), uniforms.isoline_color.a);
 }
 fragment float4 fs_wireframe(VertexOut _input [[stage_in]], constant Uniforms& uniforms [[buffer(0)]]) {
     return uniforms.isoline_color;

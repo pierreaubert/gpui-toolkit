@@ -16,8 +16,8 @@
 //! - Customizable colors and theme support
 
 use super::interactions::{
-    InteractionConfig, ValueTracker, clear_drag_state, drag_has_moved, get_drag_state, handle_drag,
-    handle_keyboard, handle_scroll, mark_drag_moved, store_drag_state, value_tracker,
+    DragState, InteractionConfig, ValueTracker, handle_drag, handle_keyboard, handle_scroll,
+    value_tracker,
 };
 use super::vertical_slider::take_if_enabled;
 use crate::accessibility::{AccessibilityExt, AccessibilityNode, AriaProps, AriaRole, AriaState};
@@ -29,6 +29,11 @@ use crate::scale::Scale;
 use crate::theme::ThemeExt;
 use d3rs::render2d::{Renderer2D, VelloBackend};
 use gpui::*;
+
+struct VolumeKnobState {
+    focus_handle: FocusHandle,
+    drag: Option<(DragState, bool)>,
+}
 
 #[cfg(test)]
 mod tests;
@@ -339,7 +344,7 @@ struct VolumeHandlers {
     current_value: ValueTracker,
     config: InteractionConfig,
     focus_handle: Option<FocusHandle>,
-    drag_key: ElementId,
+    state: Entity<VolumeKnobState>,
     muted: bool,
     disabled: bool,
 }
@@ -368,7 +373,7 @@ fn wire_volume_press(mut container: Stateful<Div>, h: &VolumeHandlers) -> Statef
         return container;
     }
     let focus_handle_click = h.focus_handle.clone();
-    let drag_key_down = h.drag_key.clone();
+    let state_down = h.state.clone();
     let current_value_at_press = h.current_value.clone();
     let has_change_handler = h.on_change.is_some();
     container = container.on_mouse_down(MouseButton::Left, move |event, window, cx| {
@@ -378,7 +383,16 @@ fn wire_volume_press(mut container: Stateful<Div>, h: &VolumeHandlers) -> Statef
         }
         if has_change_handler {
             let click_y: f32 = event.position.y.into();
-            store_drag_state(drag_key_down.clone(), click_y, current_value_at_press.get());
+            let start_value = current_value_at_press.get();
+            state_down.update(cx, |s, _| {
+                s.drag = Some((
+                    DragState {
+                        start_pos: click_y,
+                        start_value,
+                    },
+                    false,
+                ));
+            });
         }
     });
     container
@@ -414,71 +428,64 @@ fn wire_volume_drag(mut container: Stateful<Div>, h: &VolumeHandlers) -> Statefu
         return container;
     }
     let drag_handler = h.on_change.clone();
-    let drag_key_move = h.drag_key.clone();
+    let state_move = h.state.clone();
     let current_value_drag = h.current_value.clone();
     let config_drag = h.config.clone();
 
     container = container.on_mouse_move(move |event, window, cx| {
-        if event.pressed_button == Some(MouseButton::Left) {
-            // Delta-based drag keyed off the position captured at
-            // mouse_down — see store_drag_state above.
-            if let Some(ref handler) = drag_handler
-                && let Some(state) = get_drag_state(&drag_key_move)
-            {
-                let current_y: f32 = event.position.y.into();
-                if (current_y - state.start_pos).abs() > f32::EPSILON {
-                    mark_drag_moved(&drag_key_move);
-                }
-                if let Some(new_value) = handle_drag(current_y, &state, &config_drag) {
-                    current_value_drag.set(new_value);
-                    handler(new_value as f32, window, cx);
-                }
+        if event.pressed_button == Some(MouseButton::Left)
+            && let Some(ref handler) = drag_handler
+            && let Some((state, moved)) = state_move.read(cx).drag
+        {
+            let current_y: f32 = event.position.y.into();
+            if !moved && (current_y - state.start_pos).abs() > f32::EPSILON {
+                state_move.update(cx, |s, _| {
+                    if let Some((_, ref mut m)) = s.drag {
+                        *m = true;
+                    }
+                });
+            }
+            if let Some(new_value) = handle_drag(current_y, &state, &config_drag) {
+                current_value_drag.set(new_value);
+                handler(new_value as f32, window, cx);
             }
         }
     });
 
     if h.on_change.is_some() {
-        let drag_key_up = h.drag_key.clone();
+        let state_up = h.state.clone();
         let commit_drag = h.on_commit.clone();
         let current_value_up = h.current_value.clone();
         container = container.on_mouse_up(MouseButton::Left, move |_event, window, cx| {
-            if let Some(state) = get_drag_state(&drag_key_up) {
+            if let Some((state, moved)) = state_up.update(cx, |s, _| s.drag.take()) {
                 let final_value = current_value_up.get();
-                if VolumeKnob::should_commit_drag(
-                    state.start_value,
-                    final_value,
-                    drag_has_moved(&drag_key_up),
-                ) && let Some(ref commit) = commit_drag
+                if VolumeKnob::should_commit_drag(state.start_value, final_value, moved)
+                    && let Some(ref commit) = commit_drag
                 {
                     commit(final_value as f32, window, cx);
                 }
             }
-            clear_drag_state(drag_key_up.clone());
         });
 
         // This capture-phase callback covers release after the pointer
         // leaves the knob. It updates the final delta, emits one commit
         // when the value changed, and always clears retained drag state.
         let drag_handler_out = h.on_change.clone();
-        let drag_key_up_out = h.drag_key.clone();
+        let state_up_out = h.state.clone();
         let commit_drag_out = h.on_commit.clone();
         let current_value_up_out = h.current_value.clone();
         let config_up_out = h.config.clone();
         container = container.on_mouse_up_out(MouseButton::Left, move |event, window, cx| {
-            if let Some(state) = get_drag_state(&drag_key_up_out) {
+            if let Some((state, mut moved)) = state_up_out.update(cx, |s, _| s.drag.take()) {
                 let position: f32 = event.position.y.into();
                 if (position - state.start_pos).abs() > f32::EPSILON {
-                    mark_drag_moved(&drag_key_up_out);
+                    moved = true;
                 }
                 let previous_value = current_value_up_out.get();
                 let final_value =
                     handle_drag(position, &state, &config_up_out).unwrap_or(previous_value);
                 current_value_up_out.set(final_value);
-                if VolumeKnob::should_commit_drag(
-                    state.start_value,
-                    final_value,
-                    drag_has_moved(&drag_key_up_out),
-                ) {
+                if VolumeKnob::should_commit_drag(state.start_value, final_value, moved) {
                     if final_value != previous_value
                         && let Some(ref handler) = drag_handler_out
                     {
@@ -489,7 +496,6 @@ fn wire_volume_drag(mut container: Stateful<Div>, h: &VolumeHandlers) -> Statefu
                     }
                 }
             }
-            clear_drag_state(drag_key_up_out.clone());
         });
     }
     container
@@ -618,6 +624,19 @@ impl RenderOnce for VolumeKnob {
         let interaction_config =
             InteractionConfig::rotational(0.0, 1.0, Scale::Linear, knob_size_f32).with_media_keys();
 
+        let state_entity = window.use_keyed_state(
+            ElementId::from((self.id.clone(), "volume-knob-state")),
+            cx,
+            |_, cx| VolumeKnobState {
+                focus_handle: cx.focus_handle(),
+                drag: None,
+            },
+        );
+        let focus_handle = self
+            .focus_handle
+            .clone()
+            .unwrap_or_else(|| state_entity.read(cx).focus_handle.clone());
+
         let enabled = !disabled;
         let handlers = VolumeHandlers {
             on_change: take_if_enabled(enabled, self.on_change.take()).map(std::rc::Rc::new),
@@ -625,8 +644,8 @@ impl RenderOnce for VolumeKnob {
             on_mute: take_if_enabled(enabled, self.on_mute_toggle.take()).map(std::rc::Rc::new),
             current_value,
             config: interaction_config,
-            focus_handle: self.focus_handle.clone(),
-            drag_key: self.id.clone(),
+            focus_handle: Some(focus_handle.clone()),
+            state: state_entity,
             muted: self.muted,
             disabled,
         };
@@ -644,9 +663,7 @@ impl RenderOnce for VolumeKnob {
             container = container.cursor_not_allowed().opacity(0.5);
         }
 
-        if let Some(ref focus_handle) = self.focus_handle {
-            container = container.track_focus(focus_handle).focusable();
-        }
+        container = container.track_focus(&focus_handle).focusable();
 
         container = wire_volume_press(container, &handlers);
         container = wire_volume_scroll(container, &handlers);

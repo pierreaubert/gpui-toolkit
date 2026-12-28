@@ -65,3 +65,34 @@ fn gpu3d_cpu_stops_match_the_canonical_anchor_tables() {
         }
     }
 }
+
+#[test]
+fn wgsl_and_msl_shaders_expose_uniform_custom_lut_bindings() {
+    for (name, wgsl_src) in [("2D WGSL", MESH_WGSL_SRC), ("3D WGSL", MESH3D_SRC)] {
+        assert!(
+            wgsl_src.contains("texture_1d<f32>"),
+            "{name} missing 1D LUT texture binding"
+        );
+        assert!(
+            wgsl_src.contains("lut_sampler: sampler"),
+            "{name} missing LUT sampler binding"
+        );
+        assert!(
+            wgsl_src.contains("(safe_t * 255.0 + 0.5) / 256.0"),
+            "{name} missing texel-center LUT UV mapping"
+        );
+        let sample_pos = wgsl_src
+            .find("textureSample(lut_texture, lut_sampler")
+            .expect("textureSample present");
+        let discard_pos = wgsl_src.find("discard;").expect("discard present");
+        assert!(
+            sample_pos < discard_pos,
+            "{name} must sample LUT in uniform control flow before discard"
+        );
+    }
+
+    assert!(MESH_MSL_SRC.contains("const device float4* lut [[buffer(2)]]"));
+    assert!(MESH_MSL_SRC.contains("sample_lut(lut, t)"));
+    assert!(MESH3D_SRC.contains("const device float4* lut [[buffer(3)]]"));
+    assert!(MESH3D_SRC.contains("sample_lut(lut, t)"));
+}

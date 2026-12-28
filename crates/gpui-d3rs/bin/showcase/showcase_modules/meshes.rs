@@ -177,6 +177,7 @@ fn example(
             isoline_step: isolines,
             isoline_width_px: 1.0,
             unlit: true,
+            custom_lut: None,
         },
     )
 }

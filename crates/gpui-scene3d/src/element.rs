@@ -115,6 +115,7 @@ struct UnkeyedWindowState {
     epoch: u64,
     used_in_epoch: usize,
     slots: Vec<ElementState>,
+    close_subscription: Option<gpui::Subscription>,
 }
 
 impl UnkeyedWindowState {
@@ -165,6 +166,12 @@ impl UnkeyedWindowState {
 thread_local! {
     static UNKEYED_WINDOWS: RefCell<HashMap<gpui::WindowId, UnkeyedWindowState>> =
         RefCell::new(HashMap::new());
+}
+
+/// Returns the number of windows currently retaining unkeyed [`SceneElement`] slot state.
+#[must_use]
+pub fn unkeyed_window_count() -> usize {
+    UNKEYED_WINDOWS.with(|windows| windows.borrow().len())
 }
 
 enum PaintSource {
@@ -430,16 +437,37 @@ impl SceneElement {
         }
     }
 
-    fn paint_unkeyed(&self, bounds: Bounds<Pixels>, hitbox: Option<&Hitbox>, window: &mut Window) {
+    fn paint_unkeyed(
+        &self,
+        bounds: Bounds<Pixels>,
+        hitbox: Option<&Hitbox>,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
         let window_id = window.window_handle().window_id();
         let epoch = window.draw_epoch();
-        let (slot, mut state, evicted) = UNKEYED_WINDOWS.with(|windows| {
+        let (slot, mut state, evicted, install_close_hook) = UNKEYED_WINDOWS.with(|windows| {
             let mut windows = windows.borrow_mut();
             let entry = windows.entry(window_id).or_default();
+            let install_close_hook = entry.close_subscription.is_none();
             let (slot, evicted) = entry.begin_slot(epoch);
             let state = entry.take_slot(slot);
-            (slot, state, evicted)
+            (slot, state, evicted, install_close_hook)
         });
+        if install_close_hook {
+            let subscription = cx.on_window_closed(move |_, closed_id| {
+                if closed_id == window_id {
+                    UNKEYED_WINDOWS.with(|windows| {
+                        windows.borrow_mut().remove(&window_id);
+                    });
+                }
+            });
+            UNKEYED_WINDOWS.with(|windows| {
+                if let Some(entry) = windows.borrow_mut().get_mut(&window_id) {
+                    entry.close_subscription = Some(subscription);
+                }
+            });
+        }
         for old_image in evicted {
             let _ = window.drop_image(old_image);
         }
@@ -829,7 +857,7 @@ impl Element for SceneElement {
         (): &mut Self::RequestLayoutState,
         prepaint: &mut Self::PrepaintState,
         window: &mut Window,
-        _: &mut App,
+        cx: &mut App,
     ) {
         if let Some(id) = id {
             let window_id = window.window_handle().window_id();
@@ -850,7 +878,7 @@ impl Element for SceneElement {
                 ((), state)
             });
         } else {
-            self.paint_unkeyed(bounds, prepaint.as_ref(), window);
+            self.paint_unkeyed(bounds, prepaint.as_ref(), window, cx);
         }
     }
 }
@@ -1172,5 +1200,59 @@ mod tests {
         assert_eq!(pick.triangle_index, 0);
         assert_eq!(pick.leaf_face_id, Some(42));
         assert!(pick.position[2].abs() < 1e-6);
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[gpui::test]
+    async fn unkeyed_window_state_is_removed_when_window_closes(cx: &mut gpui::TestAppContext) {
+        use gpui::{AnyWindowHandle, AppContext, Context, Render};
+
+        struct UnkeyedSceneView {
+            scene: Scene,
+            camera: SceneCamera,
+        }
+
+        impl Render for UnkeyedSceneView {
+            fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+                SceneElement::new(self.scene.clone(), self.camera.clone())
+            }
+        }
+
+        let scene = Scene::new().with_actor(Actor::new(
+            DataSet::structured_grid("unkeyed-close", [2; 3], [0.0; 3], [1.0; 3]).unwrap(),
+        ));
+        let camera = fitted_camera(&scene);
+        let baseline = unkeyed_window_count();
+
+        let window_a: AnyWindowHandle = cx
+            .add_window({
+                let scene = scene.clone();
+                let camera = camera.clone();
+                move |_, _| UnkeyedSceneView { scene, camera }
+            })
+            .into();
+        let window_b: AnyWindowHandle = cx
+            .add_window(move |_, _| UnkeyedSceneView { scene, camera })
+            .into();
+
+        for window in [window_a, window_b] {
+            cx.update_window(window, |_, window, cx| {
+                window.refresh();
+                window.draw(cx).clear(cx);
+            })
+            .unwrap();
+        }
+        cx.run_until_parked();
+        assert_eq!(unkeyed_window_count(), baseline + 2);
+
+        cx.update_window(window_a, |_, window, _| window.remove_window())
+            .unwrap();
+        cx.run_until_parked();
+        assert_eq!(unkeyed_window_count(), baseline + 1);
+
+        cx.update_window(window_b, |_, window, _| window.remove_window())
+            .unwrap();
+        cx.run_until_parked();
+        assert_eq!(unkeyed_window_count(), baseline);
     }
 }

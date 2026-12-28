@@ -15,7 +15,9 @@
 //! parent.child(panel)
 //! ```
 
-use crate::accessibility::{AccessibilityExt, AccessibilityNode, AriaProps, AriaRole, AriaState};
+use crate::accessibility::{
+    AccessibilityExt, AccessibilityNode, AccessibilityScope, AriaProps, AriaRole, AriaState,
+};
 use crate::animation::Spring;
 use crate::mobile::{MomentumScroller, VelocityTracker};
 use crate::theme::ThemeExt;
@@ -27,19 +29,10 @@ use gpui::{
     AnyElement, App, AppContext, Context, ElementId, Entity, FocusHandle, KeyDownEvent,
     MouseButton, Pixels, Rgba, SharedString, WeakEntity, Window, div, px,
 };
-use rustc_hash::FxHashMap;
-use std::cell::RefCell;
 use std::time::Duration;
 // `std::time::Instant` panics on wasm32-unknown-unknown ("time not implemented
 // on this platform"); web-time aliases std on native targets.
 use web_time::Instant;
-
-thread_local! {
-    static SWIPE_PANEL_ENTITIES: RefCell<FxHashMap<ElementId, WeakEntity<SwipePanelEntity>>> =
-        RefCell::new(FxHashMap::default());
-}
-
-const MAX_SWIPE_PANEL_ENTITIES: usize = 1024;
 
 /// Where the panel is anchored on the screen.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -285,18 +278,25 @@ struct SwipePanelContentEntity {
 }
 
 impl Render for SwipePanelContentEntity {
-    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let mut content_area = div().flex_1().min_h_0().w_full();
         if let Some(content) = self.content.take() {
             content_area = content_area.child(content);
         }
-        content_area
+        AccessibilityScope::new(cx.entity_id(), content_area)
     }
 }
 
 impl SwipePanelEntity {
     fn new(props: SwipePanel, cx: &mut Context<Self>) -> Self {
-        let content = cx.new(|_cx| SwipePanelContentEntity { content: None });
+        let content = cx.new(|cx| {
+            let content_id = cx.entity_id();
+            cx.on_release(move |_, cx| {
+                cx.clear_accessible_entity(content_id);
+            })
+            .detach();
+            SwipePanelContentEntity { content: None }
+        });
         Self {
             content,
             state: props.state,
@@ -638,44 +638,43 @@ impl Render for SwipePanelEntity {
             });
         });
 
-        container.child(panel)
+        let is_expanded = self.state == SwipePanelState::Expanded;
+        let is_hidden = self.state == SwipePanelState::Collapsed;
+        let panel_node = AccessibilityNode {
+            element_id: self.props.id.clone(),
+            label: self
+                .props
+                .aria_label
+                .clone()
+                .unwrap_or_else(|| "Swipe panel".into()),
+            props: AriaProps::with_role(self.props.aria_role.unwrap_or(AriaRole::Region))
+                .state(AriaState::Expanded(is_expanded))
+                .maybe_state(is_hidden, AriaState::Hidden),
+        };
+
+        AccessibilityScope::new(cx.entity_id(), container.child(panel)).node(panel_node)
     }
 }
 
 impl RenderOnce for SwipePanel {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let is_expanded = self.state == SwipePanelState::Expanded;
-        let is_hidden = self.state == SwipePanelState::Collapsed;
-        cx.register_accessible(AccessibilityNode {
-            element_id: self.id.clone(),
-            label: self
-                .aria_label
-                .clone()
-                .unwrap_or_else(|| "Swipe panel".into()),
-            props: AriaProps::with_role(self.aria_role.unwrap_or(AriaRole::Region))
-                .state(AriaState::Expanded(is_expanded))
-                .maybe_state(is_hidden, AriaState::Hidden),
-        });
-
         let id = self.id.clone();
         let state = self.state;
-        let entity: Entity<SwipePanelEntity> = SWIPE_PANEL_ENTITIES.with(|map| {
-            let mut map = map.borrow_mut();
-            map.retain(|_, weak| weak.upgrade().is_some());
-            if !map.contains_key(&id) && map.len() >= MAX_SWIPE_PANEL_ENTITIES {
-                map.clear();
-            }
-            if let Some(weak) = map.get(&id)
-                && let Some(entity) = weak.upgrade()
-            {
-                return entity;
-            }
-            let mut placeholder = SwipePanel::new(id.clone());
-            placeholder.state = state;
-            let entity = cx.new(|cx| SwipePanelEntity::new(placeholder, cx));
-            map.insert(id.clone(), entity.downgrade());
-            entity
-        });
+        let init_id = id.clone();
+        let entity: Entity<SwipePanelEntity> = window.use_keyed_state(
+            ElementId::from((id, "swipe-panel")),
+            cx,
+            move |_window, cx| {
+                let entity_id = cx.entity_id();
+                cx.on_release(move |_, cx| {
+                    cx.clear_accessible_entity(entity_id);
+                })
+                .detach();
+                let mut placeholder = SwipePanel::new(init_id);
+                placeholder.state = state;
+                SwipePanelEntity::new(placeholder, cx)
+            },
+        );
 
         entity.update(cx, |model, cx| {
             let mut props = self;

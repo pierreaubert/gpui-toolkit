@@ -14,29 +14,6 @@ use gpui::{
     Stateful, TransformationMatrix, Window, canvas, div, px,
 };
 use rustc_hash::FxHashMap;
-use std::cell::RefCell;
-
-thread_local! {
-    static ACCORDION_FOCUS_HANDLES: RefCell<FxHashMap<String, FocusHandle>> =
-        RefCell::new(FxHashMap::default());
-}
-
-const MAX_ACCORDION_FOCUS_HANDLES: usize = 1024;
-
-fn accordion_header_focus_handle(key: &str, cx: &mut App) -> FocusHandle {
-    ACCORDION_FOCUS_HANDLES.with(|handles| {
-        let mut handles = handles.borrow_mut();
-        while handles.len() > MAX_ACCORDION_FOCUS_HANDLES {
-            if let Some(old) = handles.keys().next().cloned() {
-                handles.remove(&old);
-            }
-        }
-        handles
-            .entry(key.to_string())
-            .or_insert_with(|| cx.focus_handle())
-            .clone()
-    })
-}
 
 mod accordion_item;
 mod misc;
@@ -755,7 +732,7 @@ impl Default for Accordion {
 }
 
 impl RenderOnce for Accordion {
-    fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         // Register in accessibility tree
         cx.register_accessible(AccessibilityNode {
             element_id: ElementId::Name("accordion".into()),
@@ -767,11 +744,20 @@ impl RenderOnce for Accordion {
         // and Enter/Space can toggle them across re-renders.
         let mut this = self;
         let ids: Vec<String> = this.items.iter().map(|item| item.id.to_string()).collect();
-        for id in ids {
-            this.header_focus
-                .entry(id.clone())
-                .or_insert_with(|| accordion_header_focus_handle(&id, cx));
-        }
+        let focus_map = window.use_keyed_state(
+            ElementId::Name("accordion-focus".into()),
+            cx,
+            |_, _| FxHashMap::<String, FocusHandle>::default(),
+        );
+        focus_map.update(cx, |map, cx| {
+            for id in ids {
+                let handle = map
+                    .entry(id.clone())
+                    .or_insert_with(|| cx.focus_handle())
+                    .clone();
+                this.header_focus.insert(id, handle);
+            }
+        });
 
         let global_theme = cx.theme();
         let accordion_theme = AccordionTheme::from(global_theme);

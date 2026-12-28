@@ -17,8 +17,7 @@ use crate::accessibility::{
     AccessibilityExt, AccessibilityNode, AriaProps, AriaRole, AriaState, apply_native_accessibility,
 };
 use crate::interaction::{
-    InteractionConfig, clear_drag_state, get_drag_state, handle_drag, handle_keyboard,
-    handle_scroll, store_drag_state,
+    DragState, InteractionConfig, handle_drag, handle_keyboard, handle_scroll,
 };
 use crate::scale::Scale;
 use crate::theme::ThemeExt;
@@ -38,6 +37,7 @@ struct SliderInteractionState {
     focus: FocusHandle,
     value: f32,
     track_origin_x: Option<f32>,
+    drag: Option<DragState>,
 }
 
 mod slider_size;
@@ -419,6 +419,7 @@ impl RenderOnce for Slider {
                 focus: cx.focus_handle(),
                 value: initial_value,
                 track_origin_x: None,
+                drag: None,
             },
         );
         // Consecutive gestures can arrive before the application's next render.
@@ -513,9 +514,6 @@ impl RenderOnce for Slider {
         }
 
         if !self.disabled {
-            let id_down = self.id.clone();
-            let id_move = self.id.clone();
-            let id_up = self.id.clone();
             let state_down = interaction_state.clone();
             let state_drag = interaction_state.clone();
             let state_drag_end = interaction_state.clone();
@@ -607,7 +605,12 @@ impl RenderOnce for Slider {
                     }
 
                     if on_change_down.is_some() || on_drag_end_down.is_some() {
-                        store_drag_state(id_down.clone(), click_x, f64::from(value_at_press));
+                        state_down.update(cx, |s, _| {
+                            s.drag = Some(DragState {
+                                start_pos: click_x,
+                                start_value: f64::from(value_at_press),
+                            });
+                        });
                     }
                 })
                 .on_mouse_move(move |event: &MouseMoveEvent, window: &mut Window, cx| {
@@ -621,7 +624,7 @@ impl RenderOnce for Slider {
                         return;
                     }
 
-                    let Some(state) = get_drag_state(&id_move) else {
+                    let Some(state) = state_drag.read(cx).drag else {
                         return;
                     };
                     let current_x: f32 = event.position.x.into();
@@ -635,7 +638,8 @@ impl RenderOnce for Slider {
                     }
                 })
                 .on_mouse_up(MouseButton::Left, move |event, window, cx| {
-                    if let Some(state) = get_drag_state(&id_up)
+                    let drag_state = state_drag_end.update(cx, |state, _| state.drag.take());
+                    if let Some(state) = drag_state
                         && let Some(ref handler) = on_drag_end
                     {
                         let release_x: f32 = event.position.x.into();
@@ -646,7 +650,6 @@ impl RenderOnce for Slider {
                         state_drag_end.update(cx, |state, _| state.value = value);
                         handler(value, window, cx);
                     }
-                    clear_drag_state(id_up.clone());
                     cx.stop_propagation();
                 })
                 .on_scroll_wheel(move |event, window, cx| {

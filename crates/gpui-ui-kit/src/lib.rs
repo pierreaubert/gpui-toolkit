@@ -306,10 +306,10 @@ pub use accessibility::{
     ACCESSIBILITY_READINESS_REPORT_TYPE, ACCESSIBILITY_READINESS_SCHEMA_VERSION,
     AccessibilityBridgeNode, AccessibilityBridgeSnapshot, AccessibilityBridgeState,
     AccessibilityBridgeValue, AccessibilityExt, AccessibilityNode, AccessibilityReadinessEntry,
-    AccessibilityReadinessReport, AccessibilityReadinessStatus, AccessibilityTree, AriaLive,
-    AriaProps, AriaRole, AriaState, NativeAccessibilityAction, NativeAccessibilityAdapterError,
-    NativeAccessibilityAdapterNode, NativeAccessibilityAdapterPayload, NativeAccessibilityTarget,
-    accessibility_node_key, accessibility_readiness_entries, accessibility_readiness_report,
+    AccessibilityReadinessReport, AccessibilityReadinessStatus, AccessibilityScope,
+    AccessibilityTree, AriaLive, AriaProps, AriaRole, AriaState, NativeAccessibilityAction,
+    NativeAccessibilityAdapterError, NativeAccessibilityAdapterNode,
+    NativeAccessibilityAdapterPayload, NativeAccessibilityTarget, accessibility_node_key, accessibility_readiness_entries, accessibility_readiness_report,
     apply_native_accessibility, diff_accessibility_nodes,
 };
 pub use behavior_matrix::{

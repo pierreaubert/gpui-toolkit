@@ -185,7 +185,7 @@ fn capture_showcase_cases_macos(
     };
     use gpui_design::DesignSystemState;
     use gpui_macos::metal_renderer::MetalHeadlessRenderer;
-    use gpui_ui_kit::accessibility::AccessibilityTree;
+    use gpui_ui_kit::accessibility::{AccessibilityExt, AccessibilityTree};
     use gpui_ui_kit::i18n::I18nState;
     use gpui_ui_kit::spinner::freeze_visual_animations;
     use gpui_ui_kit::theme::ThemeState;
@@ -252,7 +252,9 @@ fn capture_showcase_cases_macos(
             let any_handle: AnyWindowHandle = handle.into();
             let capture_result = (|| -> Result<_> {
                 cx.update_window(any_handle, |_view, window, app| {
+                    app.begin_accessibility_frame();
                     let _ = window.draw(app);
+                    app.end_accessibility_frame();
                 })?;
                 cx.capture_screenshot(any_handle)
             })();

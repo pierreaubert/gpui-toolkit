@@ -17,8 +17,8 @@
 //! - Tick marks with major (labeled) and minor (unlabeled) ticks
 
 use super::interactions::{
-    InteractionConfig, ValueTracker, clear_drag_state, drag_has_moved, get_drag_state, handle_drag,
-    handle_keyboard, handle_scroll, mark_drag_moved, store_drag_state, value_tracker,
+    DragState, InteractionConfig, ValueTracker, handle_drag, handle_keyboard, handle_scroll,
+    value_tracker,
 };
 use super::vertical_slider::take_if_enabled;
 use crate::accessibility::{AccessibilityExt, AccessibilityNode, AriaProps, AriaRole, AriaState};
@@ -29,16 +29,12 @@ use crate::theme::ThemeExt;
 use d3rs::render2d::{Renderer2D, VelloBackend};
 use gpui::prelude::*;
 use gpui::*;
-use std::cell::RefCell;
-use std::collections::HashMap;
 use std::sync::Arc;
 
-thread_local! {
-    static POTENTIOMETER_FOCUS_HANDLES: RefCell<HashMap<ElementId, FocusHandle>> =
-        RefCell::new(HashMap::new());
+struct PotentiometerState {
+    focus_handle: FocusHandle,
+    drag: Option<(DragState, bool)>,
 }
-
-const POTENTIOMETER_FOCUS_HANDLE_CAPACITY: usize = 256;
 
 mod knob_arc_element;
 mod potentiometer_size;
@@ -522,7 +518,7 @@ struct PotHandlers {
     current_value: ValueTracker,
     config: InteractionConfig,
     focus_handle: Option<FocusHandle>,
-    drag_key: ElementId,
+    state: Entity<PotentiometerState>,
     value: f64,
     min: f64,
     max: f64,
@@ -657,32 +653,6 @@ impl Potentiometer {
                 .maybe_state(self.disabled, AriaState::Disabled),
         });
     }
-}
-
-/// Resolve the focus handle: prefer an externally-provided one, else reuse
-/// the thread-local registry entry for this element id so keyboard navigation
-/// works out of the box after clicking any potentiometer.
-fn resolve_pot_focus(
-    element_id: &ElementId,
-    external: Option<FocusHandle>,
-    cx: &mut App,
-) -> FocusHandle {
-    external.unwrap_or_else(|| {
-        POTENTIOMETER_FOCUS_HANDLES.with(|handles| {
-            let mut handles = handles.borrow_mut();
-            if let Some(handle) = handles.get(element_id) {
-                return handle.clone();
-            }
-            let handle = cx.focus_handle();
-            if handles.len() >= POTENTIOMETER_FOCUS_HANDLE_CAPACITY
-                && let Some(evicted_id) = handles.keys().next().cloned()
-            {
-                handles.remove(&evicted_id);
-            }
-            handles.insert(element_id.clone(), handle.clone());
-            handle
-        })
-    })
 }
 
 struct ChassisSpec {
@@ -1097,7 +1067,7 @@ fn wire_pot_gesture(mut container: Stateful<Div>, h: &PotHandlers) -> Stateful<D
     let on_select = h.on_select.clone();
     let on_drag_start = h.on_drag_start.clone();
     let on_change_click = h.on_change.clone();
-    let drag_key_down = h.drag_key.clone();
+    let state_down = h.state.clone();
     let current_value_down = h.current_value.clone();
     let focus_handle_click = h.focus_handle.clone();
     let value = h.value;
@@ -1118,27 +1088,37 @@ fn wire_pot_gesture(mut container: Stateful<Div>, h: &PotHandlers) -> Stateful<D
         if let Some(ref handler) = on_drag_start {
             handler(event.position.y.into(), value, window, cx);
         } else if on_change_click.is_some() {
-            store_drag_state(
-                drag_key_down.clone(),
-                event.position.y.into(),
-                current_value_down.get(),
-            );
+            let start_pos: f32 = event.position.y.into();
+            let start_value = current_value_down.get();
+            state_down.update(cx, |s, _| {
+                s.drag = Some((
+                    DragState {
+                        start_pos,
+                        start_value,
+                    },
+                    false,
+                ));
+            });
         }
     });
 
     // Native delta drag; a release without movement retains the legacy click-step.
     if let Some(ref handler) = h.on_change {
         let drag_handler = handler.clone();
-        let drag_key_move = h.drag_key.clone();
+        let state_move = h.state.clone();
         let current_value_drag = h.current_value.clone();
         let config_drag = h.config.clone();
         container = container.on_mouse_move(move |event, window, cx| {
             if event.pressed_button == Some(MouseButton::Left)
-                && let Some(state) = get_drag_state(&drag_key_move)
+                && let Some((state, moved)) = state_move.read(cx).drag
             {
                 let position: f32 = event.position.y.into();
-                if (position - state.start_pos).abs() > f32::EPSILON {
-                    mark_drag_moved(&drag_key_move);
+                if !moved && (position - state.start_pos).abs() > f32::EPSILON {
+                    state_move.update(cx, |s, _| {
+                        if let Some((_, ref mut m)) = s.drag {
+                            *m = true;
+                        }
+                    });
                 }
                 if let Some(new_value) = handle_drag(position, &state, &config_drag) {
                     current_value_drag.set(new_value);
@@ -1150,22 +1130,21 @@ fn wire_pot_gesture(mut container: Stateful<Div>, h: &PotHandlers) -> Stateful<D
         let release_commit = h.on_commit.clone();
         let release_reset = h.on_reset.clone();
         let allow_click_step = !h.selected && h.on_select.is_none() && h.on_drag_start.is_none();
-        let drag_key_up = h.drag_key.clone();
+        let state_up = h.state.clone();
         let current_value_up = h.current_value.clone();
         let min = h.min;
         let max = h.max;
         let scale = h.scale;
         container = container.on_mouse_up(MouseButton::Left, move |event, window, cx| {
+            let active = state_up.update(cx, |s, _| s.drag.take());
             if event.click_count >= 2
                 && let Some(ref reset_handler) = release_reset
             {
-                clear_drag_state(drag_key_up.clone());
                 reset_handler(window, cx);
                 return;
             }
-            if get_drag_state(&drag_key_up).is_some() {
+            if let Some((_, moved)) = active {
                 let mut final_value = current_value_up.get();
-                let moved = drag_has_moved(&drag_key_up);
                 if !moved && allow_click_step {
                     final_value = scale.step_value(final_value, min, max, 1.0, 0.1);
                     current_value_up.set(final_value);
@@ -1177,7 +1156,6 @@ fn wire_pot_gesture(mut container: Stateful<Div>, h: &PotHandlers) -> Stateful<D
                     commit(final_value, window, cx);
                 }
             }
-            clear_drag_state(drag_key_up.clone());
         });
 
         // GPUI dispatches this capture-phase handler when release
@@ -1186,20 +1164,20 @@ fn wire_pot_gesture(mut container: Stateful<Div>, h: &PotHandlers) -> Stateful<D
         // drag state cannot leak into a later gesture.
         let release_change_out = handler.clone();
         let release_commit_out = h.on_commit.clone();
-        let drag_key_up_out = h.drag_key.clone();
+        let state_up_out = h.state.clone();
         let current_value_up_out = h.current_value.clone();
         let config_up_out = h.config.clone();
         container = container.on_mouse_up_out(MouseButton::Left, move |event, window, cx| {
-            if let Some(state) = get_drag_state(&drag_key_up_out) {
+            if let Some((state, mut moved)) = state_up_out.update(cx, |s, _| s.drag.take()) {
                 let position: f32 = event.position.y.into();
                 if (position - state.start_pos).abs() > f32::EPSILON {
-                    mark_drag_moved(&drag_key_up_out);
+                    moved = true;
                 }
                 let previous_value = current_value_up_out.get();
                 let final_value =
                     handle_drag(position, &state, &config_up_out).unwrap_or(previous_value);
                 current_value_up_out.set(final_value);
-                if drag_has_moved(&drag_key_up_out) {
+                if moved {
                     if final_value != previous_value {
                         release_change_out(final_value, window, cx);
                     }
@@ -1208,7 +1186,6 @@ fn wire_pot_gesture(mut container: Stateful<Div>, h: &PotHandlers) -> Stateful<D
                     }
                 }
             }
-            clear_drag_state(drag_key_up_out.clone());
         });
     }
     container
@@ -1376,7 +1353,7 @@ fn build_knob_graphic(
 }
 
 impl RenderOnce for Potentiometer {
-    fn render(mut self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
+    fn render(mut self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         self.register_accessible(cx);
 
         let global_theme = cx.theme();
@@ -1411,15 +1388,26 @@ impl RenderOnce for Potentiometer {
         let current_value = value_tracker(value);
         // Potentiometer uses rotational config (drag distance = knob_size for full range)
         let interaction_config = InteractionConfig::rotational(min, max, scale, metrics.knob_size);
-        let drag_key = self.id.clone();
 
         // Layout style: boxed (chassis around the whole knob) vs underlined
         // (title above with a thin rule, no surrounding chassis).
         let underlined = self.design_tokens.knob_label_style
             == crate::audio_design_tokens::AudioDesignTokens::LABEL_UNDERLINED;
 
+        let state_entity = window.use_keyed_state(
+            ElementId::from((self.id.clone(), "potentiometer-state")),
+            cx,
+            |_, cx| PotentiometerState {
+                focus_handle: cx.focus_handle(),
+                drag: None,
+            },
+        );
+        let focus_handle = self
+            .focus_handle
+            .clone()
+            .unwrap_or_else(|| state_entity.read(cx).focus_handle.clone());
+
         let enabled = !disabled;
-        let focus_handle = resolve_pot_focus(&self.id, self.focus_handle.clone(), cx);
         let handlers = PotHandlers {
             on_change: take_if_enabled(enabled, self.on_change.take()).map(std::rc::Rc::new),
             on_commit: take_if_enabled(enabled, self.on_commit.take()).map(std::rc::Rc::new),
@@ -1430,7 +1418,7 @@ impl RenderOnce for Potentiometer {
             current_value,
             config: interaction_config,
             focus_handle: Some(focus_handle.clone()),
-            drag_key,
+            state: state_entity,
             value,
             min,
             max,

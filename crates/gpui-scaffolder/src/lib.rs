@@ -1853,12 +1853,17 @@ fn app_rs(names: &AppNames) -> String {
     format!(
         r#"use gpui::*;
 use gpui_miniapp::{{MiniApp, MiniAppConfig}};
-use gpui_ui_kit::{{Button, ButtonVariant, Heading, Text, ThemeExt}};
+use gpui_ui_kit::{{AccessibilityExt, AccessibilityScope, Button, ButtonVariant, Heading, Text, ThemeExt}};
 
 pub struct {view_name};
 
 impl {view_name} {{
-    pub fn new(_: &mut Context<Self>) -> Self {{
+    pub fn new(cx: &mut Context<Self>) -> Self {{
+        let entity_id = cx.entity_id();
+        cx.on_release(move |_, cx| {{
+            cx.clear_accessible_entity(entity_id);
+        }})
+        .detach();
         Self
     }}
 }}
@@ -1867,20 +1872,23 @@ impl Render for {view_name} {{
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {{
         let theme = cx.theme();
 
-        div()
-            .id("app-root")
-            .size_full()
-            .bg(theme.background)
-            .text_color(theme.text_primary)
-            .flex()
-            .flex_col()
-            .items_center()
-            .justify_center()
-            .gap_4()
-            .p_8()
-            .child(Heading::new("{title}"))
-            .child(Text::new("A small app composed from toolkit crates."))
-            .child(Button::new("refresh", "Refresh").variant(ButtonVariant::Primary))
+        AccessibilityScope::new(
+            cx.entity_id(),
+            div()
+                .id("app-root")
+                .size_full()
+                .bg(theme.background)
+                .text_color(theme.text_primary)
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .gap_4()
+                .p_8()
+                .child(Heading::new("{title}"))
+                .child(Text::new("A small app composed from toolkit crates."))
+                .child(Button::new("refresh", "Refresh").variant(ButtonVariant::Primary)),
+        )
     }}
 }}
 
@@ -2723,6 +2731,8 @@ mod tests {
         assert!(app.contains("MiniApp::run"));
         assert!(app.contains("Demo App"));
         assert!(app.contains("gpui_ui_kit"));
+        assert!(app.contains("AccessibilityScope"));
+        assert!(app.contains("clear_accessible_entity"));
 
         let lib = fs::read_to_string(scaffolded.app_dir.join("src/lib.rs"))?;
         assert!(lib.contains("demo_app_ios_start"));

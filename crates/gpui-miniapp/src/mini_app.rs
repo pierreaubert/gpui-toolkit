@@ -8,7 +8,7 @@ use crate::{
 };
 use gpui::*;
 use gpui_design::{DesignLanguage, DesignSystem, DesignSystemState};
-use gpui_ui_kit::accessibility::AccessibilityTree;
+use gpui_ui_kit::accessibility::{AccessibilityExt, AccessibilityTree};
 use gpui_ui_kit::i18n::{I18nState, Language};
 use gpui_ui_kit::theme::{ThemeState, ThemeVariant};
 use std::rc::Rc;
@@ -470,9 +470,21 @@ impl MiniApp {
                     ));
                 }
                 let inner_view = build_view(cx);
-                cx.new(|_| MiniAppShell {
-                    inner: inner_view.into(),
-                    scrollable,
+                let inner_id = inner_view.entity_id();
+                cx.observe_release(&inner_view, move |_, cx| {
+                    cx.clear_accessible_entity(inner_id);
+                })
+                .detach();
+                cx.new(|cx| {
+                    let shell_id = cx.entity_id();
+                    cx.on_release(move |_, cx| {
+                        cx.clear_accessible_entity(shell_id);
+                    })
+                    .detach();
+                    MiniAppShell {
+                        inner: inner_view.into(),
+                        scrollable,
+                    }
                 })
             },
         ) {

@@ -25,11 +25,9 @@ use gpui::prelude::{
     InteractiveElement, IntoElement, ParentElement, RenderOnce, StatefulInteractiveElement, Styled,
 };
 use gpui::{
-    AnyElement, App, Div, ElementId, FocusHandle, KeyDownEvent, MouseButton, MouseDownEvent,
-    MouseMoveEvent, Pixels, ScrollHandle, Stateful, Window, div, point, px,
+    AnyElement, App, Div, ElementId, Entity, FocusHandle, KeyDownEvent, MouseButton,
+    MouseDownEvent, MouseMoveEvent, Pixels, ScrollHandle, Stateful, Window, div, point, px,
 };
-use std::cell::RefCell;
-use rustc_hash::FxHashMap;
 use std::time::Duration;
 use web_time::Instant;
 
@@ -41,8 +39,6 @@ const THUMB_WIDTH_PX: f32 = 10.0;
 /// How long the thumb stays visible after scroll activity on
 /// auto-hide platforms (macOS overlay style).
 const AUTOHIDE_AFTER: Duration = Duration::from_millis(1200);
-/// Cap on retained per-element scroll states (see registry below).
-const MAX_SCROLL_AREA_STATES: usize = 1024;
 
 /// Thumb geometry within a track of the viewport's height.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -129,54 +125,6 @@ struct ScrollAreaState {
     last_scroll_activity: Option<Instant>,
 }
 
-impl Default for ScrollAreaState {
-    fn default() -> Self {
-        Self {
-            handle: ScrollHandle::new(),
-            focus: None,
-            drag: None,
-            last_scroll_activity: None,
-        }
-    }
-}
-
-thread_local! {
-    /// Per-element scroll state, keyed by the ScrollArea id (same
-    /// retention pattern as `Select`). RenderOnce components are
-    /// rebuilt every frame, so the handle cannot live in the struct.
-    static SCROLL_AREA_STATES: RefCell<FxHashMap<ElementId, ScrollAreaState>> =
-        RefCell::new(FxHashMap::default());
-}
-
-fn scroll_area_state(id: &ElementId, make_focus: impl FnOnce() -> FocusHandle) -> ScrollAreaState {
-    SCROLL_AREA_STATES.with(|states| {
-        let mut states = states.borrow_mut();
-        if !states.contains_key(id)
-            && states.len() >= MAX_SCROLL_AREA_STATES
-            && let Some(evict_key) = states
-                .iter()
-                .find(|(_, s)| s.drag.is_none())
-                .or_else(|| states.iter().next())
-                .map(|(k, _)| k.clone())
-        {
-            states.remove(&evict_key);
-        }
-        let state = states.entry(id.clone()).or_default();
-        if state.focus.is_none() {
-            state.focus = Some(make_focus());
-        }
-        state.clone()
-    })
-}
-
-fn update_scroll_area_state(id: &ElementId, update: impl FnOnce(&mut ScrollAreaState)) {
-    SCROLL_AREA_STATES.with(|states| {
-        if let Some(state) = states.borrow_mut().get_mut(id) {
-            update(state);
-        }
-    });
-}
-
 /// A bounded scrollable region.
 #[derive(IntoElement)]
 pub struct ScrollArea {
@@ -235,7 +183,12 @@ impl ScrollArea {
         self
     }
 
-    fn build_inner(self, theme: &Theme, state: Option<ScrollAreaState>) -> Stateful<Div> {
+    fn build_inner(
+        self,
+        theme: &Theme,
+        state_entity: Option<Entity<ScrollAreaState>>,
+        state: Option<ScrollAreaState>,
+    ) -> Stateful<Div> {
         let handle = self
             .external_handle
             .clone()
@@ -315,9 +268,8 @@ impl ScrollArea {
         // container; hit-testing uses the handle's viewport bounds so
         // only the right-edge strip starts scrollbar gestures.
         if let Some(handle) = handle.clone() {
-            let area_id = self.id.clone();
             let down_handle = handle.clone();
-            let down_id = area_id.clone();
+            let down_state = state_entity.clone();
             container = container.on_mouse_down(
                 MouseButton::Left,
                 move |event: &MouseDownEvent, _window, cx| {
@@ -344,10 +296,12 @@ impl ScrollArea {
                         && local_y <= geometry.thumb_top + geometry.thumb_len
                     {
                         let start_offset: f32 = (-down_handle.offset().y).into();
-                        update_scroll_area_state(&down_id, |state| {
-                            state.drag = Some((pos.y.into(), start_offset));
-                            state.last_scroll_activity = Some(Instant::now());
-                        });
+                        if let Some(ref entity) = down_state {
+                            entity.update(cx, |state, _| {
+                                state.drag = Some((pos.y.into(), start_offset));
+                                state.last_scroll_activity = Some(Instant::now());
+                            });
+                        }
                     } else {
                         // Track click: page toward the click.
                         let direction = if local_y < geometry.thumb_top {
@@ -358,20 +312,21 @@ impl ScrollArea {
                         let current: f32 = (-down_handle.offset().y).into();
                         let next = (current + direction * viewport * 0.9).clamp(0.0, max_offset);
                         down_handle.set_offset(point(down_handle.offset().x, px(-next)));
-                        update_scroll_area_state(&down_id, |state| {
-                            state.last_scroll_activity = Some(Instant::now());
-                        });
+                        if let Some(ref entity) = down_state {
+                            entity.update(cx, |state, _| {
+                                state.last_scroll_activity = Some(Instant::now());
+                            });
+                        }
                     }
                 },
             );
             let move_handle = handle.clone();
-            let move_id = area_id.clone();
+            let move_state = state_entity.clone();
             container = container.on_mouse_move(move |event: &MouseMoveEvent, _window, cx| {
                 if event.pressed_button != Some(MouseButton::Left) {
                     return;
                 }
-                let drag = SCROLL_AREA_STATES
-                    .with(|states| states.borrow().get(&move_id).and_then(|state| state.drag));
+                let drag = move_state.as_ref().and_then(|entity| entity.read(cx).drag);
                 let Some((start_y, start_offset)) = drag else {
                     return;
                 };
@@ -386,27 +341,35 @@ impl ScrollArea {
                     MIN_THUMB_PX,
                 );
                 move_handle.set_offset(point(move_handle.offset().x, px(-next)));
-                update_scroll_area_state(&move_id, |state| {
-                    state.last_scroll_activity = Some(Instant::now());
-                });
+                if let Some(ref entity) = move_state {
+                    entity.update(cx, |state, _| {
+                        state.last_scroll_activity = Some(Instant::now());
+                    });
+                }
             });
-            let wheel_id = area_id.clone();
-            container = container.on_scroll_wheel(move |_event, window, _cx| {
-                update_scroll_area_state(&wheel_id, |state| {
-                    state.last_scroll_activity = Some(Instant::now());
-                });
+            let wheel_state = state_entity.clone();
+            container = container.on_scroll_wheel(move |_event, window, cx| {
+                if let Some(ref entity) = wheel_state {
+                    entity.update(cx, |state, _| {
+                        state.last_scroll_activity = Some(Instant::now());
+                    });
+                }
                 if auto_hide && !recently_scrolled {
                     window.refresh();
                 }
             });
-            let up_id = area_id.clone();
-            let up_out_id = area_id;
+            let up_state = state_entity.clone();
+            let up_out_state = state_entity;
             container = container
-                .on_mouse_up(MouseButton::Left, move |_, _window, _cx| {
-                    update_scroll_area_state(&up_id, |state| state.drag = None);
+                .on_mouse_up(MouseButton::Left, move |_, _window, cx| {
+                    if let Some(ref entity) = up_state {
+                        entity.update(cx, |state, _| state.drag = None);
+                    }
                 })
-                .on_mouse_up_out(MouseButton::Left, move |_, _window, _cx| {
-                    update_scroll_area_state(&up_out_id, |state| state.drag = None);
+                .on_mouse_up_out(MouseButton::Left, move |_, _window, cx| {
+                    if let Some(ref entity) = up_out_state {
+                        entity.update(cx, |state, _| state.drag = None);
+                    }
                 });
         }
 
@@ -452,21 +415,28 @@ impl ScrollArea {
     /// or `track_scroll()`; direct callers without a window get the
     /// plain scrollable viewport.
     pub fn build_with_theme(self, theme: &Theme) -> Stateful<Div> {
-        self.build_inner(theme, None)
+        self.build_inner(theme, None, None)
     }
 }
 
 impl RenderOnce for ScrollArea {
-    fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let global_theme = cx.theme();
-        // The thread-local registry is the single source of truth
-        // (mouse handlers mutate it between renders); rendering reads
-        // a snapshot. External handles win over the stored one.
-        let mut state = scroll_area_state(&self.id, || cx.focus_handle());
+        let state_entity = window.use_keyed_state(
+            ElementId::from((self.id.clone(), "scroll-area")),
+            cx,
+            |_, cx| ScrollAreaState {
+                handle: ScrollHandle::new(),
+                focus: Some(cx.focus_handle()),
+                drag: None,
+                last_scroll_activity: None,
+            },
+        );
+        let mut snapshot = state_entity.read(cx).clone();
         if let Some(handle) = &self.external_handle {
-            state.handle = handle.clone();
+            snapshot.handle = handle.clone();
         }
-        self.build_inner(&global_theme, Some(state))
+        self.build_inner(&global_theme, Some(state_entity), Some(snapshot))
     }
 }
 

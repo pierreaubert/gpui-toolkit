@@ -74,6 +74,22 @@ fn cached_mesh_pipelines(
                             },
                             count: None,
                         },
+                        wgpu::BindGroupLayoutEntry {
+                            binding: 2,
+                            visibility: wgpu::ShaderStages::FRAGMENT,
+                            ty: wgpu::BindingType::Texture {
+                                sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                                view_dimension: wgpu::TextureViewDimension::D1,
+                                multisampled: false,
+                            },
+                            count: None,
+                        },
+                        wgpu::BindGroupLayoutEntry {
+                            binding: 3,
+                            visibility: wgpu::ShaderStages::FRAGMENT,
+                            ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                            count: None,
+                        },
                     ],
                 });
         let shader = ctx
@@ -160,6 +176,8 @@ struct WgpuResources {
     /// Last uniforms uploaded via `queue.write_buffer`; camera-static frames
     /// skip the queue write.
     uniform_cache: BufferUploadCache,
+    lut_texture: wgpu::Texture,
+    lut_cache: BufferUploadCache,
     bind_group: wgpu::BindGroup,
     pipelines: Rc<WgpuMeshPipelines>,
     position_count: usize,
@@ -216,7 +234,16 @@ impl WgpuResources {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        let bind_group = make_bind_group(ctx, &pipelines.bind_group_layout, &uniform, &values);
+        let (lut_texture, lut_view, lut_sampler) = create_lut_resources(ctx);
+        let lut_bytes = (256 * 4) as u64;
+        let bind_group = make_bind_group(
+            ctx,
+            &pipelines.bind_group_layout,
+            &uniform,
+            &values,
+            &lut_view,
+            &lut_sampler,
+        );
         Self {
             geometry_rev: revision,
             field_rev: FieldRevision::default(),
@@ -234,9 +261,12 @@ impl WgpuResources {
                 .saturating_add(triangles_bytes)
                 .saturating_add(edges_bytes)
                 .saturating_add(value_bytes.max(4))
-                .saturating_add(uniform_bytes),
+                .saturating_add(uniform_bytes)
+                .saturating_add(lut_bytes),
             uniform,
             uniform_cache: BufferUploadCache::new(),
+            lut_texture,
+            lut_cache: BufferUploadCache::new(),
             bind_group,
             pipelines,
             position_count: render_upload.positions_f32.len(),
@@ -272,12 +302,17 @@ impl WgpuResources {
             .upload
             .as_ref()
             .is_some_and(|upload| upload.cell_values_f32.is_some());
+        let colormap = if state.color.custom_lut.is_some() {
+            -1.0
+        } else {
+            state.color.colormap as f32
+        };
         let uniform = MeshUniform {
             view_transform: state.view_transform,
             range: [
                 range[0],
                 range[1],
-                state.color.colormap as f32,
+                colormap,
                 u32::from(field_enabled) as f32,
             ],
             style: [
@@ -294,7 +329,81 @@ impl WgpuResources {
             ctx.queue
                 .write_buffer(&self.uniform, 0, bytemuck::bytes_of(&uniform));
         }
+        if let Some(lut) = state.color.custom_lut.as_deref() {
+            let rgba = encode_lut_rgba8(lut);
+            if self.lut_cache.needs_write(&rgba) {
+                write_lut_texture(ctx, &self.lut_texture, &rgba);
+            }
+        }
     }
+}
+
+fn encode_lut_rgba8(lut: &super::MeshColorLut) -> [u8; 256 * 4] {
+    let mut bytes = [0u8; 256 * 4];
+    for (i, rgba) in lut.iter().enumerate() {
+        let base = i * 4;
+        for c in 0..4 {
+            let v = if rgba[c].is_finite() {
+                rgba[c].clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            bytes[base + c] = (v * 255.0).round() as u8;
+        }
+    }
+    bytes
+}
+
+fn write_lut_texture(ctx: &WgpuContext, texture: &wgpu::Texture, rgba: &[u8; 256 * 4]) {
+    ctx.queue.write_texture(
+        wgpu::TexelCopyTextureInfo {
+            texture,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        rgba,
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(256 * 4),
+            rows_per_image: Some(1),
+        },
+        wgpu::Extent3d {
+            width: 256,
+            height: 1,
+            depth_or_array_layers: 1,
+        },
+    );
+}
+
+fn create_lut_resources(ctx: &WgpuContext) -> (wgpu::Texture, wgpu::TextureView, wgpu::Sampler) {
+    let lut_texture = ctx.device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("mesh_lut_texture"),
+        size: wgpu::Extent3d {
+            width: 256,
+            height: 1,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D1,
+        format: wgpu::TextureFormat::Rgba8Unorm,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    write_lut_texture(ctx, &lut_texture, &[0u8; 256 * 4]);
+    let lut_view = lut_texture.create_view(&wgpu::TextureViewDescriptor::default());
+    let lut_sampler = ctx.device.create_sampler(&wgpu::SamplerDescriptor {
+        label: Some("mesh_lut_sampler"),
+        address_mode_u: wgpu::AddressMode::ClampToEdge,
+        address_mode_v: wgpu::AddressMode::ClampToEdge,
+        address_mode_w: wgpu::AddressMode::ClampToEdge,
+        mag_filter: wgpu::FilterMode::Linear,
+        min_filter: wgpu::FilterMode::Linear,
+        mipmap_filter: wgpu::MipmapFilterMode::Nearest,
+        ..Default::default()
+    });
+    (lut_texture, lut_view, lut_sampler)
 }
 
 /// Create a retained buffer and fill it in bounded queue writes. This avoids
@@ -326,6 +435,8 @@ fn make_bind_group(
     layout: &wgpu::BindGroupLayout,
     uniform: &wgpu::Buffer,
     values: &wgpu::Buffer,
+    lut_view: &wgpu::TextureView,
+    lut_sampler: &wgpu::Sampler,
 ) -> wgpu::BindGroup {
     ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("mesh_bind_group"),
@@ -338,6 +449,14 @@ fn make_bind_group(
             wgpu::BindGroupEntry {
                 binding: 1,
                 resource: values.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 2,
+                resource: wgpu::BindingResource::TextureView(lut_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 3,
+                resource: wgpu::BindingResource::Sampler(lut_sampler),
             },
         ],
     })
