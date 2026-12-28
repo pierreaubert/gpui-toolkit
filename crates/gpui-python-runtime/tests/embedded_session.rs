@@ -45,6 +45,8 @@ fn embedded_session_runs_python_app_in_process() {
                 height: 600.0,
                 scale_factor: 1.0,
             },
+            resource_directory: None,
+            resource_token: None,
         }))
         .expect("send initialize");
 

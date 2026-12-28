@@ -72,6 +72,6 @@ pub use spec_cache::{
     validate_scene3d_spec_schema_version,
 };
 pub use ui_ir::{
-    CustomSlotNode, MeshPlotNode, PYTHON_APP_IR_SCHEMA_VERSION, PythonAppIr, UiIrError, UiNode,
-    UiSection,
+    AppChromeMode, CustomSlotNode, IncrementalPatchReport, MeshPlotNode,
+    PYTHON_APP_IR_SCHEMA_VERSION, PatchUndoLog, PythonAppIr, UiIrError, UiNode, UiSection,
 };

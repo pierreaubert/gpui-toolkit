@@ -4,11 +4,13 @@
 
 use super::python_table_rows::TableRows;
 use super::{
-    BoundedRequestSet, PresentationStore, PythonAppIr, PythonIrShowcase, is_allowed_external_url,
+    BoundedRequestSet, HostChromeMode, PresentationStore, PythonAppIr, PythonIrShowcase,
+    compute_scene2d_layout_reserves, is_allowed_external_url,
 };
+use gpui_design::DesignSystem;
 use gpui_python_runtime::mesh_frames::{MeshDtype, MeshFrame, MeshFrameKind};
 use gpui_python_runtime::session::{Patch, PatchOp, PythonMessage, ResourceDescriptor};
-use gpui_python_runtime::ui_ir::UiNode;
+use gpui_python_runtime::ui_ir::{AppChromeMode, UiNode};
 use serde_json::json;
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -321,4 +323,203 @@ fn apply_direct_message_propagates_mesh_and_drop_errors() {
         showcase.load_error().is_some(),
         "stale drop_resource must record load_error"
     );
+}
+
+#[::core::prelude::v1::test]
+fn standalone_host_chrome_omits_reserves_for_single_page_and_chrome_none() {
+    let ds = DesignSystem::neutral();
+    let single_auto: PythonAppIr = serde_json::from_value(json!({
+        "title": "Single Auto",
+        "sections": [{
+            "id": "main",
+            "label": "Main",
+            "content": {"kind": "text", "text": "hello"}
+        }]
+    }))
+    .unwrap();
+    let single_reserves =
+        compute_scene2d_layout_reserves(HostChromeMode::StandaloneHost, &single_auto, 1240.0, &ds);
+    assert!(!single_reserves.show_navigation);
+    assert_eq!(single_reserves.desktop_sidebar_reserve, 0.0);
+    assert_eq!(single_reserves.navigation_reserve, 0.0);
+    assert_eq!(single_reserves.section_heading_reserve, 0.0);
+
+    let showcase_single =
+        compute_scene2d_layout_reserves(HostChromeMode::Showcase, &single_auto, 1240.0, &ds);
+    assert!(showcase_single.show_navigation);
+    assert!(showcase_single.desktop_sidebar_reserve > 0.0);
+    assert!(showcase_single.section_heading_reserve > 0.0);
+
+    let multi_auto: PythonAppIr = serde_json::from_value(json!({
+        "title": "Multi Auto",
+        "sections": [
+            {"id": "a", "label": "A", "content": {"kind": "text", "text": "A"}},
+            {"id": "b", "label": "B", "content": {"kind": "text", "text": "B"}}
+        ]
+    }))
+    .unwrap();
+    let multi_reserves =
+        compute_scene2d_layout_reserves(HostChromeMode::StandaloneHost, &multi_auto, 1240.0, &ds);
+    assert!(multi_reserves.show_navigation);
+    assert!(multi_reserves.desktop_sidebar_reserve > 0.0);
+
+    let multi_compact =
+        compute_scene2d_layout_reserves(HostChromeMode::StandaloneHost, &multi_auto, 600.0, &ds);
+    assert!(multi_compact.show_navigation);
+    assert!(multi_compact.compact_navigation);
+    assert_eq!(multi_compact.desktop_sidebar_reserve, 0.0);
+    assert!(multi_compact.navigation_reserve > 0.0);
+
+    let mut multi_none = multi_auto;
+    multi_none.chrome = Some(AppChromeMode::None);
+    let none_reserves =
+        compute_scene2d_layout_reserves(HostChromeMode::StandaloneHost, &multi_none, 1240.0, &ds);
+    assert!(!none_reserves.show_navigation);
+    assert_eq!(none_reserves.desktop_sidebar_reserve, 0.0);
+    assert_eq!(none_reserves.navigation_reserve, 0.0);
+    assert_eq!(none_reserves.section_heading_reserve, 0.0);
+
+    let mut single_sidebar = single_auto;
+    single_sidebar.chrome = Some(AppChromeMode::Sidebar);
+    let forced_sidebar = compute_scene2d_layout_reserves(
+        HostChromeMode::StandaloneHost,
+        &single_sidebar,
+        1240.0,
+        &ds,
+    );
+    assert!(forced_sidebar.show_navigation);
+    assert!(forced_sidebar.desktop_sidebar_reserve > 0.0);
+
+    let embedded_reserves = compute_scene2d_layout_reserves(
+        HostChromeMode::ChromelessEmbedded,
+        &single_sidebar,
+        1240.0,
+        &ds,
+    );
+    assert!(!embedded_reserves.show_navigation);
+    assert_eq!(embedded_reserves.desktop_sidebar_reserve, 0.0);
+}
+
+#[::core::prelude::v1::test]
+fn untouched_table_rows_rc_is_preserved_across_patches_and_rollbacks() {
+    fn table_rows_by_id(showcase: &mut PythonIrShowcase, table_id: &str) -> Rc<TableRows> {
+        let app = showcase.app.take().unwrap();
+        let Some(UiNode::Table(node)) = app.find_node(table_id) else {
+            panic!("missing table {table_id:?}");
+        };
+        let rows =
+            showcase.retained_table_rows(node, 0, node.rows.len().max(node.typed_rows.len()));
+        showcase.app = Some(app);
+        rows
+    }
+
+    let app: PythonAppIr = serde_json::from_value(json!({
+        "title": "Multi-table Cache",
+        "sections": [{
+            "id": "main",
+            "label": "Main",
+            "content": {
+                "kind": "vstack",
+                "id": "root",
+                "children": [
+                    {"kind": "text", "id": "label", "text": "initial"},
+                    {"kind": "table", "id": "t1", "rows": [["r1-a"]]},
+                    {"kind": "table", "id": "t2", "rows": [["r2-a"]]}
+                ]
+            }
+        }]
+    }))
+    .unwrap();
+    let mut showcase = PythonIrShowcase::new_empty(PresentationStore::in_memory());
+    showcase.current_section = "main".into();
+    showcase.apply_snapshot_message(app);
+
+    let t1_initial = table_rows_by_id(&mut showcase, "t1");
+    let t2_initial = table_rows_by_id(&mut showcase, "t2");
+
+    // Patching label + t1 must rebuild t1 while preserving t2's Rc cache.
+    showcase.apply_patch_message(Patch {
+        revision: 1,
+        request_id: None,
+        ops: vec![
+            PatchOp::Set {
+                id: "label".into(),
+                property: "text".into(),
+                value: json!("updated"),
+            },
+            PatchOp::Set {
+                id: "t1".into(),
+                property: "rows".into(),
+                value: json!([["r1-b"]]),
+            },
+        ],
+    });
+    assert_eq!(showcase.session_state.revision(), 1);
+    let t1_after_set = table_rows_by_id(&mut showcase, "t1");
+    let t2_after_set = table_rows_by_id(&mut showcase, "t2");
+    assert!(!Rc::ptr_eq(&t1_initial, &t1_after_set));
+    assert!(
+        Rc::ptr_eq(&t2_initial, &t2_after_set),
+        "untouched named table t2 must keep its cached Rc<TableRows>"
+    );
+    assert_eq!(
+        t1_after_set.row(0),
+        Some(("row-0".into(), vec![json!("r1-b")], false))
+    );
+
+    // Inserting siblings into the enclosing vstack reallocates the Vec,
+    // yet ID-keyed table t2 keeps its cached Rc<TableRows>.
+    showcase.apply_patch_message(Patch {
+        revision: 2,
+        request_id: None,
+        ops: vec![
+            PatchOp::Remove { id: "t1".into() },
+            PatchOp::Insert {
+                parent_id: "root".into(),
+                index: 1,
+                node: json!({"kind": "table", "id": "t1", "rows": [["r1-c"]]}),
+            },
+        ],
+    });
+    assert_eq!(showcase.session_state.revision(), 2);
+    let t1_after_replace = table_rows_by_id(&mut showcase, "t1");
+    let t2_after_replace = table_rows_by_id(&mut showcase, "t2");
+    assert!(!Rc::ptr_eq(&t1_after_set, &t1_after_replace));
+    assert!(Rc::ptr_eq(&t2_initial, &t2_after_replace));
+    assert_eq!(
+        t1_after_replace.row(0),
+        Some(("row-0".into(), vec![json!("r1-c")], false))
+    );
+    assert_eq!(
+        showcase.app_value,
+        showcase
+            .app
+            .as_ref()
+            .map(|app| serde_json::to_value(app).unwrap())
+    );
+
+    // Failed patch touching t2 rolls back IR, app_value, and preserves t2's Rc.
+    let committed_app = showcase.app.clone();
+    let committed_value = showcase.app_value.clone();
+    showcase.apply_patch_message(Patch {
+        revision: 3,
+        request_id: None,
+        ops: vec![
+            PatchOp::Set {
+                id: "t2".into(),
+                property: "rows".into(),
+                value: json!([["should-rollback"]]),
+            },
+            PatchOp::Set {
+                id: "missing".into(),
+                property: "text".into(),
+                value: json!("boom"),
+            },
+        ],
+    });
+    assert_eq!(showcase.session_state.revision(), 2);
+    assert_eq!(showcase.app, committed_app);
+    assert_eq!(showcase.app_value, committed_value);
+    let t2_after_rollback = table_rows_by_id(&mut showcase, "t2");
+    assert!(Rc::ptr_eq(&t2_initial, &t2_after_rollback));
 }

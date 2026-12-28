@@ -531,6 +531,16 @@ _ENTRIES = (
     ('gpui-d3rs.scene3d-array-surface', 'declarative', 'gpui_toolkit.scene3d.surface'),
     ('gpui-d3rs.scene3d-array-geometry', 'declarative', 'gpui_toolkit.scene3d'),
     ('gpui-release-gates.release-qa-metadata', 'non-consumer', 'gpui_toolkit'),
+    ('gpui-mesh.dataset', 'direct', 'gpui_toolkit.mesh'),
+    ('gpui-mesh.meshplot', 'declarative', 'gpui_toolkit.meshplot'),
+    ('gpui-dataset-transformation.filters', 'direct', 'gpui_toolkit.mesh'),
+    ('gpui-scene3d.scene', 'declarative', 'gpui_toolkit.scene3d'),
+    ('gpui-scene3d.meshplot', 'host-owned', 'gpui_toolkit.meshplot'),
+    ('gpui-foreign-parent.embedding-core', 'non-consumer', 'gpui_toolkit.platform'),
+    ('gpui-linux-foreign.platform', 'platform-unavailable', 'gpui_toolkit.platform'),
+    ('gpui-win-foreign.platform', 'platform-unavailable', 'gpui_toolkit.platform'),
+    ('gpui-web-foreign.platform', 'platform-unavailable', 'gpui_toolkit.platform'),
+    ('gpui-macos-platform-view.platform', 'platform-unavailable', 'gpui_toolkit.platform'),
 )
 
 def capabilities() -> tuple[Capability, ...]:

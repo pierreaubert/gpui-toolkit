@@ -93,6 +93,10 @@ pub struct Initialize {
     pub platform: String,
     pub theme: String,
     pub window: WindowMetadata,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resource_directory: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resource_token: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -923,6 +927,47 @@ mod tests {
         assert_eq!(
             serde_json::from_slice::<HostMessage>(&text).unwrap(),
             sample
+        );
+
+        let init_without_resources = HostMessage::Initialize(Initialize {
+            session_version: PYTHON_APP_SESSION_VERSION,
+            capabilities: vec!["events".into()],
+            platform: "macos".into(),
+            theme: "system".into(),
+            window: WindowMetadata {
+                width: 800.0,
+                height: 600.0,
+                scale_factor: 1.0,
+            },
+            resource_directory: None,
+            resource_token: None,
+        });
+        let encoded_init = serde_json::to_vec(&init_without_resources).unwrap();
+        let init_wire: Value = serde_json::from_slice(&encoded_init).unwrap();
+        assert!(init_wire.get("resource_directory").is_none());
+        assert!(init_wire.get("resource_token").is_none());
+        assert_eq!(
+            serde_json::from_slice::<HostMessage>(&encoded_init).unwrap(),
+            init_without_resources
+        );
+
+        let init_with_resources = HostMessage::Initialize(Initialize {
+            session_version: PYTHON_APP_SESSION_VERSION,
+            capabilities: vec!["resource_mmap_frames".into()],
+            platform: "macos".into(),
+            theme: "system".into(),
+            window: WindowMetadata {
+                width: 800.0,
+                height: 600.0,
+                scale_factor: 1.0,
+            },
+            resource_directory: Some("/tmp/gpui-res".into()),
+            resource_token: Some("tok-123".into()),
+        });
+        let encoded_init_res = serde_json::to_vec(&init_with_resources).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<HostMessage>(&encoded_init_res).unwrap(),
+            init_with_resources
         );
     }
 

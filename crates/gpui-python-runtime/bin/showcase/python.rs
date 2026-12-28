@@ -402,6 +402,24 @@ impl PythonOutboundWriter {
         }
         self.shared.ready.notify_one();
     }
+
+    fn close_and_wait(&self, timeout: Duration) {
+        self.close();
+        let Ok(mut state) = self.shared.state.lock() else {
+            return;
+        };
+        let deadline = Instant::now() + timeout;
+        while !state.closed {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            state = match self.shared.ready.wait_timeout(state, remaining) {
+                Ok((state, _)) => state,
+                Err(_) => break,
+            };
+        }
+    }
 }
 
 fn request_overflow_recovery(shared: &OutboundWriterShared) {
@@ -502,6 +520,7 @@ fn run_outbound_writer(mut writer: impl Write, shared: Arc<OutboundWriterShared>
                     break None;
                 }
                 if state.close_requested {
+                    let _ = writer.flush();
                     state.closed = true;
                     shared.ready.notify_all();
                     return;
@@ -596,6 +615,7 @@ struct MmapSessionConfig {
 enum SessionSupervision {
     Child(std::process::Child),
     InProcess,
+    ServeStdio,
     #[cfg(all(
         feature = "embedded",
         any(test, target_os = "ios", target_os = "tvos", target_os = "android")
@@ -611,7 +631,7 @@ impl SessionSupervision {
     fn wait_exited(&mut self, timeout: Duration) -> bool {
         let deadline = Instant::now() + timeout;
         match self {
-            Self::InProcess => true,
+            Self::InProcess | Self::ServeStdio => true,
             Self::Child(child) => loop {
                 match child.try_wait() {
                     Ok(Some(_)) => return true,
@@ -658,6 +678,7 @@ pub struct PythonSession {
     wake: PythonSessionWake,
     /// Owns and crash-cleans all mmap publication files for this session.
     resource_directory: Arc<Mutex<Option<tempfile::TempDir>>>,
+    mmap_config: Option<MmapSessionConfig>,
 }
 
 /// A zero-allocation bridge from the blocking stdout reader to GPUI's async
@@ -800,8 +821,28 @@ pub fn new_in_process_session(
         stderr: Arc::new(Mutex::new(StderrLog::default())),
         wake,
         resource_directory: Arc::new(Mutex::new(None)),
+        mmap_config: None,
     };
     (session, handle)
+}
+
+/// Synchronous cleanup guard for `--gpui-serve` sessions so `HostMessage::Shutdown`
+/// is flushed to stdout and the private `TempDir` is removed before `main_host()` returns.
+#[cfg(feature = "showcase")]
+pub(crate) struct ServeCleanupHandle {
+    outbound: PythonOutboundWriter,
+    inbound: Arc<InboundBudget>,
+    resource_directory: Arc<Mutex<Option<tempfile::TempDir>>>,
+}
+
+#[cfg(feature = "showcase")]
+impl ServeCleanupHandle {
+    pub(crate) fn finish_sync(&self) {
+        self.inbound.close();
+        send_shutdown_when_available(&self.outbound);
+        self.outbound.close_and_wait(shutdown_timeout());
+        cleanup_resource_directory(&self.resource_directory);
+    }
 }
 
 impl PythonEventSink {
@@ -917,6 +958,21 @@ impl PythonSession {
         }
     }
 
+    pub fn is_serve_stdio(&self) -> bool {
+        self.supervision
+            .lock()
+            .is_ok_and(|guard| matches!(*guard, SessionSupervision::ServeStdio))
+    }
+
+    #[cfg(feature = "showcase")]
+    pub(crate) fn serve_cleanup_handle(&self) -> ServeCleanupHandle {
+        ServeCleanupHandle {
+            outbound: self.outbound.clone(),
+            inbound: self.inbound.clone(),
+            resource_directory: self.resource_directory.clone(),
+        }
+    }
+
     #[cfg(test)]
     pub fn shutdown(&self) {
         self.wake.notify();
@@ -926,7 +982,11 @@ impl PythonSession {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .wait_exited(shutdown_timeout());
-        self.outbound.close();
+        if self.is_serve_stdio() {
+            self.outbound.close_and_wait(shutdown_timeout());
+        } else {
+            self.outbound.close();
+        }
         if exited {
             cleanup_resource_directory(&self.resource_directory);
         }
@@ -938,6 +998,12 @@ impl Drop for PythonSession {
         self.wake.notify();
         // Unblock a reader thread waiting on the inbound byte budget.
         self.inbound.close();
+        if self.is_serve_stdio() {
+            send_shutdown_when_available(&self.outbound);
+            self.outbound.close_and_wait(shutdown_timeout());
+            cleanup_resource_directory(&self.resource_directory);
+            return;
+        }
         let supervision = self.supervision.clone();
         let outbound = self.outbound.clone();
         let resource_directory = self.resource_directory.clone();
@@ -991,16 +1057,64 @@ fn send_shutdown_when_available(outbound: &PythonOutboundWriter) {
     }
 }
 
-pub(super) fn spawn_python_session() -> Result<PythonSession, Box<dyn Error + Send + Sync>> {
-    let script = env::args_os()
-        .nth(1)
-        .map_or_else(default_showcase_path, PathBuf::from);
-    spawn_python_session_for_script(script)
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum HostCliTarget {
+    ServeStdio,
+    Script {
+        path: PathBuf,
+        args: Vec<OsString>,
+    },
 }
 
-fn spawn_python_session_for_script(
-    script: PathBuf,
-) -> Result<PythonSession, Box<dyn Error + Send + Sync>> {
+pub(crate) fn parse_host_cli_args(
+    args: impl IntoIterator<Item = OsString>,
+) -> Result<HostCliTarget, String> {
+    let mut iter = args.into_iter();
+    let Some(first) = iter.next() else {
+        return Err(
+            "missing Python script path (usage: gpui-python-host <script.py> [args...] | --gpui-serve)"
+                .into(),
+        );
+    };
+    if first == "--gpui-serve" {
+        if iter.next().is_some() {
+            return Err("unexpected arguments after --gpui-serve".into());
+        }
+        return Ok(HostCliTarget::ServeStdio);
+    }
+    let mut rest: Vec<OsString> = iter.collect();
+    if rest.first().is_some_and(|arg| arg == "--") {
+        rest.remove(0);
+    }
+    Ok(HostCliTarget::Script {
+        path: PathBuf::from(first),
+        args: rest,
+    })
+}
+
+pub(crate) fn parse_showcase_cli_args(args: impl IntoIterator<Item = OsString>) -> HostCliTarget {
+    let mut iter = args.into_iter();
+    let Some(first) = iter.next() else {
+        return HostCliTarget::Script {
+            path: default_showcase_path(),
+            args: Vec::new(),
+        };
+    };
+    let mut rest: Vec<OsString> = iter.collect();
+    if first == "--gpui-serve" && rest.is_empty() {
+        return HostCliTarget::ServeStdio;
+    }
+    if rest.first().is_some_and(|arg| arg == "--") {
+        rest.remove(0);
+    }
+    HostCliTarget::Script {
+        path: PathBuf::from(first),
+        args: rest,
+    }
+}
+
+fn create_session_resource_directory()
+-> Result<(tempfile::TempDir, MmapSessionConfig), Box<dyn Error + Send + Sync>> {
     let resource_directory = tempfile::Builder::new()
         .prefix("gpui-toolkit-resource-")
         .rand_bytes(32)
@@ -1021,14 +1135,64 @@ fn spawn_python_session_for_script(
         .to_owned();
     let mmap_config = MmapSessionConfig {
         directory: resource_directory.path().to_path_buf(),
-        token: resource_token.clone(),
+        token: resource_token,
     };
+    Ok((resource_directory, mmap_config))
+}
+
+#[cfg(feature = "showcase")]
+pub(crate) fn spawn_serve_stdio_session() -> Result<PythonSession, Box<dyn Error + Send + Sync>> {
+    spawn_serve_stdio_session_with_io(BufReader::new(io::stdin()), io::stdout())
+}
+
+fn spawn_serve_stdio_session_with_io<R: BufRead + Send + 'static, W: Write + Send + 'static>(
+    reader: R,
+    writer: W,
+) -> Result<PythonSession, Box<dyn Error + Send + Sync>> {
+    let (resource_directory, mmap_config) = create_session_resource_directory()?;
+    let outbound = PythonOutboundWriter::with_writer(writer);
+    Ok(assemble_python_session(
+        reader,
+        outbound,
+        SessionSupervision::ServeStdio,
+        Some(mmap_config),
+        Some(resource_directory),
+        Arc::new(Mutex::new(StderrLog::default())),
+    ))
+}
+
+pub(super) fn spawn_python_session() -> Result<PythonSession, Box<dyn Error + Send + Sync>> {
+    match parse_showcase_cli_args(env::args_os().skip(1)) {
+        HostCliTarget::ServeStdio => spawn_serve_stdio_session_with_io(
+            BufReader::new(io::stdin()),
+            io::stdout(),
+        ),
+        HostCliTarget::Script { path, args } => {
+            spawn_python_session_with_args(path, &args, false)
+        }
+    }
+}
+
+#[cfg(test)]
+fn spawn_python_session_for_script(
+    script: PathBuf,
+) -> Result<PythonSession, Box<dyn Error + Send + Sync>> {
+    spawn_python_session_with_args(script, &[], false)
+}
+
+pub(super) fn spawn_python_session_with_args(
+    script: PathBuf,
+    script_args: &[OsString],
+    standalone_host: bool,
+) -> Result<PythonSession, Box<dyn Error + Send + Sync>> {
+    let (resource_directory, mmap_config) = create_session_resource_directory()?;
     let mut child = Command::new(python_executable())
         .arg(&script)
+        .args(script_args)
         .env("GPUI_TOOLKIT_SESSION", "1")
-        .env("PYTHONPATH", python_path(&script))
+        .env("PYTHONPATH", python_path_for_mode(&script, standalone_host))
         .env("GPUI_TOOLKIT_RESOURCE_DIR", resource_directory.path())
-        .env("GPUI_TOOLKIT_RESOURCE_TOKEN", resource_token)
+        .env("GPUI_TOOLKIT_RESOURCE_TOKEN", &mmap_config.token)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -1089,8 +1253,9 @@ fn assemble_python_session<R: BufRead + Send + 'static>(
     let reader_budget = inbound.clone();
     let wake = PythonSessionWake::new();
     let reader_wake = wake.clone();
+    let reader_mmap = mmap_config.clone();
     std::thread::spawn(move || {
-        read_python_messages_with_mmap(stdout, tx, reader_budget, reader_wake, mmap_config);
+        read_python_messages_with_mmap(stdout, tx, reader_budget, reader_wake, reader_mmap);
     });
     PythonSession {
         supervision: Arc::new(Mutex::new(supervision)),
@@ -1101,6 +1266,7 @@ fn assemble_python_session<R: BufRead + Send + 'static>(
         stderr: stderr_lines,
         wake,
         resource_directory: Arc::new(Mutex::new(resource_directory)),
+        mmap_config,
     }
 }
 
@@ -1531,6 +1697,13 @@ fn complete_python_session_handshake(
     capabilities: Vec<String>,
     reattach: bool,
 ) -> Result<(PythonAppIr, PythonSession), Box<dyn Error + Send + Sync>> {
+    let (resource_directory, resource_token) =
+        session.mmap_config.as_ref().map_or((None, None), |cfg| {
+            (
+                Some(cfg.directory.to_string_lossy().into_owned()),
+                Some(cfg.token.clone()),
+            )
+        });
     session.send(&HostMessage::Initialize(
         gpui_python_runtime::session::Initialize {
             session_version: gpui_python_runtime::session::PYTHON_APP_SESSION_VERSION,
@@ -1542,6 +1715,8 @@ fn complete_python_session_handshake(
                 height: 820.0,
                 scale_factor: 1.0,
             },
+            resource_directory,
+            resource_token,
         },
     ))?;
     let mut before_snapshot = Vec::new();
@@ -1582,11 +1757,43 @@ fn complete_python_session_handshake(
     Ok((app_ir, session))
 }
 
+/// Load and handshake a Python session from an explicit host CLI target.
+#[cfg(feature = "showcase")]
+pub(crate) fn load_host_session_blocking(
+    target: HostCliTarget,
+) -> Result<(PythonAppIr, PythonSession), Box<dyn Error + Send + Sync>> {
+    let capabilities = DEFAULT_HOST_CAPABILITIES
+        .iter()
+        .map(|value| (*value).into())
+        .collect();
+    let session = match target {
+        HostCliTarget::ServeStdio => spawn_serve_stdio_session()?,
+        HostCliTarget::Script { path, args } => {
+            spawn_python_session_with_args(path, &args, true)?
+        }
+    };
+    complete_python_session_handshake(session, capabilities, false)
+}
+
 /// Validate the initial snapshot through the same persistent-session
 /// handshake used by the interactive host.
 #[cfg(feature = "showcase")]
 pub(super) fn load_python_app_blocking() -> Result<PythonAppIr, Box<dyn Error + Send + Sync>> {
     let (app, _session) = load_python_session_blocking()?;
+    Ok(app)
+}
+
+/// Validate the initial snapshot for `gpui-python-host` from an explicit target.
+#[cfg(feature = "showcase")]
+pub(crate) fn load_host_app_blocking(
+    target: HostCliTarget,
+) -> Result<PythonAppIr, Box<dyn Error + Send + Sync>> {
+    let (app, session) = load_host_session_blocking(target)?;
+    if session.is_serve_stdio() {
+        let cleanup = session.serve_cleanup_handle();
+        drop(session);
+        cleanup.finish_sync();
+    }
     Ok(app)
 }
 
@@ -1607,14 +1814,36 @@ impl<T> Future for BackgroundFuture<T> {
     }
 }
 
-pub(super) fn load_python_session_async()
--> impl Future<Output = Result<(PythonAppIr, PythonSession), Box<dyn Error + Send + Sync>>> {
+pub(super) fn load_python_session_async_for_mode(
+    standalone_host: bool,
+) -> impl Future<Output = Result<(PythonAppIr, PythonSession), Box<dyn Error + Send + Sync>>> {
     let result = Arc::new(Mutex::new(None));
     let waker = Arc::new(Mutex::new(None::<Waker>));
     let result2 = result.clone();
     let waker2 = waker.clone();
     std::thread::spawn(move || {
-        let output = load_python_session_blocking();
+        let output = if standalone_host {
+            parse_host_cli_args(env::args_os().skip(1))
+                .map_err(|error| -> Box<dyn Error + Send + Sync> { error.into() })
+                .and_then(|target| {
+                    let capabilities = DEFAULT_HOST_CAPABILITIES
+                        .iter()
+                        .map(|value| (*value).into())
+                        .collect();
+                    let session = match target {
+                        HostCliTarget::ServeStdio => spawn_serve_stdio_session_with_io(
+                            BufReader::new(io::stdin()),
+                            io::stdout(),
+                        )?,
+                        HostCliTarget::Script { path, args } => {
+                            spawn_python_session_with_args(path, &args, true)?
+                        }
+                    };
+                    complete_python_session_handshake(session, capabilities, false)
+                })
+        } else {
+            load_python_session_blocking()
+        };
         *result2.lock().unwrap() = Some(output);
         if let Some(w) = waker2.lock().unwrap().take() {
             w.wake();
@@ -1623,26 +1852,101 @@ pub(super) fn load_python_session_async()
     BackgroundFuture { result, waker }
 }
 
-pub(super) fn python_executable() -> OsString {
-    if let Some(value) = env::var_os("GPUI_PYTHON") {
-        return value;
-    }
-    let repo_venv = repo_root().join("venv/bin/python");
-    if repo_venv.exists() {
-        return repo_venv.into_os_string();
-    }
-    OsString::from("python3")
+fn venv_python_candidate(venv_dir: &Path) -> Option<PathBuf> {
+    #[cfg(windows)]
+    let candidates = [venv_dir.join("Scripts/python.exe")];
+    #[cfg(not(windows))]
+    let candidates = [venv_dir.join("bin/python3"), venv_dir.join("bin/python")];
+    candidates.into_iter().find(|path| path.exists())
 }
 
-pub(super) fn python_path(script: &Path) -> OsString {
-    let mut paths = vec![PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("python")];
-    if let Some(parent) = script.parent() {
-        paths.push(parent.to_path_buf());
+fn python_executable_with_env(
+    gpui_python: Option<OsString>,
+    virtual_env: Option<OsString>,
+    cwd: Option<PathBuf>,
+    repo: &Path,
+) -> OsString {
+    if let Some(value) = gpui_python.filter(|value| !value.is_empty()) {
+        return value;
     }
-    if let Some(existing) = env::var_os("PYTHONPATH") {
-        paths.extend(env::split_paths(&existing));
+    if let Some(venv) = virtual_env
+        .filter(|value| !value.is_empty())
+        .and_then(|dir| venv_python_candidate(Path::new(&dir)))
+    {
+        return venv.into_os_string();
+    }
+    if let Some(cwd_venv) = cwd.and_then(|dir| venv_python_candidate(&dir.join(".venv"))) {
+        return cwd_venv.into_os_string();
+    }
+    if let Some(repo_dot_venv) = venv_python_candidate(&repo.join(".venv")) {
+        return repo_dot_venv.into_os_string();
+    }
+    if let Some(repo_venv) = venv_python_candidate(&repo.join("venv")) {
+        return repo_venv.into_os_string();
+    }
+    #[cfg(windows)]
+    {
+        OsString::from("python")
+    }
+    #[cfg(not(windows))]
+    {
+        OsString::from("python3")
+    }
+}
+
+pub(super) fn python_executable() -> OsString {
+    python_executable_with_env(
+        env::var_os("GPUI_PYTHON"),
+        env::var_os("VIRTUAL_ENV"),
+        env::current_dir().ok(),
+        &repo_root(),
+    )
+}
+
+fn python_path_with_env(
+    script: &Path,
+    standalone_host: bool,
+    existing_pythonpath: Option<OsString>,
+    manifest_python: &Path,
+) -> OsString {
+    let mut paths = Vec::new();
+    if !standalone_host && manifest_python.is_dir() {
+        paths.push(manifest_python.to_path_buf());
+    }
+    if let Some(parent) = script.parent() {
+        let dir = if parent.as_os_str().is_empty() {
+            PathBuf::from(".")
+        } else {
+            parent.to_path_buf()
+        };
+        if !paths.contains(&dir) {
+            paths.push(dir);
+        }
+    }
+    if let Some(existing) = existing_pythonpath {
+        for entry in env::split_paths(&existing) {
+            if !entry.as_os_str().is_empty() && !paths.contains(&entry) {
+                paths.push(entry);
+            }
+        }
+    }
+    if standalone_host && manifest_python.is_dir() {
+        let candidate = manifest_python.to_path_buf();
+        if !paths.contains(&candidate) {
+            paths.push(candidate);
+        }
     }
     env::join_paths(paths).unwrap_or_else(|_| OsString::new())
+}
+
+pub(super) fn python_path_for_mode(script: &Path, standalone_host: bool) -> OsString {
+    let manifest_python = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("python");
+    python_path_with_env(
+        script,
+        standalone_host,
+        env::var_os("PYTHONPATH"),
+        &manifest_python,
+    )
 }
 
 #[cfg(test)]
@@ -2069,6 +2373,8 @@ for line in sys.stdin:
                         height: 200.0,
                         scale_factor: 1.0,
                     },
+                    resource_directory: None,
+                    resource_token: None,
                 },
             ))
             .unwrap();
@@ -2475,5 +2781,239 @@ for line in sys.stdin:
         let received = session.try_recv();
         assert!(matches!(received, Some(Ok(PythonMessage::DatasetFrame(_)))));
         assert_eq!(handle.inbound.outstanding_bytes(), 0);
+    }
+
+    #[test]
+    fn host_cli_arg_parsing_rejects_empty_and_forwards_trailing_args() {
+        assert!(parse_host_cli_args(Vec::<OsString>::new()).is_err());
+        assert_eq!(
+            parse_host_cli_args([OsString::from("--gpui-serve")]),
+            Ok(HostCliTarget::ServeStdio)
+        );
+        assert!(
+            parse_host_cli_args([OsString::from("--gpui-serve"), OsString::from("extra")]).is_err()
+        );
+        assert_eq!(
+            parse_host_cli_args([
+                OsString::from("my_app.py"),
+                OsString::from("--preset"),
+                OsString::from("dark"),
+            ]),
+            Ok(HostCliTarget::Script {
+                path: PathBuf::from("my_app.py"),
+                args: vec![OsString::from("--preset"), OsString::from("dark")],
+            })
+        );
+        // Strips a single optional `--` separator only.
+        assert_eq!(
+            parse_host_cli_args([
+                OsString::from("my_app.py"),
+                OsString::from("--"),
+                OsString::from("--"),
+                OsString::from("--flag"),
+            ]),
+            Ok(HostCliTarget::Script {
+                path: PathBuf::from("my_app.py"),
+                args: vec![OsString::from("--"), OsString::from("--flag")],
+            })
+        );
+        // Showcase CLI keeps default_showcase_path() fallback when empty.
+        assert_eq!(
+            parse_showcase_cli_args(Vec::<OsString>::new()),
+            HostCliTarget::Script {
+                path: default_showcase_path(),
+                args: Vec::new(),
+            }
+        );
+    }
+
+    #[test]
+    fn python_executable_and_python_path_honor_venv_and_standalone_ordering() {
+        let dir = tempfile::tempdir().unwrap();
+        let venv = dir.path().join("custom_venv");
+        let cwd = dir.path().join("project");
+        let repo = dir.path().join("repo");
+        let script = cwd.join("apps/demo.py");
+        std::fs::create_dir_all(script.parent().unwrap()).unwrap();
+        let manifest_python = dir.path().join("manifest_python");
+
+        #[cfg(windows)]
+        let (venv_bin, cwd_venv_bin) = (
+            venv.join("Scripts/python.exe"),
+            cwd.join(".venv/Scripts/python.exe"),
+        );
+        #[cfg(not(windows))]
+        let (venv_bin, cwd_venv_bin) = (
+            venv.join("bin/python3"),
+            cwd.join(".venv/bin/python3"),
+        );
+        std::fs::create_dir_all(venv_bin.parent().unwrap()).unwrap();
+        std::fs::write(&venv_bin, b"").unwrap();
+        std::fs::create_dir_all(cwd_venv_bin.parent().unwrap()).unwrap();
+        std::fs::write(&cwd_venv_bin, b"").unwrap();
+
+        assert_eq!(
+            python_executable_with_env(
+                Some(OsString::from("/explicit/python")),
+                Some(venv.as_os_str().to_os_string()),
+                Some(cwd.clone()),
+                &repo,
+            ),
+            OsString::from("/explicit/python")
+        );
+        assert_eq!(
+            python_executable_with_env(
+                None,
+                Some(venv.as_os_str().to_os_string()),
+                Some(cwd.clone()),
+                &repo,
+            ),
+            venv_bin.as_os_str()
+        );
+        assert_eq!(
+            python_executable_with_env(None, None, Some(cwd.clone()), &repo),
+            cwd_venv_bin.as_os_str()
+        );
+
+        let user_pp = dir.path().join("user_site");
+        let joined_missing_manifest = python_path_with_env(
+            &script,
+            true,
+            Some(user_pp.as_os_str().to_os_string()),
+            &manifest_python,
+        );
+        let entries: Vec<PathBuf> = env::split_paths(&joined_missing_manifest).collect();
+        assert_eq!(entries, vec![script.parent().unwrap().to_path_buf(), user_pp.clone()]);
+
+        std::fs::create_dir_all(&manifest_python).unwrap();
+        let joined_standalone = python_path_with_env(
+            &script,
+            true,
+            Some(user_pp.as_os_str().to_os_string()),
+            &manifest_python,
+        );
+        let standalone_entries: Vec<PathBuf> = env::split_paths(&joined_standalone).collect();
+        assert_eq!(
+            standalone_entries,
+            vec![
+                script.parent().unwrap().to_path_buf(),
+                user_pp.clone(),
+                manifest_python.clone(),
+            ]
+        );
+
+        let joined_showcase = python_path_with_env(
+            &script,
+            false,
+            Some(user_pp.as_os_str().to_os_string()),
+            &manifest_python,
+        );
+        let showcase_entries: Vec<PathBuf> = env::split_paths(&joined_showcase).collect();
+        assert_eq!(
+            showcase_entries,
+            vec![
+                manifest_python,
+                script.parent().unwrap().to_path_buf(),
+                user_pp,
+            ]
+        );
+    }
+
+    #[test]
+    fn serve_stdio_handshake_sends_initialize_handles_eof_and_cleans_up_synchronously() {
+        let ready = serde_json::json!({
+            "type": "ready",
+            "session_version": gpui_python_runtime::session::PYTHON_APP_SESSION_VERSION,
+            "capabilities": ["events", "patches", "resource_mmap_frames"],
+        });
+        let snapshot = serde_json::json!({
+            "type": "snapshot",
+            "app_ir": {
+                "title": "Serve App",
+                "chrome": "none",
+                "sections": [{
+                    "id": "main",
+                    "label": "Main",
+                    "content": {"kind": "text", "id": "txt", "text": "hello"}
+                }]
+            }
+        });
+        let mut input = serde_json::to_vec(&ready).unwrap();
+        input.push(b'\n');
+        input.extend_from_slice(&serde_json::to_vec(&snapshot).unwrap());
+        input.push(b'\n');
+        // Input immediately hits EOF after snapshot.
+
+        let output = Arc::new(Mutex::new(Vec::new()));
+        let session = spawn_serve_stdio_session_with_io(
+            Cursor::new(input),
+            CapturedWriter(output.clone()),
+        )
+        .expect("spawn serve stdio session");
+        assert!(session.is_serve_stdio());
+        let cleanup = session.serve_cleanup_handle();
+
+        let resource_dir = session
+            .resource_directory
+            .lock()
+            .unwrap()
+            .as_ref()
+            .expect("serve stdio owns resource directory")
+            .path()
+            .to_path_buf();
+        assert!(resource_dir.exists());
+
+        let capabilities = DEFAULT_HOST_CAPABILITIES
+            .iter()
+            .map(|value| (*value).into())
+            .collect();
+        let (app_ir, session) =
+            complete_python_session_handshake(session, capabilities, false)
+                .expect("serve handshake completes");
+        assert_eq!(app_ir.title, "Serve App");
+        assert_eq!(
+            app_ir.chrome,
+            Some(gpui_python_runtime::ui_ir::AppChromeMode::None)
+        );
+
+        // Wait briefly for the reader thread to report stdin EOF.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let eof_error = loop {
+            if let Some(Err(msg)) = session.try_recv() {
+                break msg;
+            }
+            assert!(Instant::now() < deadline, "stdin EOF was not observed");
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        assert_eq!(eof_error, "Python process closed its session stream");
+
+        // Dropping session in ServeStdio mode synchronously flushes Shutdown
+        // and removes TempDir before returning.
+        drop(session);
+        cleanup.finish_sync();
+        assert!(
+            !resource_dir.exists(),
+            "TempDir must be cleaned up synchronously before return"
+        );
+
+        let lines: Vec<Value> = output
+            .lock()
+            .unwrap()
+            .split(|b| *b == b'\n')
+            .filter(|line| !line.is_empty())
+            .map(|line| serde_json::from_slice::<Value>(line).expect("valid HostMessage JSON"))
+            .collect();
+        assert_eq!(lines.len(), 2, "expected Initialize and Shutdown: {lines:?}");
+        assert_eq!(lines[0]["type"], "initialize");
+        assert_eq!(
+            lines[0]["resource_directory"].as_str(),
+            Some(resource_dir.to_string_lossy().as_ref())
+        );
+        assert!(
+            lines[0]["resource_token"]
+                .as_str()
+                .is_some_and(|token| !token.is_empty())
+        );
+        assert_eq!(lines[1]["type"], "shutdown");
     }
 }

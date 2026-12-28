@@ -1,13 +1,9 @@
-//! Installed Python application host. It shares the showcase implementation
-//! so protocol behavior remains identical between development and bundles.
+//! Installed Python application host. Runs in `StandaloneHost` chrome mode
+//! via `gpui_python_runtime::host_view::main_host`.
 
 #![recursion_limit = "512"]
 #![forbid(unsafe_code)]
-#![allow(unused_attributes)]
-
-#[path = "showcase.rs"]
-mod showcase;
 
 fn main() {
-    showcase::main();
+    gpui_python_runtime::host_view::main_host();
 }
