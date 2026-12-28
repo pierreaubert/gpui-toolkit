@@ -1,8 +1,8 @@
 # C ABI and core policy contracts: Partition 009
 
 * **Author:** Pierre F. Aubert and contributors
-* **Date:** 2026-12-27
-* **Version:** 1.0.0
+* **Date:** 2026-12-28
+* **Version:** 1.1.0
 * **Partition:** `009-foreign-parent-embedding`
 
 ## Platform-neutral core contract (`gpui-foreign-parent`) { #core-contract }
@@ -103,7 +103,7 @@ pub unsafe fn fill_out_buffer(
 
 ## macOS AUv3 C ABI, parameter, and safety contracts (`gpui-au`) { #au-contract }
 
-`crates/gpui-au` (`target_os = "macos"`, `publish = false`) exposes 24 `#[unsafe(no_mangle)]` `extern "C"` functions declared in [gpui_au.h](../../../crates/gpui-au/include/gpui_au.h), plus Rust-native content injection (`gpui_au_create_with`), the parameter and `fullState` bridge (`params.rs`), and the 10-boundary safety audit ledger (`au_safety_report()`). Every `*mut AuContext` crossing the Application Binary Interface ([ABI](#glossary-abi)) is an opaque `EditorHandle` token stored in thread-local `AU_CONTEXTS`, never a dereferenceable heap pointer. The full C export table appears in [Annex A](#annex-a-au-c-abi).
+`crates/gpui-au` (`target_os = "macos"`, `publish = false`) exposes 25 `#[unsafe(no_mangle)]` `extern "C"` functions declared in [gpui_au.h](../../../crates/gpui-au/include/gpui_au.h), plus Rust-native content injection (`gpui_au_create_with`), the parameter and `fullState` bridge (`params.rs`), and the 10-boundary safety audit ledger (`au_safety_report()`). Every `*mut AuContext` crossing the Application Binary Interface ([ABI](#glossary-abi)) is an opaque `EditorHandle` token stored in thread-local `AU_CONTEXTS`, never a dereferenceable heap pointer, and every boolean flag or out-pointer uses C-safe `u8` / `uint8_t` (`!= 0` true, `0`/`1` output). The full C export table appears in [Annex A](#annex-a-au-c-abi).
 
 ```rust
 pub const AU_STATE_MAGIC: u32 = 0x3150_5541; // little-endian "AUP1"
@@ -135,7 +135,7 @@ Offset  Size  Type   Field
 16+8*i  4     f32    param_value (IEEE-754 bits; clamped on restore; unknown IDs skipped)
 ```
 
-Real-time threading contract (verified at commit `2d9e05f2`): `ParamTreeTable::get` is wait-free for up to 256 concurrent Audio Unit v3 ([AUv3](#glossary-auv3)) instances via a Dekker `SeqCst` active-reader hazard slot table and locks an overflow `Mutex<HashMap>` only above 256 live instances. `AuParameterTree::get_value` is always wait-free (`O(1)` dense for `id < 256`, `O(log N)` sparse). `AuParameterTree::set_value` is lock-free only when `observer_count == 0` and takes the observer lock plus invokes observers synchronously on the calling thread when observers are registered.
+Real-time threading contract (updated in Track 4, `specs/014-abi-foreign-parent-hardening/spec.md`): `ParamTreeTable::get` is wait-free at any concurrent Audio Unit v3 ([AUv3](#glossary-auv3)) instance count via atomic linked `ParamTreePage` slabs under Dekker `SeqCst` active-reader hazard guards (and `ParamTreeTable::drop` reclaims slabs on teardown). `AuParameterTree::get_value` is wait-free (`O(1)` dense for `id < 256`, `O(log N)` sparse) using `Ordering::Acquire` loads. `AuParameterTree::set_value` uses `Ordering::Release` stores and latches `observer_dirty` into a bounded wait-free `ParamObserverRing` (setting an atomic `observer_overflow` rescan bit under saturation) without locking `self.observers` or invoking observer callbacks on audio threads. Pending observers drain on the host UI thread via `AuWindow::request_frame` or `gpui_au_poll_parameter_observers`.
 
 ## Linux X11 and Wayland contracts (`gpui-linux-foreign`) { #linux-contract }
 
@@ -195,10 +195,10 @@ pub unsafe fn gpui_win_create_with<V: gpui::Render + 'static>(
 
 ## Browser page-owned canvas contracts (`gpui-web-foreign`) { #web-contract }
 
-`crates/gpui-web-foreign` (`publish = false`, `#![forbid(unsafe_code)]`) exposes portable DOM normalization tables (`input`) on every host and WebAssembly ([WASM](#glossary-wasm))-only `host` exports (`#[wasm_bindgen]`) plus the `ForeignRenderer` provider trait. Until the contract-§16 `gpui_web` fork provider lands, `create_editor` runs headless and counts attempted frames as dropped. Re-entrant provider calls serialize FIFO through `SerializedProvider` with hard limits (`MAX_PENDING = 256`, `MAX_PENDING_BYTES = 1 MiB`, `MAX_DRAIN_WORK = 256`).
+`crates/gpui-web-foreign` (`publish = false`, `#![forbid(unsafe_code)]`) exposes portable DOM normalization tables (`input`) on every host and WebAssembly ([WASM](#glossary-wasm))-only `host` and `renderer` exports (`#[wasm_bindgen]`), the `ForeignRenderer` provider trait, and the in-tree `GpuiWebForeignRenderer` implementation (`create_editor_with`, `create_editor_with_backend`). Companion upstream `gpui_web` §16 constructor parity (`WebPlatform::new_foreign` / `WebTextSystem` emoji fallback and `ImeMirror`) remains tracked in `specs/014-abi-foreign-parent-hardening/contracts/abi-and-web-provider.md`, while `create_editor` stays headless unless paired with a renderer. Re-entrant provider calls serialize FIFO through `SerializedProvider` with hard limits (`MAX_PENDING = 256`, `MAX_PENDING_BYTES = 1 MiB`, `MAX_DRAIN_WORK = 256`).
 
 ```rust
-// target_family = "wasm" (crates/gpui-web-foreign/src/host.rs)
+// target_family = "wasm" (crates/gpui-web-foreign/src/host.rs & src/renderer.rs)
 pub trait ForeignRenderer {
     fn request_frame(&mut self);
     fn resize(&mut self, physical: (u32, u32));
@@ -209,6 +209,17 @@ pub trait ForeignRenderer {
 }
 
 #[wasm_bindgen] pub fn create_editor(canvas_id: &str, label: &str) -> u32;
+pub fn create_editor_with<V: gpui::Render + 'static>(
+    canvas_id: &str,
+    label: &str,
+    build_root_view: impl FnOnce(&mut gpui::Window, &mut gpui::App) -> gpui::Entity<V> + 'static,
+) -> u32;
+pub fn create_editor_with_backend<V: gpui::Render + 'static>(
+    canvas_id: &str,
+    label: &str,
+    preference: gpui_wgpu::WebBackendPreference,
+    build_root_view: impl FnOnce(&mut gpui::Window, &mut gpui::App) -> gpui::Entity<V> + 'static,
+) -> u32;
 pub fn create_editor_with_renderer(
     canvas_id: &str,
     label: &str,
@@ -224,36 +235,37 @@ pub fn set_renderer(editor_id: u32, renderer: impl ForeignRenderer + 'static);
 
 ## Annex A: Exported C ABI table for `gpui-au` { #annex-a-au-c-abi }
 
-All 24 symbols are declared in `crates/gpui-au/include/gpui_au.h` and wrapped in `ffi_boundary`.
+All 25 symbols are declared in `crates/gpui-au/include/gpui_au.h` and wrapped in `ffi_boundary`.
 
 | Export symbol | Signature (C / Rust ABI) | Thread affinity | Null / invalid behavior |
 | :--- | :--- | :--- | :--- |
 | `gpui_au_create` | `(void *ns_view, f32 w, f32 h, f32 scale, const char *plugin_type) -> *mut AuContext` | Main thread | Returns null on null view/string, invalid UTF-8, `open_window` failure, or token exhaustion |
 | `gpui_au_destroy` | `(*mut AuContext)` | Main thread | Removes `PARAM_TREES` entry, unregisters window, defers context close past active leases; double/null no-op |
-| `gpui_au_request_frame` | `(*mut AuContext)` | Main thread | Applies debounced resize; returns immediately if clean and `change_generation` unchanged; throttles at 4 ms |
+| `gpui_au_request_frame` | `(*mut AuContext)` | Main thread | Drains pending parameter observers, applies debounced resize; returns immediately if clean and `change_generation` unchanged; throttles at 4 ms |
 | `gpui_au_resize` | `(*mut AuContext, f32 w, f32 h, f32 scale)` | Main thread | Rejects non-finite or `<= 0.0` args; updates bounds/layer immediately; debounces `surface.configure` at 16 ms |
-| `gpui_au_set_active` | `(*mut AuContext, bool is_active)` | Main thread | Transition-only active notification (note `GAP-002`: Rust `bool` ABI parameter) |
-| `gpui_au_set_hovered` | `(*mut AuContext, bool is_hovered)` | Main thread | Transition-only hover notification (note `GAP-002`: Rust `bool` ABI parameter) |
+| `gpui_au_set_active` | `(*mut AuContext, u8 is_active)` | Main thread | Transition-only active notification (`is_active != 0`) |
+| `gpui_au_set_hovered` | `(*mut AuContext, u8 is_hovered)` | Main thread | Transition-only hover notification (`is_hovered != 0`) |
 | `gpui_au_mouse_down` | `(*mut AuContext, f32 x, f32 y, i32 button, i32 click_count, u32 mods)` | Main thread | Rejects null context or non-finite `(x, y)`; unknown button maps to `Left` |
 | `gpui_au_mouse_up` | `(*mut AuContext, f32 x, f32 y, i32 button, u32 mods)` | Main thread | Rejects null context or non-finite `(x, y)`; unknown button maps to `Left` |
 | `gpui_au_mouse_moved` | `(*mut AuContext, f32 x, f32 y, u32 mods)` | Main thread | Rejects null context or non-finite `(x, y)`; `pressed_button = None` |
 | `gpui_au_mouse_dragged` | `(*mut AuContext, f32 x, f32 y, i32 button, u32 mods)` | Main thread | Rejects null context or non-finite `(x, y)`; `pressed_button = Some(...)` |
 | `gpui_au_scroll_wheel` | `(*mut AuContext, f32 x, f32 y, f32 dx, f32 dy, u32 mods)` | Main thread | Rejects null context or non-finite floats; emits pixel delta with `TouchPhase::Moved` |
-| `gpui_au_key_down` | `(*mut AuContext, u16 code, const char *chars, const char *unmod, u32 mods, bool is_repeat)` | Main thread | Maps macOS keycode or lowercased unmodified char else `"unknown"` (note `GAP-002`: `bool`) |
+| `gpui_au_key_down` | `(*mut AuContext, u16 code, const char *chars, const char *unmod, u32 mods, u8 is_repeat)` | Main thread | Maps macOS keycode or lowercased unmodified char else `"unknown"` (`is_repeat != 0`) |
 | `gpui_au_key_up` | `(*mut AuContext, u16 code, const char *chars, const char *unmod, u32 mods)` | Main thread | Same key normalization as `key_down` |
 | `gpui_au_insert_text` | `(*mut AuContext, const char *text)` | Main thread | Validates UTF-8; calls `replace_text_in_range(None, text)` |
 | `gpui_au_set_marked_text` | `(*mut AuContext, const char *text, usize loc, usize len)` | Main thread | Clamps UTF-16 selection into `text`; calls `replace_and_mark_text_in_range` |
 | `gpui_au_unmark_text` | `(*mut AuContext)` | Main thread | Calls `unmark_text()` |
 | `gpui_au_delete_backward` | `(*mut AuContext)` | Main thread | Deletes active selection or one complete UTF-16 code point (surrogate-pair aware) |
 | `gpui_au_parameter_count` | `(*mut AuContext) -> usize` | Any thread | Returns `0` for null/stale token |
-| `gpui_au_parameter_value` | `(*mut AuContext, u32 id, bool *ok) -> f32` | Any thread (RT-safe `<= 256` instances) | Returns `0.0` and sets `*ok = false` (when non-null) on null/unknown ID |
-| `gpui_au_parameter_set` | `(*mut AuContext, u32 id, f32 value) -> bool` | Any thread (RT-safe only with 0 observers) | Clamps finite value; ignores NaN/inf; returns `false` on null/unknown ID |
-| `gpui_au_parameter_register` | `(*mut AuContext, u32 id, f32 min, f32 max, f32 def, const char *name) -> bool` | Non-RT thread | Null or invalid-UTF-8 `name` defaults to `"param-{id}"`; returns `false` on duplicate ID or invalid range |
+| `gpui_au_parameter_value` | `(*mut AuContext, u32 id, u8 *ok) -> f32` | Any thread (wait-free at any instance count) | Returns `0.0` and sets `*ok = 0` or `1` (when non-null) on null/unknown ID |
+| `gpui_au_parameter_set` | `(*mut AuContext, u32 id, f32 value) -> u8` | Any thread (wait-free and lock-free) | Clamps finite value; latches dirty observer ring; ignores NaN/inf; returns `0` on null/unknown ID, `1` on valid ID |
+| `gpui_au_parameter_register` | `(*mut AuContext, u32 id, f32 min, f32 max, f32 def, const char *name) -> u8` | Non-RT thread | Null or invalid-UTF-8 `name` defaults to `"param-{id}"`; returns `0` on duplicate ID or invalid range, `1` on success |
+| `gpui_au_poll_parameter_observers` | `(*mut AuContext) -> usize` | Main thread | Drains dirty parameter observers without holding `observers` across callbacks; returns notified count (`0` for null/stale) |
 | `gpui_au_frame_stats` | `(*mut AuContext, usize *dropped, usize *coalesced)` | Main thread | Null, stale, unresolved, or wrong-thread context leaves out-pointers untouched; optional out-pointers |
 | `gpui_au_save_state` | `(*mut AuContext, u8 *out, usize capacity, usize *written) -> usize` | Any thread | Two-phase `fill_out_buffer` query/fill; returns `0` for null/stale token |
-| `gpui_au_load_state` | `(*mut AuContext, const u8 *data, usize len) -> bool` | Non-RT thread | Validates `"AUP1"` v1 header, entry cap, and exact byte length (rejects trailing bytes); returns `false` on null or corrupt buffer |
+| `gpui_au_load_state` | `(*mut AuContext, const u8 *data, usize len) -> u8` | Non-RT thread | Validates `"AUP1"` v1 header, entry cap, and exact byte length (rejects trailing bytes); returns `0` on null or corrupt buffer, `1` on success |
 
-Note: `gpui-au` exports 24 symbols when counting all four IME functions alongside lifecycle (2), render/focus (4), pointer (5), key (2), parameters (4), stats (1), and state (2) — 24 `#[unsafe(no_mangle)]` C exports total in `crates/gpui-au/src/ffi.rs` and `include/gpui_au.h`.
+Note: `gpui-au` exports 25 symbols when counting all four IME functions alongside lifecycle (2), render/focus (4), pointer (5), key (2), parameters and observer drain (5), stats (1), and state (2) — 25 `#[unsafe(no_mangle)]` C exports total in `crates/gpui-au/src/ffi.rs` and `include/gpui_au.h`.
 
 ## Annex B: Exported C ABI tables for `gpui-linux-foreign` and `gpui-win-foreign` { #annex-b-linux-win-c-abi }
 

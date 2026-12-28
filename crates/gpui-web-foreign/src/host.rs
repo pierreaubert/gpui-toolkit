@@ -1,19 +1,18 @@
 //! Page-owned canvas host shell (wasm only).
 //!
 //! Owns the DOM side of one foreign editor: the page canvas looked up by
-//! id, a hidden sibling input for keyboard/composition events (mirroring
-//! `gpui_web`'s styling), the `ResizeObserver`, the `requestAnimationFrame`
-//! pump, and the pointer/wheel/keyboard listeners. All listeners normalize
-//! through [`crate::input`] and forward to the [`ForeignRenderer`]; the
-//! shared [`FrameThrottle`], [`ResizeDebounce`], and [`TransitionCell`]
-//! policies gate frames, surface sizes, and focus/hover exactly like the
-//! native bindings.
+//! id, a hidden sibling input for keyboard, paste, and composition events
+//! (mirroring `gpui_web`'s styling), the `ResizeObserver`, the
+//! `requestAnimationFrame` pump, and the pointer/wheel/keyboard listeners.
+//! All listeners normalize through [`crate::input`] and forward to the
+//! [`ForeignRenderer`]; the shared [`FrameScheduler`] and [`TransitionCell`]
+//! policies gate frames, surface sizes, and focus/hover like the native
+//! bindings.
 //!
-//! Renderer providers implement [`ForeignRenderer`] and attach with
-//! [`create_editor_with_renderer`] or [`set_renderer`]. Attaching
-//! `gpui_web`'s renderer needs the fork change specified in contract §16;
-//! until then editors run headless (observers stay live, frames count as
-//! dropped, stats stay queryable).
+//! Call [`create_editor_with`] or [`create_editor_with_backend`] to attach
+//! the in-tree [`GpuiWebForeignRenderer`] (`gpui_wgpu` + `gpui_web`), or
+//! supply a custom [`ForeignRenderer`] through
+//! [`create_editor_with_renderer`] / [`set_renderer`].
 //!
 //! The browser is the frame pump here rather than the page: this module
 //! registers `requestAnimationFrame` itself, like `gpui_web` does. The
@@ -40,10 +39,12 @@ use wasm_bindgen::closure::Closure;
 use wasm_bindgen::prelude::*;
 use web_sys::console;
 
+pub use crate::renderer::{GpuiWebForeignRenderer, create_editor_with, create_editor_with_backend};
+
 use super::input::{
     ClickState, CompositionOp, ModifierFlags, compute_key_char, dom_button_to_mouse,
-    dom_key_to_gpui_key, is_modifier_only_key, modifiers_from_flags, scroll_delta,
-    validate_canvas_id,
+    dom_key_to_gpui_key, extract_paste_composition, is_modifier_only_key, is_paste_shortcut,
+    modifiers_from_flags, scroll_delta, validate_canvas_id,
 };
 
 /// One installed DOM listener: its target, event name, and keepalive.
@@ -206,6 +207,36 @@ fn console_error(message: &str) {
     console::error_1(&JsValue::from_str(message));
 }
 
+pub(crate) fn log_error(message: &str) {
+    console_error(message);
+}
+
+pub(crate) fn is_editor_live(editor_id: u32) -> bool {
+    with_editor(editor_id, |_| ()).is_some()
+}
+
+pub(crate) fn editor_canvas(editor_id: u32) -> Option<web_sys::HtmlCanvasElement> {
+    with_editor(editor_id, |editor| editor.canvas.clone())
+}
+
+pub(crate) fn last_observed_physical_size(editor_id: u32) -> Option<(u32, u32)> {
+    with_editor(editor_id, |editor| {
+        editor.last_observed_size.current_physical()
+    })
+    .flatten()
+}
+
+pub(crate) fn wake_editor_frame(editor_id: u32) {
+    let should_schedule = with_editor(editor_id, |editor| {
+        editor.scheduler.invalidate();
+        editor.renderer.has_provider()
+    })
+    .unwrap_or(false);
+    if should_schedule {
+        schedule_frame(editor_id);
+    }
+}
+
 /// Create an editor in the page canvas `canvas_id`, headless.
 ///
 /// Returns the editor id, or 0 when the canvas cannot be resolved. Use
@@ -240,9 +271,9 @@ pub fn set_renderer(editor_id: u32, renderer: impl ForeignRenderer + 'static) {
             .renderer
             .replace(Box::new(renderer) as Box<dyn ForeignRenderer>);
         if let Some(size) = editor.last_observed_size.current_physical() {
-            editor
-                .scheduler
-                .resize(size, |size| editor.with_renderer(RendererCall::Resize(size)));
+            editor.scheduler.resize(size, |size| {
+                editor.with_renderer(RendererCall::Resize(size))
+            });
         } else {
             editor.scheduler.invalidate();
         }
@@ -673,8 +704,9 @@ fn install_input_listeners(editor_id: u32, input: &web_sys::HtmlInputElement) {
                     return;
                 }
                 // Browser paste carries the live system clipboard, which the
-                // synchronous GPUI clipboard interface cannot await.
-                if key == "v" && (modifiers.control || modifiers.platform) {
+                // synchronous GPUI clipboard interface cannot await. Let the
+                // native DOM `paste` event fire on the hidden input instead.
+                if is_paste_shortcut(&key, &modifiers) {
                     return;
                 }
                 event.prevent_default();
@@ -724,6 +756,20 @@ fn install_input_listeners(editor_id: u32, input: &web_sys::HtmlInputElement) {
             });
         },
     );
+
+    listen(editor_id, &target, "paste", move |event: JsValue| {
+        let event: web_sys::ClipboardEvent = event.unchecked_into();
+        let raw_text = event
+            .clipboard_data()
+            .and_then(|data| data.get_data("text/plain").ok());
+        let Some(op) = extract_paste_composition(raw_text.as_deref()) else {
+            return;
+        };
+        event.prevent_default();
+        with_editor(editor_id, |editor| {
+            editor.with_renderer(RendererCall::Composition(op));
+        });
+    });
 
     listen(editor_id, &target, "focus", move |_event: JsValue| {
         push_active(editor_id, true);

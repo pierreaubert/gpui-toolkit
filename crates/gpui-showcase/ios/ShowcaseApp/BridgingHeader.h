@@ -1,7 +1,7 @@
 #ifndef BridgingHeader_h
 #define BridgingHeader_h
 
-#include <stdbool.h>
+#include <stdint.h>
 
 // Rust FFI functions exported by the showcase_ios staticlib + gpui-ios
 
@@ -25,26 +25,26 @@ typedef void *(*GPUIPlatformViewCreateCallback)(const char *view_type,
 typedef void (*GPUIPlatformViewUpdateBoundsCallback)(void *view, float x,
                                                      float y, float width,
                                                      float height);
-typedef void (*GPUIPlatformViewSetBoolCallback)(void *view, bool value);
-typedef void (*GPUIPlatformViewSetZIndexCallback)(void *view, int z_index);
+typedef void (*GPUIPlatformViewSetBoolCallback)(void *view, uint8_t value);
+typedef void (*GPUIPlatformViewSetZIndexCallback)(void *view, int32_t z_index);
 typedef void (*GPUIPlatformViewDisposeCallback)(void *view);
 
-bool gpui_ios_register_platform_view_factory(
-    const char *view_type, int kind, GPUIPlatformViewCreateCallback create,
+uint8_t gpui_ios_register_platform_view_factory(
+    const char *view_type, int32_t kind, GPUIPlatformViewCreateCallback create,
     GPUIPlatformViewUpdateBoundsCallback update_bounds,
     GPUIPlatformViewSetBoolCallback set_visible,
     GPUIPlatformViewSetZIndexCallback set_z_index,
     GPUIPlatformViewDisposeCallback dispose);
 
 // Debug instrumentation
-bool gpui_ios_begin_metal_capture(const char *label);
+uint8_t gpui_ios_begin_metal_capture(const char *label);
 void gpui_ios_end_metal_capture(void);
 
 // Touch event forwarding
 void gpui_ios_handle_touch(void *window_ptr, void *touch_ptr, void *event_ptr);
-bool gpui_ios_handle_pencil_hover(float x, float y, float altitude_angle,
-                                  float azimuth_angle, float distance,
-                                  double timestamp_seconds);
+uint8_t gpui_ios_handle_pencil_hover(float x, float y, float altitude_angle,
+                                     float azimuth_angle, float distance,
+                                     double timestamp_seconds);
 
 // Scene life cycle (UISceneDelegate)
 void gpui_ios_scene_will_connect(void *scene_ptr);
@@ -65,7 +65,7 @@ void gpui_ios_will_terminate(void *app_ptr);
 void gpui_ios_show_keyboard(void *window_ptr);
 void gpui_ios_hide_keyboard(void *window_ptr);
 void gpui_ios_handle_text_input(void *window_ptr, void *text_ptr);
-void gpui_ios_handle_key_event(void *window_ptr, unsigned int key_code,
-                                unsigned int modifiers, _Bool is_key_down);
+void gpui_ios_handle_key_event(void *window_ptr, uint32_t key_code,
+                                uint32_t modifiers, uint8_t is_key_down);
 
 #endif

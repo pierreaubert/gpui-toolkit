@@ -13,11 +13,11 @@ use std::ffi::c_void;
 use gpui::Window;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
-use crate::{MacRect, ViewHandle, assert_main_thread, invalidate_applied_state};
+use crate::{MacRect, ViewHandle, invalidate_applied_state};
 #[cfg(target_os = "macos")]
 use crate::{
-    claim_applied_state, frames_revision, mark_snapshot_applied, registered_view, snapshot_frames,
-    snapshot_is_current,
+    assert_main_thread, claim_applied_state, frames_revision, mark_snapshot_applied,
+    resolve_view_for_window, snapshot_frames_for_window, snapshot_is_current,
 };
 
 #[cfg(target_os = "macos")]
@@ -209,23 +209,51 @@ pub fn make_first_responder(window: &Window, view: ViewHandle) -> bool {
     }
 }
 
-/// Drive every registered view to its placeholder's latest frame:
-/// converts to `AppKit` coordinates with the content view's height and
-/// applies visibility. Call once per host frame tick (display link,
+#[cfg(target_os = "macos")]
+fn view_belongs_to_window(view: ViewHandle, window: &Window) -> bool {
+    let Some(target_window) = ns_window_retained(window) else {
+        return false;
+    };
+    let Some(view_window) = ns_view(view).window() else {
+        return false;
+    };
+    objc2::rc::Retained::as_ptr(&view_window) == objc2::rc::Retained::as_ptr(&target_window)
+}
+
+/// Register `view` for the [`MacPlatformView`](crate::MacPlatformView)
+/// placeholder `id` within `window`, isolating it from sibling windows
+/// that may reuse the same placeholder id.
+pub fn register_window_view(window: &Window, id: impl Into<String>, view: ViewHandle) {
+    crate::register_view_for_window(Window::window_handle(window).window_id(), id, view);
+}
+
+/// Unregister the placeholder `id` within `window` and forget its
+/// recorded frame for that window. Returns the previously registered
+/// view, if any.
+pub fn unregister_window_view(window: &Window, id: &str) -> Option<ViewHandle> {
+    crate::unregister_view_for_window(Window::window_handle(window).window_id(), id)
+}
+
+/// Drive every registered view in `window` to its placeholder's latest
+/// frame: converts to `AppKit` coordinates with the content view's height
+/// and applies visibility. Call once per host frame tick (display link,
 /// GPUI task, ...). Returns how many views were updated.
 pub fn apply_snapshot(window: &Window) -> usize {
     #[cfg(target_os = "macos")]
     {
-        let Some((height, window_id)) = content_metrics(window) else {
+        let Some((height, ns_window_number)) = content_metrics(window) else {
             return 0;
         };
+        let gpui_window_id = Window::window_handle(window).window_id();
         let revision = frames_revision();
-        if snapshot_is_current(revision, height, window_id) {
+        if snapshot_is_current(gpui_window_id, revision, height, ns_window_number) {
             return 0;
         }
         let mut applied = 0;
-        for frame in snapshot_frames() {
-            let Some(view) = registered_view(&frame.id) else {
+        for frame in snapshot_frames_for_window(gpui_window_id) {
+            let Some(view) = resolve_view_for_window(gpui_window_id, &frame.id, |candidate| {
+                view_belongs_to_window(candidate, window)
+            }) else {
                 continue;
             };
             let appkit_frame = frame.frame.to_appkit(height);
@@ -241,7 +269,7 @@ pub fn apply_snapshot(window: &Window) -> usize {
                 applied += 1;
             }
         }
-        mark_snapshot_applied(revision, height, window_id);
+        mark_snapshot_applied(gpui_window_id, revision, height, ns_window_number);
         applied
     }
     #[cfg(not(target_os = "macos"))]

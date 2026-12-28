@@ -23,7 +23,7 @@ pub type SwiftPlatformViewCreateCallback =
 pub type SwiftPlatformViewUpdateBoundsCallback =
     extern "C" fn(view: *mut c_void, x: f32, y: f32, width: f32, height: f32);
 
-pub type SwiftPlatformViewSetBoolCallback = extern "C" fn(view: *mut c_void, value: bool);
+pub type SwiftPlatformViewSetBoolCallback = extern "C" fn(view: *mut c_void, value: u8);
 
 pub type SwiftPlatformViewSetZIndexCallback = extern "C" fn(view: *mut c_void, z_index: i32);
 

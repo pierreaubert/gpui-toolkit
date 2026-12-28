@@ -44,7 +44,7 @@ impl PlatformView for SwiftPlatformView {
 
     fn set_visible(&self, visible: bool) {
         if let Some(callback) = self.callbacks.set_visible {
-            callback(self.native_view(), visible);
+            callback(self.native_view(), u8::from(visible));
         }
         PlatformViewRegistry::global().update_view_visibility(self.id, visible);
     }

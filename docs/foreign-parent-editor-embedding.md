@@ -74,7 +74,7 @@ null-safe:
 | Attach | `create(parent, size, scale, label)` | Build platform + app, stash the parent handoff, open exactly one window, return an opaque context or null on failure |
 | Frame | `request_frame(ctx)` | Forward one throttled frame request; coalesce overdrive (§6) |
 | Resize | `resize(ctx, w, h, scale)` | Update bounds/layer/scale synchronously; debounce only the surface reconfigure (§5) |
-| Focus | `set_active(ctx, bool)`, `set_hovered(ctx, bool)` | Notify GPUI only on transition (§7) |
+| Focus | `set_active(ctx, u8)`, `set_hovered(ctx, u8)` | Notify GPUI only on transition (`!= 0` true, §7) |
 | Input | `mouse_*/key_*/scroll/ime` (§7) | Normalize to `PlatformInput` and dispatch |
 | Detach | `destroy(ctx)` | Unregister the instance, drop the context exactly once |
 
@@ -232,7 +232,7 @@ input event source, main-thread assertion, modifier/key tables.
 | macOS plugin view (AUv3; later VST3/CLAP) | `NSView *` | `CAMetalLayer` + wgpu Metal | `CVDisplayLink`/timer → `request_frame` | `NSView`/`NSEvent` tracking + `NSTextInputClient` | Baseline exists (`gpui-au`) |
 | iOS plugin view (AUv3) | `UIView *` | `CAMetalLayer` + wgpu Metal | `CADisplayLink` → `request_frame` | Shared view classes (no per-event FFI): taps → deferred mouse down/up, drags → scroll + mouse move, two-finger → native `Pinch`; `UIKeyInput`/`UITextInput` as on the app path | Implemented (`gpui-ios`, M3) |
 | Android embedded view | `Surface` holder (`ANativeWindow`) | wgpu Vulkan/GLES surface | `Choreographer` → `request_frame` | Per-pointer `MotionEvent` → native `Pointer` pipeline via JNI (no history batching); keys as down/up + unicode; IME via the shared queue; hover reports active (adapter parity); renderer init is synchronous on create like the app path, so hosts should create off the UI thread | Implemented (`gpui-android`, M5a; host sample `GpuiForeign.java`) |
-| Browser canvas | `HtmlCanvasElement` | `wgpu` WebGPU canvas surface | `requestAnimationFrame` → `request_frame` | `key.js` code tables + pointer/keyboard/composition dispatch (pure-DOM `input.rs`, no `gpui_web` fork yet) | Implemented as host shell + renderer seam (`gpui-web-foreign`, M5b; headless until the §16 `gpui_web` fork patch lands). WebGPU-only with async device init and one-frame-behind readback (see AGENTS.md testing notes) — the binding must not assume blocking `device.poll` |
+| Browser canvas | `HtmlCanvasElement` | `wgpu` WebGPU/WebGL2 canvas surface | `requestAnimationFrame` → `request_frame` | `key.js` code tables + pointer/keyboard/paste/composition dispatch (`input.rs` + hidden `<input>`) | Implemented (`gpui-web-foreign`: in-tree `GpuiWebForeignRenderer` via `create_editor_with` / `create_editor_with_backend` using `gpui_wgpu` + `gpui_web`; `create_editor` stays headless unless a renderer attaches; upstream §16 `gpui_web` constructor parity remains open). WebGPU-only/WebGL2 fallback with async device init and one-frame-behind readback (see AGENTS.md testing notes) — the binding must not assume blocking `device.poll` |
 | Windows plugin view (VST3) | `HWND` | `WS_CHILD` + DirectX renderer | Host timer/DWM → `request_frame` | Host `GetMessage` loop dispatches to the child `WndProc` (no input FFI); focus/hover forwarded transition-only | Implemented (`gpui-win-foreign` + `gpui_windows` `WS_CHILD` path, M6) |
 | Linux plugin view (VST3/CLAP) | X11 `Window` / Wayland `wl_surface` | X11 child window / `wl_subsurface` + wgpu surface | Host timer → `request_frame` | X11: child-window events via the shared X11 client; Wayland: host-pumped `frame` callbacks; host input-forwarding FFI for both | Implemented (`gpui-linux-foreign` + `gpui_linux` child/subsurface paths, M6; Wayland gaps: touch, key-repeat, text-input, cursor-shape, clipboard, output tracking) |
 
@@ -264,8 +264,14 @@ File map for reviewers checking contract coverage:
 
 - Lifecycle/FFI: `crates/gpui-au/src/ffi.rs` — `gpui_au_create`,
   `gpui_au_destroy`, `gpui_au_request_frame`, `gpui_au_resize`,
-  `gpui_au_set_active/hovered`, mouse/key/IME entry points,
-  parameter + state entry points, `AuContext` (app-cell pin).
+  `gpui_au_set_active/hovered` (`u8`), mouse/key/IME entry points,
+  parameter + `gpui_au_poll_parameter_observers` + state entry points,
+  `AuContext` (app-cell pin), and lock-free linked `ParamTreePage` slabs.
+- Parameter tree (`crates/gpui-au/src/params.rs`): `Release`/`Acquire`
+  atomic values, wait-free `ParamObserverRing` + `observer_overflow`
+  rescan bit so `gpui_au_parameter_set` never locks on audio threads,
+  drained on the main thread via `AuWindow::request_frame` or
+  `gpui_au_poll_parameter_observers`.
 - Window: `crates/gpui-au/src/window/au_window.rs` — lazy renderer
   init, debounced reconfigure, throttled frame forward, transition-
   only focus/hover, IME helpers, `PlatformWindow` impl (host-driven
@@ -346,10 +352,13 @@ or a documented host-side reason it cannot be tested in-tree:
   (keyed editors, `Sync` core policies, JNI entries, surface re-attach)
   plus the `GpuiForeign.java` host sample.
 - M5b. ~~wasm binding per §10 (page-owned canvas).~~ Done:
-  new `crates/gpui-web-foreign` (pure-DOM `input.rs` tables +
-  `host.rs` page-owned canvas shell with renderer seam); 9 host
-  tests pass, wasm target check clean. Headless until the §16
-  `gpui_web` fork patch lands.
+  `crates/gpui-web-foreign` implements the pure-DOM `input.rs` tables,
+  `host.rs` page-owned canvas shell (including DOM `paste` commits),
+  and the in-tree `GpuiWebForeignRenderer` provider (`renderer.rs`,
+  `create_editor_with` / `create_editor_with_backend` over `gpui_wgpu`
+  and `gpui_web`). `create_editor` stays headless unless paired with a
+  renderer; upstream `gpui_web` §16 constructor parity remains open in
+  `sotf-3rdparties`.
 - M6. ~~Windows/Linux bindings when a backend exists in-tree.~~ Done:
   fork patches (`gpui_windows` `WS_CHILD` path, `gpui_linux` X11-child +
   Wayland-subsurface paths) plus thin `gpui-win-foreign` /
@@ -382,29 +391,34 @@ or a documented host-side reason it cannot be tested in-tree:
    getter), then thread it through the X11/Wayland debounce applies
    so failures re-stash and retry like Windows.
 
-## 16. Browser renderer provider (pending fork change — not implemented)
+## 16. Browser renderer provider (in-tree provider implemented; upstream fork delta open)
 
-Status: **not implemented**. `gpui-web-foreign` ships only the host
-shell (canvas observers, rAF pump, input listeners, shared policies)
-and runs **headless**: frames are counted as dropped and nothing is
-painted. Do not claim browser embedding works until this section's
-fork change lands.
+Status: **in-tree provider implemented (`GpuiWebForeignRenderer`); upstream `gpui_web` fork delta open**.
 
-Required change, in the `gpui_web` crate of the sotf-3rdparties fork
-(the pinned checkout has no foreign/renderer module today):
+`crates/gpui-web-foreign` implements `GpuiWebForeignRenderer` in
+`src/renderer.rs` (exported via `host::create_editor_with` and
+`host::create_editor_with_backend`) using `gpui_wgpu::WgpuContext::new_web`,
+`gpui_wgpu::WgpuRenderer::new_from_surface`, `gpui_wgpu::CosmicTextSystem`,
+and `gpui_web`'s `WebDispatcher`, `WebDisplay`, and `WebKeyboardLayout`.
+Graphics initialization runs asynchronously via `wasm_bindgen_futures::spawn_local`
+without blocking `device.poll`, applies debounced physical resizes, handles
+DOM `paste` commits on the hidden `<input>`, and keeps `#![forbid(unsafe_code)]`.
+`create_editor` remains headless unless paired with `set_renderer`,
+`create_editor_with_renderer`, `create_editor_with`, or
+`create_editor_with_backend`.
 
-1. A constructor that binds the `gpui_web` renderer/platform to a
-   page-owned `HtmlCanvasElement` instead of creating its own
-   full-page canvas, usable as a `gpui_web_foreign::host::ForeignRenderer`
-   provider.
-2. Async WebGPU device init surfaced to the shell (no blocking
-   `device.poll`); resize must accept the shell's debounced physical
-   size, and frame presentation must tolerate the one-frame-behind
-   readback noted in AGENTS.md.
-3. Input/composition delivered by the shell's normalized events
-   (`gpui_web_foreign::input`) instead of `gpui_web`'s own listeners
-   when running under the shell.
+Remaining upstream change in the `gpui_web` crate of the external
+`sotf-3rdparties` fork (specified in
+`specs/014-abi-foreign-parent-hardening/contracts/abi-and-web-provider.md`):
 
-Until then the M5b row in §10 and the migration plan read
-"implemented as host shell + renderer seam"; the shell and seam are
-done, the provider is not.
+1. Expose `WebTextSystem` (or `WebPlatform::new_foreign(canvas, preference, font_fallback)`)
+   so foreign editors can share `gpui_web`'s canvas emoji fallback alongside
+   `CosmicTextSystem`.
+2. Add `WebWindow::new_foreign(...)` bypassing `WebWindow::prepare_canvas`
+   (no DOM `body.append_child` or full-page CSS styling) and skipping
+   `WebWindow`'s own DOM listeners when driven by `gpui-web-foreign`.
+3. Expose `WebWindow` surface resize (`update_drawable_size`) and
+   `draw(&Scene)` hooks directly compatible with
+   `gpui_web_foreign::host::ForeignRenderer`, preserving async
+   `WgpuContext::new_web` initialization and one-frame-behind readback
+   semantics.

@@ -27,7 +27,6 @@ use gpui_foreign_parent::{
     EditorHandle, OwnedEditorRegistry, ffi_boundary, fill_out_buffer, optional_c_string,
 };
 use objc::runtime::Object;
-use std::collections::HashMap;
 use std::ffi::CStr;
 use std::os::raw::c_char;
 use std::rc::Rc;
@@ -108,8 +107,8 @@ impl AuContext {
     }
 
     /// Shared parameter tree for real-time audio and UI access. Value
-    /// get/set is lock-free; observer fan-out takes the observer lock on
-    /// the setter thread when observers are registered.
+    /// get/set is wait-free; observer notifications are queued atomically and
+    /// drained on the host UI thread via [`AuParameterTree::poll_observers`].
     pub fn parameters(&self) -> &Arc<AuParameterTree> {
         &self.parameters
     }
@@ -121,16 +120,13 @@ thread_local! {
 }
 
 /// Parameter-tree table for `CoreAudio` real-time render/automation threads
-/// that must never block on a UI-thread `Mutex` or heap allocation on the
-/// fast path.
+/// that must never block on a UI-thread `Mutex` or heap allocation.
 ///
-/// The first `PARAM_TREE_SLOTS` concurrent AU instances live in a fixed atomic
-/// slot table: UI-thread `insert`/`remove` serialize on `writer_lock` (never
-/// touched by real-time readers), while `get` clones the `Arc<AuParameterTree>`
-/// inside a bounded `SeqCst` active-reader hazard guard. An overflow map is
-/// consulted only when `overflow_count > 0` (> 256 simultaneous live
-/// instances) — and that fallback locks the overflow `Mutex` on the calling
-/// thread, so `get` is wait-free only while the slot table has capacity.
+/// Concurrent AU instances live in a linked list of `PARAM_TREE_SLOTS`-slot
+/// atomic pages (`ParamTreePage`): UI-thread `insert`/`remove` serialize on
+/// `writer_lock` (never touched by real-time readers) and append new pages on
+/// demand with `Release`, while `get` walks pages via `Acquire` and clones the
+/// `Arc<AuParameterTree>` inside a bounded `SeqCst` active-reader hazard guard.
 const PARAM_TREE_SLOTS: usize = 256;
 
 struct ParamTreeSlot {
@@ -149,20 +145,58 @@ impl ParamTreeSlot {
     }
 }
 
-struct ParamTreeTable {
+struct ParamTreePage {
     slots: [ParamTreeSlot; PARAM_TREE_SLOTS],
+    next: AtomicPtr<ParamTreePage>,
+}
+
+impl ParamTreePage {
+    fn new() -> Self {
+        Self {
+            slots: std::array::from_fn(|_| ParamTreeSlot::new()),
+            next: AtomicPtr::new(std::ptr::null_mut()),
+        }
+    }
+
+    fn reclaim_entries(&mut self) {
+        for slot in &mut self.slots {
+            *slot.token.get_mut() = 0;
+            let raw = std::mem::replace(slot.ptr.get_mut(), std::ptr::null_mut());
+            if !raw.is_null() {
+                // SAFETY: `raw` came from `Arc::into_raw` in `insert` and `&mut self`
+                // on `ParamTreeTable::drop` guarantees no concurrent readers remain.
+                unsafe {
+                    drop(Arc::from_raw(raw));
+                }
+            }
+        }
+    }
+}
+
+struct ParamTreeTable {
+    head: ParamTreePage,
     writer_lock: Mutex<()>,
-    overflow_count: AtomicUsize,
-    overflow: Mutex<HashMap<usize, Arc<AuParameterTree>>>,
+}
+
+impl Drop for ParamTreeTable {
+    fn drop(&mut self) {
+        self.head.reclaim_entries();
+        let mut next = std::mem::replace(self.head.next.get_mut(), std::ptr::null_mut());
+        while !next.is_null() {
+            // SAFETY: each linked `ParamTreePage` was allocated via `Box::into_raw`
+            // and `&mut self` guarantees no concurrent readers or writers remain.
+            let mut page = unsafe { Box::from_raw(next) };
+            page.reclaim_entries();
+            next = std::mem::replace(page.next.get_mut(), std::ptr::null_mut());
+        }
+    }
 }
 
 impl ParamTreeTable {
     fn new() -> Self {
         Self {
-            slots: std::array::from_fn(|_| ParamTreeSlot::new()),
+            head: ParamTreePage::new(),
             writer_lock: Mutex::new(()),
-            overflow_count: AtomicUsize::new(0),
-            overflow: Mutex::new(HashMap::new()),
         }
     }
 
@@ -173,66 +207,80 @@ impl ParamTreeTable {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let start = tok % PARAM_TREE_SLOTS;
-        for step in 0..PARAM_TREE_SLOTS {
-            let slot = &self.slots[(start + step) % PARAM_TREE_SLOTS];
-            if slot.token.load(Ordering::Acquire) == 0
-                && slot.ptr.load(Ordering::Acquire).is_null()
-                && slot.readers.load(Ordering::Acquire) == 0
-            {
-                let raw = Arc::into_raw(tree).cast_mut();
-                slot.ptr.store(raw, Ordering::Release);
-                slot.token.store(tok, Ordering::SeqCst);
+        let mut page = &self.head;
+        loop {
+            for step in 0..PARAM_TREE_SLOTS {
+                let slot = &page.slots[(start + step) % PARAM_TREE_SLOTS];
+                if slot.token.load(Ordering::Acquire) == 0
+                    && slot.ptr.load(Ordering::Acquire).is_null()
+                    && slot.readers.load(Ordering::Acquire) == 0
+                {
+                    let raw = Arc::into_raw(tree).cast_mut();
+                    slot.ptr.store(raw, Ordering::Release);
+                    slot.token.store(tok, Ordering::SeqCst);
+                    return;
+                }
+            }
+            let next = page.next.load(Ordering::Acquire);
+            if next.is_null() {
+                let new_page = Box::into_raw(Box::new(ParamTreePage::new()));
+                // SAFETY: `new_page` was just allocated and is not yet visible to readers.
+                unsafe {
+                    let slot = &(*new_page).slots[start];
+                    let raw = Arc::into_raw(tree).cast_mut();
+                    slot.ptr.store(raw, Ordering::Release);
+                    slot.token.store(tok, Ordering::SeqCst);
+                };
+                page.next.store(new_page, Ordering::Release);
                 return;
             }
-        }
-        let mut overflow = self
-            .overflow
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if overflow.insert(tok, tree).is_none() {
-            self.overflow_count.fetch_add(1, Ordering::Release);
+            // SAFETY: `next` was allocated via `Box::into_raw` and remains valid
+            // until `ParamTreeTable::drop`.
+            page = unsafe { &*next };
         }
     }
 
     #[inline]
     fn get(&self, tok: usize) -> Option<Arc<AuParameterTree>> {
         let start = tok % PARAM_TREE_SLOTS;
-        for step in 0..PARAM_TREE_SLOTS {
-            let slot = &self.slots[(start + step) % PARAM_TREE_SLOTS];
-            if slot.token.load(Ordering::Acquire) != tok {
-                continue;
-            }
-            slot.readers.fetch_add(1, Ordering::SeqCst);
-            let cloned = if slot.token.load(Ordering::SeqCst) == tok {
-                let raw = slot.ptr.load(Ordering::Acquire);
-                if raw.is_null() {
-                    None
-                } else {
-                    // SAFETY: `remove()` stores `token = 0` with `SeqCst` BEFORE
-                    // waiting for `readers == 0` (`SeqCst`) to drop `raw`, so by
-                    // Dekker's ordering `raw` remains live with strong count >= 1
-                    // for the entire duration `readers > 0` after `token == tok`.
-                    unsafe {
-                        Arc::increment_strong_count(raw);
-                        Some(Arc::from_raw(raw))
-                    }
+        let mut page = &self.head;
+        loop {
+            for step in 0..PARAM_TREE_SLOTS {
+                let slot = &page.slots[(start + step) % PARAM_TREE_SLOTS];
+                if slot.token.load(Ordering::Acquire) != tok {
+                    continue;
                 }
-            } else {
-                None
-            };
-            slot.readers.fetch_sub(1, Ordering::Release);
-            if cloned.is_some() {
-                return cloned;
+                slot.readers.fetch_add(1, Ordering::SeqCst);
+                let cloned = if slot.token.load(Ordering::SeqCst) == tok {
+                    let raw = slot.ptr.load(Ordering::Acquire);
+                    if raw.is_null() {
+                        None
+                    } else {
+                        // SAFETY: `remove()` stores `token = 0` with `SeqCst` BEFORE
+                        // waiting for `readers == 0` (`SeqCst`) to drop `raw`, so by
+                        // Dekker's ordering `raw` remains live with strong count >= 1
+                        // for the entire duration `readers > 0` after `token == tok`.
+                        unsafe {
+                            Arc::increment_strong_count(raw);
+                            Some(Arc::from_raw(raw))
+                        }
+                    }
+                } else {
+                    None
+                };
+                slot.readers.fetch_sub(1, Ordering::Release);
+                if cloned.is_some() {
+                    return cloned;
+                }
             }
+            let next = page.next.load(Ordering::Acquire);
+            if next.is_null() {
+                return None;
+            }
+            // SAFETY: `next` was published with `Release` after initialization and
+            // remains valid until `ParamTreeTable::drop`.
+            page = unsafe { &*next };
         }
-        if self.overflow_count.load(Ordering::Acquire) == 0 {
-            return None;
-        }
-        self.overflow
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(&tok)
-            .cloned()
     }
 
     fn remove(&self, tok: usize) {
@@ -241,32 +289,33 @@ impl ParamTreeTable {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let start = tok % PARAM_TREE_SLOTS;
-        for step in 0..PARAM_TREE_SLOTS {
-            let slot = &self.slots[(start + step) % PARAM_TREE_SLOTS];
-            if slot.token.load(Ordering::Acquire) == tok {
-                slot.token.store(0, Ordering::SeqCst);
-                while slot.readers.load(Ordering::SeqCst) != 0 {
-                    std::hint::spin_loop();
-                }
-                let raw = slot.ptr.swap(std::ptr::null_mut(), Ordering::AcqRel);
-                if !raw.is_null() {
-                    // SAFETY: `raw` came from `Arc::into_raw` in `insert` and all
-                    // active readers observed before `token = 0` have exited.
-                    unsafe {
-                        drop(Arc::from_raw(raw));
+        let mut page = &self.head;
+        loop {
+            for step in 0..PARAM_TREE_SLOTS {
+                let slot = &page.slots[(start + step) % PARAM_TREE_SLOTS];
+                if slot.token.load(Ordering::Acquire) == tok {
+                    slot.token.store(0, Ordering::SeqCst);
+                    while slot.readers.load(Ordering::SeqCst) != 0 {
+                        std::hint::spin_loop();
                     }
+                    let raw = slot.ptr.swap(std::ptr::null_mut(), Ordering::AcqRel);
+                    if !raw.is_null() {
+                        // SAFETY: `raw` came from `Arc::into_raw` in `insert` and all
+                        // active readers observed before `token = 0` have exited.
+                        unsafe {
+                            drop(Arc::from_raw(raw));
+                        }
+                    }
+                    return;
                 }
+            }
+            let next = page.next.load(Ordering::Acquire);
+            if next.is_null() {
                 return;
             }
-        }
-        if self.overflow_count.load(Ordering::Acquire) > 0 {
-            let mut overflow = self
-                .overflow
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if overflow.remove(&tok).is_some() {
-                self.overflow_count.fetch_sub(1, Ordering::Release);
-            }
+            // SAFETY: `next` was allocated via `Box::into_raw` and remains valid
+            // until `ParamTreeTable::drop`.
+            page = unsafe { &*next };
         }
     }
 }
@@ -548,27 +597,31 @@ pub unsafe extern "C" fn gpui_au_resize(
     });
 }
 
-/// Report AU host focus changes for GPUI window activation state.
+/// Report AU host focus changes for GPUI window activation state (`0` false, non-zero true).
 /// # Safety
 ///
 /// `context` must be null or a live context from `gpui_au_create`;
 /// call on the host main thread.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn gpui_au_set_active(context: *mut AuContext, is_active: bool) {
+pub unsafe extern "C" fn gpui_au_set_active(context: *mut AuContext, is_active: u8) {
     ffi_boundary((), || {
-        with_context_window(context, |window| window.update_active_status(is_active));
+        with_context_window(context, |window| {
+            window.update_active_status(is_active != 0);
+        });
     });
 }
 
-/// Report whether the pointer is currently inside the AU view.
+/// Report whether the pointer is currently inside the AU view (`0` false, non-zero true).
 /// # Safety
 ///
 /// `context` must be null or a live context from `gpui_au_create`;
 /// call on the host main thread.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn gpui_au_set_hovered(context: *mut AuContext, is_hovered: bool) {
+pub unsafe extern "C" fn gpui_au_set_hovered(context: *mut AuContext, is_hovered: u8) {
     ffi_boundary((), || {
-        with_context_window(context, |window| window.update_hover_status(is_hovered));
+        with_context_window(context, |window| {
+            window.update_hover_status(is_hovered != 0);
+        });
     });
 }
 
@@ -813,6 +866,7 @@ fn key_event(
 }
 
 /// Forward an `NSEvent` keyDown event from the host `NSView`.
+/// `is_repeat` treats `0` as false and any non-zero byte as true.
 /// # Safety
 ///
 /// `context` must be null or a live context from `gpui_au_create`;
@@ -825,7 +879,7 @@ pub unsafe extern "C" fn gpui_au_key_down(
     characters: *const c_char,
     characters_ignoring_modifiers: *const c_char,
     modifier_flags: u32,
-    is_repeat: bool,
+    is_repeat: u8,
 ) {
     ffi_boundary((), || {
         if context.is_null() {
@@ -840,7 +894,7 @@ pub unsafe extern "C" fn gpui_au_key_down(
                     characters_ignoring_modifiers,
                     modifier_flags,
                 ),
-                is_held: is_repeat,
+                is_held: is_repeat != 0,
                 prefer_character_input: false,
             }),
         );
@@ -951,9 +1005,9 @@ pub unsafe extern "C" fn gpui_au_delete_backward(context: *mut AuContext) {
 // ── Parameters & State ─────────────────────────────────────────────────────
 // Minimal `AUParameterTree` / `fullState` bridge: `AuContext` and `AuWindow`
 // share an `Arc<AuParameterTree>` so real-time audio/automation threads can
-// read/write parameter values without touching `!Send` `AuWindow`. Reads are
-// lock-free; writes are lock-free only while no observers are registered
-// (observer fan-out locks the observer list on the setter thread).
+// read/write parameter values without touching `!Send` `AuWindow` or locking.
+// Observer callbacks are drained on the host UI thread via
+// `gpui_au_poll_parameter_observers` or `AuWindow::request_frame`.
 
 /// Number of parameters in the plugin's parameter tree.
 /// # Safety
@@ -966,12 +1020,11 @@ pub unsafe extern "C" fn gpui_au_parameter_count(context: *mut AuContext) -> usi
     })
 }
 
-/// Current value of a parameter; `ok` (when non-null) reports id lookup.
-/// Unknown ids (or a null context) yield `0.0` with `ok` set to false.
-/// Safe to call from real-time audio/automation threads while `context` is
-/// live: value reads are lock-free. The only blocking path is the context
-/// table's overflow fallback (> 256 simultaneous live instances), which
-/// locks on the calling thread.
+/// Current value of a parameter; `ok` (when non-null) reports id lookup
+/// (`1` found, `0` unknown/null). Unknown ids (or a null context) yield
+/// `0.0` with `*ok` set to `0`. Safe to call from real-time audio/automation
+/// threads while `context` is live at any instance count: both lookup and
+/// value reads are wait-free and allocation-free.
 /// # Safety
 ///
 /// `context` must be null or a live context from `gpui_au_create`.
@@ -980,41 +1033,38 @@ pub unsafe extern "C" fn gpui_au_parameter_count(context: *mut AuContext) -> usi
 pub unsafe extern "C" fn gpui_au_parameter_value(
     context: *mut AuContext,
     id: u32,
-    ok: *mut bool,
+    ok: *mut u8,
 ) -> f32 {
     ffi_boundary(0.0, || {
         let value = context_parameters(context).and_then(|tree| tree.get_value(id));
         if !ok.is_null() {
             // SAFETY: `ok` is null-checked; the host passes a writable out flag.
             unsafe {
-                *ok = value.is_some();
+                *ok = u8::from(value.is_some());
             }
         }
         value.unwrap_or(0.0)
     })
 }
 
-/// Store a (clamped) parameter value. Returns false for a null context or
-/// an unknown id. Real-time audio/automation threads may call this while
-/// `context` is live only when no observers are registered: with observers
-/// present, the write locks the observer list on the calling thread (and
-/// invokes every observer inline), which is not safe on an audio thread.
+/// Store a (clamped) parameter value. Returns `1` on success, `0` for a null
+/// context or an unknown id. Safe to call from real-time audio/automation
+/// threads while `context` is live even when observers are registered and
+/// above 256 active instances: zero locks, zero heap allocations, and zero
+/// inline observer callbacks occur on the calling thread.
 /// # Safety
 ///
 /// `context` must be null or a live context from `gpui_au_create`.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn gpui_au_parameter_set(
-    context: *mut AuContext,
-    id: u32,
-    value: f32,
-) -> bool {
-    ffi_boundary(false, || {
-        context_parameters(context).is_some_and(|tree| tree.set_value(id, value).is_ok())
+pub unsafe extern "C" fn gpui_au_parameter_set(context: *mut AuContext, id: u32, value: f32) -> u8 {
+    ffi_boundary(0, || {
+        u8::from(context_parameters(context).is_some_and(|tree| tree.set_value(id, value).is_ok()))
     })
 }
 
 /// Register a host parameter. A null `name` falls back to `"param-{id}"`.
-/// Returns false for a null context, duplicate ids, or invalid ranges.
+/// Returns `1` on success, `0` for a null context, duplicate ids, or invalid
+/// ranges.
 /// # Safety
 ///
 /// `context` must be null or a live context from `gpui_au_create`.
@@ -1027,16 +1077,32 @@ pub unsafe extern "C" fn gpui_au_parameter_register(
     max_value: f32,
     default_value: f32,
     name: *const c_char,
-) -> bool {
-    ffi_boundary(false, || {
+) -> u8 {
+    ffi_boundary(0, || {
         let Some(tree) = context_parameters(context) else {
-            return false;
+            return 0;
         };
         // SAFETY: the host passes valid C strings or null; bytes are
         // copied out immediately.
         let name = unsafe { optional_c_string(name) }.unwrap_or_else(|| format!("param-{id}"));
-        tree.add_parameter(id, name, min_value, max_value, default_value)
-            .is_ok()
+        u8::from(
+            tree.add_parameter(id, name, min_value, max_value, default_value)
+                .is_ok(),
+        )
+    })
+}
+
+/// Drain pending parameter observer notifications on the host UI thread.
+/// Returns the number of dirty parameter updates dispatched to registered
+/// observers (`0` for a null/stale context or when no updates are pending).
+/// # Safety
+///
+/// `context` must be null or a live context from `gpui_au_create`;
+/// call on the host main thread.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gpui_au_poll_parameter_observers(context: *mut AuContext) -> usize {
+    ffi_boundary(0, || {
+        context_parameters(context).map_or(0, |tree| tree.poll_observers())
     })
 }
 
@@ -1109,7 +1175,7 @@ pub unsafe extern "C" fn gpui_au_frame_stats(
 }
 
 /// Restore plugin state previously produced by `gpui_au_save_state`.
-/// Returns false for a null context, null data, or a corrupt payload.
+/// Returns `1` on success, `0` for a null context, null data, or a corrupt payload.
 ///
 /// `data` must point to `len` readable bytes when non-null.
 /// # Safety
@@ -1121,17 +1187,17 @@ pub unsafe extern "C" fn gpui_au_load_state(
     context: *mut AuContext,
     data: *const u8,
     len: usize,
-) -> bool {
-    ffi_boundary(false, || {
+) -> u8 {
+    ffi_boundary(0, || {
         if context.is_null() || data.is_null() {
-            return false;
+            return 0;
         }
         let Some(tree) = context_parameters(context) else {
-            return false;
+            return 0;
         };
         // SAFETY: `data` is null-checked above and documented readable for `len` bytes.
         let bytes = unsafe { std::slice::from_raw_parts(data, len) };
-        tree.restore_state(bytes).is_ok()
+        u8::from(tree.restore_state(bytes).is_ok())
     })
 }
 
@@ -1189,43 +1255,40 @@ mod tests {
             gpui_au_destroy(context);
             gpui_au_request_frame(context);
             gpui_au_resize(context, 320.0, 200.0, 2.0);
-            gpui_au_set_active(context, false);
-            gpui_au_set_hovered(context, false);
+            gpui_au_set_active(context, 0);
+            gpui_au_set_hovered(context, 0);
             gpui_au_mouse_down(context, 0.0, 0.0, 0, 1, 0);
             gpui_au_mouse_up(context, 0.0, 0.0, 0, 0);
             gpui_au_mouse_moved(context, 0.0, 0.0, 0);
             gpui_au_mouse_dragged(context, 0.0, 0.0, 0, 0);
             gpui_au_scroll_wheel(context, 0.0, 0.0, 0.0, 0.0, 0);
-            gpui_au_key_down(context, 0, std::ptr::null(), std::ptr::null(), 0, false);
+            gpui_au_key_down(context, 0, std::ptr::null(), std::ptr::null(), 0, 0);
             gpui_au_key_up(context, 0, std::ptr::null(), std::ptr::null(), 0);
             gpui_au_insert_text(context, std::ptr::null());
             gpui_au_set_marked_text(context, std::ptr::null(), 0, 0);
             gpui_au_unmark_text(context);
             gpui_au_delete_backward(context);
             assert_eq!(gpui_au_parameter_count(context), 0);
-            let mut ok = true;
+            let mut ok = 1u8;
             assert_eq!(gpui_au_parameter_value(context, 0, &raw mut ok), 0.0);
-            assert!(!ok);
+            assert_eq!(ok, 0);
             assert_eq!(
                 gpui_au_parameter_value(context, 0, std::ptr::null_mut()),
                 0.0
             );
-            assert!(!gpui_au_parameter_set(context, 0, 0.5));
-            assert!(!gpui_au_parameter_register(
-                context,
-                0,
-                0.0,
-                1.0,
-                0.5,
-                std::ptr::null()
-            ));
+            assert_eq!(gpui_au_parameter_set(context, 0, 0.5), 0);
+            assert_eq!(
+                gpui_au_parameter_register(context, 0, 0.0, 1.0, 0.5, std::ptr::null()),
+                0
+            );
+            assert_eq!(gpui_au_poll_parameter_observers(context), 0);
             let mut written = 0usize;
             assert_eq!(
                 gpui_au_save_state(context, std::ptr::null_mut(), 0, &raw mut written),
                 0
             );
             assert_eq!(written, 0);
-            assert!(!gpui_au_load_state(context, std::ptr::null(), 0));
+            assert_eq!(gpui_au_load_state(context, std::ptr::null(), 0), 0);
             let (mut dropped, mut coalesced) = (usize::MAX, usize::MAX);
             gpui_au_frame_stats(context, &raw mut dropped, &raw mut coalesced);
             assert_eq!((dropped, coalesced), (usize::MAX, usize::MAX));
@@ -1243,8 +1306,8 @@ mod tests {
             let window = Rc::new(crate::AuWindow::without_view_with_parameters(Arc::clone(
                 &parameters,
             )));
-            let handle = crate::window::register_au_window_instance(&window)
-                .expect("test editor handle");
+            let handle =
+                crate::window::register_au_window_instance(&window).expect("test editor handle");
             clear_last_opened_instance();
             register_au_context(AuContext {
                 _plugin_type: label.to_owned(),
@@ -1274,13 +1337,14 @@ mod tests {
             std::thread::spawn(move || {
                 let a = addr_a as *mut AuContext;
                 let b = addr_b as *mut AuContext;
-                assert!(gpui_au_parameter_set(a, 0, 0.25));
-                assert!(gpui_au_parameter_set(b, 0, 0.75));
-                let mut ok_a = false;
-                let mut ok_b = false;
+                assert_eq!(gpui_au_parameter_set(a, 0, 0.25), 1);
+                assert_eq!(gpui_au_parameter_set(b, 0, 0.75), 1);
+                let mut ok_a = 0u8;
+                let mut ok_b = 0u8;
                 assert_eq!(gpui_au_parameter_value(a, 0, &raw mut ok_a), 0.25);
                 assert_eq!(gpui_au_parameter_value(b, 0, &raw mut ok_b), 0.75);
-                assert!(ok_a && ok_b);
+                assert_eq!(ok_a, 1);
+                assert_eq!(ok_b, 1);
             })
             .join()
             .expect("audio thread param access");
@@ -1290,14 +1354,14 @@ mod tests {
             // Double destroy is a no-op (token model), and the stale
             // token no longer resolves to parameters or a window.
             gpui_au_destroy(ctx_a);
-            let mut ok_a = true;
+            let mut ok_a = 1u8;
             assert_eq!(gpui_au_parameter_value(ctx_a, 0, &raw mut ok_a), 0.0);
-            assert!(!ok_a);
-            assert!(!gpui_au_parameter_set(ctx_a, 0, 0.5));
+            assert_eq!(ok_a, 0);
+            assert_eq!(gpui_au_parameter_set(ctx_a, 0, 0.5), 0);
             assert!(with_context_window(ctx_a, gpui::PlatformWindow::bounds).is_none());
-            let mut ok_b = false;
+            let mut ok_b = 0u8;
             assert_eq!(gpui_au_parameter_value(ctx_b, 0, &raw mut ok_b), 0.75);
-            assert!(ok_b);
+            assert_eq!(ok_b, 1);
             gpui_au_resize(ctx_b, 1024.0, 768.0, 2.0);
             let bounds_b_after = with_context_window(ctx_b, gpui::PlatformWindow::bounds).unwrap();
             assert_eq!(bounds_b_after.size.width, px(1024.0));
@@ -1388,6 +1452,160 @@ mod tests {
         stop.store(true, Ordering::Relaxed);
         for reader in readers {
             reader.join().expect("reader thread must not panic");
+        }
+    }
+
+    #[test]
+    fn u8_boolean_ffi_flags_accept_non_canonical_bytes_safely() {
+        let parameters = Arc::new(AuParameterTree::with_default_plugin_params());
+        let window = Rc::new(crate::AuWindow::without_view_with_parameters(Arc::clone(
+            &parameters,
+        )));
+        let handle =
+            crate::window::register_au_window_instance(&window).expect("test editor handle");
+        clear_last_opened_instance();
+        let ctx = register_au_context(AuContext {
+            _plugin_type: "u8-abi-test".to_owned(),
+            window_handle: Some(handle),
+            parameters,
+            _app_cell: window,
+        });
+
+        let held_events = Rc::new(std::cell::Cell::new(0usize));
+        let held_capture = Rc::clone(&held_events);
+        with_context_window(ctx, |w| {
+            gpui::PlatformWindow::on_input(
+                w,
+                Box::new(move |event| {
+                    if let PlatformInput::KeyDown(kd) = event
+                        && kd.is_held
+                    {
+                        held_capture.set(held_capture.get() + 1);
+                    }
+                    gpui::DispatchEventResult::default()
+                }),
+            );
+        });
+
+        // SAFETY: `ctx` is live and non-`0`/`1` `u8` values (`2`, `0xff`) must map
+        // deterministically to `true` without UB.
+        unsafe {
+            gpui_au_set_active(ctx, 2);
+            gpui_au_set_hovered(ctx, 0xff);
+            assert!(with_context_window(ctx, gpui::PlatformWindow::is_active).unwrap());
+            assert!(with_context_window(ctx, gpui::PlatformWindow::is_hovered).unwrap());
+            gpui_au_set_active(ctx, 0);
+            gpui_au_set_hovered(ctx, 0);
+            assert!(!with_context_window(ctx, gpui::PlatformWindow::is_active).unwrap());
+            assert!(!with_context_window(ctx, gpui::PlatformWindow::is_hovered).unwrap());
+
+            gpui_au_key_down(ctx, 0, std::ptr::null(), std::ptr::null(), 0, 2);
+            gpui_au_key_down(ctx, 0, std::ptr::null(), std::ptr::null(), 0, 0);
+            assert_eq!(held_events.get(), 1);
+
+            let name = std::ffi::CString::new("cutoff").unwrap();
+            assert_eq!(
+                gpui_au_parameter_register(ctx, 42, 20.0, 20_000.0, 440.0, name.as_ptr()),
+                1
+            );
+            assert_eq!(gpui_au_parameter_set(ctx, 42, 880.0), 1);
+            let mut ok = 0u8;
+            assert_eq!(gpui_au_parameter_value(ctx, 42, &raw mut ok), 880.0);
+            assert_eq!(ok, 1);
+
+            let bytes = context_parameters(ctx).unwrap().capture_state();
+            assert_eq!(gpui_au_load_state(ctx, bytes.as_ptr(), bytes.len()), 1);
+            assert_eq!(gpui_au_load_state(ctx, b"bad".as_ptr(), 3), 0);
+
+            gpui_au_destroy(ctx);
+        }
+    }
+
+    #[test]
+    fn audio_thread_parameter_set_and_ui_poll_observers_via_ffi() {
+        let parameters = Arc::new(AuParameterTree::with_default_plugin_params());
+        let window = Rc::new(crate::AuWindow::without_view_with_parameters(Arc::clone(
+            &parameters,
+        )));
+        let handle =
+            crate::window::register_au_window_instance(&window).expect("test editor handle");
+        clear_last_opened_instance();
+        let ctx = register_au_context(AuContext {
+            _plugin_type: "ffi-observer-test".to_owned(),
+            window_handle: Some(handle),
+            parameters: Arc::clone(&parameters),
+            _app_cell: window,
+        });
+
+        let observed = Arc::new(Mutex::new(Vec::new()));
+        let capture = Arc::clone(&observed);
+        let ui_tid = std::thread::current().id();
+        parameters.observe(move |id, val| {
+            assert_eq!(std::thread::current().id(), ui_tid);
+            capture.lock().unwrap().push((id, val));
+        });
+
+        let addr = ctx as usize;
+        std::thread::spawn(move || {
+            let c = addr as *mut AuContext;
+            // SAFETY: `c` is live on the main thread for the duration of this join.
+            unsafe {
+                assert_eq!(gpui_au_parameter_set(c, 0, 0.125), 1);
+                assert_eq!(gpui_au_parameter_set(c, 0, 0.375), 1);
+                assert_eq!(gpui_au_parameter_set(c, 1, 1.0), 1);
+            }
+        })
+        .join()
+        .expect("audio thread set");
+
+        assert!(
+            observed.lock().unwrap().is_empty(),
+            "audio-thread gpui_au_parameter_set must not run observers inline"
+        );
+        // SAFETY: `ctx` is a live context on the main thread.
+        unsafe {
+            assert_eq!(gpui_au_poll_parameter_observers(ctx), 2);
+            assert_eq!(gpui_au_poll_parameter_observers(ctx), 0);
+            gpui_au_destroy(ctx);
+        };
+
+        let mut drained = observed.lock().unwrap().clone();
+        drained.sort_by_key(|(id, _)| *id);
+        assert_eq!(drained, vec![(0, 0.375), (1, 1.0)]);
+    }
+
+    #[test]
+    fn param_tree_table_scales_beyond_256_instances_without_locking_readers() {
+        let table = Arc::new(ParamTreeTable::new());
+        let total = 600usize;
+        for i in 1..=total {
+            let tree = Arc::new(AuParameterTree::with_default_plugin_params());
+            tree.set_value(0, (i as f32) / 1000.0).expect("gain param");
+            table.insert(i * 3, tree);
+        }
+
+        let table_r = Arc::clone(&table);
+        std::thread::spawn(move || {
+            for i in 1..=total {
+                let tree = table_r
+                    .get(i * 3)
+                    .expect("token across linked ParamTreePage slabs must resolve");
+                let expected = ((i as f32) / 1000.0).clamp(0.0, 1.0);
+                assert_eq!(tree.get_value(0), Some(expected));
+            }
+            assert!(table_r.get(999_999).is_none());
+        })
+        .join()
+        .expect("background reader thread across >256 instances");
+
+        // Remove a subset from multiple pages and verify remaining entries stay intact,
+        // then drop `table` to exercise `ParamTreeTable::drop` page reclamation.
+        for i in (1..=total).step_by(2) {
+            table.remove(i * 3);
+            assert!(table.get(i * 3).is_none());
+        }
+        for i in (2..=total).step_by(2) {
+            assert!(table.get(i * 3).is_some());
         }
     }
 }

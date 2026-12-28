@@ -337,15 +337,15 @@ pub unsafe extern "C" fn gpui_ios_register_platform_view_factory(
     set_visible: Option<crate::platform_view::SwiftPlatformViewSetBoolCallback>,
     set_z_index: Option<crate::platform_view::SwiftPlatformViewSetZIndexCallback>,
     dispose: Option<crate::platform_view::SwiftPlatformViewDisposeCallback>,
-) -> bool {
-    gpui_foreign_parent::ffi_boundary(false, || {
+) -> u8 {
+    gpui_foreign_parent::ffi_boundary(0, || {
         // SAFETY: Swift passes a valid NUL-terminated view type string during this
         // registration call.
         let Some(view_type) = (unsafe { crate::platform_view::c_str_to_string(view_type) }) else {
-            return false;
+            return 0;
         };
         let Some(create) = create else {
-            return false;
+            return 0;
         };
         let kind = match kind {
             0 => crate::platform_view::PlatformViewKind::SwiftUi,
@@ -371,7 +371,7 @@ pub unsafe extern "C" fn gpui_ios_register_platform_view_factory(
             crate::instrumentation::IosSignpostCategory::PlatformView,
             "register_factory",
         );
-        true
+        1
     })
 }
 
@@ -393,8 +393,8 @@ pub extern "C" fn gpui_ios_refresh_accessibility() {
 /// `label` must be null or point to a valid NUL-terminated C string for the
 /// duration of this call.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn gpui_ios_begin_metal_capture(label: *const c_char) -> bool {
-    gpui_foreign_parent::ffi_boundary(false, || {
+pub unsafe extern "C" fn gpui_ios_begin_metal_capture(label: *const c_char) -> u8 {
+    gpui_foreign_parent::ffi_boundary(0, || {
         let label = if label.is_null() {
             "gpui-ios".to_string()
         } else {
@@ -406,13 +406,13 @@ pub unsafe extern "C" fn gpui_ios_begin_metal_capture(label: *const c_char) -> b
                 .to_string()
         };
         if !crate::instrumentation::begin_metal_capture(label) {
-            return false;
+            return 0;
         }
         if !begin_platform_metal_capture() {
             crate::instrumentation::end_metal_capture();
-            return false;
+            return 0;
         }
-        true
+        1
     })
 }
 
@@ -432,17 +432,19 @@ pub extern "C" fn gpui_ios_handle_pencil_hover(
     azimuth_angle: f32,
     distance: f32,
     timestamp_seconds: f64,
-) -> bool {
-    gpui_foreign_parent::ffi_boundary(false, || {
-        crate::pencil::dispatch_hover_sample(crate::pencil::IosHoverSample {
-            x,
-            y,
-            altitude_angle,
-            azimuth_angle,
-            distance,
-            timestamp_seconds,
-            device: crate::pencil::IosPointerDevice::Pencil,
-        })
+) -> u8 {
+    gpui_foreign_parent::ffi_boundary(0, || {
+        u8::from(crate::pencil::dispatch_hover_sample(
+            crate::pencil::IosHoverSample {
+                x,
+                y,
+                altitude_angle,
+                azimuth_angle,
+                distance,
+                timestamp_seconds,
+                device: crate::pencil::IosPointerDevice::Pencil,
+            },
+        ))
     })
 }
 
@@ -463,11 +465,11 @@ pub extern "C" fn gpui_ios_handle_key_event(
     window_ptr: *mut c_void,
     key_code: u32,
     modifiers: u32,
-    is_key_down: bool,
+    is_key_down: u8,
 ) {
     gpui_foreign_parent::ffi_boundary((), || {
         if let Some(window) = validated_window("gpui_ios_handle_key_event", window_ptr) {
-            window.handle_key_event(key_code, modifiers, is_key_down);
+            window.handle_key_event(key_code, modifiers, is_key_down != 0);
         }
     });
 }

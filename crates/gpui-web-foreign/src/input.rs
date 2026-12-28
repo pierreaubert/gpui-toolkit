@@ -185,6 +185,28 @@ pub enum CompositionOp {
     Commit(String),
 }
 
+/// True when a normalized keystroke represents a browser-native paste shortcut
+/// (`Ctrl+V` or `Cmd+V`, without `Alt`), so `keydown`/`keyup` must avoid
+/// calling `preventDefault()` and suppressing the DOM `paste` event.
+#[must_use]
+pub fn is_paste_shortcut(gpui_key: &str, modifiers: &Modifiers) -> bool {
+    gpui_key == "v" && (modifiers.control || modifiers.platform) && !modifiers.alt
+}
+
+/// Extract non-empty plain text from a DOM `clipboardData.getData("text/plain")`
+/// payload as a [`CompositionOp::Commit`].
+///
+/// Missing or empty payloads return `None` so non-text or empty clipboard
+/// pastes do not emit redundant composition commits.
+#[must_use]
+pub fn extract_paste_composition(text: Option<&str>) -> Option<CompositionOp> {
+    let text = text?;
+    if text.is_empty() {
+        return None;
+    }
+    Some(CompositionOp::Commit(text.to_owned()))
+}
+
 /// Canvas-id validation failure.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CanvasIdError {
@@ -353,5 +375,49 @@ mod tests {
         assert_eq!(validate_canvas_id("  gpui-editor  "), Ok("gpui-editor"));
         assert_eq!(validate_canvas_id(""), Err(CanvasIdError::Empty));
         assert_eq!(validate_canvas_id("   "), Err(CanvasIdError::Empty));
+    }
+
+    #[test]
+    fn paste_shortcuts_match_ctrl_and_cmd_v_without_alt() {
+        let ctrl = modifiers_from_flags(ModifierFlags {
+            control: true,
+            ..ModifierFlags::default()
+        });
+        let cmd = modifiers_from_flags(ModifierFlags {
+            platform: true,
+            ..ModifierFlags::default()
+        });
+        let cmd_shift = modifiers_from_flags(ModifierFlags {
+            platform: true,
+            shift: true,
+            ..ModifierFlags::default()
+        });
+        let ctrl_alt = modifiers_from_flags(ModifierFlags {
+            control: true,
+            alt: true,
+            ..ModifierFlags::default()
+        });
+        let plain = modifiers_from_flags(ModifierFlags::default());
+
+        assert!(is_paste_shortcut(&dom_key_to_gpui_key("v"), &ctrl));
+        assert!(is_paste_shortcut(&dom_key_to_gpui_key("V"), &cmd));
+        assert!(is_paste_shortcut(&dom_key_to_gpui_key("v"), &cmd_shift));
+        assert!(!is_paste_shortcut(&dom_key_to_gpui_key("v"), &ctrl_alt));
+        assert!(!is_paste_shortcut(&dom_key_to_gpui_key("v"), &plain));
+        assert!(!is_paste_shortcut(&dom_key_to_gpui_key("c"), &ctrl));
+    }
+
+    #[test]
+    fn paste_composition_extracts_non_empty_utf8_text() {
+        assert_eq!(extract_paste_composition(None), None);
+        assert_eq!(extract_paste_composition(Some("")), None);
+        assert_eq!(
+            extract_paste_composition(Some("hello")),
+            Some(CompositionOp::Commit("hello".to_string()))
+        );
+        assert_eq!(
+            extract_paste_composition(Some("line1\nline2 🎛️")),
+            Some(CompositionOp::Commit("line1\nline2 🎛️".to_string()))
+        );
     }
 }

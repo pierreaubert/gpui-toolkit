@@ -1,13 +1,13 @@
 # Platform and FFI contracts: Partition 008
 
 * **Author:** Pierre F. Aubert and contributors
-* **Date:** 2026-12-27
-* **Version:** 1.0.0
+* **Date:** 2026-12-28
+* **Version:** 1.1.0
 * **Partition:** `008-mobile-and-web-backends`
 
 ## iOS and tvOS Rust and C ABI contract (`gpui-ios`) { #ios-contract }
 
-`crates/gpui-ios` (`publish = false`) exposes portable bridge modules on all host targets and target-gates its Objective-C, UIKit, CoreText, and Metal (`gpui_wgpu`) implementation behind `cfg(any(target_os = "ios", target_os = "tvos"))`. All Foreign Function Interface ([FFI](#glossary-ffi)) window callbacks run inside `gpui_foreign_parent::ffi_boundary`, validate host pointers against `IOS_WINDOW_LIST` or `FOREIGN_CONTEXTS`, and enforce single-main-thread UIKit ownership (`IosWindow` is `!Send` and `!Sync`). Full C Application Binary Interface ([ABI](#glossary-abi)) export listings appear in [Annex A](#annex-a-ios-ffi).
+`crates/gpui-ios` (`publish = false`) exposes portable bridge modules on all host targets and target-gates its Objective-C, UIKit, CoreText, and Metal (`gpui_wgpu`) implementation behind `cfg(any(target_os = "ios", target_os = "tvos"))`. All Foreign Function Interface ([FFI](#glossary-ffi)) window callbacks run inside `gpui_foreign_parent::ffi_boundary`, validate host pointers against `IOS_WINDOW_LIST` or `FOREIGN_CONTEXTS`, use C-safe `u8` (`uint8_t`) boolean flags (`!= 0` true, `0`/`1` output), and enforce single-main-thread UIKit ownership (`IosWindow` is `!Send` and `!Sync`). Canonical C declarations appear in `crates/gpui-ios/include/gpui_ios.h`, and full C Application Binary Interface ([ABI](#glossary-abi)) export listings appear in [Annex A](#annex-a-ios-ffi).
 
 ```rust
 // Portable host-compiled surface (crates/gpui-ios/src/lib.rs)
@@ -122,6 +122,7 @@ impl MacRect { pub fn to_appkit(self, host_height: f32) -> MacRect; }
 #[derive(Debug, Clone, PartialEq)]
 pub struct MacPlatformViewFrame {
     pub id: SharedString,
+    pub window_id: Option<u64>,
     pub frame: MacRect,
     pub z_index: i32,
     pub visible: bool,
@@ -130,12 +131,19 @@ pub struct MacPlatformViewFrame {
 
 pub fn frames_revision() -> u64;
 pub fn register_view(id: impl Into<String>, view: ViewHandle);
+pub fn register_view_for_window(window_id: WindowId, id: impl Into<String>, view: ViewHandle);
 pub fn unregister_view(id: &str) -> Option<ViewHandle>;
+pub fn unregister_view_for_window(window_id: WindowId, id: &str) -> Option<ViewHandle>;
 pub fn registered_view(id: &str) -> Option<ViewHandle>;
+pub fn registered_view_for_window(window_id: WindowId, id: &str) -> Option<ViewHandle>;
 pub fn forget_frame(id: &str) -> bool;
+pub fn forget_frame_for_window(window_id: WindowId, id: &str) -> bool;
 pub fn prune_stale_frames(max_age: Duration) -> usize;
 pub fn snapshot_frames() -> Vec<MacPlatformViewFrame>;
+pub fn snapshot_frames_for_window(window_id: WindowId) -> Vec<MacPlatformViewFrame>;
 pub fn frame_for(id: &str) -> Option<MacPlatformViewFrame>;
+pub fn frame_for_window(window_id: WindowId, id: &str) -> Option<MacPlatformViewFrame>;
+pub fn clear_window(window_id: WindowId);
 pub fn clear_frames();
 
 // Host integration (crates/gpui-macos-platform-view/src/host.rs)
@@ -148,6 +156,8 @@ pub fn remove_from_superview(view: ViewHandle);
 pub fn set_view_frame_appkit(view: ViewHandle, frame: MacRect);
 pub fn set_view_hidden(view: ViewHandle, hidden: bool);
 pub fn make_first_responder(window: &Window, view: ViewHandle) -> bool;
+pub fn register_window_view(window: &Window, id: impl Into<String>, view: ViewHandle);
+pub fn unregister_window_view(window: &Window, id: &str) -> Option<ViewHandle>;
 pub fn apply_snapshot(window: &Window) -> usize;
 
 // C ABI (include/gpui_macos_platform_view.h)
@@ -157,7 +167,7 @@ pub extern "C" fn gpui_macos_platform_views_snapshot_json() -> *mut c_char;
 pub unsafe extern "C" fn gpui_macos_platform_views_free_string(ptr: *mut c_char);
 ```
 
-Each JSON array element emitted by `gpui_macos_platform_views_snapshot_json` carries fields `{"id", "x", "y", "width", "height", "z_index", "visible", "scale_factor"}` sorted by `(z_index, id)`. Both C ABI exports execute inside `std::panic::catch_unwind`, returning null or performing a no-op on unwind, and `gpui_macos_platform_views_snapshot_json` also returns null when called off the main thread on macOS.
+Each JSON array element emitted by `gpui_macos_platform_views_snapshot_json` carries fields `{"id", "window_id", "x", "y", "width", "height", "z_index", "visible", "scale_factor"}` sorted by `(z_index, id, window_id)`. Both C ABI exports execute inside `std::panic::catch_unwind`, returning null or performing a no-op on unwind, and `gpui_macos_platform_views_snapshot_json` also returns null when called off the main thread on macOS.
 
 ## Cross-platform shell and WebGPU WASM contract (`gpui-miniapp`, `gpui-hello-web`) { #miniapp-and-web-contract }
 
@@ -225,14 +235,14 @@ pub fn web_mark_ready();
 | `gpui_ios_finish_launching`, `gpui_ios_scene_will_connect`, `gpui_ios_scene_did_disconnect` | `ios/ffi/gpui_mod.rs` | `ffi_boundary` | `UIScene` primary-scene claim/release and launch drain. |
 | `gpui_ios_lifecycle_forwarding_{will_enter_foreground,did_become_active,will_resign_active,did_enter_background,will_terminate}` | `ios/ffi/gpui_mod.rs` | `ffi_boundary` | Per-window scene lifecycle forwarding (null targets current app or foreign window). |
 | `gpui_ios_request_frame` / `gpui_ios_request_current_frame` | `ios/ffi/gpui_mod.rs` | `ffi_boundary` | Validates registered window, skips idle frames in `O(1)`, and poisons only the panicking window via inner `catch_unwind`. |
-| `gpui_ios_handle_touch`, `gpui_ios_handle_text_input`, `gpui_ios_handle_key_event` | `ios/ffi/gpui_mod.rs` | `ffi_boundary` | Validates `window_ptr` via `validated_window` before forwarding touch, text, or hardware key events. |
-| `gpui_ios_register_platform_view_factory` | `ios/ffi/gpui_mod.rs` | `ffi_boundary` | Registers Swift `UIView` callbacks by view type (`0..=4` + custom) and returns `bool`. |
+| `gpui_ios_handle_touch`, `gpui_ios_handle_text_input`, `gpui_ios_handle_key_event` | `ios/ffi/gpui_mod.rs` | `ffi_boundary` | Validates `window_ptr` via `validated_window` before forwarding touch, text, or hardware key events (`is_key_down: u8`). |
+| `gpui_ios_register_platform_view_factory` | `ios/ffi/gpui_mod.rs` | `ffi_boundary` | Registers Swift `UIView` callbacks by view type (`0..=4` + custom; `SwiftPlatformViewSetBoolCallback` takes `u8`) and returns `u8` (`0`/`1`). |
 | `gpui_ios_refresh_accessibility` | `ios/ffi/gpui_mod.rs` | `ffi_boundary` | Refreshes UIKit VoiceOver elements across all registered windows. |
-| `gpui_ios_begin_metal_capture` / `gpui_ios_end_metal_capture` | `ios/ffi/gpui_mod.rs` | `ffi_boundary` | Starts/stops Xcode `MTLCaptureManager` capture scoped to label. |
-| `gpui_ios_handle_pencil_hover` | `ios/ffi/gpui_mod.rs` | `ffi_boundary` | Dispatches normalized Apple Pencil hover side-channel sample. |
+| `gpui_ios_begin_metal_capture` / `gpui_ios_end_metal_capture` | `ios/ffi/gpui_mod.rs` | `ffi_boundary` | Starts/stops Xcode `MTLCaptureManager` capture scoped to label (`begin_metal_capture` returns `u8`). |
+| `gpui_ios_handle_pencil_hover` | `ios/ffi/gpui_mod.rs` | `ffi_boundary` | Dispatches normalized Apple Pencil hover side-channel sample and returns `u8` (`0`/`1`). |
 | `gpui_ios_run_demo` | `ios/ffi/gpui_mod.rs` | `ffi_boundary` | Invokes `run_app()`. |
 | `gpui_ios_notify_thermal_state_changed` / `gpui_ios_thermal_state` | `ios/ffi/gpui_mod.rs` | `ffi_boundary` | Dispatches `NSProcessInfo` thermal change callbacks and queries `0..=3`. |
-| `gpui_ios_foreign_{create,destroy,request_frame,resize,set_active,set_hovered,frame_stats}` | `ios/ffi/foreign_parent.rs` | `ffi_boundary` | Opaque editor-id token lifecycle, throttled/debounced foreign rendering, deferred context drop past active leases. |
+| `gpui_ios_foreign_{create,destroy,request_frame,resize,set_active,set_hovered,frame_stats}` | `ios/ffi/foreign_parent.rs` | `ffi_boundary` | Opaque editor-id token lifecycle, throttled/debounced foreign rendering, `u8` focus/hover flags, deferred context drop past active leases. |
 
 ## Annex B: Exported JNI symbols in `gpui-android` { #annex-b-android-jni }
 

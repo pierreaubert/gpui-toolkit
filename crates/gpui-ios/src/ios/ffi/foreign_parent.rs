@@ -533,13 +533,15 @@ pub unsafe extern "C" fn gpui_ios_foreign_resize(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn gpui_ios_foreign_set_active(
     context: *mut IosForeignContext,
-    is_active: bool,
+    is_active: u8,
 ) {
     ffi_boundary((), || {
         let Some(editor_id) = live_editor_id(context) else {
             return;
         };
-        with_foreign_window(editor_id, |window| window.set_active_foreign(is_active));
+        with_foreign_window(editor_id, |window| {
+            window.set_active_foreign(is_active != 0);
+        });
     });
 }
 
@@ -551,14 +553,14 @@ pub unsafe extern "C" fn gpui_ios_foreign_set_active(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn gpui_ios_foreign_set_hovered(
     context: *mut IosForeignContext,
-    is_hovered: bool,
+    is_hovered: u8,
 ) {
     ffi_boundary((), || {
         let Some(editor_id) = live_editor_id(context) else {
             return;
         };
         with_foreign_window(editor_id, |window| {
-            window.set_hovered_foreign(is_hovered);
+            window.set_hovered_foreign(is_hovered != 0);
         });
     });
 }
@@ -613,8 +615,8 @@ mod tests {
             gpui_ios_foreign_destroy(context);
             gpui_ios_foreign_request_frame(context);
             gpui_ios_foreign_resize(context, 320.0, 200.0, 2.0);
-            gpui_ios_foreign_set_active(context, true);
-            gpui_ios_foreign_set_hovered(context, true);
+            gpui_ios_foreign_set_active(context, 1);
+            gpui_ios_foreign_set_hovered(context, 2);
             let (mut dropped, mut coalesced) = (usize::MAX, usize::MAX);
             gpui_ios_foreign_frame_stats(context, &raw mut dropped, &raw mut coalesced);
             assert_eq!((dropped, coalesced), (usize::MAX, usize::MAX));
@@ -637,8 +639,8 @@ mod tests {
             gpui_ios_foreign_destroy(context);
             gpui_ios_foreign_request_frame(context);
             gpui_ios_foreign_resize(context, 320.0, 200.0, 2.0);
-            gpui_ios_foreign_set_active(context, true);
-            gpui_ios_foreign_set_hovered(context, true);
+            gpui_ios_foreign_set_active(context, 0);
+            gpui_ios_foreign_set_hovered(context, 1);
             let (mut dropped, mut coalesced) = (usize::MAX, usize::MAX);
             gpui_ios_foreign_frame_stats(context, &raw mut dropped, &raw mut coalesced);
             assert_eq!((dropped, coalesced), (usize::MAX, usize::MAX));
