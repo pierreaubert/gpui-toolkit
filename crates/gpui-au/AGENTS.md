@@ -12,8 +12,8 @@ macOS-only (`#[cfg(target_os = "macos")]`). Follows the same pattern as `gpui-io
 - `display.rs` — `AuDisplay`: display identification for the AU host
 - `dispatcher.rs` — `AuDispatcher`: thread dispatch for GPUI event loop
 - `text_system.rs` — `AuTextSystem`: CoreText-based text rendering
-- `ffi.rs` — FFI functions called from Swift: `gpui_au_request_frame()`, mouse/keyboard event forwarding, `gpui_au_parameter_*` / state save-load. Rust hosts inject editor content via `gpui_au_create_with` (C entry renders a neutral placeholder); `examples/demo_root_view.rs` shows the injection shape
-- `params.rs` — minimal `AUParameterTree` + `fullState` bridge (atomic values, observer tokens, versioned byte encoding)
+- `ffi.rs` — FFI functions called from Swift: `gpui_au_request_frame()`, mouse/keyboard event forwarding (using C-safe `u8` boolean flags), `gpui_au_parameter_*` / `gpui_au_poll_parameter_observers()` / state save-load, and lock-free linked `ParamTreePage` slabs. Rust hosts inject editor content via `gpui_au_create_with` (C entry renders a neutral placeholder); `examples/demo_root_view.rs` shows the injection shape
+- `params.rs` — minimal `AUParameterTree` + `fullState` bridge (`Release`/`Acquire` atomic values, wait-free `ParamObserverRing` + `observer_overflow` rescan, UI-thread `poll_observers()`, versioned byte encoding)
 - `helpers.rs` — Objective-C runtime helpers (`nslog` for failures, `nslog_verbose` for progress; `verbose-logging` feature forces verbose in release)
 
 ## Key Public API
@@ -25,7 +25,8 @@ macOS-only (`#[cfg(target_os = "macos")]`). Follows the same pattern as `gpui-io
 ## Testing
 
 ```bash
-cargo check -p gpui-au
+cargo test -p gpui-au
+clang -fsyntax-only -x c include/gpui_au.h
 ```
 
 ## Important Notes

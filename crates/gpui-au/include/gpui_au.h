@@ -1,7 +1,6 @@
 #ifndef GPUI_AU_H
 #define GPUI_AU_H
 
-#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 
@@ -24,8 +23,8 @@ AuContext *gpui_au_create(
 void gpui_au_destroy(AuContext *context);
 void gpui_au_request_frame(AuContext *context);
 void gpui_au_resize(AuContext *context, float width, float height, float scale);
-void gpui_au_set_active(AuContext *context, bool is_active);
-void gpui_au_set_hovered(AuContext *context, bool is_hovered);
+void gpui_au_set_active(AuContext *context, uint8_t is_active);
+void gpui_au_set_hovered(AuContext *context, uint8_t is_hovered);
 
 void gpui_au_mouse_down(
     AuContext *context,
@@ -57,7 +56,7 @@ void gpui_au_key_down(
     const char *characters,
     const char *characters_ignoring_modifiers,
     uint32_t modifier_flags,
-    bool is_repeat
+    uint8_t is_repeat
 );
 void gpui_au_key_up(
     AuContext *context,
@@ -69,9 +68,9 @@ void gpui_au_key_up(
 
 /* Minimal parameter tree (AUParameterTree analogue). */
 size_t gpui_au_parameter_count(AuContext *context);
-float gpui_au_parameter_value(AuContext *context, uint32_t id, bool *ok);
-bool gpui_au_parameter_set(AuContext *context, uint32_t id, float value);
-bool gpui_au_parameter_register(
+float gpui_au_parameter_value(AuContext *context, uint32_t id, uint8_t *ok);
+uint8_t gpui_au_parameter_set(AuContext *context, uint32_t id, float value);
+uint8_t gpui_au_parameter_register(
     AuContext *context,
     uint32_t id,
     float min_value,
@@ -79,6 +78,7 @@ bool gpui_au_parameter_register(
     float default_value,
     const char *name
 );
+size_t gpui_au_poll_parameter_observers(AuContext *context);
 
 /* Realtime health counters. Each out-pointer is optional; a null context
    leaves all outputs untouched. */
@@ -87,7 +87,7 @@ void gpui_au_frame_stats(AuContext *context, size_t *dropped, size_t *coalesced)
 /* Plugin state persistence (fullState analogue). See ffi.rs for the
    null-buffer size-query contract of gpui_au_save_state. */
 size_t gpui_au_save_state(AuContext *context, uint8_t *out, size_t capacity, size_t *written);
-bool gpui_au_load_state(AuContext *context, const uint8_t *data, size_t len);
+uint8_t gpui_au_load_state(AuContext *context, const uint8_t *data, size_t len);
 
 void gpui_au_insert_text(AuContext *context, const char *text);
 void gpui_au_set_marked_text(

@@ -128,11 +128,11 @@ pub const AU_SAFETY_BOUNDARIES: &[AuSafetyBoundary] = &[
     },
     AuSafetyBoundary {
         id: "parameter-tree-realtime-safety",
-        area: "AUParameterTree lock-free value path",
+        area: "AUParameterTree wait-free audio value path and UI-thread observer drain",
         source: "params.rs",
-        invariant: "Parameter values are atomics, so audio-thread value get/set never locks the parameter table; however `ParamTreeTable::get` falls back to a blocking `Mutex` above 256 simultaneous live instances, and with observers registered `set_value` locks and clones the observer list on the setter thread (real-time callers must not set while observers exist, and observer fan-out must not re-enter the tree).",
-        current_gate: "Covered by `params::tests` (clamp, NaN, duplicate/unknown ids, observer tokens); follow-up required to eliminate blocking audio-thread fallbacks and validate Swift observer threading.",
-        status: AuSafetyStatus::FollowUpRequired,
+        invariant: "Parameter values use Release/Acquire AtomicU32 operations and atomic linked ParamTreePage slabs under Dekker SeqCst hazard guards, so audio-thread get/set never locks or allocates at any instance count. Observer notifications latch an atomic dirty flag into a bounded wait-free ParamObserverRing (with an atomic observer_overflow rescan bit) and drain on the host UI thread via AuWindow::request_frame or gpui_au_poll_parameter_observers.",
+        current_gate: "Covered by params::tests, ffi::tests, and window::au_window::tests (clamp, NaN, multi-threaded audio writes, >256-instance ParamTreeTable, ring overflow, and UI observer drain); AU host validation must still cover live Swift observer wiring.",
+        status: AuSafetyStatus::HostValidationRequired,
     },
     AuSafetyBoundary {
         id: "fullstate-roundtrip-persistence",
@@ -242,7 +242,7 @@ mod tests {
         );
         assert!(blocking.iter().any(|boundary| {
             boundary.id == "parameter-tree-realtime-safety"
-                && boundary.status == AuSafetyStatus::FollowUpRequired
+                && boundary.status == AuSafetyStatus::HostValidationRequired
         }));
         assert!(
             blocking

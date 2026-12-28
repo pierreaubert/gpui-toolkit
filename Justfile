@@ -112,6 +112,8 @@ qa-gpui-conformance:
 qa-apple-host-contracts:
 	{{cargo}} test -p gpui-au
 	clang -fsyntax-only -x c crates/gpui-au/include/gpui_au.h
+	clang -fsyntax-only -x c crates/gpui-ios/include/gpui_ios.h
+	clang -fsyntax-only -x c crates/gpui-showcase/ios/ShowcaseApp/BridgingHeader.h
 	{{cargo}} check -p gpui-ios --tests --target aarch64-apple-ios-sim
 
 [group('qa')]

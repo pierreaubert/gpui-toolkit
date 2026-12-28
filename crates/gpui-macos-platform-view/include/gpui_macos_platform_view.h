@@ -9,8 +9,10 @@ extern "C" {
 #endif
 
 /// JSON snapshot of every live platform view frame, in GPUI points with a
-/// top-left origin: `[{"id": "...", "x": 0, "y": 0, "width": 0,
-/// "height": 0, "z_index": 0, "visible": true, "scale_factor": 2.0}]`.
+/// top-left origin: `[{"id": "...", "window_id": 1, "x": 0, "y": 0,
+/// "width": 0, "height": 0, "z_index": 0, "visible": true,
+/// "scale_factor": 2.0}]` (`window_id` is a `uint64_t` GPUI window id or
+/// `null` for unpartitioned callers).
 ///
 /// The caller owns the returned string and must release it with
 /// `gpui_macos_platform_views_free_string`. Returns NULL on

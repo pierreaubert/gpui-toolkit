@@ -29,7 +29,7 @@
 
 mod host;
 
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::{CString, c_char, c_void};
 use std::sync::Mutex;
@@ -38,12 +38,13 @@ use std::time::{Duration, Instant};
 
 pub use host::{
     apply_snapshot, gpui_view, insert_above_gpui, insert_below_gpui, make_first_responder,
-    ns_window, remove_from_superview, set_view_frame_appkit, set_view_hidden, window_number,
+    ns_window, register_window_view, remove_from_superview, set_view_frame_appkit, set_view_hidden,
+    unregister_window_view, window_number,
 };
 
 use gpui::{
     AnyElement, App, Bounds, IntoElement, ParentElement, Pixels, RenderOnce, SharedString, Styled,
-    Window, canvas, div, px,
+    Subscription, Window, WindowId, canvas, div, px,
 };
 
 /// Opaque wrapper around a host-owned `NSView` pointer.
@@ -79,6 +80,7 @@ pub(crate) fn is_main_thread() -> bool {
 ///
 /// Panics on macOS when called from any thread other than the main thread,
 /// because `AppKit` objects must not be touched there.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub(crate) fn assert_main_thread(what: &str) {
     #[cfg(target_os = "macos")]
     assert!(
@@ -149,12 +151,30 @@ pub struct MacPlatformViewFrame {
     /// allocation-free for typical short ids (inline storage) and doubles
     /// as the frame-store key without cloning to a `String`.
     pub id: SharedString,
+    /// GPUI window identifier (`WindowId::as_u64()`) that painted this
+    /// frame, or `None` for unpartitioned legacy callers.
+    pub window_id: Option<u64>,
     pub frame: MacRect,
     pub z_index: i32,
     pub visible: bool,
     /// Window backing scale factor when the frame was painted, for
     /// hosts sizing layer-backed content (`CAMetalLayer.drawableSize`).
     pub scale_factor: f32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+enum FrameScopeKey {
+    Unscoped,
+    Window(u64),
+}
+
+impl FrameScopeKey {
+    fn from_window_id(window_id: Option<u64>) -> Self {
+        match window_id {
+            Some(id) => Self::Window(id),
+            None => Self::Unscoped,
+        }
+    }
 }
 
 struct FrameRecord {
@@ -167,7 +187,8 @@ struct FrameRecord {
 /// every thread reads correctly. (A `thread_local` here made off-main
 /// reads silently return an empty snapshot.) The view registry below
 /// stays thread-local: `ViewHandle` is `!Send` by design.
-static FRAMES: Mutex<BTreeMap<SharedString, FrameRecord>> = Mutex::new(BTreeMap::new());
+static FRAMES: Mutex<BTreeMap<(FrameScopeKey, SharedString), FrameRecord>> =
+    Mutex::new(BTreeMap::new());
 
 /// Monotonic revision bumped whenever the frame store actually changes
 /// (new frame, modified frame fields, removed/pruned/cleared frame).
@@ -185,34 +206,63 @@ pub fn frames_revision() -> u64 {
     FRAMES_REVISION.load(Ordering::Acquire)
 }
 
-fn frames() -> std::sync::MutexGuard<'static, BTreeMap<SharedString, FrameRecord>> {
+fn frames() -> std::sync::MutexGuard<'static, BTreeMap<(FrameScopeKey, SharedString), FrameRecord>>
+{
     FRAMES
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 thread_local! {
-    static REGISTRY: RefCell<BTreeMap<String, ViewHandle>> =
+    static REGISTRY: RefCell<BTreeMap<(FrameScopeKey, String), ViewHandle>> =
         const { RefCell::new(BTreeMap::new()) };
     static LAST_APPLIED: RefCell<HashMap<ViewHandle, (MacRect, bool)>> =
         RefCell::new(HashMap::new());
-    /// `(frames_revision, content_height.to_bits(), window_number)` last
-    /// applied on this thread by `apply_snapshot`.
-    static LAST_APPLIED_SNAPSHOT: Cell<Option<(u64, u32, isize)>> = const { Cell::new(None) };
+    /// `(frames_revision, content_height.to_bits(), ns_window_number)` last
+    /// applied on this thread by `apply_snapshot`, keyed by `WindowId::as_u64()`.
+    static LAST_APPLIED_SNAPSHOT: RefCell<HashMap<u64, (u64, u32, isize)>> =
+        RefCell::new(HashMap::new());
+    /// Active `cx.on_window_closed` cleanup subscriptions keyed by `WindowId::as_u64()`.
+    static WINDOW_CLOSE_HOOKS: RefCell<HashMap<u64, Subscription>> =
+        RefCell::new(HashMap::new());
 }
 
 fn invalidate_applied_snapshot() {
-    LAST_APPLIED_SNAPSHOT.with(|last| last.set(None));
+    LAST_APPLIED_SNAPSHOT.with(|last| last.borrow_mut().clear());
+}
+
+fn invalidate_applied_snapshot_for_window(window_id: WindowId) {
+    let key = window_id.as_u64();
+    LAST_APPLIED_SNAPSHOT.with(|last| {
+        last.borrow_mut().remove(&key);
+    });
 }
 
 #[cfg(any(target_os = "macos", test))]
-pub(crate) fn snapshot_is_current(revision: u64, height: f32, window_id: isize) -> bool {
-    LAST_APPLIED_SNAPSHOT.with(|last| last.get() == Some((revision, height.to_bits(), window_id)))
+pub(crate) fn snapshot_is_current(
+    window_id: WindowId,
+    revision: u64,
+    height: f32,
+    ns_window_number: isize,
+) -> bool {
+    let key = window_id.as_u64();
+    LAST_APPLIED_SNAPSHOT.with(|last| {
+        last.borrow().get(&key).copied() == Some((revision, height.to_bits(), ns_window_number))
+    })
 }
 
 #[cfg(any(target_os = "macos", test))]
-pub(crate) fn mark_snapshot_applied(revision: u64, height: f32, window_id: isize) {
-    LAST_APPLIED_SNAPSHOT.with(|last| last.set(Some((revision, height.to_bits(), window_id))));
+pub(crate) fn mark_snapshot_applied(
+    window_id: WindowId,
+    revision: u64,
+    height: f32,
+    ns_window_number: isize,
+) {
+    let key = window_id.as_u64();
+    LAST_APPLIED_SNAPSHOT.with(|last| {
+        last.borrow_mut()
+            .insert(key, (revision, height.to_bits(), ns_window_number));
+    });
 }
 
 pub(crate) fn invalidate_applied_state(view: ViewHandle) {
@@ -220,6 +270,28 @@ pub(crate) fn invalidate_applied_state(view: ViewHandle) {
     LAST_APPLIED.with(|applied| {
         applied.borrow_mut().remove(&view);
     });
+}
+
+fn invalidate_applied_state_for_window(window_id: WindowId, view: ViewHandle) {
+    invalidate_applied_snapshot_for_window(window_id);
+    LAST_APPLIED.with(|applied| {
+        applied.borrow_mut().remove(&view);
+    });
+}
+
+fn ensure_window_cleanup(window_id: WindowId, cx: &mut App) {
+    let key = window_id.as_u64();
+    let needs_hook = WINDOW_CLOSE_HOOKS.with(|hooks| !hooks.borrow().contains_key(&key));
+    if needs_hook {
+        let subscription = cx.on_window_closed(move |_cx, closed_id| {
+            if closed_id == window_id {
+                clear_window(closed_id);
+            }
+        });
+        WINDOW_CLOSE_HOOKS.with(|hooks| {
+            hooks.borrow_mut().insert(key, subscription);
+        });
+    }
 }
 
 /// Record `(appkit_frame, hidden)` for `view` and report which properties
@@ -251,8 +323,12 @@ fn record_frame(frame: MacPlatformViewFrame) {
 }
 
 fn record_frame_at(frame: MacPlatformViewFrame, painted_at: Instant) {
+    let key = (
+        FrameScopeKey::from_window_id(frame.window_id),
+        frame.id.clone(),
+    );
     let mut store = frames();
-    let changed = if let Some(existing) = store.get_mut(&frame.id) {
+    let changed = if let Some(existing) = store.get_mut(&key) {
         existing.painted_at = painted_at;
         if existing.frame == frame {
             false
@@ -261,7 +337,7 @@ fn record_frame_at(frame: MacPlatformViewFrame, painted_at: Instant) {
             true
         }
     } else {
-        store.insert(frame.id.clone(), FrameRecord { frame, painted_at });
+        store.insert(key, FrameRecord { frame, painted_at });
         true
     };
     if changed {
@@ -270,40 +346,143 @@ fn record_frame_at(frame: MacPlatformViewFrame, painted_at: Instant) {
 }
 
 /// Register the native `view` for the [`MacPlatformView`] placeholder
-/// with this `id`, replacing any previous registration. Insertion into
-/// the window's view hierarchy is separate: see [`insert_below_gpui`]
-/// and [`insert_above_gpui`].
+/// with this `id`, replacing any previous unpartitioned registration.
+/// Prefer [`register_view_for_window`] or [`register_window_view`] in
+/// multi-window apps so placeholders in different windows do not collide.
+/// Insertion into the window's view hierarchy is separate: see
+/// [`insert_below_gpui`] and [`insert_above_gpui`].
 pub fn register_view(id: impl Into<String>, view: ViewHandle) {
     invalidate_applied_state(view);
-    let prev = REGISTRY.with(|registry| registry.borrow_mut().insert(id.into(), view));
+    let prev = REGISTRY.with(|registry| {
+        registry
+            .borrow_mut()
+            .insert((FrameScopeKey::Unscoped, id.into()), view)
+    });
     if let Some(prev) = prev {
         invalidate_applied_state(prev);
     }
 }
 
-/// Unregister `id` and forget its recorded frame, e.g. when the
-/// placeholder leaves the tree. The native view stays in the window
-/// hierarchy until the host removes it ([`remove_from_superview`]).
-/// Returns the previously registered view, if any.
+/// Register the native `view` for the [`MacPlatformView`] placeholder
+/// with `id` scoped to `window_id`, replacing any previous registration
+/// for that `(window_id, id)` pair without affecting sibling windows.
+pub fn register_view_for_window(window_id: WindowId, id: impl Into<String>, view: ViewHandle) {
+    invalidate_applied_state_for_window(window_id, view);
+    let key = (FrameScopeKey::Window(window_id.as_u64()), id.into());
+    let prev = REGISTRY.with(|registry| registry.borrow_mut().insert(key, view));
+    if let Some(prev) = prev {
+        invalidate_applied_state_for_window(window_id, prev);
+    }
+}
+
+/// Unregister `id` from the unpartitioned registry and forget its
+/// unpartitioned (or unambiguous single-window) recorded frame.
+/// The native view stays in the window hierarchy until the host removes
+/// it ([`remove_from_superview`]). Returns the previously registered
+/// view, if any.
 pub fn unregister_view(id: &str) -> Option<ViewHandle> {
     forget_frame(id);
-    let removed = REGISTRY.with(|registry| registry.borrow_mut().remove(id));
+    let removed = REGISTRY.with(|registry| {
+        registry
+            .borrow_mut()
+            .remove(&(FrameScopeKey::Unscoped, id.to_owned()))
+    });
     if let Some(view) = removed {
         invalidate_applied_state(view);
     }
     removed
 }
 
-/// The native view registered for `id`, if any.
-pub fn registered_view(id: &str) -> Option<ViewHandle> {
-    REGISTRY.with(|registry| registry.borrow().get(id).copied())
+/// Unregister `id` for `window_id` and forget its recorded frame for
+/// that window without affecting sibling windows. Returns the previously
+/// registered view, if any.
+pub fn unregister_view_for_window(window_id: WindowId, id: &str) -> Option<ViewHandle> {
+    forget_frame_for_window(window_id, id);
+    let key = (FrameScopeKey::Window(window_id.as_u64()), id.to_owned());
+    let removed = REGISTRY.with(|registry| registry.borrow_mut().remove(&key));
+    if let Some(view) = removed {
+        invalidate_applied_state_for_window(window_id, view);
+    }
+    removed
 }
 
-/// Forget the recorded frame for `id` (placeholder unmounted).
-/// Returns whether a frame was recorded.
+/// The native view registered for `id` in the unpartitioned registry, if any.
+pub fn registered_view(id: &str) -> Option<ViewHandle> {
+    REGISTRY.with(|registry| {
+        registry
+            .borrow()
+            .iter()
+            .find(|((scope, key), _)| *scope == FrameScopeKey::Unscoped && key == id)
+            .map(|(_, &view)| view)
+    })
+}
+
+/// The native view registered for `(window_id, id)`, if any.
+pub fn registered_view_for_window(window_id: WindowId, id: &str) -> Option<ViewHandle> {
+    let target = FrameScopeKey::Window(window_id.as_u64());
+    REGISTRY.with(|registry| {
+        registry
+            .borrow()
+            .iter()
+            .find(|((scope, key), _)| *scope == target && key == id)
+            .map(|(_, &view)| view)
+    })
+}
+
+/// Resolve the native view for `(window_id, id)`, preferring the
+/// window-scoped registration and falling back to the unpartitioned
+/// registration only when `belongs_to_window` confirms ownership.
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn resolve_view_for_window(
+    window_id: WindowId,
+    id: &str,
+    belongs_to_window: impl FnOnce(ViewHandle) -> bool,
+) -> Option<ViewHandle> {
+    if let Some(view) = registered_view_for_window(window_id, id) {
+        return Some(view);
+    }
+    registered_view(id).filter(|&view| belongs_to_window(view))
+}
+
+/// Forget the unpartitioned (or unambiguous single-window) recorded frame
+/// for `id`. Returns whether a frame was removed.
 pub fn forget_frame(id: &str) -> bool {
     let mut store = frames();
-    if store.remove(id).is_some() {
+    let unscoped_key = store
+        .keys()
+        .find(|(scope, key)| *scope == FrameScopeKey::Unscoped && key.as_str() == id)
+        .cloned();
+    if let Some(key) = unscoped_key {
+        store.remove(&key);
+        bump_frames_revision();
+        return true;
+    }
+
+    let mut matching_windows = store
+        .keys()
+        .filter(|(scope, key)| matches!(scope, FrameScopeKey::Window(_)) && key.as_str() == id);
+    let Some(first) = matching_windows.next().cloned() else {
+        return false;
+    };
+    if matching_windows.next().is_some() {
+        return false;
+    }
+    store.remove(&first);
+    bump_frames_revision();
+    true
+}
+
+/// Forget the recorded frame for `(window_id, id)` without affecting
+/// sibling windows. Returns whether a frame was recorded.
+pub fn forget_frame_for_window(window_id: WindowId, id: &str) -> bool {
+    let target = FrameScopeKey::Window(window_id.as_u64());
+    let mut store = frames();
+    let key = store
+        .keys()
+        .find(|(scope, key)| *scope == target && key.as_str() == id)
+        .cloned();
+    if let Some(key) = key {
+        store.remove(&key);
         bump_frames_revision();
         true
     } else {
@@ -326,11 +505,31 @@ pub fn prune_stale_frames(max_age: Duration) -> usize {
     dropped
 }
 
-/// Frames of every live [`MacPlatformView`], sorted back-tofront
-/// (`z_index`, then id). Call once per host frame tick.
+/// Frames of every live [`MacPlatformView`], sorted back-to-front
+/// (`z_index`, then `id`, then `window_id`). Call once per host frame tick.
 pub fn snapshot_frames() -> Vec<MacPlatformViewFrame> {
-    let mut snapshot: Vec<MacPlatformViewFrame> =
-        frames().values().map(|record| record.frame.clone()).collect();
+    let mut snapshot: Vec<MacPlatformViewFrame> = frames()
+        .values()
+        .map(|record| record.frame.clone())
+        .collect();
+    snapshot.sort_by(|left, right| {
+        left.z_index
+            .cmp(&right.z_index)
+            .then_with(|| left.id.cmp(&right.id))
+            .then_with(|| left.window_id.cmp(&right.window_id))
+    });
+    snapshot
+}
+
+/// Frames of every live [`MacPlatformView`] painted in `window_id`,
+/// sorted back-to-front (`z_index`, then `id`).
+pub fn snapshot_frames_for_window(window_id: WindowId) -> Vec<MacPlatformViewFrame> {
+    let target = FrameScopeKey::Window(window_id.as_u64());
+    let mut snapshot: Vec<MacPlatformViewFrame> = frames()
+        .iter()
+        .filter(|((scope, _), _)| *scope == target)
+        .map(|(_, record)| record.frame.clone())
+        .collect();
     snapshot.sort_by(|left, right| {
         left.z_index
             .cmp(&right.z_index)
@@ -340,8 +539,71 @@ pub fn snapshot_frames() -> Vec<MacPlatformViewFrame> {
 }
 
 /// The latest frame recorded for `id`, if that view has painted.
+/// Prefers an unpartitioned entry before checking window-scoped entries.
 pub fn frame_for(id: &str) -> Option<MacPlatformViewFrame> {
-    frames().get(id).map(|record| record.frame.clone())
+    let store = frames();
+    if let Some((_, record)) = store
+        .iter()
+        .find(|((scope, key), _)| *scope == FrameScopeKey::Unscoped && key.as_str() == id)
+    {
+        return Some(record.frame.clone());
+    }
+    store
+        .iter()
+        .find(|((_, key), _)| key.as_str() == id)
+        .map(|(_, record)| record.frame.clone())
+}
+
+/// The latest frame recorded for `(window_id, id)`, if that view has painted.
+pub fn frame_for_window(window_id: WindowId, id: &str) -> Option<MacPlatformViewFrame> {
+    let target = FrameScopeKey::Window(window_id.as_u64());
+    frames()
+        .iter()
+        .find(|((scope, key), _)| *scope == target && key.as_str() == id)
+        .map(|(_, record)| record.frame.clone())
+}
+
+/// Drop all recorded frames, view registrations, cached apply states, and
+/// close hooks belonging to `window_id` without affecting sibling windows.
+pub fn clear_window(window_id: WindowId) {
+    let wid = window_id.as_u64();
+    let target = FrameScopeKey::Window(wid);
+
+    {
+        let mut store = frames();
+        let before = store.len();
+        store.retain(|(scope, _), _| *scope != target);
+        if store.len() != before {
+            bump_frames_revision();
+        }
+    }
+
+    let removed_views: Vec<ViewHandle> = REGISTRY.with(|registry| {
+        let mut registry = registry.borrow_mut();
+        let mut removed = Vec::new();
+        registry.retain(|(scope, _), view| {
+            if *scope == target {
+                removed.push(*view);
+                false
+            } else {
+                true
+            }
+        });
+        removed
+    });
+
+    if !removed_views.is_empty() {
+        LAST_APPLIED.with(|applied| {
+            let mut applied = applied.borrow_mut();
+            for view in removed_views {
+                applied.remove(&view);
+            }
+        });
+    }
+
+    invalidate_applied_snapshot_for_window(window_id);
+    let removed_hook = WINDOW_CLOSE_HOOKS.with(|hooks| hooks.borrow_mut().remove(&wid));
+    drop(removed_hook);
 }
 
 /// Drop all recorded frames and view registrations (host teardown;
@@ -354,6 +616,8 @@ pub fn clear_frames() {
     REGISTRY.with(|registry| registry.borrow_mut().clear());
     LAST_APPLIED.with(|applied| applied.borrow_mut().clear());
     invalidate_applied_snapshot();
+    let hooks = WINDOW_CLOSE_HOOKS.with(|hooks| std::mem::take(&mut *hooks.borrow_mut()));
+    drop(hooks);
 }
 
 /// A GPUI placeholder for a host-owned `NSView`.
@@ -399,10 +663,13 @@ impl MacPlatformView {
 }
 
 impl RenderOnce for MacPlatformView {
-    fn render(self, _window: &mut Window, _cx: &mut App) -> impl gpui::IntoElement {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl gpui::IntoElement {
         // Move the id instead of converting it: the frame field and the
         // frame-store key are both `SharedString`, so recording a frame
         // no longer allocates for typical short ids.
+        let window_id = Window::window_handle(window).window_id();
+        ensure_window_cleanup(window_id, cx);
+        let window_id_u64 = window_id.as_u64();
         let id = self.id;
         let z_index = self.z_index;
         let visible = self.visible;
@@ -410,6 +677,7 @@ impl RenderOnce for MacPlatformView {
             move |bounds, window, _cx| {
                 record_frame(MacPlatformViewFrame {
                     id,
+                    window_id: Some(window_id_u64),
                     frame: bounds.into(),
                     z_index,
                     visible,
@@ -484,6 +752,7 @@ impl RenderOnce for VerticalStack {
 
 struct SnapshotJsonEntry {
     id: SharedString,
+    window_id: Option<u64>,
     x: f32,
     y: f32,
     width: f32,
@@ -499,8 +768,9 @@ impl gpui::private::serde::Serialize for SnapshotJsonEntry {
         serializer: S,
     ) -> Result<S::Ok, S::Error> {
         use gpui::private::serde::ser::SerializeStruct;
-        let mut state = serializer.serialize_struct("SnapshotJsonEntry", 8)?;
+        let mut state = serializer.serialize_struct("SnapshotJsonEntry", 9)?;
         state.serialize_field("id", self.id.as_str())?;
+        state.serialize_field("window_id", &self.window_id)?;
         state.serialize_field("x", &self.x)?;
         state.serialize_field("y", &self.y)?;
         state.serialize_field("width", &self.width)?;
@@ -530,6 +800,7 @@ fn snapshot_json_bytes() -> Option<Vec<u8>> {
                 let frame = &record.frame;
                 SnapshotJsonEntry {
                     id: frame.id.clone(),
+                    window_id: frame.window_id,
                     x: frame.frame.x,
                     y: frame.frame.y,
                     width: frame.frame.width,
@@ -546,6 +817,7 @@ fn snapshot_json_bytes() -> Option<Vec<u8>> {
         left.z_index
             .cmp(&right.z_index)
             .then_with(|| left.id.cmp(&right.id))
+            .then_with(|| left.window_id.cmp(&right.window_id))
     });
 
     let mut buf = Vec::with_capacity(entries.len().saturating_mul(128).saturating_add(3));
@@ -604,7 +876,9 @@ mod tests {
     static TEST_LOCK: Mutex<()> = Mutex::new(());
 
     fn serial() -> std::sync::MutexGuard<'static, ()> {
-        TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+        TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     use super::*;
@@ -637,6 +911,7 @@ mod tests {
         clear_frames();
         record_frame(MacPlatformViewFrame {
             id: "front".into(),
+            window_id: None,
             frame: MacRect {
                 x: 0.0,
                 y: 0.0,
@@ -649,6 +924,7 @@ mod tests {
         });
         record_frame(MacPlatformViewFrame {
             id: "back".into(),
+            window_id: None,
             frame: MacRect {
                 x: 0.0,
                 y: 0.0,
@@ -675,6 +951,7 @@ mod tests {
         clear_frames();
         record_frame(MacPlatformViewFrame {
             id: "web".into(),
+            window_id: None,
             frame: MacRect {
                 x: 1.5,
                 y: 2.5,
@@ -692,6 +969,7 @@ mod tests {
 
         let parsed: serde_json::Value = serde_json::from_str(&json).expect("valid JSON");
         assert_eq!(parsed[0]["id"], "web");
+        assert_eq!(parsed[0]["window_id"], serde_json::Value::Null);
         assert_eq!(parsed[0]["z_index"], 1);
         clear_frames();
     }
@@ -723,6 +1001,7 @@ mod tests {
     fn test_frame(id: &str) -> MacPlatformViewFrame {
         MacPlatformViewFrame {
             id: id.into(),
+            window_id: None,
             frame: MacRect {
                 x: 0.0,
                 y: 0.0,
@@ -732,6 +1011,22 @@ mod tests {
             z_index: 0,
             visible: true,
             scale_factor: 1.0,
+        }
+    }
+
+    fn test_frame_for_window(window_id: WindowId, id: &str, x: f32) -> MacPlatformViewFrame {
+        MacPlatformViewFrame {
+            id: id.into(),
+            window_id: Some(window_id.as_u64()),
+            frame: MacRect {
+                x,
+                y: 0.0,
+                width: 10.0,
+                height: 10.0,
+            },
+            z_index: 0,
+            visible: true,
+            scale_factor: 2.0,
         }
     }
 
@@ -837,26 +1132,29 @@ mod tests {
     fn frames_revision_only_bumps_on_actual_changes_and_gates_snapshot_apply() {
         let _serialized = serial();
         clear_frames();
+        let win1 = WindowId::from(1);
+        let win2 = WindowId::from(2);
         let rev0 = frames_revision();
-        assert!(!snapshot_is_current(rev0, 600.0, 1));
-        mark_snapshot_applied(rev0, 600.0, 1);
-        assert!(snapshot_is_current(rev0, 600.0, 1));
-        // Content height or window change must not hit the stale cache.
-        assert!(!snapshot_is_current(rev0, 620.0, 1));
-        assert!(!snapshot_is_current(rev0, 600.0, 2));
+        assert!(!snapshot_is_current(win1, rev0, 600.0, 1));
+        mark_snapshot_applied(win1, rev0, 600.0, 1);
+        assert!(snapshot_is_current(win1, rev0, 600.0, 1));
+        // Content height, NSWindow number, or GPUI WindowId change must not hit the stale cache.
+        assert!(!snapshot_is_current(win1, rev0, 620.0, 1));
+        assert!(!snapshot_is_current(win1, rev0, 600.0, 2));
+        assert!(!snapshot_is_current(win2, rev0, 600.0, 1));
 
         // Recording a new frame bumps the revision.
         record_frame(test_frame("web"));
         let rev1 = frames_revision();
         assert!(rev1 > rev0);
-        assert!(!snapshot_is_current(rev1, 600.0, 1));
-        mark_snapshot_applied(rev1, 600.0, 1);
-        assert!(snapshot_is_current(rev1, 600.0, 1));
+        assert!(!snapshot_is_current(win1, rev1, 600.0, 1));
+        mark_snapshot_applied(win1, rev1, 600.0, 1);
+        assert!(snapshot_is_current(win1, rev1, 600.0, 1));
 
         // Re-reporting an identical frame refreshes painted_at without bumping revision.
         record_frame(test_frame("web"));
         assert_eq!(frames_revision(), rev1);
-        assert!(snapshot_is_current(rev1, 600.0, 1));
+        assert!(snapshot_is_current(win1, rev1, 600.0, 1));
 
         // Modifying a field bumps the revision.
         let mut moved = test_frame("web");
@@ -864,14 +1162,14 @@ mod tests {
         record_frame(moved);
         let rev2 = frames_revision();
         assert!(rev2 > rev1);
-        mark_snapshot_applied(rev2, 600.0, 1);
+        mark_snapshot_applied(win1, rev2, 600.0, 1);
 
         // Registering a view invalidates the cached applied snapshot even without a frame change.
         // SAFETY: only pointer identity is used in tests; never dereferenced.
         let view = unsafe { ViewHandle::from_ptr(std::ptr::dangling_mut::<c_void>()) }.unwrap();
         register_view("web", view);
-        assert!(!snapshot_is_current(rev2, 600.0, 1));
-        mark_snapshot_applied(rev2, 600.0, 1);
+        assert!(!snapshot_is_current(win1, rev2, 600.0, 1));
+        mark_snapshot_applied(win1, rev2, 600.0, 1);
 
         // Forgetting a present frame bumps the revision; forgetting an absent one does not.
         assert!(forget_frame("web"));
@@ -901,6 +1199,186 @@ mod tests {
         assert_eq!(array.len(), 2);
         assert_eq!(array[0]["id"], "back");
         assert_eq!(array[1]["id"], "front");
+        clear_frames();
+    }
+
+    #[test]
+    fn multi_window_frames_and_registry_stay_isolated() {
+        let _serialized = serial();
+        clear_frames();
+        let win_a = WindowId::from(10);
+        let win_b = WindowId::from(20);
+        // SAFETY: pointer values are never dereferenced; distinct non-null identities only.
+        let view_a =
+            unsafe { ViewHandle::from_ptr(std::ptr::without_provenance_mut(0x1000)) }.unwrap();
+        // SAFETY: distinct non-null identity.
+        let view_b =
+            unsafe { ViewHandle::from_ptr(std::ptr::without_provenance_mut(0x2000)) }.unwrap();
+
+        register_view_for_window(win_a, "video", view_a);
+        register_view_for_window(win_b, "video", view_b);
+        record_frame(test_frame_for_window(win_a, "video", 10.0));
+        record_frame(test_frame_for_window(win_b, "video", 200.0));
+
+        assert_eq!(registered_view_for_window(win_a, "video"), Some(view_a));
+        assert_eq!(registered_view_for_window(win_b, "video"), Some(view_b));
+        assert_eq!(registered_view("video"), None);
+
+        let snap_a = snapshot_frames_for_window(win_a);
+        let snap_b = snapshot_frames_for_window(win_b);
+        assert_eq!(snap_a.len(), 1);
+        assert_eq!(snap_b.len(), 1);
+        assert_eq!(snap_a[0].frame.x, 10.0);
+        assert_eq!(snap_a[0].window_id, Some(10));
+        assert_eq!(snap_b[0].frame.x, 200.0);
+        assert_eq!(snap_b[0].window_id, Some(20));
+
+        assert_eq!(
+            frame_for_window(win_a, "video").map(|f| f.frame.x),
+            Some(10.0)
+        );
+        assert_eq!(
+            frame_for_window(win_b, "video").map(|f| f.frame.x),
+            Some(200.0)
+        );
+
+        // Legacy forget_frame must not guess when two windows own the same id.
+        assert!(!forget_frame("video"));
+        assert!(frame_for_window(win_a, "video").is_some());
+        assert!(frame_for_window(win_b, "video").is_some());
+
+        // Window-scoped unregister removes only Window A without disturbing Window B.
+        assert_eq!(unregister_view_for_window(win_a, "video"), Some(view_a));
+        assert_eq!(registered_view_for_window(win_a, "video"), None);
+        assert_eq!(frame_for_window(win_a, "video"), None);
+        assert_eq!(registered_view_for_window(win_b, "video"), Some(view_b));
+        assert_eq!(
+            frame_for_window(win_b, "video").map(|f| f.frame.x),
+            Some(200.0)
+        );
+
+        assert!(forget_frame_for_window(win_b, "video"));
+        assert_eq!(frame_for_window(win_b, "video"), None);
+        clear_frames();
+    }
+
+    #[test]
+    fn multi_window_snapshot_cache_and_resolve_fallback() {
+        let _serialized = serial();
+        clear_frames();
+        let win_a = WindowId::from(101);
+        let win_b = WindowId::from(202);
+        // SAFETY: pointer values are never dereferenced; distinct non-null identities only.
+        let legacy_view =
+            unsafe { ViewHandle::from_ptr(std::ptr::without_provenance_mut(0x3000)) }.unwrap();
+        // SAFETY: distinct non-null identity.
+        let view_b =
+            unsafe { ViewHandle::from_ptr(std::ptr::without_provenance_mut(0x4000)) }.unwrap();
+
+        register_view("video", legacy_view);
+        register_view_for_window(win_b, "video", view_b);
+
+        // Window A falls back to legacy_view only when ownership confirms it belongs to Window A.
+        assert_eq!(
+            resolve_view_for_window(win_a, "video", |v| v == legacy_view),
+            Some(legacy_view)
+        );
+        assert_eq!(resolve_view_for_window(win_a, "video", |_| false), None);
+        // Window B prefers its window-scoped registration over legacy fallback.
+        assert_eq!(
+            resolve_view_for_window(win_b, "video", |_| false),
+            Some(view_b)
+        );
+
+        // Alternating 120 Hz ticks keep independent LAST_APPLIED_SNAPSHOT entries per WindowId.
+        let rev = frames_revision();
+        mark_snapshot_applied(win_a, rev, 600.0, 1);
+        mark_snapshot_applied(win_b, rev, 800.0, 2);
+        assert!(snapshot_is_current(win_a, rev, 600.0, 1));
+        assert!(snapshot_is_current(win_b, rev, 800.0, 2));
+
+        // Registering a view in Window B invalidates only Window B's snapshot cache.
+        register_view_for_window(win_b, "other", view_b);
+        assert!(snapshot_is_current(win_a, rev, 600.0, 1));
+        assert!(!snapshot_is_current(win_b, rev, 800.0, 2));
+        clear_frames();
+    }
+
+    #[test]
+    fn snapshot_json_includes_window_id_and_null_for_unscoped() {
+        let _serialized = serial();
+        clear_frames();
+        let win_a = WindowId::from(7);
+        record_frame(test_frame("legacy"));
+        record_frame(test_frame_for_window(win_a, "scoped", 25.0));
+
+        let json = snapshot_json_string().expect("snapshot serializes");
+        let parsed: serde_json::Value = serde_json::from_str(&json).expect("valid JSON");
+        let array = parsed.as_array().expect("JSON array");
+        assert_eq!(array.len(), 2);
+
+        let legacy_entry = array
+            .iter()
+            .find(|entry| entry["id"] == "legacy")
+            .expect("legacy entry");
+        assert_eq!(legacy_entry["window_id"], serde_json::Value::Null);
+
+        let scoped_entry = array
+            .iter()
+            .find(|entry| entry["id"] == "scoped")
+            .expect("scoped entry");
+        assert_eq!(scoped_entry["window_id"], 7);
+        assert_eq!(scoped_entry["scale_factor"], 2.0);
+        clear_frames();
+    }
+
+    #[test]
+    fn clear_window_removes_only_target_window_state() {
+        let _serialized = serial();
+        clear_frames();
+        let win_a = WindowId::from(31);
+        let win_b = WindowId::from(32);
+        // SAFETY: pointer values are never dereferenced; distinct non-null identities only.
+        let view_a =
+            unsafe { ViewHandle::from_ptr(std::ptr::without_provenance_mut(0x5000)) }.unwrap();
+        // SAFETY: distinct non-null identity.
+        let view_b =
+            unsafe { ViewHandle::from_ptr(std::ptr::without_provenance_mut(0x6000)) }.unwrap();
+
+        register_view_for_window(win_a, "video", view_a);
+        register_view_for_window(win_b, "video", view_b);
+        record_frame(test_frame_for_window(win_a, "video", 15.0));
+        record_frame(test_frame_for_window(win_b, "video", 30.0));
+        record_frame(test_frame("unscoped"));
+
+        let rect = MacRect {
+            x: 1.0,
+            y: 2.0,
+            width: 3.0,
+            height: 4.0,
+        };
+        assert_eq!(claim_applied_state(view_a, rect, false), (true, true));
+        assert_eq!(claim_applied_state(view_b, rect, false), (true, true));
+        let rev = frames_revision();
+        mark_snapshot_applied(win_a, rev, 600.0, 1);
+        mark_snapshot_applied(win_b, rev, 600.0, 2);
+
+        clear_window(win_a);
+
+        // Window A frames, registry, applied state, and snapshot cache are gone.
+        assert!(snapshot_frames_for_window(win_a).is_empty());
+        assert_eq!(registered_view_for_window(win_a, "video"), None);
+        assert_eq!(claim_applied_state(view_a, rect, false), (true, true));
+        let new_rev = frames_revision();
+        assert!(new_rev > rev);
+        assert!(!snapshot_is_current(win_a, rev, 600.0, 1));
+
+        // Window B and unscoped entries remain intact.
+        assert_eq!(snapshot_frames_for_window(win_b).len(), 1);
+        assert_eq!(registered_view_for_window(win_b, "video"), Some(view_b));
+        assert_eq!(claim_applied_state(view_b, rect, false), (false, false));
+        assert!(snapshot_is_current(win_b, rev, 600.0, 2));
+        assert!(frame_for("unscoped").is_some());
         clear_frames();
     }
 }

@@ -3248,10 +3248,17 @@ dependencies = [
 name = "gpui-web-foreign"
 version = "0.12.0"
 dependencies = [
+ "anyhow",
+ "futures",
  "gpui-foreign-parent",
  "js-sys",
+ "log",
+ "raw-window-handle",
  "sotf-gpui-toolkit-gpui",
+ "sotf-gpui-toolkit-gpui-web",
+ "sotf-gpui-toolkit-gpui-wgpu",
  "wasm-bindgen",
+ "wasm-bindgen-futures",
  "web-sys",
 ]
 

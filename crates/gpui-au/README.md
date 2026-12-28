@@ -62,14 +62,18 @@ or marked Unicode text.
 ```swift
 override func keyDown(with event: NSEvent) {
     let utf8 = (event.characters ?? "").utf8CString
+    let unmodified = (event.charactersIgnoringModifiers ?? "").utf8CString
     utf8.withUnsafeBufferPointer { characters in
-        gpui_au_key_down(
-            context,
-            event.keyCode,
-            characters.baseAddress,
-            UInt32(truncatingIfNeeded: event.modifierFlags.rawValue),
-            event.isARepeat
-        )
+        unmodified.withUnsafeBufferPointer { charactersIgnoringModifiers in
+            gpui_au_key_down(
+                context,
+                event.keyCode,
+                characters.baseAddress,
+                charactersIgnoringModifiers.baseAddress,
+                UInt32(truncatingIfNeeded: event.modifierFlags.rawValue),
+                event.isARepeat ? 1 : 0
+            )
+        }
     }
 }
 

@@ -380,6 +380,13 @@ impl AuWindow {
 
     /// Request a frame render (called from Swift via FFI)
     pub fn request_frame(&self) {
+        // Drain pending parameter observers on the host main thread before any
+        // idle/callback/throttle early returns so display-link ticks always
+        // deliver audio-thread updates promptly.
+        if self.parameters.has_pending_observers() {
+            self.parameters.poll_observers();
+        }
+
         // Converge a debounced surface resize once its window elapses; an
         // applied surface reconfigure always requires a redraw.
         if self.apply_pending_surface_size() {
@@ -1115,5 +1122,50 @@ mod tests {
             weak.upgrade().is_none(),
             "shared GpuContext must drop cleanly once the last AU window closes"
         );
+    }
+
+    #[test]
+    fn request_frame_drains_parameter_observers_before_early_returns() {
+        let window = empty_window();
+        let observed = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let capture = Arc::clone(&observed);
+        window.parameters.observe(move |id, value| {
+            capture.lock().push((id, value));
+        });
+
+        // 1. Early return when `request_frame_callback` is not yet installed.
+        assert!(window.set_parameter_value(0, 0.3));
+        assert!(window.parameters.has_pending_observers());
+        window.request_frame();
+        assert_eq!(*observed.lock(), vec![(0, 0.3)]);
+        assert!(!window.parameters.has_pending_observers());
+
+        // 2. Early return when `frame_throttle` coalesces an overdrive tick.
+        let frames = Rc::new(Cell::new(0usize));
+        let frame_capture = Rc::clone(&frames);
+        window
+            .request_frame_callback
+            .set(move |_| frame_capture.set(frame_capture.get() + 1));
+        window.request_frame();
+        assert_eq!(frames.get(), 1);
+        assert!(window.set_parameter_value(0, 0.6));
+        window.request_frame();
+        assert_eq!(frames.get(), 1);
+        assert_eq!(window.coalesced_frames(), 1);
+        assert_eq!(*observed.lock(), vec![(0, 0.3), (0, 0.6)]);
+        assert!(!window.parameters.has_pending_observers());
+
+        // 3. Early return when idle (`!needs_render && !params_changed`) — e.g.
+        //    a finite same-value write while observers are registered.
+        std::thread::sleep(gpui_foreign_parent::DEFAULT_FRAME_MIN_INTERVAL);
+        window.request_frame();
+        assert_eq!(frames.get(), 2);
+        assert!(!window.needs_render.load(Ordering::Acquire));
+        assert!(window.set_parameter_value(0, 0.6));
+        assert!(window.parameters.has_pending_observers());
+        window.request_frame();
+        assert_eq!(frames.get(), 2);
+        assert_eq!(*observed.lock(), vec![(0, 0.3), (0, 0.6), (0, 0.6)]);
+        assert!(!window.parameters.has_pending_observers());
     }
 }

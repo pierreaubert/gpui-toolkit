@@ -365,8 +365,14 @@ mod tests {
         );
         assert!(observed.record(800, 600, 1.5), "dpr change must propagate");
         assert!(!observed.record(800, 600, 1.5));
-        assert!(observed.record(1024, 600, 1.5), "width change must propagate");
-        assert!(observed.record(1024, 768, 1.5), "height change must propagate");
+        assert!(
+            observed.record(1024, 600, 1.5),
+            "width change must propagate"
+        );
+        assert!(
+            observed.record(1024, 768, 1.5),
+            "height change must propagate"
+        );
         assert_eq!(observed.current_physical(), Some((1024, 768)));
     }
 
@@ -385,5 +391,54 @@ mod tests {
         assert!(slot.has_provider());
         slot.close();
         assert!(!slot.has_provider());
+    }
+
+    #[test]
+    fn paste_composition_commits_deliver_in_fifo_order_and_respect_byte_limits() {
+        use crate::input::{CompositionOp, extract_paste_composition};
+
+        let slot = SerializedProvider::<Vec<CompositionOp>, CompositionOp>::new(Some(Vec::new()));
+        let first = extract_paste_composition(Some("first paste")).expect("non-empty paste");
+        let second = extract_paste_composition(Some("second 🎛️")).expect("non-empty utf8 paste");
+
+        slot.dispatch(first.clone(), 0, |seen, op| {
+            seen.push(op.clone());
+            if matches!(&op, CompositionOp::Commit(text) if text == "first paste") {
+                let bytes = match &second {
+                    CompositionOp::Commit(text) | CompositionOp::SetMarked(text) => text.capacity(),
+                };
+                slot.dispatch(second.clone(), bytes, |_, _| unreachable!())
+                    .unwrap();
+            }
+        })
+        .unwrap();
+
+        slot.dispatch(
+            CompositionOp::SetMarked("ime".to_string()),
+            0,
+            |seen, op| {
+                seen.push(op);
+            },
+        )
+        .unwrap();
+
+        // Extract the recorded ops through close/re-attach? Simply check via another dispatch.
+        let recorded = RefCell::new(Vec::new());
+        slot.dispatch(CompositionOp::Commit("end".to_string()), 0, |seen, op| {
+            seen.push(op);
+            *recorded.borrow_mut() = seen.clone();
+        })
+        .unwrap();
+
+        assert_eq!(
+            *recorded.borrow(),
+            vec![
+                first,
+                second,
+                CompositionOp::SetMarked("ime".to_string()),
+                CompositionOp::Commit("end".to_string()),
+            ]
+        );
+        assert_eq!(slot.pending_bytes.get(), 0);
     }
 }

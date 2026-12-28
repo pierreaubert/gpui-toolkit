@@ -3,9 +3,10 @@ use super::consts::register_window;
 use super::consts::unregister_window;
 use super::consts::window_snapshot;
 use super::gpui_mod::{
-    gpui_ios_attach_to_view, gpui_ios_detach_view, gpui_ios_did_become_active,
-    gpui_ios_did_enter_background, gpui_ios_did_finish_launching, gpui_ios_finish_launching,
-    gpui_ios_get_window, gpui_ios_handle_key_event, gpui_ios_handle_text_input,
+    gpui_ios_attach_to_view, gpui_ios_begin_metal_capture, gpui_ios_detach_view,
+    gpui_ios_did_become_active, gpui_ios_did_enter_background, gpui_ios_did_finish_launching,
+    gpui_ios_end_metal_capture, gpui_ios_finish_launching, gpui_ios_get_window,
+    gpui_ios_handle_key_event, gpui_ios_handle_pencil_hover, gpui_ios_handle_text_input,
     gpui_ios_handle_touch, gpui_ios_lifecycle_forwarding_did_become_active,
     gpui_ios_lifecycle_forwarding_did_enter_background,
     gpui_ios_lifecycle_forwarding_will_enter_foreground,
@@ -37,7 +38,8 @@ fn exported_host_entry_points_ignore_unregistered_window_pointers() {
     gpui_ios_detach_view(bogus);
     gpui_ios_handle_touch(bogus, bogus, bogus);
     gpui_ios_handle_text_input(bogus, bogus);
-    gpui_ios_handle_key_event(bogus, 0, 0, false);
+    gpui_ios_handle_key_event(bogus, 0, 0, 0);
+    gpui_ios_handle_key_event(bogus, 0, 0, 2);
     gpui_ios_request_frame(bogus);
 }
 
@@ -54,7 +56,7 @@ fn exported_host_entry_points_are_null_safe_before_view_attach() {
         std::ptr::null_mut(),
     );
     gpui_ios_handle_text_input(std::ptr::null_mut(), std::ptr::null_mut());
-    gpui_ios_handle_key_event(std::ptr::null_mut(), 0, 0, false);
+    gpui_ios_handle_key_event(std::ptr::null_mut(), 0, 0, 0);
     gpui_ios_refresh_accessibility();
     gpui_ios_did_finish_launching(std::ptr::null_mut());
     gpui_ios_will_enter_foreground(std::ptr::null_mut());
@@ -62,9 +64,27 @@ fn exported_host_entry_points_are_null_safe_before_view_attach() {
     gpui_ios_will_resign_active(std::ptr::null_mut());
     gpui_ios_did_enter_background(std::ptr::null_mut());
     gpui_ios_will_terminate(std::ptr::null_mut());
-    assert!(!unsafe {
-        gpui_ios_register_platform_view_factory(std::ptr::null(), 0, None, None, None, None, None)
-    });
+    assert_eq!(
+        unsafe {
+            gpui_ios_register_platform_view_factory(
+                std::ptr::null(),
+                0,
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+        },
+        0
+    );
+    assert_eq!(
+        gpui_ios_handle_pencil_hover(0.0, 0.0, 0.0, 0.0, 0.0, 0.0),
+        0
+    );
+    // SAFETY: `null()` label falls back to the default `"gpui-ios"` capture label.
+    let _ = unsafe { gpui_ios_begin_metal_capture(std::ptr::null()) };
+    gpui_ios_end_metal_capture();
     gpui_ios_finish_launching();
     gpui_ios_scene_will_connect(std::ptr::null_mut());
     gpui_ios_scene_did_disconnect(std::ptr::null_mut());

@@ -6,7 +6,7 @@ rust-version.workspace = true
 authors.workspace = true
 keywords.workspace = true
 categories.workspace = true
-description = "Experimental browser foreign-parent host shell (headless until the gpui_web renderer provider lands)"
+description = "Browser foreign-parent GPUI editor embedding for page-owned HTML canvases (WebGPU/WebGL2)"
 license.workspace = true
 readme.workspace = true
 repository.workspace = true
@@ -18,12 +18,21 @@ workspace = true
 gpui = { workspace = true }
 
 [target.'cfg(target_family = "wasm")'.dependencies]
+anyhow = { workspace = true }
+futures = { workspace = true }
 gpui-foreign-parent = { workspace = true }
+gpui_web = { workspace = true }
+gpui_wgpu = { workspace = true }
 js-sys = "0.3"
+log = { workspace = true }
+raw-window-handle = { workspace = true }
 wasm-bindgen = "0.2"
+wasm-bindgen-futures = { workspace = true }
 web-sys = { version = "0.3.104", features = [
+    "ClipboardEvent",
     "CssStyleDeclaration",
     "CompositionEvent",
+    "DataTransfer",
     "Document",
     "DomRectReadOnly",
     "Element",
@@ -33,6 +42,7 @@ web-sys = { version = "0.3.104", features = [
     "HtmlElement",
     "HtmlInputElement",
     "KeyboardEvent",
+    "MediaQueryList",
     "MouseEvent",
     "PointerEvent",
     "ResizeObserver",

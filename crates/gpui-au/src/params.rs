@@ -20,7 +20,7 @@ use parking_lot::Mutex;
 use smallvec::SmallVec;
 use std::fmt;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 /// Magic bytes `"AUP1"` identifying an [`AuFullState`] payload.
 pub const AU_STATE_MAGIC: u32 = 0x31505541;
@@ -103,8 +103,8 @@ impl std::error::Error for AuStateError {}
 /// One realtime-safe float parameter.
 ///
 /// Values are stored as f32 bits in an atomic: the audio thread's `get`/`set`
-/// path never locks. Observer notification happens in [`AuParameterTree`],
-/// not here.
+/// path never locks. Observer notifications are latched atomically via
+/// `observer_dirty` and drained on the UI thread by [`AuParameterTree::poll_observers`].
 #[derive(Debug)]
 pub struct AuParameter {
     id: u32,
@@ -113,6 +113,7 @@ pub struct AuParameter {
     max_value: f32,
     default_value: f32,
     value_bits: AtomicU32,
+    observer_dirty: AtomicBool,
 }
 
 impl AuParameter {
@@ -138,6 +139,7 @@ impl AuParameter {
             max_value,
             default_value: clamped,
             value_bits: AtomicU32::new(clamped.to_bits()),
+            observer_dirty: AtomicBool::new(false),
         })
     }
 
@@ -163,9 +165,9 @@ impl AuParameter {
         self.default_value
     }
 
-    /// Current value (lock-free).
+    /// Current value (lock-free, `Acquire` synchronized with audio-thread writes).
     pub fn get(&self) -> f32 {
-        f32::from_bits(self.value_bits.load(Ordering::Relaxed))
+        f32::from_bits(self.value_bits.load(Ordering::Acquire))
     }
 
     /// Store a value, clamped to `[min, max]`. Non-finite inputs are ignored
@@ -176,11 +178,14 @@ impl AuParameter {
 
     fn set_with_changed(&self, value: f32) -> (f32, bool) {
         if !value.is_finite() {
-            return (f32::from_bits(self.value_bits.load(Ordering::Relaxed)), false);
+            return (
+                f32::from_bits(self.value_bits.load(Ordering::Acquire)),
+                false,
+            );
         }
         let stored = value.clamp(self.min_value, self.max_value);
         let next = stored.to_bits();
-        let prev = self.value_bits.swap(next, Ordering::Relaxed);
+        let prev = self.value_bits.swap(next, Ordering::Release);
         (stored, prev != next)
     }
 
@@ -208,8 +213,110 @@ impl AuParameter {
     }
 }
 
-/// Observer callback invoked (on the setter thread) after a value changes.
+/// Observer callback invoked on the UI/polling thread after a value update.
 type AuParamObserver = Arc<dyn Fn(u32, f32) + Send + Sync + 'static>;
+
+const OBSERVER_RING_CAPACITY: usize = 256;
+const OBSERVER_RING_MASK: usize = OBSERVER_RING_CAPACITY - 1;
+const OBSERVER_RING_MAX_CAS_RETRIES: usize = 8;
+
+struct ParamObserverSlot {
+    seq: AtomicUsize,
+    id: AtomicU32,
+}
+
+/// Bounded wait-free MPMC sequence ring for dirty parameter IDs.
+///
+/// Producers perform zero locks and zero heap allocations; if the ring is full
+/// or contended past [`OBSERVER_RING_MAX_CAS_RETRIES`], `try_push` returns
+/// `false` so the tree latches `observer_overflow` for a lossless UI rescan.
+struct ParamObserverRing {
+    slots: [ParamObserverSlot; OBSERVER_RING_CAPACITY],
+    head: AtomicUsize,
+    tail: AtomicUsize,
+}
+
+impl ParamObserverRing {
+    fn new() -> Self {
+        Self {
+            slots: std::array::from_fn(|idx| ParamObserverSlot {
+                seq: AtomicUsize::new(idx),
+                id: AtomicU32::new(0),
+            }),
+            head: AtomicUsize::new(0),
+            tail: AtomicUsize::new(0),
+        }
+    }
+
+    #[inline]
+    fn has_pending(&self) -> bool {
+        self.head.load(Ordering::Acquire) != self.tail.load(Ordering::Acquire)
+    }
+
+    fn try_push(&self, id: u32) -> bool {
+        let mut pos = self.tail.load(Ordering::Relaxed);
+        for _ in 0..OBSERVER_RING_MAX_CAS_RETRIES {
+            let slot = &self.slots[pos & OBSERVER_RING_MASK];
+            let seq = slot.seq.load(Ordering::Acquire);
+            let diff = seq.wrapping_sub(pos) as isize;
+            match diff.cmp(&0) {
+                std::cmp::Ordering::Equal => {
+                    match self.tail.compare_exchange_weak(
+                        pos,
+                        pos.wrapping_add(1),
+                        Ordering::AcqRel,
+                        Ordering::Relaxed,
+                    ) {
+                        Ok(_) => {
+                            slot.id.store(id, Ordering::Relaxed);
+                            slot.seq.store(pos.wrapping_add(1), Ordering::Release);
+                            return true;
+                        }
+                        Err(observed) => pos = observed,
+                    }
+                }
+                std::cmp::Ordering::Less => return false,
+                std::cmp::Ordering::Greater => {
+                    std::hint::spin_loop();
+                    pos = self.tail.load(Ordering::Relaxed);
+                }
+            }
+        }
+        false
+    }
+
+    fn try_pop(&self) -> Option<u32> {
+        let mut pos = self.head.load(Ordering::Relaxed);
+        loop {
+            let slot = &self.slots[pos & OBSERVER_RING_MASK];
+            let seq = slot.seq.load(Ordering::Acquire);
+            let diff = seq.wrapping_sub(pos.wrapping_add(1)) as isize;
+            match diff.cmp(&0) {
+                std::cmp::Ordering::Equal => {
+                    match self.head.compare_exchange_weak(
+                        pos,
+                        pos.wrapping_add(1),
+                        Ordering::AcqRel,
+                        Ordering::Relaxed,
+                    ) {
+                        Ok(_) => {
+                            let id = slot.id.load(Ordering::Relaxed);
+                            slot.seq
+                                .store(pos.wrapping_add(OBSERVER_RING_CAPACITY), Ordering::Release);
+                            return Some(id);
+                        }
+                        Err(observed) => pos = observed,
+                    }
+                }
+                std::cmp::Ordering::Less => return None,
+                std::cmp::Ordering::Greater => {
+                    std::hint::spin_loop();
+                    pos = self.head.load(Ordering::Relaxed);
+                }
+            }
+        }
+    }
+}
 
 /// Immutable lock-free parameter index swapped on `add_parameter`.
 ///
@@ -336,16 +443,20 @@ impl Drop for LookupGuard<'_> {
     }
 }
 
-/// Owned set of [`AuParameter`]s with lock-free value lookup; observer fan-out
-/// clones the observer list under the observer lock on the setter thread.
+/// Owned set of [`AuParameter`]s with wait-free audio-thread lookup/writes
+/// and deferred UI-thread observer fan-out.
 ///
 /// Audio/automation threads call [`get_value`](Self::get_value) and
-/// [`set_value`](Self::set_value) without locking `params`: parameter lookup
-/// reads an atomic table (`O(1)` for dense ids `< 256`, `O(log N)` for sparse
-/// ids) under a wait-free active-reader guard and mutates `AtomicU32` value
-/// bits directly.
+/// [`set_value`](Self::set_value) without locking or allocating: parameter
+/// lookup reads an atomic table (`O(1)` for dense ids `< 256`, `O(log N)` for
+/// sparse ids) under a wait-free active-reader guard, mutates `AtomicU32`
+/// value bits with `Release`/`Acquire` ordering, and latches dirty parameter
+/// notifications into a bounded wait-free [`ParamObserverRing`] (falling back
+/// to `observer_overflow` if full or contended).
 ///
-/// Observer callbacks are snapshotted into a local `SmallVec` before releasing
+/// Registered observers execute on the host UI thread when
+/// [`poll_observers`](Self::poll_observers) drains pending updates; observer
+/// callbacks are snapshotted into a local `SmallVec` before releasing
 /// `self.observers`, so observers may safely call `observe`, `remove_observer`,
 /// `get_value`, or `set_value` reentrantly without deadlocking.
 pub struct AuParameterTree {
@@ -355,6 +466,8 @@ pub struct AuParameterTree {
     observers: Mutex<Vec<(u64, AuParamObserver)>>,
     observer_count: AtomicUsize,
     next_observer: AtomicU64,
+    observer_ring: ParamObserverRing,
+    observer_overflow: AtomicBool,
     /// Monotonic counter bumped lock-free on parameter registration or value
     /// change so the UI frame pump can detect real-time audio/automation
     /// updates in O(1) without registering a locking observer.
@@ -400,6 +513,8 @@ impl AuParameterTree {
             observers: Mutex::new(Vec::new()),
             observer_count: AtomicUsize::new(0),
             next_observer: AtomicU64::new(1),
+            observer_ring: ParamObserverRing::new(),
+            observer_overflow: AtomicBool::new(false),
             change_generation: AtomicU64::new(0),
         }
     }
@@ -550,37 +665,127 @@ impl AuParameterTree {
         self.read_lookup().find(id).map(AuParameter::get)
     }
 
-    /// Store a clamped value (lock-free when no observers are registered) and
-    /// notify observers outside the observer lock. With observers registered
-    /// the observer lock is taken on the calling thread, so real-time threads
-    /// must not call this while observers exist.
+    /// Store a clamped value (wait-free, zero locks, zero heap allocations,
+    /// and zero inline observer calls even when observers are registered).
+    ///
+    /// When observers are active, marks the parameter dirty atomically and
+    /// enqueues its id into the bounded wait-free observer ring (latching
+    /// `observer_overflow` if full or contended) for UI-thread draining via
+    /// [`poll_observers`](Self::poll_observers).
     /// Returns the stored value, or [`AuParamError::UnknownParameter`].
     pub fn set_value(&self, id: u32, value: f32) -> Result<f32, AuParamError> {
-        let (stored, changed) = {
-            let guard = self.read_lookup();
-            let param = guard
-                .find(id)
-                .ok_or(AuParamError::UnknownParameter(id))?;
-            param.set_with_changed(value)
-        };
+        let guard = self.read_lookup();
+        let param = guard.find(id).ok_or(AuParamError::UnknownParameter(id))?;
+        let (stored, changed) = param.set_with_changed(value);
         if !value.is_finite() {
             return Ok(stored);
         }
         if changed {
             self.change_generation.fetch_add(1, Ordering::Release);
         }
-        if self.observer_count.load(Ordering::Acquire) > 0 {
-            let callbacks: SmallVec<[AuParamObserver; 4]> = self
-                .observers
-                .lock()
-                .iter()
-                .map(|(_, observer)| Arc::clone(observer))
-                .collect();
-            for observer in callbacks {
-                observer(id, stored);
-            }
+        if self.observer_count.load(Ordering::Acquire) > 0
+            && !param.observer_dirty.swap(true, Ordering::AcqRel)
+            && !self.observer_ring.try_push(id)
+        {
+            self.observer_overflow.store(true, Ordering::Release);
         }
         Ok(stored)
+    }
+
+    /// Whether any dirty parameter updates are pending observer delivery.
+    #[must_use]
+    pub fn has_pending_observers(&self) -> bool {
+        self.observer_overflow.load(Ordering::Acquire) || self.observer_ring.has_pending()
+    }
+
+    /// Drain pending dirty parameters and invoke registered observers on the
+    /// UI/polling thread.
+    ///
+    /// Reads each dirty parameter's latest atomic value (`Ordering::Acquire`)
+    /// and invokes snapshotted observer closures without holding
+    /// `self.observers`. Returns the number of dirty parameter updates
+    /// dispatched to registered observers.
+    pub fn poll_observers(&self) -> usize {
+        if self.observer_count.load(Ordering::Acquire) == 0 {
+            for _ in 0..OBSERVER_RING_CAPACITY {
+                let Some(id) = self.observer_ring.try_pop() else {
+                    break;
+                };
+                let guard = self.read_lookup();
+                if let Some(param) = guard.find(id) {
+                    param.observer_dirty.store(false, Ordering::Release);
+                }
+            }
+            if self.observer_overflow.swap(false, Ordering::AcqRel) {
+                let guard = self.read_lookup();
+                for param in &guard.sorted_by_id {
+                    param.observer_dirty.store(false, Ordering::Release);
+                }
+            }
+            return 0;
+        }
+
+        let mut dirty_ids: SmallVec<[u32; 32]> = SmallVec::new();
+        for _ in 0..OBSERVER_RING_CAPACITY {
+            let Some(id) = self.observer_ring.try_pop() else {
+                break;
+            };
+            dirty_ids.push(id);
+        }
+        let overflowed = self.observer_overflow.swap(false, Ordering::AcqRel);
+
+        let mut notified = 0usize;
+        for id in dirty_ids {
+            let value = {
+                let guard = self.read_lookup();
+                let Some(param) = guard.find(id) else {
+                    continue;
+                };
+                if !param.observer_dirty.swap(false, Ordering::AcqRel) {
+                    continue;
+                }
+                param.get()
+            };
+            if self.notify_observers(id, value) {
+                notified += 1;
+            }
+        }
+
+        if overflowed {
+            let overflow_updates: Vec<(u32, f32)> = {
+                let guard = self.read_lookup();
+                guard
+                    .sorted_by_id
+                    .iter()
+                    .filter(|param| param.observer_dirty.swap(false, Ordering::AcqRel))
+                    .map(|param| (param.id(), param.get()))
+                    .collect()
+            };
+            for (id, value) in overflow_updates {
+                if self.notify_observers(id, value) {
+                    notified += 1;
+                }
+            }
+        }
+
+        notified
+    }
+
+    fn notify_observers(&self, id: u32, value: f32) -> bool {
+        let callbacks: SmallVec<[AuParamObserver; 4]> = {
+            let observers = self.observers.lock();
+            if observers.is_empty() {
+                return false;
+            }
+            observers
+                .iter()
+                .map(|(_, observer)| Arc::clone(observer))
+                .collect()
+        };
+        for observer in callbacks {
+            observer(id, value);
+        }
+        true
     }
 
     /// Register an observer; returns a token for [`AuParameterTree::remove_observer`].
@@ -588,7 +793,8 @@ impl AuParameterTree {
         let token = self.next_observer.fetch_add(1, Ordering::Relaxed);
         let mut observers = self.observers.lock();
         observers.push((token, Arc::new(observer)));
-        self.observer_count.store(observers.len(), Ordering::Release);
+        self.observer_count
+            .store(observers.len(), Ordering::Release);
         token
     }
 
@@ -795,6 +1001,8 @@ mod tests {
         assert_eq!(tree.set_value(3, f32::INFINITY), Ok(0.5));
         assert_eq!(tree.set_value(3, f32::NEG_INFINITY), Ok(0.5));
         assert_eq!(tree.change_generation(), gen_before);
+        assert!(!tree.has_pending_observers());
+        assert_eq!(tree.poll_observers(), 0);
         assert_eq!(calls.load(Ordering::Relaxed), 0);
         assert_eq!(tree.get_value(3), Some(0.5));
     }
@@ -810,7 +1018,7 @@ mod tests {
     }
 
     #[test]
-    fn observers_fire_and_unsubscribe_by_token() {
+    fn observers_fire_on_poll_and_unsubscribe_by_token() {
         let tree = AuParameterTree::new();
         tree.add_parameter(5, "level", 0.0, 1.0, 0.0)
             .expect("valid parameter registers");
@@ -820,10 +1028,16 @@ mod tests {
             capture.lock().push((id, value));
         });
         tree.set_value(5, 0.25).expect("known id");
+        // Audio-thread set_value must NOT invoke observers inline.
+        assert!(seen.lock().is_empty());
+        assert!(tree.has_pending_observers());
+        assert_eq!(tree.poll_observers(), 1);
+        assert!(!tree.has_pending_observers());
         assert_eq!(*seen.lock(), vec![(5, 0.25)]);
         assert!(tree.remove_observer(token));
         assert!(!tree.remove_observer(token));
         tree.set_value(5, 0.5).expect("known id");
+        assert_eq!(tree.poll_observers(), 0);
         assert_eq!(*seen.lock(), vec![(5, 0.25)]);
     }
 
@@ -912,7 +1126,10 @@ mod tests {
 
         assert_eq!(tree.set_value(1000, 7.5), Ok(7.5));
         assert_eq!(followup_calls.load(Ordering::Relaxed), 0);
+        assert_eq!(tree.poll_observers(), 1);
+        assert_eq!(followup_calls.load(Ordering::Relaxed), 0);
         assert_eq!(tree.set_value(1000, 2.5), Ok(2.5));
+        assert_eq!(tree.poll_observers(), 1);
         assert_eq!(followup_calls.load(Ordering::Relaxed), 1);
     }
 
@@ -987,5 +1204,116 @@ mod tests {
         tree.add_parameter(600, "p600", 0.0, 1.0, 0.5)
             .expect("final id");
         assert_eq!(tree.retired_table_count(), 0);
+    }
+
+    #[test]
+    fn set_value_never_invokes_observers_inline_and_coalesces_bursts_to_latest() {
+        let tree = AuParameterTree::new();
+        tree.add_parameter(0, "gain", 0.0, 1.0, 0.0)
+            .expect("valid id");
+        let observed = Arc::new(Mutex::new(Vec::new()));
+        let capture = Arc::clone(&observed);
+        tree.observe(move |id, value| {
+            capture.lock().push((id, value));
+        });
+
+        // Rapid burst on one parameter coalesces into one dirty slot holding
+        // the latest Release-stored value.
+        for step in 1..=20 {
+            let v = (step as f32) * 0.05;
+            tree.set_value(0, v).expect("known id");
+        }
+        assert!(
+            observed.lock().is_empty(),
+            "setter thread must never run observers"
+        );
+        assert!(tree.has_pending_observers());
+        assert_eq!(tree.poll_observers(), 1);
+        assert!(!tree.has_pending_observers());
+        assert_eq!(*observed.lock(), vec![(0, 1.0)]);
+        assert_eq!(tree.poll_observers(), 0);
+    }
+
+    #[test]
+    fn observer_ring_overflow_drains_all_dirty_parameters_losslessly() {
+        let tree = AuParameterTree::new();
+        let total = 320u32;
+        tree.add_parameters((0..total).map(|id| (id, format!("p{id}"), 0.0, 1000.0, 0.0)))
+            .expect("batch registers");
+
+        let seen = Arc::new(Mutex::new(std::collections::HashMap::new()));
+        let capture = Arc::clone(&seen);
+        tree.observe(move |id, value| {
+            capture.lock().insert(id, value);
+        });
+
+        for id in 0..total {
+            tree.set_value(id, id as f32 + 1.0).expect("known id");
+        }
+        assert!(tree.has_pending_observers());
+        let drained = tree.poll_observers();
+        assert_eq!(drained, total as usize);
+        assert!(!tree.has_pending_observers());
+        let map = seen.lock();
+        assert_eq!(map.len(), total as usize);
+        for id in 0..total {
+            assert_eq!(map.get(&id).copied(), Some(id as f32 + 1.0));
+        }
+    }
+
+    #[test]
+    fn concurrent_audio_set_value_never_blocks_and_ui_poll_converges() {
+        let tree = Arc::new(AuParameterTree::new());
+        tree.add_parameters((0..16u32).map(|id| (id, format!("p{id}"), 0.0, 10_000.0, 0.0)))
+            .expect("batch registers");
+
+        let observed = Arc::new(Mutex::new(std::collections::HashMap::new()));
+        let capture = Arc::clone(&observed);
+        let setter_tid = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let ui_tid = std::thread::current().id();
+        tree.observe(move |id, value| {
+            assert_eq!(
+                std::thread::current().id(),
+                ui_tid,
+                "observers must only execute on the UI polling thread"
+            );
+            capture.lock().insert(id, value);
+        });
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut writers = Vec::new();
+        for worker in 0..4u32 {
+            let tree = Arc::clone(&tree);
+            let stop = Arc::clone(&stop);
+            let tids = Arc::clone(&setter_tid);
+            writers.push(std::thread::spawn(move || {
+                tids.lock().unwrap().push(std::thread::current().id());
+                for iter in 1..=1000u32 {
+                    let id = (worker * 4) + (iter % 4);
+                    tree.set_value(id, iter as f32).expect("known id");
+                }
+                while !stop.load(Ordering::Relaxed) {
+                    std::thread::yield_now();
+                }
+            }));
+        }
+
+        // Poll from UI thread while writers run, then once more after writers finish.
+        for _ in 0..20 {
+            let _ = tree.poll_observers();
+            std::thread::yield_now();
+        }
+        stop.store(true, Ordering::Release);
+        for writer in writers {
+            writer.join().expect("writer thread");
+        }
+        while tree.has_pending_observers() {
+            let _ = tree.poll_observers();
+        }
+
+        let map = observed.lock();
+        for id in 0..16u32 {
+            assert_eq!(map.get(&id).copied(), tree.get_value(id));
+        }
     }
 }
