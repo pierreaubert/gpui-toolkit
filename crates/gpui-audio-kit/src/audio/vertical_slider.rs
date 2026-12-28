@@ -18,8 +18,8 @@
 //! - Linear or logarithmic scale
 
 use super::interactions::{
-    InteractionConfig, ValueTracker, clear_drag_state, drag_has_moved, get_drag_state, handle_drag,
-    handle_keyboard, handle_scroll, mark_drag_moved, store_drag_state, value_tracker,
+    DragState, InteractionConfig, ValueTracker, handle_drag, handle_keyboard, handle_scroll,
+    value_tracker,
 };
 use crate::accessibility::{AccessibilityExt, AccessibilityNode, AriaProps, AriaRole, AriaState};
 use crate::audio_accessibility::{
@@ -29,18 +29,12 @@ use crate::scale::Scale;
 use crate::theme::ThemeExt;
 use gpui::prelude::*;
 use gpui::*;
-use std::cell::RefCell;
-use std::collections::HashMap;
 
-thread_local! {
-    static VERTICAL_SLIDER_FOCUS_HANDLES: RefCell<HashMap<ElementId, FocusHandle>> =
-        RefCell::new(HashMap::new());
-    static VERTICAL_SLIDER_TRACK_BOUNDS: RefCell<HashMap<ElementId, (f32, f32)>> =
-        RefCell::new(HashMap::new());
+struct VerticalSliderState {
+    focus_handle: FocusHandle,
+    track_bounds: Option<(f32, f32)>,
+    drag: Option<(DragState, bool)>,
 }
-
-const VERTICAL_SLIDER_FOCUS_HANDLE_CAPACITY: usize = 256;
-const VERTICAL_SLIDER_TRACK_BOUNDS_CAPACITY: usize = 1024;
 
 mod calculate;
 mod misc;
@@ -463,7 +457,7 @@ struct SliderHandlers {
     current_value: ValueTracker,
     config: InteractionConfig,
     focus_handle: Option<FocusHandle>,
-    element_id: ElementId,
+    state: Entity<VerticalSliderState>,
     selected: bool,
     disabled: bool,
     scroll_requires_alt: bool,
@@ -484,31 +478,6 @@ impl VerticalSlider {
                 .maybe_state(self.disabled, AriaState::Disabled),
         });
     }
-}
-
-/// Resolve the focus handle: prefer an externally-provided one, else reuse
-/// the thread-local registry entry for this element id.
-fn resolve_slider_focus(
-    element_id: &ElementId,
-    external: Option<FocusHandle>,
-    cx: &mut App,
-) -> FocusHandle {
-    external.unwrap_or_else(|| {
-        VERTICAL_SLIDER_FOCUS_HANDLES.with(|handles| {
-            let mut handles = handles.borrow_mut();
-            if let Some(handle) = handles.get(element_id) {
-                return handle.clone();
-            }
-            let handle = cx.focus_handle();
-            if handles.len() >= VERTICAL_SLIDER_FOCUS_HANDLE_CAPACITY
-                && let Some(evicted_id) = handles.keys().next().cloned()
-            {
-                handles.remove(&evicted_id);
-            }
-            handles.insert(element_id.clone(), handle.clone());
-            handle
-        })
-    })
 }
 
 /// Boxed/underlined chassis plus focus, shadow, hover, and cursor styling.
@@ -777,7 +746,11 @@ fn build_peak_marker(layout: &TrackLayout) -> Option<Div> {
     )
 }
 
-fn build_track(element_id: ElementId, track_id: ElementId, layout: &TrackLayout) -> Stateful<Div> {
+fn build_track(
+    state: Entity<VerticalSliderState>,
+    track_id: ElementId,
+    layout: &TrackLayout,
+) -> Stateful<Div> {
     let debug_id = track_id.clone();
     let mut track = div()
         .id(track_id)
@@ -798,21 +771,11 @@ fn build_track(element_id: ElementId, track_id: ElementId, layout: &TrackLayout)
 
     track = track.child(
         gpui::canvas(
-            move |bounds, _window, _cx| {
+            move |bounds, _window, cx| {
                 let oy: f32 = bounds.origin.y.into();
                 let h: f32 = bounds.size.height.into();
-                VERTICAL_SLIDER_TRACK_BOUNDS.with(|map| {
-                    let mut map = map.borrow_mut();
-                    if !map.contains_key(&element_id) {
-                        while map.len() >= VERTICAL_SLIDER_TRACK_BOUNDS_CAPACITY {
-                            if let Some(evicted) = map.keys().next().cloned() {
-                                map.remove(&evicted);
-                            } else {
-                                break;
-                            }
-                        }
-                    }
-                    map.insert(element_id.clone(), (oy, h));
+                state.update(cx, |s, _| {
+                    s.track_bounds = Some((oy, h));
                 });
             },
             |_bounds, (), _window, _cx| {},
@@ -949,8 +912,6 @@ fn wire_track_press_handlers(mut track: Stateful<Div>, h: &SliderHandlers) -> St
     if h.disabled {
         return track;
     }
-    // Create a unique key for this slider's drag state (survives re-renders)
-    let drag_key_down = h.element_id.clone();
 
     // Mouse down - focus, select, and start drag
     let on_select_track = h.on_select.clone();
@@ -958,6 +919,7 @@ fn wire_track_press_handlers(mut track: Stateful<Div>, h: &SliderHandlers) -> St
     let current_value_at_click = h.current_value.clone();
     let has_change_handler = h.on_change.is_some();
     let focus_handle_track = h.focus_handle.clone();
+    let state_down = h.state.clone();
     track = track.on_mouse_down(MouseButton::Left, move |event, window, cx| {
         // The track owns this gesture and stops bubbling after it has
         // invoked the same focus, selection, and drag-start hooks as
@@ -985,11 +947,16 @@ fn wire_track_press_handlers(mut track: Stateful<Div>, h: &SliderHandlers) -> St
         // Store drag state only if we have a change handler
         if has_change_handler {
             let click_pos: f32 = event.position.y.into();
-            store_drag_state(
-                drag_key_down.clone(),
-                click_pos,
-                current_value_at_click.get(),
-            );
+            let start_value = current_value_at_click.get();
+            state_down.update(cx, |s, _| {
+                s.drag = Some((
+                    DragState {
+                        start_pos: click_pos,
+                        start_value,
+                    },
+                    false,
+                ));
+            });
         }
 
         cx.stop_propagation();
@@ -1004,10 +971,10 @@ fn wire_track_press_handlers(mut track: Stateful<Div>, h: &SliderHandlers) -> St
         && let Some(ref reset_rc) = h.on_reset
     {
         let reset_handler = reset_rc.clone();
-        let reset_drag_key = h.element_id.clone();
+        let reset_state = h.state.clone();
         track = track.on_mouse_up(MouseButton::Left, move |event, window, cx| {
             if event.click_count >= 2 {
-                clear_drag_state(reset_drag_key.clone());
+                reset_state.update(cx, |s, _| s.drag = None);
                 reset_handler(window, cx);
                 cx.stop_propagation();
             }
@@ -1022,18 +989,22 @@ fn wire_track_drag_handlers(mut track: Stateful<Div>, h: &SliderHandlers) -> Sta
     }
     // Drag and scroll handlers (only if on_change is set)
     if let Some(ref handler_rc) = h.on_change {
-        let drag_key_move = h.element_id.clone();
         // Mouse move while pressed - drag to change value
         let handler_drag = handler_rc.clone();
         let current_value_drag = h.current_value.clone();
         let config_drag = h.config.clone();
+        let state_move = h.state.clone();
         track = track.on_mouse_move(move |event, window, cx| {
             if event.pressed_button == Some(MouseButton::Left)
-                && let Some(state) = get_drag_state(&drag_key_move)
+                && let Some((state, moved)) = state_move.read(cx).drag
             {
                 let current_pos: f32 = event.position.y.into();
-                if (current_pos - state.start_pos).abs() > f32::EPSILON {
-                    mark_drag_moved(&drag_key_move);
+                if !moved && (current_pos - state.start_pos).abs() > f32::EPSILON {
+                    state_move.update(cx, |s, _| {
+                        if let Some((_, ref mut m)) = s.drag {
+                            *m = true;
+                        }
+                    });
                 }
                 if let Some(new_value) = handle_drag(current_pos, &state, &config_drag) {
                     current_value_drag.set(new_value);
@@ -1044,29 +1015,27 @@ fn wire_track_drag_handlers(mut track: Stateful<Div>, h: &SliderHandlers) -> Sta
 
         // Mouse up - handle double-click reset, stationary track-click jump,
         // or end-of-drag commit, then clear drag state.
-        let drag_key_up = h.element_id.clone();
         let handler_jump = handler_rc.clone();
         let commit_drag = h.on_commit.clone();
         let reset_up = h.on_reset.clone();
         let config_up = h.config.clone();
         let allow_track_jump = !h.selected && h.on_select.is_none() && h.on_drag_start.is_none();
         let current_value_up = h.current_value.clone();
+        let state_up = h.state.clone();
         track = track.on_mouse_up(MouseButton::Left, move |event, window, cx| {
+            let (active_drag, track_bounds) = state_up.update(cx, |s, _| (s.drag.take(), s.track_bounds));
             if event.click_count >= 2
                 && let Some(ref reset_handler) = reset_up
             {
-                clear_drag_state(drag_key_up.clone());
                 reset_handler(window, cx);
                 cx.stop_propagation();
                 return;
             }
-            if get_drag_state(&drag_key_up).is_some() {
-                let moved = drag_has_moved(&drag_key_up);
+            if let Some((_, moved)) = active_drag {
                 let mut jumped_on_click = false;
                 if !moved
                     && allow_track_jump
-                    && let Some((origin_y, track_h)) = VERTICAL_SLIDER_TRACK_BOUNDS
-                        .with(|map| map.borrow().get(&drag_key_up).copied())
+                    && let Some((origin_y, track_h)) = track_bounds
                     && track_h > 0.0
                 {
                     let click_pos: f32 = event.position.y.into();
@@ -1095,7 +1064,6 @@ fn wire_track_drag_handlers(mut track: Stateful<Div>, h: &SliderHandlers) -> Sta
                     commit(current_value_up.get(), window, cx);
                 }
             }
-            clear_drag_state(drag_key_up.clone());
         });
 
         // Capture a release beyond the narrow track. Without this,
@@ -1105,9 +1073,9 @@ fn wire_track_drag_handlers(mut track: Stateful<Div>, h: &SliderHandlers) -> Sta
         let commit_drag_out = h.on_commit.clone();
         let current_value_up_out = h.current_value.clone();
         let config_up_out = h.config.clone();
-        let drag_key_up_out = h.element_id.clone();
+        let state_up_out = h.state.clone();
         track = track.on_mouse_up_out(MouseButton::Left, move |event, window, cx| {
-            if let Some(state) = get_drag_state(&drag_key_up_out) {
+            if let Some((state, _)) = state_up_out.update(cx, |s, _| s.drag.take()) {
                 let position: f32 = event.position.y.into();
                 let previous_value = current_value_up_out.get();
                 let final_value =
@@ -1120,7 +1088,6 @@ fn wire_track_drag_handlers(mut track: Stateful<Div>, h: &SliderHandlers) -> Sta
                     commit(final_value, window, cx);
                 }
             }
-            clear_drag_state(drag_key_up_out.clone());
         });
 
         // Scroll wheel handler on track
@@ -1254,7 +1221,7 @@ fn build_scale_markers(min_label: SharedString, max_label: SharedString, scale_c
 }
 
 impl RenderOnce for VerticalSlider {
-    fn render(mut self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
+    fn render(mut self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         // Clamp before formatting and accessibility registration so the
         // displayed value, slider position, and ARIA range remain consistent.
         self.value = self.value.clamp(self.min, self.max);
@@ -1305,7 +1272,19 @@ impl RenderOnce for VerticalSlider {
         let underlined = self.design_tokens.meter_label_style
             == crate::audio_design_tokens::AudioDesignTokens::LABEL_UNDERLINED;
 
-        let focus_handle = resolve_slider_focus(&element_id, self.focus_handle.clone(), cx);
+        let state_entity = window.use_keyed_state(
+            ElementId::from((element_id.clone(), "vertical-slider-state")),
+            cx,
+            |_, cx| VerticalSliderState {
+                focus_handle: cx.focus_handle(),
+                track_bounds: None,
+                drag: None,
+            },
+        );
+        let focus_handle = self
+            .focus_handle
+            .clone()
+            .unwrap_or_else(|| state_entity.read(cx).focus_handle.clone());
         let mut container = build_chassis(
             &ChassisSpec::new(self.id.clone(), min_width, underlined, selected, disabled),
             &palette,
@@ -1329,7 +1308,7 @@ impl RenderOnce for VerticalSlider {
             current_value,
             config: interaction_config,
             focus_handle: Some(focus_handle.clone()),
-            element_id: element_id.clone(),
+            state: state_entity.clone(),
             selected,
             disabled,
             scroll_requires_alt: self.scroll_requires_alt,
@@ -1379,7 +1358,7 @@ impl RenderOnce for VerticalSlider {
             theme.peak_marker,
             selected,
         );
-        let mut track = build_track(element_id.clone(), track_id, &layout);
+        let mut track = build_track(state_entity, track_id, &layout);
         track = wire_track_press_handlers(track, &handlers);
         track = wire_track_drag_handlers(track, &handlers);
 

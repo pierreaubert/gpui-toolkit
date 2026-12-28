@@ -21,3 +21,7 @@ pub(super) fn button_focus_handle(id: &ElementId, cx: &mut App) -> FocusHandle {
         handle
     })
 }
+
+pub(super) fn take_preregistered_button_focus_handle(id: &ElementId) -> Option<FocusHandle> {
+    BUTTON_FOCUS_HANDLES.with(|handles| handles.borrow_mut().remove(id))
+}

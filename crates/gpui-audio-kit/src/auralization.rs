@@ -308,7 +308,7 @@ struct BiquadCoeffs {
 fn bs1770_coefficients(fs: f64) -> (BiquadCoeffs, BiquadCoeffs) {
     // Stage 1: ITU-R BS.1770 pre-filter (high shelf +4 dB at 1681.97 Hz, Q = 0.707175).
     let db = 3.999_843_853_973_347;
-    let f0 = 1681.974_450_955_533;
+    let f0 = 1_681.974_450_955_533;
     let q = 0.707_175_236_955_419_6;
     let k = (PI * f0 / fs).tan();
     let vh = 10.0_f64.powf(db / 20.0);

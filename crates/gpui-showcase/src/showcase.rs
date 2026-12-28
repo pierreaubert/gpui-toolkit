@@ -13,8 +13,8 @@ use gpui_ui_kit::theme::ThemeExt;
 use gpui_ui_kit::wizard::StepStatus;
 use gpui_ui_kit::workflow::{WorkflowCanvas, WorkflowGraph};
 use gpui_ui_kit::{
-    AnimatedQrCode, CalendarDate, Divider, Heading, PaginationState, Scene2DState, Sidebar,
-    SidebarSide, SortDirection, SortState, Text,
+    AccessibilityExt, AccessibilityScope, AnimatedQrCode, CalendarDate, Divider, Heading,
+    PaginationState, Scene2DState, Sidebar, SidebarSide, SortDirection, SortState, Text,
 };
 use std::collections::HashSet;
 use std::sync::OnceLock;
@@ -390,10 +390,16 @@ impl Showcase {
         let parent = entity.downgrade();
         let self_handle = ShowcaseHandle(parent.clone());
 
-        let sidebar_entity = cx.new(|_cx| ShowcaseSidebar::new(parent.clone()));
-        let header_entity = cx.new(|_cx| ShowcaseHeader::new());
-        let content_entity = cx.new(|_cx| ShowcaseContent::new(parent.clone()));
-        let audio_visuals_entity = cx.new(|_cx| AudioVisuals::new());
+        let entity_id = cx.entity_id();
+        cx.on_release(move |_, cx| {
+            cx.clear_accessible_entity(entity_id);
+        })
+        .detach();
+
+        let sidebar_entity = cx.new(|cx| ShowcaseSidebar::new(parent.clone(), cx));
+        let header_entity = cx.new(ShowcaseHeader::new);
+        let content_entity = cx.new(|cx| ShowcaseContent::new(parent.clone(), cx));
+        let audio_visuals_entity = cx.new(AudioVisuals::new);
         let scene2d_state = Scene2DState::new(sections::render_scene2d::demo_scene(12))
             .expect("the built-in Scene2D showcase is valid");
 
@@ -549,6 +555,10 @@ impl Showcase {
             self.animated_qr_small = None;
         }
 
+        if section != ShowcaseSection::AudioVisuals {
+            cx.clear_accessible_entity(self.audio_visuals_entity.entity_id());
+        }
+
         if section == ShowcaseSection::ThinkingOrbs {
             let orbs = self.ensure_thinking_orbs(cx);
             orbs.update(cx, |lab, cx| lab.set_active(true, cx));
@@ -673,14 +683,18 @@ impl Render for Showcase {
         }
 
         if embedded {
-            return div()
-                .id("showcase-embedded-root")
-                .size_full()
-                .bg(bg_color)
-                .text_color(text_color)
-                .overflow_y_scroll()
-                .p_3()
-                .child(self.content_entity.clone());
+            return AccessibilityScope::new(
+                cx.entity_id(),
+                div()
+                    .id("showcase-embedded-root")
+                    .size_full()
+                    .bg(bg_color)
+                    .text_color(text_color)
+                    .overflow_y_scroll()
+                    .p_3()
+                    .child(self.content_entity.clone()),
+            )
+            .into_any_element();
         }
 
         let root = div()
@@ -712,13 +726,14 @@ impl Render for Showcase {
             // their slots while their descendants still paint.
             .child(self.content_entity.clone());
 
-        if compact {
+        let tree = if compact {
             root.flex_col()
                 .child(self.sidebar_entity.clone())
                 .child(content)
         } else {
             root.child(self.sidebar_entity.clone()).child(content)
-        }
+        };
+        AccessibilityScope::new(cx.entity_id(), tree).into_any_element()
     }
 }
 
@@ -998,7 +1013,12 @@ struct ShowcaseSidebar {
 }
 
 impl ShowcaseSidebar {
-    fn new(parent: WeakEntity<Showcase>) -> Self {
+    fn new(parent: WeakEntity<Showcase>, cx: &mut Context<Self>) -> Self {
+        let entity_id = cx.entity_id();
+        cx.on_release(move |_, cx| {
+            cx.clear_accessible_entity(entity_id);
+        })
+        .detach();
         Self {
             current_section: ShowcaseSection::default(),
             embedded: false,
@@ -1084,12 +1104,15 @@ impl Render for ShowcaseSidebar {
                 }
             }
 
-            return div()
-                .flex_none()
-                .border_b_1()
-                .border_color(border_color)
-                .child(nav_items)
-                .into_any_element();
+            return AccessibilityScope::new(
+                cx.entity_id(),
+                div()
+                    .flex_none()
+                    .border_b_1()
+                    .border_color(border_color)
+                    .child(nav_items),
+            )
+            .into_any_element();
         }
 
         let mut nav_items = div().flex().flex_col().py_4().gap_1();
@@ -1167,27 +1190,30 @@ impl Render for ShowcaseSidebar {
         let scroll_handle = self.scroll_handle.clone();
         let log_handle = scroll_handle.clone();
 
-        Sidebar::new("showcase-nav")
-            .side(SidebarSide::Left)
-            .width(px(220.0))
-            .track_scroll(&scroll_handle)
-            .on_scroll_wheel(move |event, window, _cx| {
-                let delta = event.delta.pixel_delta(window.line_height());
-                let offset = log_handle.offset();
-                let max = log_handle.max_offset();
-                showcase_scroll_diag(|| format!(
-                    "showcase sidebar scroll delta=({:.2},{:.2}) offset=({:.2},{:.2}) max=({:.2},{:.2}) phase={:?}",
-                    delta.x.as_f32(),
-                    delta.y.as_f32(),
-                    offset.x.as_f32(),
-                    offset.y.as_f32(),
-                    max.x.as_f32(),
-                    max.y.as_f32(),
-                    event.touch_phase
-                ));
-            })
-            .content(nav_items)
-            .into_any_element()
+        AccessibilityScope::new(
+            cx.entity_id(),
+            Sidebar::new("showcase-nav")
+                .side(SidebarSide::Left)
+                .width(px(220.0))
+                .track_scroll(&scroll_handle)
+                .on_scroll_wheel(move |event, window, _cx| {
+                    let delta = event.delta.pixel_delta(window.line_height());
+                    let offset = log_handle.offset();
+                    let max = log_handle.max_offset();
+                    showcase_scroll_diag(|| format!(
+                        "showcase sidebar scroll delta=({:.2},{:.2}) offset=({:.2},{:.2}) max=({:.2},{:.2}) phase={:?}",
+                        delta.x.as_f32(),
+                        delta.y.as_f32(),
+                        offset.x.as_f32(),
+                        offset.y.as_f32(),
+                        max.x.as_f32(),
+                        max.y.as_f32(),
+                        event.touch_phase
+                    ));
+                })
+                .content(nav_items),
+        )
+        .into_any_element()
     }
 }
 
@@ -1202,7 +1228,12 @@ struct ShowcaseHeader {
 }
 
 impl ShowcaseHeader {
-    fn new() -> Self {
+    fn new(cx: &mut Context<Self>) -> Self {
+        let entity_id = cx.entity_id();
+        cx.on_release(move |_, cx| {
+            cx.clear_accessible_entity(entity_id);
+        })
+        .detach();
         Self {
             title: SharedString::default(),
             subtitle: SharedString::default(),
@@ -1212,7 +1243,7 @@ impl ShowcaseHeader {
 }
 
 impl Render for ShowcaseHeader {
-    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let header = div().flex_shrink_0().flex().flex_col().gap_2();
 
         let header = if self.compact {
@@ -1221,9 +1252,12 @@ impl Render for ShowcaseHeader {
             header.p_8().pb_0().child(Heading::h1(self.title.clone()))
         };
 
-        header
-            .child(Text::new(self.subtitle.clone()))
-            .child(Divider::new().build())
+        AccessibilityScope::new(
+            cx.entity_id(),
+            header
+                .child(Text::new(self.subtitle.clone()))
+                .child(Divider::new().build()),
+        )
     }
 }
 
@@ -1243,7 +1277,12 @@ struct ShowcaseContent {
 }
 
 impl ShowcaseContent {
-    fn new(parent: WeakEntity<Showcase>) -> Self {
+    fn new(parent: WeakEntity<Showcase>, cx: &mut Context<Self>) -> Self {
+        let entity_id = cx.entity_id();
+        cx.on_release(move |_, cx| {
+            cx.clear_accessible_entity(entity_id);
+        })
+        .detach();
         Self {
             current_section: ShowcaseSection::default(),
             embedded: false,
@@ -1256,11 +1295,12 @@ impl ShowcaseContent {
 
 impl Render for ShowcaseContent {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let entity_id = cx.entity_id();
         let section = self.current_section;
         let embedded = self.embedded;
         let compact = self.compact;
 
-        match self.parent.update(cx, |parent, cx| {
+        let body = match self.parent.update(cx, |parent, cx| {
             let section_content = parent
                 .render_section_content(section, cx)
                 .into_any_element();
@@ -1347,7 +1387,8 @@ impl Render for ShowcaseContent {
         }) {
             Ok(element) => element.into_any_element(),
             Err(_) => div().into_any_element(),
-        }
+        };
+        AccessibilityScope::new(entity_id, body)
     }
 }
 

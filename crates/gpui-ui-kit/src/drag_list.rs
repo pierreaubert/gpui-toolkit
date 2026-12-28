@@ -19,11 +19,10 @@ use crate::data_navigation::DataVirtualWindow;
 use crate::theme::ThemeExt;
 use gpui::prelude::{InteractiveElement, IntoElement, ParentElement, RenderOnce, Styled};
 use gpui::{
-    AnyElement, App, CursorStyle, Div, ElementId, MouseButton, Pixels, Rgba, SharedString,
+    AnyElement, App, CursorStyle, Div, ElementId, Entity, MouseButton, Pixels, Rgba, SharedString,
     Stateful, StyleRefinement, Window, div, px,
 };
-use rustc_hash::FxHashMap;
-use std::cell::RefCell;
+use std::cell::Cell;
 use std::rc::Rc;
 
 /// Theme colors for drag list
@@ -75,13 +74,61 @@ pub enum DragListOrientation {
     Horizontal,
 }
 
-// Thread-local drag state keyed by list element ID: `(source_index, hover_target_index)`.
-thread_local! {
-    static DRAG_LIST_DRAG_STATE: RefCell<FxHashMap<ElementId, (usize, Option<usize>)>> =
-        RefCell::new(FxHashMap::default());
+#[derive(Default)]
+struct DragListState {
+    drag: Option<(usize, Option<usize>)>,
 }
 
-const MAX_DRAG_LIST_DRAG_STATES: usize = 1024;
+#[derive(Clone)]
+enum DragListDragBackend {
+    Keyed(Entity<DragListState>),
+    Local(Rc<Cell<Option<(usize, Option<usize>)>>>),
+}
+
+impl DragListDragBackend {
+    fn start(&self, idx: usize, cx: &mut App) {
+        match self {
+            Self::Keyed(entity) => entity.update(cx, |s, _| s.drag = Some((idx, None))),
+            Self::Local(cell) => cell.set(Some((idx, None))),
+        }
+    }
+
+    fn update_hover(&self, idx: usize, cx: &mut App) -> bool {
+        match self {
+            Self::Keyed(entity) => entity.update(cx, |s, _| {
+                if let Some(entry) = &mut s.drag
+                    && entry.1 != Some(idx)
+                {
+                    entry.1 = Some(idx);
+                    true
+                } else {
+                    false
+                }
+            }),
+            Self::Local(cell) => {
+                if let Some((src, hover)) = cell.get()
+                    && hover != Some(idx)
+                {
+                    cell.set(Some((src, Some(idx))));
+                    true
+                } else {
+                    false
+                }
+            }
+        }
+    }
+
+    fn take(&self, cx: &mut App) -> Option<(usize, Option<usize>)> {
+        match self {
+            Self::Keyed(entity) => entity.update(cx, |s, _| s.drag.take()),
+            Self::Local(cell) => cell.take(),
+        }
+    }
+
+    fn clear(&self, cx: &mut App) {
+        let _ = self.take(cx);
+    }
+}
 
 /// A reorderable drag list component
 #[derive(gpui::IntoElement)]
@@ -197,6 +244,16 @@ impl DragList {
 
     /// Build with theme
     pub fn build_with_theme(self, theme: &DragListTheme) -> Stateful<Div> {
+        let backend = DragListDragBackend::Local(Rc::new(Cell::new(None)));
+        self.build_inner(theme, backend, None)
+    }
+
+    fn build_inner(
+        self,
+        theme: &DragListTheme,
+        backend: DragListDragBackend,
+        active_drag: Option<(usize, Option<usize>)>,
+    ) -> Stateful<Div> {
         let mut container = div().id(self.id.clone()).flex();
 
         container = match self.orientation {
@@ -205,7 +262,6 @@ impl DragList {
         };
 
         let on_reorder = self.on_reorder;
-        let list_id = Rc::new(self.id.clone());
         let hover_bg = theme.item_hover;
         let apply_hover = move |s: StyleRefinement| s.bg(hover_bg);
 
@@ -231,7 +287,6 @@ impl DragList {
             None => None,
         };
 
-        let active_drag = DRAG_LIST_DRAG_STATE.with(|s| s.borrow().get(&self.id).copied());
         let orientation = self.orientation;
 
         for (offset, item) in self
@@ -293,55 +348,30 @@ impl DragList {
 
             // Attach drag logic when a reorder handler is provided.
             if let Some(ref handler) = on_reorder {
-                let list_id_down = list_id.clone();
-                row = row.on_mouse_down(MouseButton::Left, move |_event, window, _cx| {
-                    DRAG_LIST_DRAG_STATE.with(|state| {
-                        let mut state = state.borrow_mut();
-                        if !state.contains_key(&*list_id_down) {
-                            while state.len() >= MAX_DRAG_LIST_DRAG_STATES {
-                                if let Some(key) = state.keys().next().cloned() {
-                                    state.remove(&key);
-                                } else {
-                                    break;
-                                }
-                            }
-                        }
-                        state.insert((*list_id_down).clone(), (idx, None));
-                    });
+                let backend_down = backend.clone();
+                row = row.on_mouse_down(MouseButton::Left, move |_event, window, cx| {
+                    backend_down.start(idx, cx);
                     window.refresh();
                 });
 
-                let list_id_move = list_id.clone();
-                row = row.on_mouse_move(move |event, window, _cx| {
+                let backend_move = backend.clone();
+                row = row.on_mouse_move(move |event, window, cx| {
                     if event.pressed_button != Some(MouseButton::Left) {
                         return;
                     }
-                    let changed = DRAG_LIST_DRAG_STATE.with(|state| {
-                        let mut state = state.borrow_mut();
-                        if let Some(entry) = state.get_mut(&*list_id_move)
-                            && entry.1 != Some(idx)
-                        {
-                            entry.1 = Some(idx);
-                            return true;
-                        }
-                        false
-                    });
-                    if changed {
+                    if backend_move.update_hover(idx, cx) {
                         window.refresh();
                     }
                 });
 
                 let handler_up = handler.clone();
-                let list_id_up = list_id.clone();
+                let backend_up = backend.clone();
                 row = row.on_mouse_up(MouseButton::Left, move |_event, window, cx| {
-                    DRAG_LIST_DRAG_STATE.with(|state| {
-                        let mut state = state.borrow_mut();
-                        if let Some((source_idx, _)) = state.remove(&*list_id_up)
-                            && source_idx != idx
-                        {
-                            handler_up(source_idx, idx, window, cx);
-                        }
-                    });
+                    if let Some((source_idx, _)) = backend_up.take(cx)
+                        && source_idx != idx
+                    {
+                        handler_up(source_idx, idx, window, cx);
+                    }
                     window.refresh();
                     cx.stop_propagation();
                 });
@@ -363,11 +393,9 @@ impl DragList {
 
         // If a drag is released outside any row, clear the state.
         if on_reorder.is_some() {
-            let list_id_clear = list_id.clone();
-            container = container.on_mouse_up(MouseButton::Left, move |_event, _window, _cx| {
-                DRAG_LIST_DRAG_STATE.with(|state| {
-                    state.borrow_mut().remove(&*list_id_clear);
-                });
+            let backend_clear = backend;
+            container = container.on_mouse_up(MouseButton::Left, move |_event, _window, cx| {
+                backend_clear.clear(cx);
             });
         }
 
@@ -376,7 +404,7 @@ impl DragList {
 }
 
 impl RenderOnce for DragList {
-    fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         cx.register_accessible(AccessibilityNode {
             element_id: self.id.clone(),
             label: self
@@ -386,9 +414,15 @@ impl RenderOnce for DragList {
             props: AriaProps::with_role(self.aria_role.unwrap_or(AriaRole::Listbox)),
         });
 
+        let state_entity = window.use_keyed_state(
+            ElementId::from((self.id.clone(), "drag-list")),
+            cx,
+            |_, _| DragListState::default(),
+        );
+        let active_drag = state_entity.read(cx).drag;
         let global_theme = cx.theme();
         let theme = DragListTheme::from(global_theme);
-        self.build_with_theme(&theme)
+        self.build_inner(&theme, DragListDragBackend::Keyed(state_entity), active_drag)
     }
 }
 

@@ -14,6 +14,8 @@ struct Uniforms {
 
 @group(0) @binding(0) var<uniform> uniforms: Uniforms;
 @group(0) @binding(1) var<storage, read> values: array<f32>;
+@group(0) @binding(2) var lut_texture: texture_1d<f32>;
+@group(0) @binding(3) var lut_sampler: sampler;
 
 struct VertexOut {
     @builtin(position) position: vec4<f32>,
@@ -131,11 +133,13 @@ fn finite(value: f32) -> bool {
 @fragment
 fn fragment(input: VertexOut) -> @location(0) vec4<f32> {
     let value = input.value;
-    if (!finite(value)) { discard; }
+    let is_finite = finite(value);
     let span = max(uniforms.range.y - uniforms.range.x, 1e-6);
-    let normalized = clamp((value - uniforms.range.x) / span, 0.0, 1.0);
-    let base = get_color(normalized, uniforms.range.z);
-    let line = isoline_alpha(normalized);
+    let safe_t = select(0.0, clamp((value - uniforms.range.x) / span, 0.0, 1.0), is_finite);
+    let lut_color = textureSample(lut_texture, lut_sampler, (safe_t * 255.0 + 0.5) / 256.0).rgb;
+    if (!is_finite) { discard; }
+    let base = select(get_color(safe_t, uniforms.range.z), lut_color, uniforms.range.z < 0.0);
+    let line = isoline_alpha(safe_t);
     return vec4<f32>(mix(base, vec3<f32>(0.08, 0.10, 0.14), line), 1.0);
 }
 

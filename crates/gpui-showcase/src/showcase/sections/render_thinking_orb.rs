@@ -4,7 +4,7 @@ use gpui::prelude::FluentBuilder as _;
 use gpui_builder::{Axis, ContainerNode, LayoutNode, LayoutPreferences, Sizing, SlotNode, solve};
 use gpui_ui_kit::color::Color;
 use gpui_ui_kit::thinking_orb::{engine, presets};
-use gpui_ui_kit::{ColorPickerView, OrbSize, OrbState, ThinkingOrb};
+use gpui_ui_kit::{AccessibilityExt, AccessibilityScope, ColorPickerView, OrbSize, OrbState, ThinkingOrb};
 use std::time::Duration;
 
 /// Default slider position: points rendered per sphere.
@@ -63,6 +63,11 @@ pub(crate) struct ThinkingOrbsLab {
 
 impl ThinkingOrbsLab {
     pub(crate) fn new(cx: &mut Context<Self>) -> Self {
+        let entity_id = cx.entity_id();
+        cx.on_release(move |_, cx| {
+            cx.clear_accessible_entity(entity_id);
+        })
+        .detach();
         // Theme-aware default: each theme ships an accent readable on its
         // own background, so small and large dots stay visible in both
         // light and dark themes. The picker still allows any override.
@@ -110,6 +115,10 @@ impl ThinkingOrbsLab {
             return;
         }
         self.active = active;
+        if !active {
+            let entity_id = cx.entity_id();
+            cx.clear_accessible_entity(entity_id);
+        }
         for (_state, orb) in &self.orbs {
             orb.update(cx, |orb, cx| orb.set_paused(!active, cx));
         }
@@ -267,8 +276,10 @@ impl Render for ThinkingOrbsLab {
             "Vello · CPU fallback"
         };
 
-        div()
-            .id("thinking-orbs-section")
+        AccessibilityScope::new(
+            cx.entity_id(),
+            div()
+                .id("thinking-orbs-section")
             .flex()
             .flex_col()
             .gap_4()
@@ -443,7 +454,8 @@ impl Render for ThinkingOrbsLab {
                                     .child(orb.clone())
                             })),
                     ),
-            )
+            ),
+        )
     }
 }
 

@@ -2,7 +2,9 @@
 //!
 //! Provides a horizontal tab bar with content panels and theming support.
 
-use crate::accessibility::{AccessibilityExt, AccessibilityNode, AriaProps, AriaRole};
+use crate::accessibility::{
+    AccessibilityExt, AccessibilityNode, AccessibilityScope, AriaProps, AriaRole,
+};
 use crate::theme::ThemeExt;
 use gpui::prelude::{
     InteractiveElement, IntoElement, ParentElement, RenderOnce, StatefulInteractiveElement, Styled,
@@ -231,11 +233,11 @@ impl Render for TabsEntity {
         let id = self.props.id.clone();
         let aria_label = self.props.aria_label.clone();
         let aria_role = self.props.aria_role;
-        cx.register_accessible(AccessibilityNode {
+        let tablist_node = AccessibilityNode {
             element_id: id.clone(),
             label: aria_label.unwrap_or_default(),
             props: AriaProps::with_role(aria_role.unwrap_or(AriaRole::Tablist)),
-        });
+        };
 
         let global_theme = cx.theme();
         let tabs_theme = TabsTheme::from(global_theme.as_ref());
@@ -294,7 +296,7 @@ impl Render for TabsEntity {
             this.handle_key_down(event, window, cx);
         }));
 
-        container
+        AccessibilityScope::new(cx.entity_id(), container).node(tablist_node)
     }
 }
 
@@ -308,13 +310,20 @@ impl RenderOnce for Tabs {
         let tab_count = self.items.len();
 
         let entity: Entity<TabsEntity> =
-            window.use_keyed_state(id.clone(), cx, |_, _| TabsEntity {
-                props: Tabs::new(id.clone()),
-                focus_handle: focus_handle.clone(),
-                tab_count,
-                hovered_tab: None,
-                hovered_close: None,
-                tab_ids: Vec::new(),
+            window.use_keyed_state(id.clone(), cx, |_, cx| {
+                let entity_id = cx.entity_id();
+                cx.on_release(move |_, cx| {
+                    cx.clear_accessible_entity(entity_id);
+                })
+                .detach();
+                TabsEntity {
+                    props: Tabs::new(id.clone()),
+                    focus_handle: focus_handle.clone(),
+                    tab_count,
+                    hovered_tab: None,
+                    hovered_close: None,
+                    tab_ids: Vec::new(),
+                }
             });
         entity.update(cx, |model, _cx| {
             model.tab_count = tab_count;

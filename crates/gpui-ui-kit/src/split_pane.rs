@@ -20,12 +20,11 @@ use gpui::prelude::{
     InteractiveElement, IntoElement, ParentElement, RenderOnce, StatefulInteractiveElement, Styled,
 };
 use gpui::{
-    AnyElement, App, Div, ElementId, MouseButton, Pixels, Rgba, SharedString, Stateful, Window,
-    div, px, relative,
+    AnyElement, App, Div, ElementId, Entity, MouseButton, Pixels, Rgba, SharedString, Stateful,
+    Window, div, px, relative,
 };
 use gpui_design::DesignSystem;
-use rustc_hash::FxHashMap;
-use std::cell::RefCell;
+use std::cell::Cell;
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -59,7 +58,7 @@ pub struct SplitPaneTheme {
     pub divider_active: Rgba,
 }
 
-/// Drag state stored in thread-local storage so it survives re-renders.
+/// Drag state persisted across re-renders.
 #[derive(Clone, Copy, Debug)]
 struct SplitPaneDragState {
     start_pos: f32,
@@ -69,11 +68,32 @@ struct SplitPaneDragState {
     mirror: bool,
 }
 
-thread_local! {
-    static SPLIT_PANE_DRAG_STATES: RefCell<FxHashMap<ElementId, SplitPaneDragState>> = RefCell::new(FxHashMap::default());
+#[derive(Default)]
+struct SplitPaneKeyedState {
+    drag: Option<SplitPaneDragState>,
 }
 
-const MAX_SPLIT_PANE_DRAG_STATES: usize = 1024;
+#[derive(Clone)]
+enum SplitPaneDragBackend {
+    Keyed(Entity<SplitPaneKeyedState>),
+    Local(Rc<Cell<Option<SplitPaneDragState>>>),
+}
+
+impl SplitPaneDragBackend {
+    fn set(&self, state: Option<SplitPaneDragState>, cx: &mut App) {
+        match self {
+            Self::Keyed(entity) => entity.update(cx, |s, _| s.drag = state),
+            Self::Local(cell) => cell.set(state),
+        }
+    }
+
+    fn get(&self, cx: &App) -> Option<SplitPaneDragState> {
+        match self {
+            Self::Keyed(entity) => entity.read(cx).drag,
+            Self::Local(cell) => cell.get(),
+        }
+    }
+}
 
 /// A split pane component with a draggable divider
 #[derive(gpui::IntoElement)]
@@ -205,6 +225,19 @@ impl SplitPane {
         theme: &SplitPaneTheme,
         design: &DesignSystem,
     ) -> Stateful<Div> {
+        self.build_inner(
+            theme,
+            design,
+            SplitPaneDragBackend::Local(Rc::new(Cell::new(None))),
+        )
+    }
+
+    fn build_inner(
+        self,
+        theme: &SplitPaneTheme,
+        design: &DesignSystem,
+        backend: SplitPaneDragBackend,
+    ) -> Stateful<Div> {
         let divider_gutter = theme.divider_gutter;
         let divider_gutter_hover = theme.divider_gutter_hover;
         let divider_color = theme.divider;
@@ -244,7 +277,6 @@ impl SplitPane {
         let mirrored =
             self.layout_direction.is_rtl() && self.direction == SplitDirection::Horizontal;
         let on_resize = self.on_resize;
-        let id = self.id.clone();
 
         // Divider
         let mut divider = match self.direction {
@@ -295,33 +327,22 @@ impl SplitPane {
         // Drag start
         if on_resize.is_some() {
             let start_ratio = self.ratio;
-            divider = divider.on_mouse_down(MouseButton::Left, move |event, _window, _cx| {
+            let backend_down = backend.clone();
+            divider = divider.on_mouse_down(MouseButton::Left, move |event, _window, cx| {
                 let pos: f32 = if is_vertical {
                     event.position.x.into()
                 } else {
                     event.position.y.into()
                 };
-                SPLIT_PANE_DRAG_STATES.with(|states| {
-                    let mut states = states.borrow_mut();
-                    if !states.contains_key(&id) {
-                        while states.len() >= MAX_SPLIT_PANE_DRAG_STATES {
-                            if let Some(key) = states.keys().next().cloned() {
-                                states.remove(&key);
-                            } else {
-                                break;
-                            }
-                        }
-                    }
-                    states.insert(
-                        id.clone(),
-                        SplitPaneDragState {
-                            start_pos: pos,
-                            start_ratio,
-                            is_vertical,
-                            mirror: mirrored,
-                        },
-                    );
-                });
+                backend_down.set(
+                    Some(SplitPaneDragState {
+                        start_pos: pos,
+                        start_ratio,
+                        is_vertical,
+                        mirror: mirrored,
+                    }),
+                    cx,
+                );
             });
         }
 
@@ -349,36 +370,32 @@ impl SplitPane {
         // Drag move / end on the container so tracking continues when the
         // cursor leaves the thin divider.
         if let Some(resize_cb) = on_resize {
-            let id_move = self.id.clone();
+            let backend_move = backend.clone();
             container = container.on_mouse_move(move |event, window, cx| {
-                SPLIT_PANE_DRAG_STATES.with(|states| {
-                    if let Some(state) = states.borrow().get(&id_move).copied() {
-                        let pos: f32 = if state.is_vertical {
-                            event.position.x.into()
-                        } else {
-                            event.position.y.into()
-                        };
-                        let viewport: f32 = if state.is_vertical {
-                            window.viewport_size().width.into()
-                        } else {
-                            window.viewport_size().height.into()
-                        };
-                        let delta = if state.mirror {
-                            state.start_pos - pos
-                        } else {
-                            pos - state.start_pos
-                        };
-                        let new_ratio = (state.start_ratio + delta / viewport).clamp(0.0, 1.0);
-                        resize_cb(new_ratio, window, cx);
-                    }
-                });
+                if let Some(state) = backend_move.get(cx) {
+                    let pos: f32 = if state.is_vertical {
+                        event.position.x.into()
+                    } else {
+                        event.position.y.into()
+                    };
+                    let viewport: f32 = if state.is_vertical {
+                        window.viewport_size().width.into()
+                    } else {
+                        window.viewport_size().height.into()
+                    };
+                    let delta = if state.mirror {
+                        state.start_pos - pos
+                    } else {
+                        pos - state.start_pos
+                    };
+                    let new_ratio = (state.start_ratio + delta / viewport).clamp(0.0, 1.0);
+                    resize_cb(new_ratio, window, cx);
+                }
             });
 
-            let id_up = self.id.clone();
-            container = container.on_mouse_up(MouseButton::Left, move |_event, _window, _cx| {
-                SPLIT_PANE_DRAG_STATES.with(|states| {
-                    states.borrow_mut().remove(&id_up);
-                });
+            let backend_up = backend;
+            container = container.on_mouse_up(MouseButton::Left, move |_event, _window, cx| {
+                backend_up.set(None, cx);
             });
         }
 
@@ -387,7 +404,7 @@ impl SplitPane {
 }
 
 impl RenderOnce for SplitPane {
-    fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         cx.register_accessible(AccessibilityNode {
             element_id: self.id.clone(),
             label: self
@@ -397,10 +414,15 @@ impl RenderOnce for SplitPane {
             props: AriaProps::with_role(self.aria_role.unwrap_or(AriaRole::Group)),
         });
 
+        let state_entity = window.use_keyed_state(
+            ElementId::from((self.id.clone(), "split-pane")),
+            cx,
+            |_, _| SplitPaneKeyedState::default(),
+        );
         let global_theme = cx.theme();
         let theme = SplitPaneTheme::from(global_theme);
         let design = crate::design::resolve_design(self.design.clone(), cx);
-        self.build_with_theme_and_design(&theme, &design)
+        self.build_inner(&theme, &design, SplitPaneDragBackend::Keyed(state_entity))
     }
 }
 

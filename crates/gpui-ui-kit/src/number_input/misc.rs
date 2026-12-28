@@ -1,143 +1,124 @@
-use super::NUMBER_INPUT_EDIT_STATES;
-use super::NUMBER_INPUT_ENTITIES;
-use super::NUMBER_INPUT_FOCUS_HANDLES;
-use super::NUMBER_INPUT_FOCUS_SUBS;
-use super::NUMBER_INPUT_TEXT_ORIGINS;
-use gpui::{ElementId, Keystroke};
+use super::number_edit_state::NumberEditState;
+use gpui::{App, ElementId, Keystroke, WindowId};
+use rustc_hash::{FxHashMap, FxHashSet};
+use std::cell::RefCell;
+use std::rc::{Rc, Weak};
 
 pub(super) const MAX_NUMBER_INPUT_STATES: usize = 500;
+
+type ActiveNumberInputKey = (Option<WindowId>, ElementId);
+
+thread_local! {
+    /// Window-scoped weak registry of live mounted `NumberInput` edit states
+    /// for window-free `is_number_input_editing()` queries.
+    static ACTIVE_NUMBER_INPUTS: RefCell<FxHashMap<ActiveNumberInputKey, Weak<RefCell<NumberEditState>>>> =
+        RefCell::new(FxHashMap::default());
+    static NUMBER_INPUT_WINDOW_CLEANUP_HOOKS: RefCell<FxHashSet<WindowId>> =
+        RefCell::new(FxHashSet::default());
+}
+
+fn ensure_window_cleanup_hook(window_id: WindowId, cx: &mut App) {
+    let needs_hook =
+        NUMBER_INPUT_WINDOW_CLEANUP_HOOKS.with(|hooks| hooks.borrow_mut().insert(window_id));
+    if needs_hook {
+        std::mem::forget(cx.on_window_closed(move |_cx, closed_id| {
+            if closed_id == window_id {
+                NUMBER_INPUT_WINDOW_CLEANUP_HOOKS.with(|hooks| {
+                    hooks.borrow_mut().remove(&closed_id);
+                });
+                ACTIVE_NUMBER_INPUTS.with(|inputs| {
+                    inputs
+                        .borrow_mut()
+                        .retain(|(wid, _), weak| *wid != Some(closed_id) && weak.strong_count() > 0);
+                });
+            }
+        }));
+    }
+}
 
 /// Returns true if any `NumberInput` is currently in editing mode.
 /// Useful for parent views that need to suppress keybindings during text entry.
 pub fn is_number_input_editing() -> bool {
-    NUMBER_INPUT_EDIT_STATES
-        .with(|states| states.borrow().values().any(|state| state.borrow().editing))
+    ACTIVE_NUMBER_INPUTS.with(|inputs| {
+        let mut inputs = inputs.borrow_mut();
+        inputs.retain(|_, weak| weak.strong_count() > 0);
+        inputs
+            .values()
+            .any(|weak| weak.upgrade().is_some_and(|rc| rc.borrow().editing))
+    })
 }
 
-fn remove_key_across_number_input_maps(id: &ElementId) {
-    NUMBER_INPUT_FOCUS_HANDLES.with(|handles| {
-        handles.borrow_mut().remove(id);
-    });
-    NUMBER_INPUT_EDIT_STATES.with(|states| {
-        states.borrow_mut().remove(id);
-    });
-    NUMBER_INPUT_FOCUS_SUBS.with(|subs| {
-        subs.borrow_mut().remove(id);
-    });
-    NUMBER_INPUT_TEXT_ORIGINS.with(|origins| {
-        origins.borrow_mut().remove(id);
-    });
-    NUMBER_INPUT_ENTITIES.with(|entities| {
-        entities.borrow_mut().remove(id);
-    });
-}
-
-fn any_number_input_map_over_limit() -> bool {
-    NUMBER_INPUT_EDIT_STATES.with(|s| s.borrow().len() > MAX_NUMBER_INPUT_STATES)
-        || NUMBER_INPUT_FOCUS_HANDLES.with(|h| h.borrow().len() > MAX_NUMBER_INPUT_STATES)
-        || NUMBER_INPUT_FOCUS_SUBS.with(|s| s.borrow().len() > MAX_NUMBER_INPUT_STATES)
-        || NUMBER_INPUT_TEXT_ORIGINS.with(|o| o.borrow().len() > MAX_NUMBER_INPUT_STATES)
-        || NUMBER_INPUT_ENTITIES.with(|e| e.borrow().len() > MAX_NUMBER_INPUT_STATES)
-}
-
-/// Evict stale entries from `NumberInput` thread-local storage if over the limit,
-/// always evicting the same `ElementId` across all maps simultaneously and
-/// never evicting `preserve`.
-fn trim_number_input_storage_preserving(preserve: Option<&ElementId>) {
-    if !any_number_input_map_over_limit() {
-        return;
-    }
-
-    let dead_keys: Vec<ElementId> = NUMBER_INPUT_ENTITIES.with(|entities| {
-        entities
-            .borrow()
-            .iter()
-            .filter(|(id, weak)| preserve != Some(*id) && weak.upgrade().is_none())
-            .map(|(id, _)| id.clone())
-            .collect()
-    });
-    for key in dead_keys {
-        let is_editing = NUMBER_INPUT_EDIT_STATES.with(|states| {
-            states
-                .borrow()
-                .get(&key)
-                .is_some_and(|state| state.borrow().editing)
-        });
-        if !is_editing {
-            remove_key_across_number_input_maps(&key);
-        }
-    }
-
-    loop {
-        let candidate = NUMBER_INPUT_EDIT_STATES
-            .with(|states| {
-                let s = states.borrow();
-                (s.len() > MAX_NUMBER_INPUT_STATES).then(|| {
-                    s.iter()
-                        .find(|(k, v)| preserve != Some(*k) && !v.borrow().editing)
-                        .or_else(|| s.iter().find(|(k, _)| preserve != Some(*k)))
-                        .map(|(k, _)| k.clone())
+fn trim_number_input_storage_preserving(preserve: Option<&ActiveNumberInputKey>) {
+    ACTIVE_NUMBER_INPUTS.with(|inputs| {
+        let mut inputs = inputs.borrow_mut();
+        inputs.retain(|k, weak| Some(k) == preserve || weak.strong_count() > 0);
+        while inputs.len() > MAX_NUMBER_INPUT_STATES {
+            let candidate = inputs
+                .iter()
+                .find(|(k, weak)| {
+                    Some(*k) != preserve
+                        && weak
+                            .upgrade()
+                            .is_none_or(|rc| !rc.borrow().editing)
                 })
-            })
-            .flatten()
-            .or_else(|| {
-                NUMBER_INPUT_FOCUS_HANDLES.with(|handles| {
-                    let h = handles.borrow();
-                    (h.len() > MAX_NUMBER_INPUT_STATES)
-                        .then(|| h.keys().find(|k| preserve != Some(*k)).cloned())
-                })?
-            })
-            .or_else(|| {
-                NUMBER_INPUT_FOCUS_SUBS.with(|subs| {
-                    let s = subs.borrow();
-                    (s.len() > MAX_NUMBER_INPUT_STATES)
-                        .then(|| s.keys().find(|k| preserve != Some(*k)).cloned())
-                })?
-            })
-            .or_else(|| {
-                NUMBER_INPUT_TEXT_ORIGINS.with(|origins| {
-                    let o = origins.borrow();
-                    (o.len() > MAX_NUMBER_INPUT_STATES)
-                        .then(|| o.keys().find(|k| preserve != Some(*k)).cloned())
-                })?
-            })
-            .or_else(|| {
-                NUMBER_INPUT_ENTITIES.with(|entities| {
-                    let e = entities.borrow();
-                    (e.len() > MAX_NUMBER_INPUT_STATES)
-                        .then(|| e.keys().find(|k| preserve != Some(*k)).cloned())
-                })?
-            });
-
-        match candidate {
-            Some(key) => remove_key_across_number_input_maps(&key),
-            None => break,
+                .or_else(|| inputs.keys().find(|k| Some(*k) != preserve).map(|k| (k, &inputs[k])))
+                .map(|(k, _)| k.clone());
+            match candidate {
+                Some(key) => {
+                    inputs.remove(&key);
+                }
+                None => break,
+            }
         }
+    });
+}
+
+pub(super) fn register_active_number_input(
+    window_id: WindowId,
+    id: &ElementId,
+    weak: Weak<RefCell<NumberEditState>>,
+    cx: &mut App,
+) {
+    ensure_window_cleanup_hook(window_id, cx);
+    let key = (Some(window_id), id.clone());
+    let over_limit = ACTIVE_NUMBER_INPUTS.with(|inputs| {
+        let mut inputs = inputs.borrow_mut();
+        inputs.insert(key.clone(), weak);
+        inputs.len() > MAX_NUMBER_INPUT_STATES
+    });
+    if over_limit {
+        trim_number_input_storage_preserving(Some(&key));
     }
 }
 
-fn trim_number_input_storage() {
-    trim_number_input_storage_preserving(None);
+pub(super) fn unregister_active_number_input(
+    window_id: Option<WindowId>,
+    id: &ElementId,
+    edit_state: &Rc<RefCell<NumberEditState>>,
+) {
+    let key = (window_id, id.clone());
+    ACTIVE_NUMBER_INPUTS.with(|inputs| {
+        let mut inputs = inputs.borrow_mut();
+        if let Some(existing) = inputs.get(&key)
+            && Weak::ptr_eq(existing, &Rc::downgrade(edit_state))
+        {
+            inputs.remove(&key);
+        }
+    });
 }
 
-/// Bounded eviction triggered on insertion, preserving `preserve`.
-pub(super) fn trim_number_input_storage_if_needed(preserve: &ElementId) {
-    trim_number_input_storage_preserving(Some(preserve));
-}
-
-/// Clean up thread-local state for a `NumberInput` element.
+/// Clean up active-editor tracking for a `NumberInput` element.
 ///
-/// Call this when removing a `NumberInput` with a dynamic element ID to prevent
-/// memory leaks. For static element IDs, cleanup is not necessary.
-///
-/// # Example
-/// ```rust,ignore
-/// // When removing a dynamically-created NumberInput
-/// cleanup_number_input_state(&ElementId::Name(format!("input-{}", item_id).into()));
-/// ```
+/// Primary state lives inside `window.use_keyed_state` and is released
+/// automatically when the element unmounts or its window closes. This helper
+/// removes any tracked weak entry matching `id` across windows.
 pub fn cleanup_number_input_state(id: &ElementId) {
-    remove_key_across_number_input_maps(id);
-    trim_number_input_storage();
+    ACTIVE_NUMBER_INPUTS.with(|inputs| {
+        inputs
+            .borrow_mut()
+            .retain(|(_, entry_id), weak| entry_id != id && weak.strong_count() > 0);
+    });
+    trim_number_input_storage_preserving(None);
 }
 
 /// Convert a keystroke to an insertable character, explicitly handling the
@@ -152,15 +133,14 @@ pub(super) fn keystroke_to_char(keystroke: &Keystroke) -> Option<char> {
 
 #[cfg(test)]
 mod tests {
-    use super::super::{
-        NUMBER_INPUT_EDIT_STATES, NUMBER_INPUT_FOCUS_HANDLES, NUMBER_INPUT_FOCUS_SUBS,
-        NumberEditState,
-    };
+    use super::super::NumberEditState;
     use super::{
-        MAX_NUMBER_INPUT_STATES, cleanup_number_input_state, is_number_input_editing,
-        keystroke_to_char,
+        ACTIVE_NUMBER_INPUTS, MAX_NUMBER_INPUT_STATES, cleanup_number_input_state,
+        is_number_input_editing, keystroke_to_char, trim_number_input_storage_preserving,
     };
-    use gpui::{ElementId, Keystroke, Modifiers, SharedString};
+    use gpui::{ElementId, Keystroke, Modifiers, SharedString, WindowId};
+    use std::cell::RefCell;
+    use std::rc::Rc;
 
     #[test]
     fn test_keystroke_to_char_space() {
@@ -184,84 +164,105 @@ mod tests {
 
     #[test]
     fn is_number_input_editing_reflects_state() {
-        NUMBER_INPUT_EDIT_STATES.with(|states| states.borrow_mut().clear());
+        ACTIVE_NUMBER_INPUTS.with(|inputs| inputs.borrow_mut().clear());
         assert!(!is_number_input_editing());
 
-        NUMBER_INPUT_EDIT_STATES.with(|states| {
-            let mut states = states.borrow_mut();
-            states.insert(
-                ElementId::Name(SharedString::from("num-edit")),
-                std::rc::Rc::new(std::cell::RefCell::new(NumberEditState::new("5"))),
+        let state = Rc::new(RefCell::new(NumberEditState::new("5")));
+        ACTIVE_NUMBER_INPUTS.with(|inputs| {
+            inputs.borrow_mut().insert(
+                (
+                    Some(WindowId::from(1)),
+                    ElementId::Name(SharedString::from("num-edit")),
+                ),
+                Rc::downgrade(&state),
             );
         });
         assert!(is_number_input_editing());
-        NUMBER_INPUT_EDIT_STATES.with(|states| states.borrow_mut().clear());
+
+        drop(state);
+        assert!(!is_number_input_editing());
+        ACTIVE_NUMBER_INPUTS.with(|inputs| inputs.borrow_mut().clear());
     }
 
     #[test]
     fn cleanup_number_input_state_removes_edit_state() {
+        ACTIVE_NUMBER_INPUTS.with(|inputs| inputs.borrow_mut().clear());
         let id = ElementId::Name(SharedString::from("cleanup-test"));
-        NUMBER_INPUT_EDIT_STATES.with(|states| {
-            states.borrow_mut().insert(
-                id.clone(),
-                std::rc::Rc::new(std::cell::RefCell::new(NumberEditState::default())),
+        let state = Rc::new(RefCell::new(NumberEditState::default()));
+        ACTIVE_NUMBER_INPUTS.with(|inputs| {
+            inputs.borrow_mut().insert(
+                (Some(WindowId::from(1)), id.clone()),
+                Rc::downgrade(&state),
             );
         });
 
         cleanup_number_input_state(&id);
-        assert!(!NUMBER_INPUT_EDIT_STATES.with(|s| s.borrow().contains_key(&id)));
+        assert!(
+            !ACTIVE_NUMBER_INPUTS.with(|s| s.borrow().keys().any(|(_, entry_id)| entry_id == &id))
+        );
     }
 
     #[test]
     fn trim_number_input_storage_evicts_oldest() {
-        NUMBER_INPUT_FOCUS_HANDLES.with(|h| h.borrow_mut().clear());
-        NUMBER_INPUT_EDIT_STATES.with(|s| s.borrow_mut().clear());
-        NUMBER_INPUT_FOCUS_SUBS.with(|s| s.borrow_mut().clear());
+        ACTIVE_NUMBER_INPUTS.with(|inputs| inputs.borrow_mut().clear());
+        let mut live_states = Vec::with_capacity(MAX_NUMBER_INPUT_STATES + 1);
 
         for i in 0..=MAX_NUMBER_INPUT_STATES {
-            NUMBER_INPUT_EDIT_STATES.with(|s| {
-                s.borrow_mut().insert(
-                    ElementId::Name(SharedString::from(format!("s-{i}"))),
-                    std::rc::Rc::new(std::cell::RefCell::new(NumberEditState::default())),
+            let state = Rc::new(RefCell::new(NumberEditState::default()));
+            ACTIVE_NUMBER_INPUTS.with(|inputs| {
+                inputs.borrow_mut().insert(
+                    (
+                        Some(WindowId::from(1)),
+                        ElementId::Name(SharedString::from(format!("s-{i}"))),
+                    ),
+                    Rc::downgrade(&state),
                 );
             });
+            live_states.push(state);
         }
 
         cleanup_number_input_state(&ElementId::Name(SharedString::from("unused")));
-        let count = NUMBER_INPUT_EDIT_STATES.with(|s| s.borrow().len());
+        let count = ACTIVE_NUMBER_INPUTS.with(|s| s.borrow().len());
         assert!(count <= MAX_NUMBER_INPUT_STATES);
+        ACTIVE_NUMBER_INPUTS.with(|inputs| inputs.borrow_mut().clear());
     }
 
     #[test]
     fn bounded_eviction_preserves_current_id_over_1200_ephemeral_number_inputs() {
-        NUMBER_INPUT_FOCUS_HANDLES.with(|h| h.borrow_mut().clear());
-        NUMBER_INPUT_EDIT_STATES.with(|s| s.borrow_mut().clear());
-        NUMBER_INPUT_FOCUS_SUBS.with(|s| s.borrow_mut().clear());
+        ACTIVE_NUMBER_INPUTS.with(|inputs| inputs.borrow_mut().clear());
 
         let total = 1200;
-        let mut last_id = ElementId::Name(SharedString::from("num-ephemeral-0"));
+        let window_id = WindowId::from(7);
+        let mut live_states = Vec::with_capacity(total);
+        let mut last_key = (
+            Some(window_id),
+            ElementId::Name(SharedString::from("num-ephemeral-0")),
+        );
+
         for i in 0..total {
-            let id = ElementId::Name(SharedString::from(format!("num-ephemeral-{i}")));
-            NUMBER_INPUT_EDIT_STATES.with(|s| {
-                s.borrow_mut().insert(
-                    id.clone(),
-                    std::rc::Rc::new(std::cell::RefCell::new(NumberEditState::default())),
-                );
+            let key = (
+                Some(window_id),
+                ElementId::Name(SharedString::from(format!("num-ephemeral-{i}"))),
+            );
+            let state = Rc::new(RefCell::new(NumberEditState::default()));
+            ACTIVE_NUMBER_INPUTS.with(|inputs| {
+                inputs.borrow_mut().insert(key.clone(), Rc::downgrade(&state));
             });
-            super::trim_number_input_storage_if_needed(&id);
+            live_states.push(state);
+            trim_number_input_storage_preserving(Some(&key));
 
             assert!(
-                NUMBER_INPUT_EDIT_STATES.with(|s| s.borrow().contains_key(&id)),
-                "currently rendered id {id} must not be evicted"
+                ACTIVE_NUMBER_INPUTS.with(|s| s.borrow().contains_key(&key)),
+                "currently rendered key {key:?} must not be evicted"
             );
             assert!(
-                NUMBER_INPUT_EDIT_STATES.with(|s| s.borrow().len()) <= MAX_NUMBER_INPUT_STATES,
-                "NUMBER_INPUT_EDIT_STATES must remain bounded"
+                ACTIVE_NUMBER_INPUTS.with(|s| s.borrow().len()) <= MAX_NUMBER_INPUT_STATES,
+                "ACTIVE_NUMBER_INPUTS must remain bounded"
             );
-            last_id = id;
+            last_key = key;
         }
 
-        assert!(NUMBER_INPUT_EDIT_STATES.with(|s| s.borrow().contains_key(&last_id)));
-        NUMBER_INPUT_EDIT_STATES.with(|s| s.borrow_mut().clear());
+        assert!(ACTIVE_NUMBER_INPUTS.with(|s| s.borrow().contains_key(&last_key)));
+        ACTIVE_NUMBER_INPUTS.with(|inputs| inputs.borrow_mut().clear());
     }
 }

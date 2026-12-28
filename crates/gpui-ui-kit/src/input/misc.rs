@@ -1,138 +1,101 @@
-use super::EDIT_STATES;
-use super::FOCUS_HANDLES;
-use super::FOCUS_SUBS;
-use super::INPUT_ENTITIES;
-use super::TEXT_ORIGINS;
-use gpui::{ElementId, Keystroke};
+use super::edit_state::EditState;
+use gpui::{App, ElementId, Keystroke, WindowId};
+use rustc_hash::{FxHashMap, FxHashSet};
+use std::cell::RefCell;
+use std::rc::{Rc, Weak};
 
-pub(super) const MAX_THREAD_LOCAL_INPUT_STATES: usize = 1000;
+pub(super) const MAX_ACTIVE_INPUT_STATES: usize = 1000;
 
-fn remove_key_across_input_maps(id: &ElementId) -> (usize, usize, usize) {
-    let focus_removed = usize::from(FOCUS_HANDLES.with(|handles| handles.borrow_mut().remove(id).is_some()));
-    let edit_removed = usize::from(EDIT_STATES.with(|states| states.borrow_mut().remove(id).is_some()));
-    let origins_removed = usize::from(TEXT_ORIGINS.with(|origins| origins.borrow_mut().remove(id).is_some()));
-    FOCUS_SUBS.with(|subs| {
-        subs.borrow_mut().remove(id);
-    });
-    INPUT_ENTITIES.with(|entities| {
-        entities.borrow_mut().remove(id);
-    });
-    (focus_removed, edit_removed, origins_removed)
+pub(super) type ActiveInputKey = (Option<WindowId>, ElementId);
+
+thread_local! {
+    /// Window-scoped weak registry of live mounted `Input` edit states for
+    /// window-free `is_input_editing()` / `input_state_count()` queries.
+    pub(super) static ACTIVE_INPUTS: RefCell<FxHashMap<ActiveInputKey, Weak<RefCell<EditState>>>> =
+        RefCell::new(FxHashMap::default());
+    static INPUT_WINDOW_CLEANUP_HOOKS: RefCell<FxHashSet<WindowId>> =
+        RefCell::new(FxHashSet::default());
 }
 
-fn any_input_map_over_limit() -> bool {
-    FOCUS_HANDLES.with(|h| h.borrow().len() > MAX_THREAD_LOCAL_INPUT_STATES)
-        || EDIT_STATES.with(|s| s.borrow().len() > MAX_THREAD_LOCAL_INPUT_STATES)
-        || TEXT_ORIGINS.with(|o| o.borrow().len() > MAX_THREAD_LOCAL_INPUT_STATES)
-        || FOCUS_SUBS.with(|s| s.borrow().len() > MAX_THREAD_LOCAL_INPUT_STATES)
-        || INPUT_ENTITIES.with(|e| e.borrow().len() > MAX_THREAD_LOCAL_INPUT_STATES)
-}
-
-/// Evict stale entries if thread-local storage exceeds maximum size,
-/// always evicting the same `ElementId` across all maps simultaneously
-/// and never evicting `preserve` (the currently-rendered element).
-/// Returns the number of entries evicted from `(focus, edit, origins)`.
-pub(super) fn trim_thread_local_storage_preserving(
-    preserve: Option<&ElementId>,
-) -> (usize, usize, usize) {
-    if !any_input_map_over_limit() {
-        return (0, 0, 0);
-    }
-
-    let mut focus_evicted = 0;
-    let mut edit_evicted = 0;
-    let mut origins_evicted = 0;
-
-    // Reclaim entries whose cached GPUI entity has already been dropped first,
-    // so live visible inputs are not evicted unnecessarily.
-    let dead_keys: Vec<ElementId> = INPUT_ENTITIES.with(|entities| {
-        entities
-            .borrow()
-            .iter()
-            .filter(|(id, weak)| preserve != Some(*id) && weak.upgrade().is_none())
-            .map(|(id, _)| id.clone())
-            .collect()
-    });
-    for key in dead_keys {
-        let is_editing = EDIT_STATES.with(|states| {
-            states
-                .borrow()
-                .get(&key)
-                .is_some_and(|state| state.borrow().editing)
-        });
-        if !is_editing {
-            let (f, e, o) = remove_key_across_input_maps(&key);
-            focus_evicted += f;
-            edit_evicted += e;
-            origins_evicted += o;
-        }
-    }
-
-    loop {
-        let candidate = EDIT_STATES
-            .with(|states| {
-                let s = states.borrow();
-                (s.len() > MAX_THREAD_LOCAL_INPUT_STATES).then(|| {
-                    s.iter()
-                        .find(|(k, v)| preserve != Some(*k) && !v.borrow().editing)
-                        .or_else(|| s.iter().find(|(k, _)| preserve != Some(*k)))
-                        .map(|(k, _)| k.clone())
-                })
-            })
-            .flatten()
-            .or_else(|| {
-                FOCUS_HANDLES.with(|handles| {
-                    let h = handles.borrow();
-                    (h.len() > MAX_THREAD_LOCAL_INPUT_STATES)
-                        .then(|| h.keys().find(|k| preserve != Some(*k)).cloned())
-                })?
-            })
-            .or_else(|| {
-                FOCUS_SUBS.with(|subs| {
-                    let s = subs.borrow();
-                    (s.len() > MAX_THREAD_LOCAL_INPUT_STATES)
-                        .then(|| s.keys().find(|k| preserve != Some(*k)).cloned())
-                })?
-            })
-            .or_else(|| {
-                TEXT_ORIGINS.with(|origins| {
-                    let o = origins.borrow();
-                    (o.len() > MAX_THREAD_LOCAL_INPUT_STATES)
-                        .then(|| o.keys().find(|k| preserve != Some(*k)).cloned())
-                })?
-            })
-            .or_else(|| {
-                INPUT_ENTITIES.with(|entities| {
-                    let e = entities.borrow();
-                    (e.len() > MAX_THREAD_LOCAL_INPUT_STATES)
-                        .then(|| e.keys().find(|k| preserve != Some(*k)).cloned())
-                })?
-            });
-
-        match candidate {
-            Some(key) => {
-                let (f, e, o) = remove_key_across_input_maps(&key);
-                focus_evicted += f;
-                edit_evicted += e;
-                origins_evicted += o;
+fn ensure_window_cleanup_hook(window_id: WindowId, cx: &mut App) {
+    let needs_hook = INPUT_WINDOW_CLEANUP_HOOKS.with(|hooks| hooks.borrow_mut().insert(window_id));
+    if needs_hook {
+        std::mem::forget(cx.on_window_closed(move |_cx, closed_id| {
+            if closed_id == window_id {
+                INPUT_WINDOW_CLEANUP_HOOKS.with(|hooks| {
+                    hooks.borrow_mut().remove(&closed_id);
+                });
+                ACTIVE_INPUTS.with(|inputs| {
+                    inputs
+                        .borrow_mut()
+                        .retain(|(wid, _), weak| *wid != Some(closed_id) && weak.strong_count() > 0);
+                });
             }
-            None => break,
-        }
+        }));
     }
-
-    (focus_evicted, edit_evicted, origins_evicted)
 }
 
-/// Evict oldest entries if thread-local storage exceeds maximum size.
-/// This prevents unbounded memory growth when cleanup functions are not called.
-/// Returns the number of entries evicted from each map.
-fn trim_thread_local_storage() -> (usize, usize, usize) {
-    trim_thread_local_storage_preserving(None)
+pub(super) fn trim_active_inputs_preserving(preserve: Option<&ActiveInputKey>) -> usize {
+    ACTIVE_INPUTS.with(|inputs| {
+        let mut inputs = inputs.borrow_mut();
+        let before = inputs.len();
+        inputs.retain(|k, weak| Some(k) == preserve || weak.strong_count() > 0);
+        let mut evicted = before.saturating_sub(inputs.len());
+        while inputs.len() > MAX_ACTIVE_INPUT_STATES {
+            let candidate = inputs
+                .iter()
+                .find(|(k, weak)| {
+                    Some(*k) != preserve
+                        && weak
+                            .upgrade()
+                            .is_none_or(|rc| !rc.borrow().editing)
+                })
+                .or_else(|| inputs.keys().find(|k| Some(*k) != preserve).map(|k| (k, &inputs[k])))
+                .map(|(k, _)| k.clone());
+            match candidate {
+                Some(key) => {
+                    inputs.remove(&key);
+                    evicted += 1;
+                }
+                None => break,
+            }
+        }
+        evicted
+    })
 }
 
-/// Bounded eviction triggered on insertion, preserving `preserve`.
-pub(super) fn trim_input_storage_if_needed(preserve: &ElementId) {
-    let _ = trim_thread_local_storage_preserving(Some(preserve));
+pub(super) fn register_active_input(
+    window_id: WindowId,
+    id: &ElementId,
+    weak: Weak<RefCell<EditState>>,
+    cx: &mut App,
+) {
+    ensure_window_cleanup_hook(window_id, cx);
+    let key = (Some(window_id), id.clone());
+    let over_limit = ACTIVE_INPUTS.with(|inputs| {
+        let mut inputs = inputs.borrow_mut();
+        inputs.insert(key.clone(), weak);
+        inputs.len() > MAX_ACTIVE_INPUT_STATES
+    });
+    if over_limit {
+        let _ = trim_active_inputs_preserving(Some(&key));
+    }
+}
+
+pub(super) fn unregister_active_input(
+    window_id: Option<WindowId>,
+    id: &ElementId,
+    edit_state: &Rc<RefCell<EditState>>,
+) {
+    let key = (window_id, id.clone());
+    ACTIVE_INPUTS.with(|inputs| {
+        let mut inputs = inputs.borrow_mut();
+        if let Some(existing) = inputs.get(&key)
+            && Weak::ptr_eq(existing, &Rc::downgrade(edit_state))
+        {
+            inputs.remove(&key);
+        }
+    });
 }
 
 /// Convert a keystroke to an insertable character, explicitly handling the
@@ -148,53 +111,42 @@ pub(super) fn keystroke_to_char(keystroke: &Keystroke) -> Option<char> {
 /// Returns true if any `Input` component is currently in editing mode.
 /// Useful for parent views that need to suppress keybindings during text entry.
 pub fn is_input_editing() -> bool {
-    EDIT_STATES.with(|states| states.borrow().values().any(|state| state.borrow().editing))
+    ACTIVE_INPUTS.with(|inputs| {
+        let mut inputs = inputs.borrow_mut();
+        inputs.retain(|_, weak| weak.strong_count() > 0);
+        inputs
+            .values()
+            .any(|weak| weak.upgrade().is_some_and(|rc| rc.borrow().editing))
+    })
 }
 
-/// Get the current count of stored input states.
+/// Get the current count of tracked active input states.
 ///
-/// Useful for debugging memory leaks. If this number grows beyond
-/// `MAX_THREAD_LOCAL_INPUT_STATES`, older entries will be automatically evicted.
+/// Useful for debugging memory leaks. Dead entries whose keyed entities have
+/// been released are pruned automatically before counting.
 ///
 /// # Returns
-/// A tuple of (`focus_handle_count`, `edit_state_count`)
+/// A tuple of (`focus_handle_count`, `edit_state_count`, `text_origin_count`)
 pub fn input_state_count() -> (usize, usize, usize) {
-    let _ = trim_thread_local_storage();
-    let focus_count = FOCUS_HANDLES.with(|handles| handles.borrow().len());
-    let edit_count = EDIT_STATES.with(|states| states.borrow().len());
-    let origins_count = TEXT_ORIGINS.with(|origins| origins.borrow().len());
-    (focus_count, edit_count, origins_count)
+    let _ = trim_active_inputs_preserving(None);
+    let count = ACTIVE_INPUTS.with(|inputs| inputs.borrow().len());
+    (count, count, count)
 }
 
-/// Clear all input states.
-///
-/// This removes all thread-local state for all Input components.
-/// Use with caution - this will reset all input editing state.
+/// Clear all tracked active input states.
 pub fn clear_all_input_states() {
-    FOCUS_HANDLES.with(|handles| {
-        handles.borrow_mut().clear();
-    });
-    EDIT_STATES.with(|states| {
-        states.borrow_mut().clear();
-    });
-    FOCUS_SUBS.with(|subs| {
-        subs.borrow_mut().clear();
-    });
-    TEXT_ORIGINS.with(|origins| {
-        origins.borrow_mut().clear();
-    });
-    INPUT_ENTITIES.with(|entities| {
-        entities.borrow_mut().clear();
+    ACTIVE_INPUTS.with(|inputs| {
+        inputs.borrow_mut().clear();
     });
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        EDIT_STATES, MAX_THREAD_LOCAL_INPUT_STATES, TEXT_ORIGINS, clear_all_input_states,
-        input_state_count, is_input_editing, keystroke_to_char, trim_thread_local_storage,
+        ACTIVE_INPUTS, MAX_ACTIVE_INPUT_STATES, clear_all_input_states, input_state_count,
+        is_input_editing, keystroke_to_char, trim_active_inputs_preserving,
     };
-    use gpui::{ElementId, Keystroke, Modifiers, SharedString};
+    use gpui::{ElementId, Keystroke, Modifiers, SharedString, WindowId};
     use std::cell::RefCell;
     use std::rc::Rc;
 
@@ -209,27 +161,39 @@ mod tests {
     }
 
     #[test]
-    fn test_text_origins_trimmed() {
-        // Fill TEXT_ORIGINS beyond the limit
-        TEXT_ORIGINS.with(|origins| {
-            let mut origins = origins.borrow_mut();
-            origins.clear();
-            for i in 0..=MAX_THREAD_LOCAL_INPUT_STATES {
-                origins.insert(
-                    ElementId::Name(SharedString::from(format!("origin-{i}"))),
-                    i as f32,
+    fn dropped_weak_entries_are_pruned_on_trim_and_count() {
+        clear_all_input_states();
+        let live_state = Rc::new(RefCell::new(super::super::EditState::new("live")));
+        {
+            let dead_state = Rc::new(RefCell::new(super::super::EditState::new("dead")));
+            ACTIVE_INPUTS.with(|inputs| {
+                let mut inputs = inputs.borrow_mut();
+                inputs.insert(
+                    (
+                        Some(WindowId::from(1)),
+                        ElementId::Name(SharedString::from("dead-input")),
+                    ),
+                    Rc::downgrade(&dead_state),
                 );
-            }
-        });
+                inputs.insert(
+                    (
+                        Some(WindowId::from(2)),
+                        ElementId::Name(SharedString::from("live-input")),
+                    ),
+                    Rc::downgrade(&live_state),
+                );
+            });
+        }
 
-        let (_, _, evicted) = trim_thread_local_storage();
-        assert!(evicted > 0, "TEXT_ORIGINS should have been trimmed");
+        let evicted = trim_active_inputs_preserving(None);
+        assert_eq!(evicted, 1);
+        assert_eq!(input_state_count(), (1, 1, 1));
+        assert!(is_input_editing());
 
-        let count = TEXT_ORIGINS.with(|origins| origins.borrow().len());
-        assert!(
-            count <= MAX_THREAD_LOCAL_INPUT_STATES,
-            "TEXT_ORIGINS count {count} should be <= {MAX_THREAD_LOCAL_INPUT_STATES}"
-        );
+        drop(live_state);
+        assert!(!is_input_editing());
+        assert_eq!(input_state_count(), (0, 0, 0));
+        clear_all_input_states();
     }
 
     #[test]
@@ -247,29 +211,39 @@ mod tests {
         clear_all_input_states();
         assert!(!is_input_editing());
 
-        EDIT_STATES.with(|states| {
-            let mut states = states.borrow_mut();
-            states.insert(
-                ElementId::Name(SharedString::from("test-edit")),
-                Rc::new(RefCell::new(super::super::EditState::new("x"))),
+        let state = Rc::new(RefCell::new(super::super::EditState::new("x")));
+        ACTIVE_INPUTS.with(|inputs| {
+            inputs.borrow_mut().insert(
+                (
+                    Some(WindowId::from(1)),
+                    ElementId::Name(SharedString::from("test-edit")),
+                ),
+                Rc::downgrade(&state),
             );
         });
         assert!(is_input_editing());
+
+        state.borrow_mut().editing = false;
+        assert!(!is_input_editing());
         clear_all_input_states();
     }
 
     #[test]
-    fn input_state_count_trims_all_maps() {
+    fn input_state_count_tracks_live_entries() {
         clear_all_input_states();
-        TEXT_ORIGINS.with(|origins| {
-            origins
-                .borrow_mut()
-                .insert(ElementId::Name(SharedString::from("count-test")), 42.0);
+        assert_eq!(input_state_count(), (0, 0, 0));
+
+        let state = Rc::new(RefCell::new(super::super::EditState::default()));
+        ACTIVE_INPUTS.with(|inputs| {
+            inputs.borrow_mut().insert(
+                (
+                    Some(WindowId::from(1)),
+                    ElementId::Name(SharedString::from("count-test")),
+                ),
+                Rc::downgrade(&state),
+            );
         });
-        let (focus, edit, origins) = input_state_count();
-        assert_eq!(focus, 0);
-        assert_eq!(edit, 0);
-        assert_eq!(origins, 1);
+        assert_eq!(input_state_count(), (1, 1, 1));
         clear_all_input_states();
     }
 
@@ -277,42 +251,38 @@ mod tests {
     fn bounded_eviction_preserves_current_id_over_1200_ephemeral_inputs() {
         clear_all_input_states();
 
-        let total = MAX_THREAD_LOCAL_INPUT_STATES + 250;
-        let mut last_id = ElementId::Name(SharedString::from("ephemeral-0"));
+        let total = MAX_ACTIVE_INPUT_STATES + 250;
+        let window_id = WindowId::from(42);
+        let mut live_states = Vec::with_capacity(total);
+        let mut last_key = (
+            Some(window_id),
+            ElementId::Name(SharedString::from("ephemeral-0")),
+        );
+
         for i in 0..total {
-            let id = ElementId::Name(SharedString::from(format!("ephemeral-{i}")));
-            EDIT_STATES.with(|states| {
-                states.borrow_mut().insert(
-                    id.clone(),
-                    Rc::new(RefCell::new(super::super::EditState::default())),
-                );
+            let key = (
+                Some(window_id),
+                ElementId::Name(SharedString::from(format!("ephemeral-{i}"))),
+            );
+            let state = Rc::new(RefCell::new(super::super::EditState::default()));
+            ACTIVE_INPUTS.with(|inputs| {
+                inputs.borrow_mut().insert(key.clone(), Rc::downgrade(&state));
             });
-            TEXT_ORIGINS.with(|origins| {
-                origins.borrow_mut().insert(id.clone(), i as f32);
-            });
-            super::trim_input_storage_if_needed(&id);
+            live_states.push(state);
+            let _ = trim_active_inputs_preserving(Some(&key));
 
             assert!(
-                EDIT_STATES.with(|s| s.borrow().contains_key(&id)),
-                "currently rendered id {id} must not be evicted"
+                ACTIVE_INPUTS.with(|s| s.borrow().contains_key(&key)),
+                "currently rendered key {key:?} must not be evicted"
             );
             assert!(
-                TEXT_ORIGINS.with(|o| o.borrow().contains_key(&id)),
-                "currently rendered origin {id} must not be evicted"
+                ACTIVE_INPUTS.with(|s| s.borrow().len()) <= MAX_ACTIVE_INPUT_STATES,
+                "ACTIVE_INPUTS must remain bounded"
             );
-            assert!(
-                EDIT_STATES.with(|s| s.borrow().len()) <= MAX_THREAD_LOCAL_INPUT_STATES,
-                "EDIT_STATES must remain bounded"
-            );
-            assert!(
-                TEXT_ORIGINS.with(|o| o.borrow().len()) <= MAX_THREAD_LOCAL_INPUT_STATES,
-                "TEXT_ORIGINS must remain bounded"
-            );
-            last_id = id;
+            last_key = key;
         }
 
-        assert!(EDIT_STATES.with(|s| s.borrow().contains_key(&last_id)));
-        assert!(TEXT_ORIGINS.with(|o| o.borrow().contains_key(&last_id)));
+        assert!(ACTIVE_INPUTS.with(|s| s.borrow().contains_key(&last_key)));
         clear_all_input_states();
     }
 }

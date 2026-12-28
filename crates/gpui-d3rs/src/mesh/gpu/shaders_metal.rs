@@ -115,11 +115,22 @@ float isoline_alpha(float value, float step, float width) {
     return 1.0 - smoothstep(half_width, half_width + phase_per_pixel, distance);
 }
 
-fragment float4 mesh_fragment(Out input [[stage_in]], constant Uniforms& uniforms [[buffer(1)]]) {
+float3 sample_lut(const device float4* lut, float t) {
+    float pos = clamp(t, 0.0f, 1.0f) * 255.0f;
+    uint lo = min(uint(pos), 254u);
+    float frac = pos - float(lo);
+    return mix(lut[lo].rgb, lut[lo + 1u].rgb, frac);
+}
+
+fragment float4 mesh_fragment(
+    Out input [[stage_in]],
+    constant Uniforms& uniforms [[buffer(1)]],
+    const device float4* lut [[buffer(2)]]) {
     if (isnan(input.value) || isinf(input.value)) discard_fragment();
     float t = clamp((input.value - uniforms.range.x) / max(uniforms.range.y - uniforms.range.x, 1e-6), 0.0, 1.0);
+    float3 base = uniforms.range.z < 0.0 ? sample_lut(lut, t) : colormap(t, uniforms.range.z);
     float line = isoline_alpha(t, uniforms.range.w, uniforms.style.x);
-    return float4(mix(colormap(t, uniforms.range.z), float3(0.08,0.10,0.14), line), 1.0);
+    return float4(mix(base, float3(0.08,0.10,0.14), line), 1.0);
 }
 
 fragment float4 mesh_line_fragment(Out _input [[stage_in]], constant Uniforms& uniforms [[buffer(1)]]) {

@@ -25,36 +25,7 @@ use gpui::{
     AnyElement, App, Div, ElementId, FocusHandle, Rgba, SharedString, Stateful, Window, div, px,
 };
 use gpui_design::DesignSystem;
-use rustc_hash::FxHashMap;
-use std::cell::RefCell;
 use std::sync::Arc;
-
-thread_local! {
-    static VISUALLY_HIDDEN_FOCUS_HANDLES: RefCell<FxHashMap<ElementId, FocusHandle>> =
-        RefCell::new(FxHashMap::default());
-}
-
-/// Cap for retained focus handles; guards against unbounded growth.
-const MAX_VISUALLY_HIDDEN_FOCUS_HANDLES: usize = 1024;
-
-fn visually_hidden_focus_handle(id: &ElementId, cx: &mut App) -> FocusHandle {
-    VISUALLY_HIDDEN_FOCUS_HANDLES.with(|handles| {
-        let mut handles = handles.borrow_mut();
-        if let Some(handle) = handles.get(id) {
-            return handle.clone();
-        }
-        while handles.len() >= MAX_VISUALLY_HIDDEN_FOCUS_HANDLES {
-            if let Some(key) = handles.keys().next().cloned() {
-                handles.remove(&key);
-            } else {
-                break;
-            }
-        }
-        let handle = cx.focus_handle();
-        handles.insert(id.clone(), handle.clone());
-        handle
-    })
-}
 
 /// Theme colors for visually hidden content styling.
 #[derive(Debug, Clone, ComponentTheme)]
@@ -190,7 +161,7 @@ impl VisuallyHidden {
 }
 
 impl RenderOnce for VisuallyHidden {
-    fn render(mut self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
+    fn render(mut self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         cx.register_accessible(AccessibilityNode {
             element_id: self.id.clone(),
             label: self.aria_label.clone().unwrap_or_default(),
@@ -198,9 +169,16 @@ impl RenderOnce for VisuallyHidden {
         });
 
         let design = crate::design::resolve_design(self.design.clone(), cx);
-        let focus_handle = self
-            .focusable
-            .then(|| visually_hidden_focus_handle(&self.id, cx));
+        let focus_handle = self.focusable.then(|| {
+            window
+                .use_keyed_state(
+                    ElementId::from((self.id.clone(), "visually-hidden-focus")),
+                    cx,
+                    |_, cx| cx.focus_handle(),
+                )
+                .read(cx)
+                .clone()
+        });
         let global_theme = cx.theme();
         let theme = self
             .theme

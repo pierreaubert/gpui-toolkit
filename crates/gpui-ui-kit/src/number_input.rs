@@ -15,35 +15,27 @@
 //! The component handles its own editing state internally - just provide
 //! an `on_change` callback to receive value updates.
 //!
-//! # Thread-Local State Pattern
+//! # Retained State Pattern
 //!
-//! This component uses `thread_local!` storage to persist focus handles and
-//! edit state across renders. This is necessary because GPUI's `RenderOnce`
-//! components are recreated on each render, but we need state to persist:
+//! This component persists focus handles and edit state per window and view
+//! via `window.use_keyed_state`, so concurrent windows with identical element
+//! IDs stay isolated and state is released automatically on unmount or window
+//! close.
 //!
-//! - **Focus handles**: Must be the same instance across renders or focus is lost
-//! - **Edit state**: Cursor position, text, and selection must persist during editing
-//!
-//! ## Memory Considerations
-//!
-//! The thread-local `HashMap` entries grow as new element IDs are used and are
-//! never automatically cleaned up. For most applications this is fine because:
-//! - Element IDs are typically static or part of a bounded set
-//! - The stored data is small (`FocusHandle`, `EditState`)
-//!
-//! If you have dynamic element IDs (e.g., from a virtualized list), consider:
-//! 1. Using a stable ID scheme that reuses IDs
-//! 2. Calling `cleanup_number_input_state(id)` when components are removed
+//! For parent views that need a window-free check of whether any `NumberInput`
+//! is currently being edited, [`is_number_input_editing`] queries a weak
+//! registry of live mounted controls.
 //!
 //! ## Cleanup Function
 //!
-//! To manually clean up state for a removed element:
+//! To manually clear active-editor tracking for a removed element:
 //! ```rust,ignore
 //! cleanup_number_input_state(&element_id);
 //! ```
 
 use crate::accessibility::{
-    AccessibilityExt, AccessibilityNode, AriaProps, AriaRole, AriaState, apply_native_accessibility,
+    AccessibilityExt, AccessibilityNode, AccessibilityScope, AriaProps, AriaRole, AriaState,
+    apply_native_accessibility,
 };
 use crate::theme::ThemeExt;
 use gpui::prelude::{
@@ -51,43 +43,22 @@ use gpui::prelude::{
     StatefulInteractiveElement, Styled,
 };
 use gpui::{
-    AnyElement, App, AppContext, Bounds, ClipboardItem, Context, DispatchPhase, Element, ElementId,
+    AnyElement, App, Bounds, ClipboardItem, Context, DispatchPhase, Element, ElementId,
     Entity, FocusHandle, FontWeight, GlobalElementId, InspectorElementId, KeyDownEvent, LayoutId,
     MouseButton, MouseDownEvent, MouseUpEvent, Pixels, Render, ScrollDelta, ScrollWheelEvent,
-    SharedString, Subscription, WeakEntity, Window, WindowId, div, px,
+    SharedString, Subscription, Window, WindowId, div, px,
 };
 use gpui_design::DesignSystem;
-use rustc_hash::FxHashMap;
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::Arc;
-
-thread_local! {
-    static NUMBER_INPUT_FOCUS_HANDLES: RefCell<FxHashMap<ElementId, FocusHandle>> = RefCell::new(FxHashMap::default());
-}
-thread_local! {
-    static NUMBER_INPUT_EDIT_STATES: RefCell<FxHashMap<ElementId, Rc<RefCell<NumberEditState>>>> = RefCell::new(FxHashMap::default());
-}
-thread_local! {
-    static NUMBER_INPUT_FOCUS_SUBS: RefCell<FxHashMap<ElementId, (WindowId, Subscription)>> = RefCell::new(FxHashMap::default());
-}
-thread_local! {
-    static NUMBER_INPUT_TEXT_ORIGINS: RefCell<FxHashMap<ElementId, f32>> = RefCell::new(FxHashMap::default());
-}
-thread_local! {
-    // Cached render entities so repeated renders reuse the same GPUI entity.
-    // Stored as weak references so the entities can be dropped when no longer
-    // referenced by the element tree, avoiding leaked-handle panics in tests.
-    static NUMBER_INPUT_ENTITIES: RefCell<FxHashMap<ElementId, WeakEntity<NumberInputEntity>>> =
-        RefCell::new(FxHashMap::default());
-}
 
 mod misc;
 mod number_edit_state;
 mod number_input_size;
 mod types;
 
-use misc::{keystroke_to_char, trim_number_input_storage_if_needed};
+use misc::{keystroke_to_char, register_active_number_input, unregister_active_number_input};
 pub use misc::{cleanup_number_input_state, is_number_input_editing};
 use number_edit_state::NumberEditState;
 pub use number_input_size::NumberInputSize;
@@ -690,13 +661,13 @@ impl Render for NumberInputEntity {
         let native_props = AriaProps::with_role(props.aria_role.unwrap_or(AriaRole::Spinbutton))
             .maybe_state(props.disabled, AriaState::Disabled)
             .value_range(props.value, props.min, props.max);
-        cx.register_accessible(AccessibilityNode {
+        let spinbutton_node = AccessibilityNode {
             element_id: props.id.clone(),
             label: effective_label.clone(),
             props: AriaProps::with_role(props.aria_role.unwrap_or(AriaRole::Spinbutton))
                 .maybe_state(props.disabled, AriaState::Disabled)
                 .value_range(props.value, props.min, props.max),
-        });
+        };
 
         let global_theme = cx.theme();
         let default_theme = NumberInputTheme::from(global_theme);
@@ -930,7 +901,7 @@ impl Render for NumberInputEntity {
 
         input_row = input_row.child(inc_button);
 
-        container.child(input_row)
+        AccessibilityScope::new(cx.entity_id(), container.child(input_row)).node(spinbutton_node)
     }
 }
 
@@ -939,9 +910,21 @@ pub struct NumberInputEntity {
     props: NumberInput,
     focus_handle: FocusHandle,
     edit_state: Rc<RefCell<NumberEditState>>,
+    focus_sub: Option<(WindowId, Subscription)>,
+    registered_window_id: Option<WindowId>,
     hovered_dec: bool,
     hovered_inc: bool,
     label: Option<SharedString>,
+}
+
+impl Drop for NumberInputEntity {
+    fn drop(&mut self) {
+        unregister_active_number_input(
+            self.registered_window_id,
+            &self.props.id,
+            &self.edit_state,
+        );
+    }
 }
 
 struct NumberInputElement {
@@ -1026,88 +1009,73 @@ impl IntoElement for NumberInputElement {
 impl RenderOnce for NumberInput {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let id = self.id.clone();
-        let mut inserted = false;
-        let focus_handle = self.focus_handle.clone().unwrap_or_else(|| {
-            NUMBER_INPUT_FOCUS_HANDLES.with(|handles| {
-                let mut handles = handles.borrow_mut();
-                handles
-                    .entry(id.clone())
-                    .or_insert_with(|| {
-                        inserted = true;
-                        cx.focus_handle()
-                    })
-                    .clone()
-            })
-        });
-        let edit_state = NUMBER_INPUT_EDIT_STATES.with(|states| {
-            let mut states = states.borrow_mut();
-            states
-                .entry(id.clone())
-                .or_insert_with(|| {
-                    inserted = true;
-                    Rc::new(RefCell::new(NumberEditState::default()))
-                })
-                .clone()
-        });
-
-        let entity: Entity<NumberInputEntity> = NUMBER_INPUT_ENTITIES.with(|map| {
-            let mut map = map.borrow_mut();
-            if let Some(weak) = map.get(&id)
-                && let Some(entity) = weak.upgrade()
-            {
-                return entity;
-            }
-            let entity = cx.new(|_cx| NumberInputEntity {
-                props: NumberInput::new(id.clone()),
-                focus_handle: focus_handle.clone(),
-                edit_state: edit_state.clone(),
-                hovered_dec: false,
-                hovered_inc: false,
-                label: None,
-            });
-            map.insert(id.clone(), entity.downgrade());
-            inserted = true;
-            entity
-        });
-
-        // Register a focus-out subscription once per element id. The
-        // subscription weakly references the entity so it can call the current
-        // blur handler without capturing a fresh closure each render.
-        // Replace the subscription on every render so an element moved to a
-        // different window cannot retain the old window's blur listener.
-        // Replacing the map entry drops the old subscription.
         let window_id = window.window_handle().window_id();
-        NUMBER_INPUT_FOCUS_SUBS.with(|subs| {
-            let mut subs = subs.borrow_mut();
-            let needs_sub = subs
-                .get(&id)
-                .is_none_or(|(stored_wid, _)| *stored_wid != window_id);
-            if needs_sub {
-                let entity_weak = entity.downgrade();
-                let sub = window.on_focus_out(&focus_handle, cx, move |_event, window, cx| {
-                    if let Some(entity) = entity_weak.upgrade() {
-                        entity.update(cx, |model, cx| {
-                            model.handle_blur(window, cx);
-                        });
-                    }
-                });
-                subs.insert(id.clone(), (window_id, sub));
-                inserted = true;
+        let explicit_focus = self.focus_handle.clone();
+        let init_id = id.clone();
+        let init_focus = explicit_focus.clone();
+
+        let entity: Entity<NumberInputEntity> = window.use_keyed_state(
+            ElementId::from((id.clone(), "number-input-state")),
+            cx,
+            move |_window, cx| {
+                let entity_id = cx.entity_id();
+                cx.on_release(move |_, cx| {
+                    cx.clear_accessible_entity(entity_id);
+                })
+                .detach();
+                let focus_handle = init_focus.unwrap_or_else(|| cx.focus_handle());
+                NumberInputEntity {
+                    props: NumberInput::new(init_id),
+                    focus_handle,
+                    edit_state: Rc::new(RefCell::new(NumberEditState::default())),
+                    focus_sub: None,
+                    registered_window_id: Some(window_id),
+                    hovered_dec: false,
+                    hovered_inc: false,
+                    label: None,
+                }
+            },
+        );
+
+        let (focus_handle, edit_state, needs_sub) = entity.update(cx, |model, _cx| {
+            if let Some(ref fh) = explicit_focus
+                && model.focus_handle != *fh
+            {
+                model.focus_handle = fh.clone();
+                model.focus_sub = None;
             }
-        });
-
-        if inserted {
-            trim_number_input_storage_if_needed(&id);
-        }
-
-        entity.update(cx, |model, _cx| {
             if model.props.label != self.label {
                 model.label.clone_from(&self.label);
             }
-            model.focus_handle = focus_handle.clone();
-            model.edit_state = edit_state;
             model.props = self;
+            model.registered_window_id = Some(window_id);
+            let needs_sub = model
+                .focus_sub
+                .as_ref()
+                .is_none_or(|(stored_wid, _)| *stored_wid != window_id);
+            (
+                model.focus_handle.clone(),
+                model.edit_state.clone(),
+                needs_sub,
+            )
         });
+
+        if needs_sub {
+            let entity_weak = entity.downgrade();
+            let sub = window.on_focus_out(&focus_handle, cx, move |_event, window, cx| {
+                if let Some(entity) = entity_weak.upgrade() {
+                    entity.update(cx, |model, cx| {
+                        model.handle_blur(window, cx);
+                    });
+                }
+            });
+            entity.update(cx, |model, _cx| {
+                model.focus_sub = Some((window_id, sub));
+            });
+        }
+
+        register_active_number_input(window_id, &id, Rc::downgrade(&edit_state), cx);
+
         NumberInputElement {
             child: entity.clone().into_any_element(),
             focus_handle,

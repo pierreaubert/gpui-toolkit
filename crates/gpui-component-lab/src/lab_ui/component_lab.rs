@@ -96,21 +96,22 @@ use gpui_showcase::showcase::{Showcase, ShowcaseSection};
 use gpui_ui_kit::qr::AnimatedQrCode;
 use gpui_ui_kit::theme::ThemeExt;
 use gpui_ui_kit::{
-    Accordion, AccordionItem, Alert, AspectRatio, AspectRatioPreset, Avatar, AvatarGroup,
-    AvatarShape, AvatarSize, AvatarStatus, Badge, BadgeDot, BadgeSize, BadgeVariant,
-    BreadcrumbItem, Breadcrumbs, Button, ButtonSet, ButtonSetOption, ButtonSize, ButtonVariant,
-    Card, Center, Checkbox, CheckboxSize, CircularProgress, Code, Color, ColorPickerView, Column,
-    CommandItem, CommandPalette, ConfirmDialog, ContextMenu, DesignSystem, DesignSystemState,
-    Dialog, DialogSize, Divider, DragItem, DragList, EmptyState, FocusDirection, FocusGroup, Grid,
-    HStack, Heading, IconButton, IconButtonSize, ImageView, InlineAlert, Input, InputSize,
-    KeyboardShortcutLabel, KeyboardShortcutSize, Link, LoadingDots, LoadingOverlay, Menu, MenuBar,
-    MenuBarItem, MenuItem, Notification, NumberInput, NumberInputSize, PaneDivider, Popover, Port,
-    PortDirection, Position, Progress, ProgressSize, QrCode, Resizable, ResizableHandle, SearchBar,
-    SearchBarSize, Select, SelectOption, SelectSize, SettingsForm, SettingsRow, Sidebar, Slider,
-    Spacer, Spinner, SpinnerSize, SplitDirection, SplitPane, StackSpacing, StatusBar,
-    StepIndicator, StepIndicatorSize, StepItem, StepItemStatus, StepOrientation, StepStatus,
-    TabItem, Table, Tabs, Tag, Text, TextSize, TextWeight, Toast, ToastContainer, ToastPosition,
-    Toggle, ToggleSize, ToggleStyle, Toolbar, ToolbarItem, Tooltip, TreeNode, TreeView, VStack,
+    AccessibilityExt, AccessibilityScope, Accordion, AccordionItem, Alert, AspectRatio,
+    AspectRatioPreset, Avatar, AvatarGroup, AvatarShape, AvatarSize, AvatarStatus, Badge,
+    BadgeDot, BadgeSize, BadgeVariant, BreadcrumbItem, Breadcrumbs, Button, ButtonSet,
+    ButtonSetOption, ButtonSize, ButtonVariant, Card, Center, Checkbox, CheckboxSize,
+    CircularProgress, Code, Color, ColorPickerView, Column, CommandItem, CommandPalette,
+    ConfirmDialog, ContextMenu, DesignSystem, DesignSystemState, Dialog, DialogSize, Divider,
+    DragItem, DragList, EmptyState, FocusDirection, FocusGroup, Grid, HStack, Heading, IconButton,
+    IconButtonSize, ImageView, InlineAlert, Input, InputSize, KeyboardShortcutLabel,
+    KeyboardShortcutSize, Link, LoadingDots, LoadingOverlay, Menu, MenuBar, MenuBarItem, MenuItem,
+    Notification, NumberInput, NumberInputSize, PaneDivider, Popover, Port, PortDirection, Position,
+    Progress, ProgressSize, QrCode, Resizable, ResizableHandle, SearchBar, SearchBarSize, Select,
+    SelectOption, SelectSize, SettingsForm, SettingsRow, Sidebar, Slider, Spacer, Spinner,
+    SpinnerSize, SplitDirection, SplitPane, StackSpacing, StatusBar, StepIndicator,
+    StepIndicatorSize, StepItem, StepItemStatus, StepOrientation, StepStatus, TabItem, Table,
+    Tabs, Tag, Text, TextSize, TextWeight, Toast, ToastContainer, ToastPosition, Toggle,
+    ToggleSize, ToggleStyle, Toolbar, ToolbarItem, Tooltip, TreeNode, TreeView, VStack,
     VisuallyHidden, WithTooltip, Wizard, WizardHeader, WizardNavigation, WizardVariant,
     WorkflowCanvas, WorkflowNode, WorkflowNodeData,
 };
@@ -657,11 +658,16 @@ impl ComponentLab {
         let prop_strings = Self::build_prop_strings_for(&registry, &documents, &story_ids);
 
         let entity = cx.entity().clone();
+        let entity_id = entity.entity_id();
+        cx.on_release(move |_, cx| {
+            cx.clear_accessible_entity(entity_id);
+        })
+        .detach();
         let parent = entity.downgrade();
-        let sidebar_entity = cx.new(|_cx| LabSidebar::new(parent.clone()));
-        let toolbar_entity = cx.new(|_cx| LabToolbar::new(parent.clone()));
-        let controls_panel_entity = cx.new(|_cx| LabControlsPanel::new(parent.clone()));
-        let preview_area_entity = cx.new(|_cx| LabPreviewArea::new(parent.clone()));
+        let sidebar_entity = cx.new(|cx| LabSidebar::new(parent.clone(), cx));
+        let toolbar_entity = cx.new(|cx| LabToolbar::new(parent.clone(), cx));
+        let controls_panel_entity = cx.new(|cx| LabControlsPanel::new(parent.clone(), cx));
+        let preview_area_entity = cx.new(|cx| LabPreviewArea::new(parent.clone(), cx));
 
         let mut lab = Self {
             registry,
@@ -1098,20 +1104,32 @@ impl ComponentLab {
         self.stateful_preview = match self.selected_story_id.as_str() {
             "ui-kit.color-picker" => {
                 let label = text_prop(self.selected_story(), "label", "Color");
-                Some(StatefulPreview::ColorPicker(cx.new(|_| {
-                    ColorPickerView::new(label, Color::from_hex(0x3b82f6))
-                })))
+                let picker = cx.new(|_| ColorPickerView::new(label, Color::from_hex(0x3b82f6)));
+                let picker_id = picker.entity_id();
+                cx.observe_release(&picker, move |_, _, cx| {
+                    cx.clear_accessible_entity(picker_id);
+                })
+                .detach();
+                Some(StatefulPreview::ColorPicker(picker))
             }
             "ui-kit.animated-qr-code" => {
-                Some(StatefulPreview::AnimatedQrCode(cx.new(|cx| {
-                    AnimatedQrCode::new("https://sotf.dev/lab", px(48.0), cx)
-                })))
+                let qr = cx.new(|cx| AnimatedQrCode::new("https://sotf.dev/lab", px(48.0), cx));
+                let qr_id = qr.entity_id();
+                cx.observe_release(&qr, move |_, _, cx| {
+                    cx.clear_accessible_entity(qr_id);
+                })
+                .detach();
+                Some(StatefulPreview::AnimatedQrCode(qr))
             }
             "ui-kit.workflow-canvas" => {
                 let label = text_prop(self.selected_story(), "label", "Workflow");
-                Some(StatefulPreview::WorkflowCanvas(cx.new(|cx| {
-                    WorkflowCanvas::with_graph(sample_workflow_graph(label), cx)
-                })))
+                let canvas = cx.new(|cx| WorkflowCanvas::with_graph(sample_workflow_graph(label), cx));
+                let canvas_id = canvas.entity_id();
+                cx.observe_release(&canvas, move |_, _, cx| {
+                    cx.clear_accessible_entity(canvas_id);
+                })
+                .detach();
+                Some(StatefulPreview::WorkflowCanvas(canvas))
             }
             "ui-kit.showcase-component" => {
                 Some(StatefulPreview::Showcase(cx.new(|cx| {
@@ -4928,32 +4946,35 @@ impl Render for ComponentLab {
             let story = self.selected_story();
             let design = design_for_theme_preset(self.selected_theme_preset());
             let constraints = self.layout_constraints;
-            let result = div()
-                .id("gpui-component-lab-visual-capture")
-                .size_full()
-                .flex()
-                .bg(theme.background)
-                .text_color(theme.text_primary)
-                .child(
-                    apply_preview_builder_style(
-                        div()
-                            .id("gpui-component-lab-visual-capture-surface")
-                            .size_full()
-                            .flex()
-                            .gap(px(constraints.gap)),
-                        constraints,
-                        theme,
-                    )
-                    .p(px(constraints.padding))
-                    .child(self.render_story_preview(
-                        story,
-                        "visual-capture",
-                        false,
-                        design,
-                        cx,
-                    )),
-                )
-                .into_any_element();
+            let result = AccessibilityScope::new(
+                cx.entity_id(),
+                div()
+                    .id("gpui-component-lab-visual-capture")
+                    .size_full()
+                    .flex()
+                    .bg(theme.background)
+                    .text_color(theme.text_primary)
+                    .child(
+                        apply_preview_builder_style(
+                            div()
+                                .id("gpui-component-lab-visual-capture-surface")
+                                .size_full()
+                                .flex()
+                                .gap(px(constraints.gap)),
+                            constraints,
+                            theme,
+                        )
+                        .p(px(constraints.padding))
+                        .child(self.render_story_preview(
+                            story,
+                            "visual-capture",
+                            false,
+                            design,
+                            cx,
+                        )),
+                    ),
+            )
+            .into_any_element();
             if sampling_enabled {
                 self.last_render_alloc = self.record_sample("visual-capture-render");
             }
@@ -5127,11 +5148,12 @@ impl Render for ComponentLab {
         if sampling_enabled {
             self.last_render_alloc = self.record_sample("render");
         }
-        if self.show_alloc_overlay {
+        let result = if self.show_alloc_overlay {
             result.child(self.render_alloc_overlay(cx)).into_any_element()
         } else {
             result.into_any_element()
-        }
+        };
+        AccessibilityScope::new(cx.entity_id(), result).into_any_element()
     }
 }
 
@@ -5150,7 +5172,12 @@ struct LabSidebar {
 }
 
 impl LabSidebar {
-    fn new(parent: WeakEntity<ComponentLab>) -> Self {
+    fn new(parent: WeakEntity<ComponentLab>, cx: &mut Context<Self>) -> Self {
+        let entity_id = cx.entity_id();
+        cx.on_release(move |_, cx| {
+            cx.clear_accessible_entity(entity_id);
+        })
+        .detach();
         Self {
             selected_story_id: String::new(),
             live_status: None,
@@ -5162,13 +5189,15 @@ impl LabSidebar {
 
 impl Render for LabSidebar {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        match self
+        let entity_id = cx.entity_id();
+        let body = match self
             .parent
             .update(cx, |parent, cx| parent.render_sidebar(cx))
         {
             Ok(element) => element,
             Err(_) => div().into_any_element(),
-        }
+        };
+        AccessibilityScope::new(entity_id, body)
     }
 }
 
@@ -5185,7 +5214,12 @@ struct LabToolbar {
 }
 
 impl LabToolbar {
-    fn new(parent: WeakEntity<ComponentLab>) -> Self {
+    fn new(parent: WeakEntity<ComponentLab>, cx: &mut Context<Self>) -> Self {
+        let entity_id = cx.entity_id();
+        cx.on_release(move |_, cx| {
+            cx.clear_accessible_entity(entity_id);
+        })
+        .detach();
         Self {
             story_id: String::new(),
             viewport_id: String::new(),
@@ -5198,13 +5232,15 @@ impl LabToolbar {
 
 impl Render for LabToolbar {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        match self
+        let entity_id = cx.entity_id();
+        let body = match self
             .parent
             .update(cx, |parent, cx| parent.render_toolbar(cx))
         {
             Ok(element) => element,
             Err(_) => div().into_any_element(),
-        }
+        };
+        AccessibilityScope::new(entity_id, body)
     }
 }
 
@@ -5221,7 +5257,12 @@ struct LabControlsPanel {
 }
 
 impl LabControlsPanel {
-    fn new(parent: WeakEntity<ComponentLab>) -> Self {
+    fn new(parent: WeakEntity<ComponentLab>, cx: &mut Context<Self>) -> Self {
+        let entity_id = cx.entity_id();
+        cx.on_release(move |_, cx| {
+            cx.clear_accessible_entity(entity_id);
+        })
+        .detach();
         Self {
             story_id: String::new(),
             story_revision: 0,
@@ -5234,13 +5275,15 @@ impl LabControlsPanel {
 
 impl Render for LabControlsPanel {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        match self
+        let entity_id = cx.entity_id();
+        let body = match self
             .parent
             .update(cx, |parent, cx| parent.render_controls_panel(cx))
         {
             Ok(element) => element,
             Err(_) => div().into_any_element(),
-        }
+        };
+        AccessibilityScope::new(entity_id, body)
     }
 }
 
@@ -5262,7 +5305,12 @@ struct LabPreviewArea {
 }
 
 impl LabPreviewArea {
-    fn new(parent: WeakEntity<ComponentLab>) -> Self {
+    fn new(parent: WeakEntity<ComponentLab>, cx: &mut Context<Self>) -> Self {
+        let entity_id = cx.entity_id();
+        cx.on_release(move |_, cx| {
+            cx.clear_accessible_entity(entity_id);
+        })
+        .detach();
         Self {
             story_id: String::new(),
             viewport_id: String::new(),
@@ -5280,12 +5328,14 @@ impl LabPreviewArea {
 
 impl Render for LabPreviewArea {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        match self
+        let entity_id = cx.entity_id();
+        let body = match self
             .parent
             .update(cx, |parent, cx| parent.render_preview_area(cx))
         {
             Ok(element) => element,
             Err(_) => div().into_any_element(),
-        }
+        };
+        AccessibilityScope::new(entity_id, body)
     }
 }

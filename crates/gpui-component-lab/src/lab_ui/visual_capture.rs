@@ -123,7 +123,7 @@ fn capture_component_lab_cases_macos(
     use gpui::{AnyWindowHandle, AppContext as _, HeadlessAppContext, Platform as _, px, size};
     use gpui_design::DesignSystemState;
     use gpui_macos::{MacPlatform, metal_renderer::MetalHeadlessRenderer};
-    use gpui_ui_kit::accessibility::AccessibilityTree;
+    use gpui_ui_kit::accessibility::{AccessibilityExt, AccessibilityTree};
     use gpui_ui_kit::spinner::freeze_visual_animations;
     use gpui_ui_kit::theme::{ThemeState, ThemeVariant};
     use std::sync::Arc;
@@ -176,7 +176,9 @@ fn capture_component_lab_cases_macos(
             let any_handle: AnyWindowHandle = handle.into();
             let capture_result = (|| -> Result<_> {
                 cx.update_window(any_handle, |_view, window, app| {
+                    app.begin_accessibility_frame();
                     let _ = window.draw(app);
+                    app.end_accessibility_frame();
                 })?;
                 cx.capture_screenshot(any_handle)
             })();
@@ -185,7 +187,9 @@ fn capture_component_lab_cases_macos(
                 entity_cx.notify();
             });
             let cleanup_draw_result = cx.update_window(any_handle, |_view, window, app| {
+                app.begin_accessibility_frame();
                 let _ = window.draw(app);
+                app.end_accessibility_frame();
             });
             let remove_result = cx.update_window(any_handle, |_view, window, _app| {
                 window.remove_window();

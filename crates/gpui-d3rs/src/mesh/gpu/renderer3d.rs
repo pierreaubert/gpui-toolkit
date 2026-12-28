@@ -299,6 +299,22 @@ fn cached_mesh_3d_pipelines(
                     },
                     count: None,
                 },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D1,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
             ],
         });
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -457,6 +473,8 @@ struct WgpuMesh3DResources {
     /// Last orientation-triad vertices uploaded; static cameras skip the
     /// queue write.
     triad_cache: BufferUploadCache,
+    lut_texture: wgpu::Texture,
+    lut_cache: BufferUploadCache,
     bind_group: wgpu::BindGroup,
     pipelines: Rc<WgpuMesh3DPipelines>,
     triad: wgpu::Buffer,
@@ -630,6 +648,8 @@ impl WgpuMesh3DResources {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
+        let (lut_texture, lut_view, lut_sampler) = create_3d_lut_resources(ctx);
+        let lut_bytes = (256 * 4) as u64;
         let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("mesh_3d_bind_group"),
             layout: &pipelines.bind_group_layout,
@@ -641,6 +661,14 @@ impl WgpuMesh3DResources {
                 wgpu::BindGroupEntry {
                     binding: 1,
                     resource: value_buffer.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::TextureView(&lut_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::Sampler(&lut_sampler),
                 },
             ],
         });
@@ -656,6 +684,8 @@ impl WgpuMesh3DResources {
             uniform,
             uniform_cache: BufferUploadCache::new(),
             triad_cache: BufferUploadCache::new(),
+            lut_texture,
+            lut_cache: BufferUploadCache::new(),
             bind_group,
             pipelines,
             triad,
@@ -675,6 +705,7 @@ impl WgpuMesh3DResources {
                 .saturating_add(edge_buffer_bytes)
                 .saturating_add(triad_buffer_bytes)
                 .saturating_add(uniform_buffer_bytes)
+                .saturating_add(lut_bytes)
                 .saturating_add(depth_bytes),
             depth_bytes,
             depth_texture,
@@ -745,6 +776,11 @@ impl WgpuMesh3DResources {
             .upload
             .as_ref()
             .is_some_and(|upload| upload.values_f32.is_some() || upload.cell_values_f32.is_some());
+        let colormap = if state.color.custom_lut.is_some() {
+            -1.0
+        } else {
+            state.color.colormap as f32
+        };
         let uniforms = Mesh3DUniforms {
             view_proj: camera.view_projection_matrix().to_cols_array_2d(),
             // `prepare_upload` deliberately rebases vertices around a local
@@ -759,7 +795,7 @@ impl WgpuMesh3DResources {
             .to_cols_array_2d(),
             light_dir: [0.35, 0.55, 0.75, 0.0],
             params: [
-                state.color.colormap as f32,
+                colormap,
                 u32::from(state.color.unlit) as f32,
                 0.3,
                 0.7,
@@ -788,7 +824,90 @@ impl WgpuMesh3DResources {
             ctx.queue
                 .write_buffer(&self.uniform, 0, bytemuck::bytes_of(&uniforms));
         }
+        if let Some(lut) = state.color.custom_lut.as_deref() {
+            let rgba = encode_3d_lut_rgba8(lut);
+            if self.lut_cache.needs_write(&rgba) {
+                write_3d_lut_texture(ctx, &self.lut_texture, &rgba);
+            }
+        }
     }
+}
+
+#[cfg(not(test))]
+fn encode_3d_lut_rgba8(lut: &super::MeshColorLut) -> [u8; 256 * 4] {
+    let mut bytes = [0u8; 256 * 4];
+    for (i, rgba) in lut.iter().enumerate() {
+        let base = i * 4;
+        for c in 0..4 {
+            let v = if rgba[c].is_finite() {
+                rgba[c].clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            bytes[base + c] = (v * 255.0).round() as u8;
+        }
+    }
+    bytes
+}
+
+#[cfg(not(test))]
+fn write_3d_lut_texture(
+    ctx: &gpui_wgpu::WgpuContext,
+    texture: &wgpu::Texture,
+    rgba: &[u8; 256 * 4],
+) {
+    ctx.queue.write_texture(
+        wgpu::TexelCopyTextureInfo {
+            texture,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        rgba,
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(256 * 4),
+            rows_per_image: Some(1),
+        },
+        wgpu::Extent3d {
+            width: 256,
+            height: 1,
+            depth_or_array_layers: 1,
+        },
+    );
+}
+
+#[cfg(not(test))]
+fn create_3d_lut_resources(
+    ctx: &gpui_wgpu::WgpuContext,
+) -> (wgpu::Texture, wgpu::TextureView, wgpu::Sampler) {
+    let lut_texture = ctx.device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("mesh_3d_lut_texture"),
+        size: wgpu::Extent3d {
+            width: 256,
+            height: 1,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D1,
+        format: wgpu::TextureFormat::Rgba8Unorm,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    write_3d_lut_texture(ctx, &lut_texture, &[0u8; 256 * 4]);
+    let lut_view = lut_texture.create_view(&wgpu::TextureViewDescriptor::default());
+    let lut_sampler = ctx.device.create_sampler(&wgpu::SamplerDescriptor {
+        label: Some("mesh_3d_lut_sampler"),
+        address_mode_u: wgpu::AddressMode::ClampToEdge,
+        address_mode_v: wgpu::AddressMode::ClampToEdge,
+        address_mode_w: wgpu::AddressMode::ClampToEdge,
+        mag_filter: wgpu::FilterMode::Linear,
+        min_filter: wgpu::FilterMode::Linear,
+        mipmap_filter: wgpu::MipmapFilterMode::Nearest,
+        ..Default::default()
+    });
+    (lut_texture, lut_view, lut_sampler)
 }
 
 #[cfg(not(test))]

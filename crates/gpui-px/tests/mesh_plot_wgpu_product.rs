@@ -429,6 +429,7 @@ fn product_mesh_plot_axes_and_selection_render_through_metal_and_wgpu() {
 
     // Backend agreement alone cannot detect a shared colormap defect.
     mesh_gpu_colormaps_match_cpu_palettes();
+    mesh_gpu_custom_lut_colormaps_match_cpu_palettes();
     flat_cell_fill_preserves_palette_colors();
     partially_offscreen_metal_mesh_preserves_projection();
 
@@ -490,6 +491,72 @@ fn mesh_gpu_colormaps_match_cpu_palettes() {
                     error <= 1.0,
                     "palette {} at {value}, channel {channel}: pixel {pixel:?}, expected {expected:?}",
                     scale.to_colormap_index(),
+                );
+            }
+        }
+    }
+}
+
+/// Compare LUT-backed GPU palettes (Turbo, Custom, and D3 schemes) with CPU ramps.
+#[test]
+fn mesh_gpu_custom_lut_colormaps_match_cpu_palettes() {
+    use d3rs::mesh::gpu::{
+        GeometryRevision, MeshColorConfig, MeshSceneState, render_offscreen_wgpu,
+    };
+    use d3rs::mesh::{MeshTopology, prepare_upload};
+    use gpui_px::ColorScale;
+
+    let (mut mesh, _) = fixture();
+    mesh.positions = Arc::from([
+        [-1.0, -1.0, 0.0],
+        [1.0, -1.0, 0.0],
+        [1.0, 1.0, 0.0],
+        [-1.0, 1.0, 0.0],
+    ]);
+    let topology = MeshTopology::build(&mesh.triangles);
+    let custom = ColorScale::custom(|t| {
+        let t = t as f32;
+        gpui_px::D3Color::from_rgb_f32(t, 0.25 + 0.5 * (1.0 - t), 1.0 - t)
+    });
+    for scale in [
+        ColorScale::Turbo,
+        ColorScale::Magma,
+        ColorScale::Coolwarm,
+        ColorScale::Cividis,
+        ColorScale::YlGnBu,
+        ColorScale::RdBu,
+        ColorScale::Spectral,
+        ColorScale::Sinebow,
+        custom,
+    ] {
+        let lut = Arc::new(scale.sample_lut_rgba_f32());
+        for value in [0.0_f32, 0.25, 0.5, 0.75, 1.0] {
+            let mut upload = prepare_upload(&mesh, &topology);
+            upload.values_f32 = Some(vec![value; mesh.positions.len()]);
+            let scene = MeshSceneState {
+                geometry_rev: GeometryRevision(1),
+                upload: Some(upload),
+                color: MeshColorConfig {
+                    colormap: scale.to_colormap_index(),
+                    range: [0.0, 1.0],
+                    wireframe: false,
+                    unlit: true,
+                    custom_lut: Some(Arc::clone(&lut)),
+                    ..MeshColorConfig::default()
+                },
+                ..MeshSceneState::default()
+            };
+            let image = render_offscreen_wgpu(&scene, 64, 64)
+                .expect("native QA requires an adapter and a valid mesh shader");
+            let pixel = image.get_pixel(32, 32).0;
+            assert_eq!(pixel[3], 255, "LUT probe must hit the opaque mesh");
+            let expected = scale.map(f64::from(value));
+            for (channel, reference) in [expected.r, expected.g, expected.b].into_iter().enumerate()
+            {
+                let error = (f32::from(pixel[channel]) - reference * 255.0).abs();
+                assert!(
+                    error <= 2.0,
+                    "LUT palette {scale:?} at {value}, channel {channel}: pixel {pixel:?}, expected {expected:?}",
                 );
             }
         }

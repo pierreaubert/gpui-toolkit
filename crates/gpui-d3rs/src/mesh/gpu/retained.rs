@@ -1,5 +1,6 @@
 use super::{FieldRevision, GeometryRevision};
 use crate::mesh::MeshUpload;
+use std::sync::Arc;
 use std::time::Duration;
 
 /// Replace a retained scalar buffer without reallocating when its capacity is
@@ -22,6 +23,9 @@ pub trait MeshGpuRenderer {
     fn geometry_revision(&self) -> Option<GeometryRevision>;
 }
 
+/// 256-entry RGBA float colormap lookup table in `[0.0, 1.0]`.
+pub type MeshColorLut = [[f32; 4]; 256];
+
 /// Mesh rendering configuration consumed by all platform backends.
 #[derive(Debug, Clone, PartialEq)]
 pub struct MeshColorConfig {
@@ -31,6 +35,8 @@ pub struct MeshColorConfig {
     pub isoline_step: f32,
     pub isoline_width_px: f32,
     pub unlit: bool,
+    /// Optional 256-entry custom RGBA LUT overriding built-in `colormap` when `Some`.
+    pub custom_lut: Option<Arc<MeshColorLut>>,
 }
 
 impl Default for MeshColorConfig {
@@ -42,6 +48,7 @@ impl Default for MeshColorConfig {
             isoline_step: 0.0,
             isoline_width_px: 1.0,
             unlit: true,
+            custom_lut: None,
         }
     }
 }
@@ -295,7 +302,6 @@ impl MeshGpuRenderer for RetainedMeshRenderer {
 mod tests {
     use super::*;
     use crate::mesh::{MeshTopology, TriangleMesh, prepare_upload};
-    use std::sync::Arc;
 
     fn upload() -> MeshUpload {
         let mesh = TriangleMesh {

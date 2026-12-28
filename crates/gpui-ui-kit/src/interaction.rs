@@ -10,7 +10,7 @@
 //! triggered by `cx.notify()`.
 
 use crate::scale::Scale;
-use gpui::{ElementId, Modifiers, ScrollDelta};
+use gpui::{ElementId, Modifiers, ScrollDelta, WindowId};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
@@ -44,21 +44,28 @@ pub struct DragState {
     pub start_value: f64, // Value when drag started
 }
 
+type DragKey = (Option<WindowId>, ElementId);
+
 thread_local! {
-    static DRAG_STATES: RefCell<HashMap<ElementId, DragState>> = RefCell::new(HashMap::new());
-    static DRAG_MOVED_STATES: RefCell<HashSet<ElementId>> = RefCell::new(HashSet::new());
+    static DRAG_STATES: RefCell<HashMap<DragKey, DragState>> = RefCell::new(HashMap::new());
+    static DRAG_MOVED_STATES: RefCell<HashSet<DragKey>> = RefCell::new(HashSet::new());
 }
 
 const MAX_DRAG_STATES: usize = 1024;
 
-/// Store drag state for an element (call on `mouse_down`)
-pub fn store_drag_state(element_key: ElementId, start_pos: f32, start_value: f64) {
+fn store_drag_state_scoped(
+    window_id: Option<WindowId>,
+    element_key: ElementId,
+    start_pos: f32,
+    start_value: f64,
+) {
+    let key = (window_id, element_key);
     DRAG_MOVED_STATES.with(|states| {
-        states.borrow_mut().remove(&element_key);
+        states.borrow_mut().remove(&key);
     });
     DRAG_STATES.with(|states| {
         let mut states = states.borrow_mut();
-        if !states.contains_key(&element_key) {
+        if !states.contains_key(&key) {
             while states.len() >= MAX_DRAG_STATES {
                 if let Some(evicted) = states.keys().next().cloned() {
                     states.remove(&evicted);
@@ -71,7 +78,7 @@ pub fn store_drag_state(element_key: ElementId, start_pos: f32, start_value: f64
             }
         }
         states.insert(
-            element_key,
+            key,
             DragState {
                 start_pos,
                 start_value,
@@ -80,14 +87,11 @@ pub fn store_drag_state(element_key: ElementId, start_pos: f32, start_value: f64
     });
 }
 
-/// Mark an active drag as having received pointer movement.
-///
-/// This is stored separately from `DragState` to preserve its public shape for
-/// callers that construct it directly in interaction tests.
-pub fn mark_drag_moved(element_key: &ElementId) {
+fn mark_drag_moved_scoped(window_id: Option<WindowId>, element_key: &ElementId) {
+    let key = (window_id, element_key.clone());
     DRAG_MOVED_STATES.with(|states| {
         let mut states = states.borrow_mut();
-        if !states.contains(element_key) {
+        if !states.contains(&key) {
             while states.len() >= MAX_DRAG_STATES {
                 if let Some(evicted) = states.iter().next().cloned() {
                     states.remove(&evicted);
@@ -96,27 +100,99 @@ pub fn mark_drag_moved(element_key: &ElementId) {
                 }
             }
         }
-        states.insert(element_key.clone());
+        states.insert(key);
     });
+}
+
+fn drag_has_moved_scoped(window_id: Option<WindowId>, element_key: &ElementId) -> bool {
+    let key = (window_id, element_key.clone());
+    DRAG_MOVED_STATES.with(|states| states.borrow().contains(&key))
+}
+
+fn get_drag_state_scoped(window_id: Option<WindowId>, element_key: &ElementId) -> Option<DragState> {
+    let key = (window_id, element_key.clone());
+    DRAG_STATES.with(|states| states.borrow().get(&key).copied())
+}
+
+fn clear_drag_state_scoped(window_id: Option<WindowId>, element_key: ElementId) {
+    let key = (window_id, element_key);
+    DRAG_MOVED_STATES.with(|states| {
+        states.borrow_mut().remove(&key);
+    });
+    DRAG_STATES.with(|states| {
+        states.borrow_mut().remove(&key);
+    });
+}
+
+/// Store drag state for an element (call on `mouse_down`)
+pub fn store_drag_state(element_key: ElementId, start_pos: f32, start_value: f64) {
+    store_drag_state_scoped(None, element_key, start_pos, start_value);
+}
+
+/// Store drag state for an element partitioned by `WindowId` (call on `mouse_down`)
+pub fn store_drag_state_for_window(
+    window_id: WindowId,
+    element_key: ElementId,
+    start_pos: f32,
+    start_value: f64,
+) {
+    store_drag_state_scoped(Some(window_id), element_key, start_pos, start_value);
+}
+
+/// Mark an active drag as having received pointer movement.
+///
+/// This is stored separately from `DragState` to preserve its public shape for
+/// callers that construct it directly in interaction tests.
+pub fn mark_drag_moved(element_key: &ElementId) {
+    mark_drag_moved_scoped(None, element_key);
+}
+
+/// Mark an active window-scoped drag as having received pointer movement.
+pub fn mark_drag_moved_for_window(window_id: WindowId, element_key: &ElementId) {
+    mark_drag_moved_scoped(Some(window_id), element_key);
 }
 
 /// Return whether the current drag received pointer movement.
 pub fn drag_has_moved(element_key: &ElementId) -> bool {
-    DRAG_MOVED_STATES.with(|states| states.borrow().contains(element_key))
+    drag_has_moved_scoped(None, element_key)
+}
+
+/// Return whether the current window-scoped drag received pointer movement.
+pub fn drag_has_moved_for_window(window_id: WindowId, element_key: &ElementId) -> bool {
+    drag_has_moved_scoped(Some(window_id), element_key)
 }
 
 /// Get drag state for an element (call on `mouse_move`)
 pub fn get_drag_state(element_key: &ElementId) -> Option<DragState> {
-    DRAG_STATES.with(|states| states.borrow().get(element_key).copied())
+    get_drag_state_scoped(None, element_key)
+}
+
+/// Get drag state for a window-scoped element (call on `mouse_move`)
+pub fn get_drag_state_for_window(window_id: WindowId, element_key: &ElementId) -> Option<DragState> {
+    get_drag_state_scoped(Some(window_id), element_key)
 }
 
 /// Clear drag state for an element (call on `mouse_up`)
 pub fn clear_drag_state(element_key: ElementId) {
+    clear_drag_state_scoped(None, element_key);
+}
+
+/// Clear drag state for a window-scoped element (call on `mouse_up`)
+pub fn clear_drag_state_for_window(window_id: WindowId, element_key: ElementId) {
+    clear_drag_state_scoped(Some(window_id), element_key);
+}
+
+/// Clear all drag states associated with a closed or torn-down window.
+pub fn clear_window_drag_states(window_id: WindowId) {
     DRAG_MOVED_STATES.with(|states| {
-        states.borrow_mut().remove(&element_key);
+        states
+            .borrow_mut()
+            .retain(|(win, _)| *win != Some(window_id));
     });
     DRAG_STATES.with(|states| {
-        states.borrow_mut().remove(&element_key);
+        states
+            .borrow_mut()
+            .retain(|(win, _), _| *win != Some(window_id));
     });
 }
 
@@ -374,5 +450,53 @@ mod shared_contract_tests {
         );
         assert_eq!(overlay_key_action("escape", false), None);
         assert_eq!(overlay_key_action("tab", true), None);
+    }
+
+    #[test]
+    fn drag_state_is_partitioned_by_window_id() {
+        let id = ElementId::Name("shared-slider".into());
+        let win_a = WindowId::from(101);
+        let win_b = WindowId::from(202);
+
+        store_drag_state(id.clone(), 5.0, 0.25);
+        store_drag_state_for_window(win_a, id.clone(), 10.0, 0.5);
+        store_drag_state_for_window(win_b, id.clone(), 20.0, 0.75);
+        mark_drag_moved_for_window(win_a, &id);
+
+        assert_eq!(
+            get_drag_state(&id),
+            Some(DragState {
+                start_pos: 5.0,
+                start_value: 0.25
+            })
+        );
+        assert_eq!(
+            get_drag_state_for_window(win_a, &id),
+            Some(DragState {
+                start_pos: 10.0,
+                start_value: 0.5
+            })
+        );
+        assert_eq!(
+            get_drag_state_for_window(win_b, &id),
+            Some(DragState {
+                start_pos: 20.0,
+                start_value: 0.75
+            })
+        );
+        assert!(!drag_has_moved(&id));
+        assert!(drag_has_moved_for_window(win_a, &id));
+        assert!(!drag_has_moved_for_window(win_b, &id));
+
+        clear_window_drag_states(win_a);
+        assert_eq!(get_drag_state_for_window(win_a, &id), None);
+        assert!(!drag_has_moved_for_window(win_a, &id));
+        assert!(get_drag_state(&id).is_some());
+        assert!(get_drag_state_for_window(win_b, &id).is_some());
+
+        clear_drag_state(id.clone());
+        clear_drag_state_for_window(win_b, id.clone());
+        assert_eq!(get_drag_state(&id), None);
+        assert_eq!(get_drag_state_for_window(win_b, &id), None);
     }
 }

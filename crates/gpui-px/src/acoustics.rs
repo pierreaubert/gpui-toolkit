@@ -11,7 +11,12 @@
 use crate::error::ChartError;
 use crate::interaction::SimulationCursor;
 #[cfg(feature = "gpui")]
-use crate::{ChartAnnotation, ColorScale, ScaleType, heatmap, line};
+use crate::{
+    ChartAccessibilitySummary, ChartAnnotation, ColorScale, ScaleType, StaticSvgOptions, contour,
+    extent_padded, finite_range, finite_range_owned, format_range, format_scale, heatmap, isoline,
+    line, validate_data_array, validate_dimensions, validate_grid_dimensions,
+    validate_scale_values,
+};
 #[cfg(feature = "gpui")]
 use d3rs::contour::ContourGenerator;
 #[cfg(feature = "gpui")]
@@ -24,7 +29,58 @@ use gpui::{
 use std::cell::RefCell;
 use std::f64::consts::PI;
 use std::fmt;
+#[cfg(feature = "gpui")]
+use std::fmt::Write as _;
 use std::rc::Rc;
+
+#[cfg(feature = "gpui")]
+fn non_empty_title(title: &str) -> Option<String> {
+    (!title.trim().is_empty()).then(|| title.to_string())
+}
+
+#[cfg(feature = "gpui")]
+fn strip_svg_wrapper(svg: &str) -> &str {
+    let body = svg
+        .strip_prefix("<svg ")
+        .and_then(|rest| rest.split_once(">\n"))
+        .map_or(svg, |(_, rest)| rest);
+    body.strip_suffix("</svg>\n")
+        .or_else(|| body.strip_suffix("</svg>"))
+        .unwrap_or(body)
+}
+
+#[cfg(feature = "gpui")]
+fn subchart_svg_options(
+    options: StaticSvgOptions,
+    row_height: f32,
+    is_top: bool,
+    is_bottom: bool,
+) -> StaticSvgOptions {
+    let mut sub = StaticSvgOptions {
+        width: options.width,
+        height: row_height,
+        background: None,
+        margin_top: if is_top {
+            options.margin_top
+        } else {
+            options.margin_top.min(14.0)
+        },
+        margin_bottom: if is_bottom {
+            options.margin_bottom
+        } else {
+            options.margin_bottom.min(20.0)
+        },
+        ..options
+    };
+    let vertical_budget = (row_height - 16.0).max(0.0);
+    let sum = sub.margin_top + sub.margin_bottom;
+    if sum > vertical_budget && sum > 0.0 {
+        let scale = vertical_budget / sum;
+        sub.margin_top *= scale;
+        sub.margin_bottom *= scale;
+    }
+    sub
+}
 
 /// Unwrap wrapped phase (radians) and return degrees.
 #[must_use]
@@ -37,14 +93,27 @@ pub fn unwrap_phase_deg(phase_rad: &[f64]) -> Vec<f64> {
     let mut offset = 0.0_f64;
     unwrapped.push(prev.to_degrees());
     for &p in &phase_rad[1..] {
-        let mut diff = p - prev;
-        while diff > PI {
-            diff -= 2.0 * PI;
-            offset -= 2.0 * PI;
+        if !p.is_finite() {
+            unwrapped.push(p.to_degrees());
+            continue;
         }
-        while diff < -PI {
-            diff += 2.0 * PI;
-            offset += 2.0 * PI;
+        if prev.is_finite() {
+            let mut diff = p - prev;
+            if diff.is_finite() {
+                if diff.abs() > 64.0 * PI {
+                    let turns = (diff / (2.0 * PI)).trunc();
+                    diff -= turns * 2.0 * PI;
+                    offset -= turns * 2.0 * PI;
+                }
+                while diff > PI {
+                    diff -= 2.0 * PI;
+                    offset -= 2.0 * PI;
+                }
+                while diff < -PI {
+                    diff += 2.0 * PI;
+                    offset += 2.0 * PI;
+                }
+            }
         }
         prev = p;
         unwrapped.push((p + offset).to_degrees());
@@ -300,6 +369,147 @@ impl BodePlot {
         }
         Ok(stack.into_any_element())
     }
+
+    /// Export this 3-row Bode plot as deterministic SVG using default options.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ChartError`] if data arrays are empty, mismatched, or contain invalid log frequencies.
+    #[cfg(feature = "gpui")]
+    pub fn to_svg(&self) -> Result<String, ChartError> {
+        self.to_svg_with_options(StaticSvgOptions::default())
+    }
+
+    /// Export this 3-row Bode plot as deterministic SVG with explicit export options.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ChartError`] if data arrays or viewport dimensions are invalid.
+    #[cfg(feature = "gpui")]
+    pub fn to_svg_with_options(&self, options: StaticSvgOptions) -> Result<String, ChartError> {
+        validate_dimensions(options.width, options.height)?;
+        crate::static_export::validate_plot_area(options)?;
+        let _ = crate::static_export::StaticLayout::new(options)?;
+
+        let row_gap = if options.height > 48.0 { 6.0 } else { 0.0 };
+        let row_h = ((options.height - 2.0 * row_gap) / 3.0).max(1.0);
+        let hairline: Vec<ChartAnnotation> = self
+            .cursor
+            .as_ref()
+            .and_then(|c| c.frequency_hz)
+            .filter(|&f| f.is_finite() && f > 0.0)
+            .map_or_default(|f| vec![ChartAnnotation::vline("cursor-f", format!("{f:.0} Hz"), f)]);
+
+        let mut mag_chart = line(&self.frequencies_hz, &self.magnitude_db)
+            .title(self.title.clone())
+            .label(&self.mag_label)
+            .x_scale(ScaleType::Log)
+            .y_label(self.mag_label.clone())
+            .size(options.width, row_h);
+        let mut phase_chart = line(&self.frequencies_hz, &self.phase_deg)
+            .label("Phase")
+            .color(0xe5a66b)
+            .x_scale(ScaleType::Log)
+            .y_label("Phase (deg)")
+            .size(options.width, row_h);
+        let mut gd_chart = line(&self.frequencies_hz, &self.group_delay_ms)
+            .label("Group delay")
+            .color(0x71b8e4)
+            .x_scale(ScaleType::Log)
+            .x_label("Frequency (Hz)")
+            .y_label("Group delay (ms)")
+            .size(options.width, row_h);
+
+        if self.show_audibility_threshold {
+            let thresh = group_delay_audibility_threshold_ms(&self.frequencies_hz);
+            gd_chart = gd_chart.add_series(&thresh, Some("1/f threshold"), 0xf18d9e, 1.5, 0.75);
+        }
+        if !hairline.is_empty() {
+            mag_chart = mag_chart.annotations(hairline.clone());
+            phase_chart = phase_chart.annotations(hairline.clone());
+            gd_chart = gd_chart.annotations(hairline);
+        }
+
+        let mag_svg = mag_chart.to_svg_with_options(subchart_svg_options(
+            options, row_h, true, false,
+        ))?;
+        let phase_svg = phase_chart.to_svg_with_options(subchart_svg_options(
+            options, row_h, false, false,
+        ))?;
+        let gd_svg = gd_chart.to_svg_with_options(subchart_svg_options(
+            options, row_h, false, true,
+        ))?;
+
+        let mut svg = crate::static_export::svg_header(options);
+        for (row_idx, row_svg) in [&mag_svg, &phase_svg, &gd_svg].into_iter().enumerate() {
+            let y_offset = row_idx as f32 * (row_h + row_gap);
+            let _ = writeln!(
+                svg,
+                "<g class=\"gpui-px-bode-row\" data-row=\"{row_idx}\" transform=\"translate(0,{y_offset:.2})\">"
+            );
+            svg.push_str(strip_svg_wrapper(row_svg));
+            svg.push_str("</g>\n");
+        }
+        svg.push_str("</svg>\n");
+        Ok(svg)
+    }
+
+    /// Return a machine-readable and screen-reader-friendly accessibility summary.
+    #[cfg(feature = "gpui")]
+    #[must_use]
+    pub fn accessibility_summary(&self) -> ChartAccessibilitySummary {
+        let title = non_empty_title(&self.title);
+        let name = title.as_deref().unwrap_or("Bode plot");
+        let x_range = finite_range(&self.frequencies_hz);
+        let y_range = finite_range(&self.magnitude_db);
+        let value_range = finite_range_owned(
+            self.magnitude_db
+                .iter()
+                .chain(&self.phase_deg)
+                .chain(&self.group_delay_ms)
+                .copied(),
+        );
+        let mut series_labels = vec![
+            self.mag_label.clone(),
+            "Phase (deg)".to_string(),
+            "Group delay (ms)".to_string(),
+        ];
+        if self.show_audibility_threshold {
+            series_labels.push("1/f threshold".to_string());
+        }
+        let series_count = series_labels.len();
+        let datum_count = self.magnitude_db.len()
+            + self.phase_deg.len()
+            + self.group_delay_ms.len()
+            + if self.show_audibility_threshold {
+                self.frequencies_hz.len()
+            } else {
+                0
+            };
+        let description = format!(
+            "{name}: 3-panel Bode plot (magnitude, phase, group delay) with {} frequency bins across {} series. {}, {}. X scale {}, Y scale {}.",
+            self.frequencies_hz.len(),
+            series_count,
+            format_range("Frequency", x_range),
+            format_range("Magnitude", y_range),
+            format_scale(ScaleType::Log),
+            format_scale(ScaleType::Linear),
+        );
+
+        ChartAccessibilitySummary {
+            chart_type: "bode",
+            title,
+            series_count,
+            datum_count,
+            x_range,
+            y_range,
+            value_range,
+            x_scale: Some(ScaleType::Log),
+            y_scale: Some(ScaleType::Linear),
+            series_labels,
+            description,
+        }
+    }
 }
 
 /// Interactive Cumulative Spectral Decay (CSD) waterfall slices view (Layer C12).
@@ -357,6 +567,101 @@ impl CsdWaterfallChart {
         }
         Ok(chart.build()?.into_any_element())
     }
+
+    /// Export this CSD waterfall chart as deterministic SVG using default options.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ChartError`] if `frequencies_hz` or `slices_db` are empty, mismatched, or contain invalid log frequencies.
+    #[cfg(feature = "gpui")]
+    pub fn to_svg(&self) -> Result<String, ChartError> {
+        self.to_svg_with_options(StaticSvgOptions::default())
+    }
+
+    /// Export this CSD waterfall chart as deterministic SVG with explicit export options.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ChartError`] if data arrays or viewport dimensions are invalid.
+    #[cfg(feature = "gpui")]
+    pub fn to_svg_with_options(&self, options: StaticSvgOptions) -> Result<String, ChartError> {
+        let Some(first) = self.slices_db.first() else {
+            return Err(ChartError::EmptyData { field: "slices_db" });
+        };
+        let palette = [0x4fc3f7, 0x81c784, 0xffd54f, 0xff8a65, 0xe57373, 0xba68c8];
+        let label0 = self
+            .slice_times_ms
+            .first()
+            .map_or_else(|| "0 ms".into(), |t| format!("{t:.1} ms"));
+        let mut chart = line(&self.frequencies_hz, first)
+            .title(self.title.clone())
+            .label(label0)
+            .color(palette[0])
+            .x_scale(ScaleType::Log)
+            .x_label("Frequency (Hz)")
+            .y_label("Decay Level (dB)")
+            .size(options.width, options.height);
+        for (i, slice) in self.slices_db.iter().enumerate().skip(1) {
+            let label = self
+                .slice_times_ms
+                .get(i)
+                .map_or_else(|| format!("Slice {i}"), |t| format!("{t:.1} ms"));
+            chart = chart.add_series(slice, Some(&label), palette[i % palette.len()], 1.6, 0.85);
+        }
+        if let Some(f) = self
+            .cursor
+            .as_ref()
+            .and_then(|c| c.frequency_hz)
+            .filter(|&v| v.is_finite() && v > 0.0)
+        {
+            chart = chart.annotations(vec![ChartAnnotation::vline(
+                "csd-cursor",
+                format!("{f:.0} Hz"),
+                f,
+            )]);
+        }
+        chart.to_svg_with_options(options)
+    }
+
+    /// Return a machine-readable and screen-reader-friendly accessibility summary.
+    #[cfg(feature = "gpui")]
+    #[must_use]
+    pub fn accessibility_summary(&self) -> ChartAccessibilitySummary {
+        let title = non_empty_title(&self.title);
+        let name = title.as_deref().unwrap_or("CSD waterfall chart");
+        let x_range = finite_range(&self.frequencies_hz);
+        let y_range = finite_range_owned(self.slices_db.iter().flat_map(|s| s.iter().copied()));
+        let series_labels: Vec<String> = (0..self.slices_db.len())
+            .map(|i| {
+                self.slice_times_ms
+                    .get(i)
+                    .map_or_else(|| format!("Slice {i}"), |t| format!("{t:.1} ms"))
+            })
+            .collect();
+        let series_count = self.slices_db.len();
+        let datum_count = self.slices_db.iter().map(Vec::len).sum();
+        let description = format!(
+            "{name}: cumulative spectral decay waterfall with {series_count} time slices and {datum_count} total points. {}, {}. X scale {}, Y scale {}.",
+            format_range("Frequency", x_range),
+            format_range("Decay level", y_range),
+            format_scale(ScaleType::Log),
+            format_scale(ScaleType::Linear),
+        );
+
+        ChartAccessibilitySummary {
+            chart_type: "csd-waterfall",
+            title,
+            series_count,
+            datum_count,
+            x_range,
+            y_range,
+            value_range: y_range,
+            x_scale: Some(ScaleType::Log),
+            y_scale: Some(ScaleType::Linear),
+            series_labels,
+            description,
+        }
+    }
 }
 
 /// Interactive Morlet wavelet decay scalogram chart (`time_ms` x `freq_hz`) (Layer C12).
@@ -396,6 +701,76 @@ impl WaveletDecayChart {
         .size(width, height)
         .build()
         .map(IntoElement::into_any_element)
+    }
+
+    /// Export this wavelet decay scalogram as deterministic SVG using default options.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ChartError`] on empty or mismatched grid dimensions or invalid log frequencies.
+    #[cfg(feature = "gpui")]
+    pub fn to_svg(&self) -> Result<String, ChartError> {
+        self.to_svg_with_options(StaticSvgOptions::default())
+    }
+
+    /// Export this wavelet decay scalogram as deterministic SVG with explicit export options.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ChartError`] on invalid data, grid dimensions, or viewport dimensions.
+    #[cfg(feature = "gpui")]
+    pub fn to_svg_with_options(&self, options: StaticSvgOptions) -> Result<String, ChartError> {
+        heatmap(
+            &self.mags_db,
+            self.times_ms.len(),
+            self.frequencies_hz.len(),
+        )
+        .x(&self.times_ms)
+        .y(&self.frequencies_hz)
+        .y_scale(ScaleType::Log)
+        .color_scale(ColorScale::Inferno)
+        .show_colorbar(true)
+        .title(self.title.clone())
+        .x_label("Time (ms)")
+        .y_label("Frequency (Hz)")
+        .size(options.width, options.height)
+        .to_svg_with_options(options)
+    }
+
+    /// Return a machine-readable and screen-reader-friendly accessibility summary.
+    #[cfg(feature = "gpui")]
+    #[must_use]
+    pub fn accessibility_summary(&self) -> ChartAccessibilitySummary {
+        let title = non_empty_title(&self.title);
+        let name = title.as_deref().unwrap_or("Wavelet decay scalogram");
+        let x_range = finite_range(&self.times_ms);
+        let y_range = finite_range(&self.frequencies_hz);
+        let value_range = finite_range(&self.mags_db);
+        let description = format!(
+            "{name}: Morlet wavelet decay scalogram with {} time bins by {} frequency bins ({} cells). {}, {}, {}. X scale {}, Y scale {}.",
+            self.times_ms.len(),
+            self.frequencies_hz.len(),
+            self.mags_db.len(),
+            format_range("Time", x_range),
+            format_range("Frequency", y_range),
+            format_range("Magnitude", value_range),
+            format_scale(ScaleType::Linear),
+            format_scale(ScaleType::Log),
+        );
+
+        ChartAccessibilitySummary {
+            chart_type: "wavelet-decay",
+            title,
+            series_count: 1,
+            datum_count: self.mags_db.len(),
+            x_range,
+            y_range,
+            value_range,
+            x_scale: Some(ScaleType::Linear),
+            y_scale: Some(ScaleType::Log),
+            series_labels: vec!["Wavelet magnitude (dB)".to_string()],
+            description,
+        }
     }
 }
 
@@ -467,6 +842,112 @@ impl CampbellDiagram {
             .child(map)
             .child(div().text_xs().text_color(rgb(0x9fb0c0)).child(order_summary))
             .into_any_element())
+    }
+
+    /// Export this Campbell diagram as deterministic SVG using default options.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ChartError`] on empty or mismatched RPM/frequency grid dimensions.
+    #[cfg(feature = "gpui")]
+    pub fn to_svg(&self) -> Result<String, ChartError> {
+        self.to_svg_with_options(StaticSvgOptions::default())
+    }
+
+    /// Export this Campbell diagram as deterministic SVG with explicit export options.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ChartError`] on invalid data, grid dimensions, or viewport dimensions.
+    #[cfg(feature = "gpui")]
+    pub fn to_svg_with_options(&self, options: StaticSvgOptions) -> Result<String, ChartError> {
+        let mut svg = heatmap(&self.mags_db, self.rpms.len(), self.frequencies_hz.len())
+            .x(&self.rpms)
+            .y(&self.frequencies_hz)
+            .color_scale(ColorScale::Turbo)
+            .show_colorbar(true)
+            .title(self.title.clone())
+            .x_label("Rotor speed (RPM)")
+            .y_label("Frequency (Hz)")
+            .size(options.width, options.height)
+            .to_svg_with_options(options)?;
+
+        let mut layout_options = options;
+        layout_options.margin_right +=
+            crate::static_export::colorbar_margin_right(extent_padded(&self.mags_db, 0.0));
+        let layout = crate::static_export::StaticLayout::new(layout_options)?;
+        let x_domain = extent_padded(&self.rpms, 0.0);
+        let y_domain = extent_padded(&self.frequencies_hz, 0.0);
+        let x_span = (x_domain.1 - x_domain.0).max(f64::EPSILON);
+        let y_span = (y_domain.1 - y_domain.0).max(f64::EPSILON);
+
+        let mut overlay = String::from("<g class=\"gpui-px-campbell-orders\">\n");
+        for &order in &self.order_lines {
+            if !order.is_finite() || order <= 0.0 {
+                continue;
+            }
+            let r_start = (y_domain.0 * 60.0 / order).max(x_domain.0);
+            let r_end = (y_domain.1 * 60.0 / order).min(x_domain.1);
+            if r_end <= r_start {
+                continue;
+            }
+            let f_start = Self::order_frequency_hz(order, r_start);
+            let f_end = Self::order_frequency_hz(order, r_end);
+            let x1 = layout.left + ((r_start - x_domain.0) / x_span) as f32 * layout.width;
+            let x2 = layout.left + ((r_end - x_domain.0) / x_span) as f32 * layout.width;
+            let plot_height = layout.bottom - layout.top;
+            let y1 = layout.bottom - ((f_start - y_domain.0) / y_span) as f32 * plot_height;
+            let y2 = layout.bottom - ((f_end - y_domain.0) / y_span) as f32 * plot_height;
+            let _ = writeln!(
+                overlay,
+                "<line x1=\"{x1:.2}\" y1=\"{y1:.2}\" x2=\"{x2:.2}\" y2=\"{y2:.2}\" stroke=\"#f5f5f5\" stroke-width=\"1.5\" stroke-dasharray=\"4 3\" opacity=\"0.85\"><title>{order}x order</title></line>"
+            );
+        }
+        overlay.push_str("</g>\n</svg>\n");
+
+        if let Some(pos) = svg.rfind("</svg>") {
+            svg.replace_range(pos.., &overlay);
+        }
+        Ok(svg)
+    }
+
+    /// Return a machine-readable and screen-reader-friendly accessibility summary.
+    #[cfg(feature = "gpui")]
+    #[must_use]
+    pub fn accessibility_summary(&self) -> ChartAccessibilitySummary {
+        let title = non_empty_title(&self.title);
+        let name = title.as_deref().unwrap_or("Campbell diagram");
+        let x_range = finite_range(&self.rpms);
+        let y_range = finite_range(&self.frequencies_hz);
+        let value_range = finite_range(&self.mags_db);
+        let mut series_labels = vec!["Amplitude (dB)".to_string()];
+        series_labels.extend(self.order_lines.iter().map(|k| format!("{k}x order")));
+        let series_count = series_labels.len();
+        let description = format!(
+            "{name}: Campbell spectrogram with {} RPM bins by {} frequency bins and {} tracked harmonic orders. {}, {}, {}. X scale {}, Y scale {}.",
+            self.rpms.len(),
+            self.frequencies_hz.len(),
+            self.order_lines.len(),
+            format_range("RPM", x_range),
+            format_range("Frequency", y_range),
+            format_range("Amplitude", value_range),
+            format_scale(ScaleType::Linear),
+            format_scale(ScaleType::Linear),
+        );
+
+        ChartAccessibilitySummary {
+            chart_type: "campbell",
+            title,
+            series_count,
+            datum_count: self.mags_db.len(),
+            x_range,
+            y_range,
+            value_range,
+            x_scale: Some(ScaleType::Linear),
+            y_scale: Some(ScaleType::Linear),
+            series_labels,
+            description,
+        }
     }
 }
 
@@ -570,6 +1051,148 @@ impl MultiTierOverlay {
             .child(u_el)
             .child(l_el)
             .into_any_element())
+    }
+
+    /// Export this multi-tier overlay and delta-dB corridor as deterministic SVG using default options.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ChartError`] if data arrays are empty, mismatched, or contain invalid log frequencies.
+    #[cfg(feature = "gpui")]
+    pub fn to_svg(&self) -> Result<String, ChartError> {
+        self.to_svg_with_options(StaticSvgOptions::default())
+    }
+
+    /// Export this multi-tier overlay and delta-dB corridor as deterministic SVG with explicit options.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ChartError`] if data arrays or viewport dimensions are invalid.
+    #[cfg(feature = "gpui")]
+    pub fn to_svg_with_options(&self, options: StaticSvgOptions) -> Result<String, ChartError> {
+        validate_dimensions(options.width, options.height)?;
+        crate::static_export::validate_plot_area(options)?;
+        let _ = crate::static_export::StaticLayout::new(options)?;
+
+        let row_gap = if options.height > 32.0 { 6.0 } else { 0.0 };
+        let avail_h = (options.height - row_gap).max(2.0);
+        let upper_h = (avail_h * 0.62).max(1.0);
+        let lower_h = (avail_h - upper_h).max(1.0);
+
+        let hairline: Vec<ChartAnnotation> = self
+            .cursor
+            .as_ref()
+            .and_then(|c| c.frequency_hz)
+            .filter(|&f| f.is_finite() && f > 0.0)
+            .map_or_default(|f| vec![ChartAnnotation::vline("tier-cursor", format!("{f:.0} Hz"), f)]);
+
+        let mut upper = line(&self.frequencies_hz, &self.reference_spl_db)
+            .title(self.title.clone())
+            .label(&self.reference_label)
+            .color(0xffffff)
+            .x_scale(ScaleType::Log)
+            .y_label("SPL (dB)")
+            .size(options.width, upper_h);
+        for (name, color, vals) in &self.tiers {
+            upper = upper.add_series(vals, Some(name), *color, 2.0, 0.9);
+        }
+        if !hairline.is_empty() {
+            upper = upper.annotations(hairline.clone());
+        }
+
+        let deltas = self.delta_db_series();
+        let pos_tol = vec![self.tolerance_db; self.frequencies_hz.len()];
+        let neg_tol = vec![-self.tolerance_db; self.frequencies_hz.len()];
+        let mut lower = line(&self.frequencies_hz, &pos_tol)
+            .label(format!("+{:.1} dB limit", self.tolerance_db))
+            .color(0x5c7288)
+            .x_scale(ScaleType::Log)
+            .x_label("Frequency (Hz)")
+            .y_label("Delta (dB)")
+            .size(options.width, lower_h)
+            .add_series(
+                &neg_tol,
+                Some(&format!("-{:.1} dB limit", self.tolerance_db)),
+                0x5c7288,
+                1.2,
+                0.7,
+            );
+        for (name, color, vals) in deltas {
+            lower = lower.add_series(&vals, Some(name), color, 1.8, 0.95);
+        }
+        if !hairline.is_empty() {
+            lower = lower.annotations(hairline);
+        }
+
+        let upper_svg =
+            upper.to_svg_with_options(subchart_svg_options(options, upper_h, true, false))?;
+        let lower_svg =
+            lower.to_svg_with_options(subchart_svg_options(options, lower_h, false, true))?;
+
+        let mut svg = crate::static_export::svg_header(options);
+        for (panel_idx, (y_offset, panel_svg)) in
+            [(0.0_f32, &upper_svg), (upper_h + row_gap, &lower_svg)]
+                .into_iter()
+                .enumerate()
+        {
+            let _ = writeln!(
+                svg,
+                "<g class=\"gpui-px-multi-tier-panel\" data-panel=\"{panel_idx}\" transform=\"translate(0,{y_offset:.2})\">"
+            );
+            svg.push_str(strip_svg_wrapper(panel_svg));
+            svg.push_str("</g>\n");
+        }
+        svg.push_str("</svg>\n");
+        Ok(svg)
+    }
+
+    /// Return a machine-readable and screen-reader-friendly accessibility summary.
+    #[cfg(feature = "gpui")]
+    #[must_use]
+    pub fn accessibility_summary(&self) -> ChartAccessibilitySummary {
+        let title = non_empty_title(&self.title);
+        let name = title.as_deref().unwrap_or("Multi-tier overlay");
+        let x_range = finite_range(&self.frequencies_hz);
+        let y_range = finite_range_owned(
+            self.reference_spl_db
+                .iter()
+                .copied()
+                .chain(self.tiers.iter().flat_map(|(_, _, vals)| vals.iter().copied())),
+        );
+        let value_range = finite_range_owned(
+            self.delta_db_series()
+                .into_iter()
+                .flat_map(|(_, _, delta)| delta.into_iter()),
+        );
+        let mut series_labels = vec![self.reference_label.clone()];
+        series_labels.extend(self.tiers.iter().map(|(label, _, _)| label.clone()));
+        let series_count = series_labels.len();
+        let datum_count = self.reference_spl_db.len()
+            + self.tiers.iter().map(|(_, _, v)| v.len()).sum::<usize>();
+        let description = format!(
+            "{name}: 2-panel multi-tier SPL overlay and delta-dB corridor (+/-{:.1} dB) across {series_count} series and {} frequency bins. {}, {}, {}. X scale {}, Y scale {}.",
+            self.tolerance_db,
+            self.frequencies_hz.len(),
+            format_range("Frequency", x_range),
+            format_range("SPL", y_range),
+            format_range("Delta", value_range),
+            format_scale(ScaleType::Log),
+            format_scale(ScaleType::Linear),
+        );
+
+        ChartAccessibilitySummary {
+            chart_type: "multi-tier-overlay",
+            title,
+            series_count,
+            datum_count,
+            x_range,
+            y_range,
+            value_range,
+            x_scale: Some(ScaleType::Log),
+            y_scale: Some(ScaleType::Linear),
+            series_labels,
+            description,
+        }
     }
 }
 
@@ -796,6 +1419,13 @@ impl DirectivitySonogram {
         }
     }
 
+    /// Sets the render mode (`Heatmap`, `Surface`, or `Isoline`).
+    #[must_use]
+    pub fn mode(mut self, mode: SonogramRenderMode) -> Self {
+        self.mode = mode;
+        self
+    }
+
     /// Sets the active frequency hairline in Hz.
     #[must_use]
     pub fn cursor_hz(mut self, freq_hz: Option<f64>) -> Self {
@@ -987,6 +1617,154 @@ impl DirectivitySonogram {
         }
         container
     }
+
+    /// Export this directivity sonogram as deterministic SVG using its configured `(width, height)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ChartError`] on invalid data, grid dimensions, log frequencies, or dimensions.
+    #[cfg(feature = "gpui")]
+    pub fn to_svg(&self) -> Result<String, ChartError> {
+        self.to_svg_with_options(StaticSvgOptions::new(self.width, self.height))
+    }
+
+    /// Export this directivity sonogram as deterministic SVG with explicit export options.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ChartError`] on invalid data, grid dimensions, log frequencies, or viewport dimensions.
+    #[cfg(feature = "gpui")]
+    pub fn to_svg_with_options(&self, options: StaticSvgOptions) -> Result<String, ChartError> {
+        validate_dimensions(options.width, options.height)?;
+        crate::static_export::validate_plot_area(options)?;
+        validate_data_array(&self.data.freq, "freq")?;
+        validate_data_array(&self.data.angles, "angles")?;
+        validate_data_array(&self.data.spl, "spl")?;
+        if self.data.freq.len() != self.data.freq_count {
+            return Err(ChartError::DataLengthMismatch {
+                x_field: "freq",
+                y_field: "freq_count",
+                x_len: self.data.freq.len(),
+                y_len: self.data.freq_count,
+            });
+        }
+        if self.data.angles.len() != self.data.angle_count {
+            return Err(ChartError::DataLengthMismatch {
+                x_field: "angles",
+                y_field: "angle_count",
+                x_len: self.data.angles.len(),
+                y_len: self.data.angle_count,
+            });
+        }
+        validate_grid_dimensions(&self.data.spl, self.data.freq_count, self.data.angle_count)?;
+        validate_scale_values(&self.data.freq, ScaleType::Log, "freq")?;
+        if !self.spl_range.0.is_finite()
+            || !self.spl_range.1.is_finite()
+            || self.spl_range.0 >= self.spl_range.1
+        {
+            return Err(ChartError::InvalidData {
+                field: "spl_range",
+                reason: "spl_range must be finite with min < max",
+            });
+        }
+
+        let thresholds: Vec<f64> = (0..=11)
+            .map(|i| {
+                self.spl_range.0 + (self.spl_range.1 - self.spl_range.0) * (f64::from(i) / 11.0)
+            })
+            .collect();
+
+        match self.mode {
+            SonogramRenderMode::Heatmap => heatmap(
+                &self.data.spl,
+                self.data.freq_count,
+                self.data.angle_count,
+            )
+            .x(&self.data.freq)
+            .y(&self.data.angles)
+            .x_scale(ScaleType::Log)
+            .color_scale(self.color_scale.clone())
+            .show_colorbar(true)
+            .x_label("Frequency (Hz)")
+            .y_label("Angle (deg)")
+            .size(options.width, options.height)
+            .to_svg_with_options(options),
+            SonogramRenderMode::Surface => contour(
+                &self.data.spl,
+                self.data.freq_count,
+                self.data.angle_count,
+            )
+            .x(&self.data.freq)
+            .y(&self.data.angles)
+            .x_scale(ScaleType::Log)
+            .thresholds(thresholds)
+            .color_scale(self.color_scale.clone())
+            .show_colorbar(true)
+            .x_label("Frequency (Hz)")
+            .y_label("Angle (deg)")
+            .size(options.width, options.height)
+            .to_svg_with_options(options),
+            SonogramRenderMode::Isoline => isoline(
+                &self.data.spl,
+                self.data.freq_count,
+                self.data.angle_count,
+            )
+            .x(&self.data.freq)
+            .y(&self.data.angles)
+            .x_scale(ScaleType::Log)
+            .levels(thresholds)
+            .color_scale(self.color_scale.clone())
+            .show_colorbar(true)
+            .x_label("Frequency (Hz)")
+            .y_label("Angle (deg)")
+            .size(options.width, options.height)
+            .to_svg_with_options(options),
+        }
+    }
+
+    /// Return a machine-readable and screen-reader-friendly accessibility summary.
+    #[cfg(feature = "gpui")]
+    #[must_use]
+    pub fn accessibility_summary(&self) -> ChartAccessibilitySummary {
+        let x_range = finite_range(&self.data.freq);
+        let y_range = finite_range(&self.data.angles);
+        let value_range = finite_range(&self.data.spl);
+        let mode_str = match self.mode {
+            SonogramRenderMode::Heatmap => "heatmap",
+            SonogramRenderMode::Surface => "contour surface",
+            SonogramRenderMode::Isoline => "isoline",
+        };
+        let description = format!(
+            "Directivity sonogram ({mode_str}): {} frequency bins by {} angles ({} SPL values){}. {}, {}, {}. X scale {}, Y scale {}.",
+            self.data.freq_count,
+            self.data.angle_count,
+            self.data.spl.len(),
+            if self.show_beamwidth_contours {
+                " with -3 dB / -6 dB beamwidth contours"
+            } else {
+                ""
+            },
+            format_range("Frequency", x_range),
+            format_range("Angle", y_range),
+            format_range("SPL", value_range),
+            format_scale(ScaleType::Log),
+            format_scale(ScaleType::Linear),
+        );
+
+        ChartAccessibilitySummary {
+            chart_type: "directivity-sonogram",
+            title: None,
+            series_count: 1,
+            datum_count: self.data.spl.len(),
+            x_range,
+            y_range,
+            value_range,
+            x_scale: Some(ScaleType::Log),
+            y_scale: Some(ScaleType::Linear),
+            series_labels: vec!["SPL (dB)".to_string()],
+            description,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1059,5 +1837,262 @@ mod tests {
         assert_eq!(bw.len(), 2);
         assert!((bw[0].positive_angle_deg[1] - 15.0).abs() < 1e-6);
         assert!((bw[0].negative_angle_deg[1] + 15.0).abs() < 1e-6);
+    }
+
+    #[cfg(feature = "gpui")]
+    fn sample_bode() -> BodePlot {
+        let freqs = vec![50.0, 200.0, 1000.0, 5000.0];
+        let mags = vec![-2.0, 0.0, -1.5, -6.0];
+        let phases = vec![-0.2, -0.6, -1.4, -2.5];
+        BodePlot::new("Speaker Transfer", freqs, mags, &phases)
+            .with_cursor(SimulationCursor {
+                frequency_hz: Some(1000.0),
+                ..SimulationCursor::default()
+            })
+    }
+
+    #[cfg(feature = "gpui")]
+    fn sample_csd() -> CsdWaterfallChart {
+        CsdWaterfallChart {
+            frequencies_hz: vec![100.0, 500.0, 2000.0, 8000.0],
+            slice_times_ms: vec![0.0, 2.5, 5.0],
+            slices_db: vec![
+                vec![0.0, -2.0, -4.0, -8.0],
+                vec![-10.0, -12.0, -16.0, -22.0],
+                vec![-20.0, -24.0, -30.0, -38.0],
+            ],
+            title: "CSD Decay".into(),
+            cursor: Some(SimulationCursor {
+                frequency_hz: Some(500.0),
+                ..SimulationCursor::default()
+            }),
+        }
+    }
+
+    #[cfg(feature = "gpui")]
+    fn sample_wavelet() -> WaveletDecayChart {
+        WaveletDecayChart {
+            times_ms: vec![0.0, 5.0, 10.0],
+            frequencies_hz: vec![100.0, 1000.0],
+            mags_db: vec![-2.0, -8.0, -14.0, -1.0, -10.0, -20.0],
+            title: "Wavelet Scalogram".into(),
+        }
+    }
+
+    #[cfg(feature = "gpui")]
+    fn sample_campbell() -> CampbellDiagram {
+        CampbellDiagram {
+            rpms: vec![600.0, 1800.0, 3000.0],
+            frequencies_hz: vec![20.0, 100.0, 200.0],
+            mags_db: vec![
+                -30.0, -20.0, -15.0, -25.0, -10.0, -5.0, -40.0, -18.0, -8.0,
+            ],
+            order_lines: vec![1.0, 2.0, 6.0],
+            title: "Motor Orders".into(),
+            cursor: None,
+        }
+    }
+
+    #[cfg(feature = "gpui")]
+    fn sample_multi_tier() -> MultiTierOverlay {
+        MultiTierOverlay {
+            frequencies_hz: vec![50.0, 250.0, 1000.0, 4000.0],
+            tiers: vec![
+                ("Tier S".into(), 0x4fc3f7, vec![85.0, 88.0, 87.5, 84.0]),
+                ("Tier R".into(), 0x81c784, vec![85.4, 87.8, 88.0, 83.5]),
+            ],
+            reference_spl_db: vec![85.2, 88.1, 87.7, 83.8],
+            reference_label: "Measured".into(),
+            tolerance_db: 1.5,
+            title: "Solver Validation".into(),
+            cursor: None,
+        }
+    }
+
+    #[cfg(feature = "gpui")]
+    fn sample_sonogram(mode: SonogramRenderMode) -> DirectivitySonogram {
+        let data = ContourPlotData {
+            freq: vec![100.0, 500.0, 2000.0, 8000.0],
+            angles: vec![-60.0, -30.0, 0.0, 30.0, 60.0],
+            spl: vec![
+                -8.0, -10.0, -14.0, -20.0, // -60
+                -3.0, -4.0, -6.0, -9.0, // -30
+                0.0, 0.0, 0.0, 0.0, // 0
+                -3.0, -4.0, -6.0, -9.0, // +30
+                -8.0, -10.0, -14.0, -20.0, // +60
+            ],
+            freq_count: 4,
+            angle_count: 5,
+        };
+        DirectivitySonogram::new(data, 640.0, 360.0).mode(mode)
+    }
+
+    #[cfg(feature = "gpui")]
+    #[test]
+    fn acoustics_builders_export_deterministic_well_formed_svg() {
+        let bode = sample_bode();
+        let bode_svg = bode.to_svg().expect("bode svg");
+        assert_eq!(bode_svg, bode.to_svg().unwrap());
+        assert!(bode_svg.starts_with("<svg "));
+        assert!(bode_svg.ends_with("</svg>\n"));
+        assert_eq!(bode_svg.matches("class=\"gpui-px-bode-row\"").count(), 3);
+        assert!(bode_svg.contains("Speaker Transfer"));
+
+        let csd = sample_csd();
+        let csd_svg = csd.to_svg().expect("csd svg");
+        assert_eq!(csd_svg, csd.to_svg().unwrap());
+        assert!(csd_svg.contains("<path "));
+        assert!(csd_svg.contains("CSD Decay"));
+
+        let wavelet = sample_wavelet();
+        let wavelet_svg = wavelet.to_svg().expect("wavelet svg");
+        assert_eq!(wavelet_svg, wavelet.to_svg().unwrap());
+        assert!(wavelet_svg.contains("class=\"gpui-px-heatmap\""));
+        assert!(wavelet_svg.contains("Wavelet Scalogram"));
+
+        let campbell = sample_campbell();
+        let campbell_svg = campbell.to_svg().expect("campbell svg");
+        assert_eq!(campbell_svg, campbell.to_svg().unwrap());
+        assert!(campbell_svg.contains("class=\"gpui-px-heatmap\""));
+        assert!(campbell_svg.contains("class=\"gpui-px-campbell-orders\""));
+        assert!(campbell_svg.contains("Motor Orders"));
+
+        let overlay = sample_multi_tier();
+        let overlay_svg = overlay.to_svg().expect("multi-tier svg");
+        assert_eq!(overlay_svg, overlay.to_svg().unwrap());
+        assert_eq!(
+            overlay_svg
+                .matches("class=\"gpui-px-multi-tier-panel\"")
+                .count(),
+            2
+        );
+        assert!(overlay_svg.contains("Solver Validation"));
+
+        for mode in [
+            SonogramRenderMode::Heatmap,
+            SonogramRenderMode::Surface,
+            SonogramRenderMode::Isoline,
+        ] {
+            let sonogram = sample_sonogram(mode);
+            let sono_svg = sonogram.to_svg().expect("sonogram svg");
+            assert_eq!(sono_svg, sonogram.to_svg().unwrap());
+            assert!(sono_svg.contains("width=\"640\" height=\"360\""));
+        }
+
+        let custom = StaticSvgOptions::new(480.0, 320.0);
+        let bode_custom = bode.to_svg_with_options(custom).expect("bode custom svg");
+        assert!(bode_custom.contains("width=\"480\" height=\"320\""));
+    }
+
+    #[cfg(feature = "gpui")]
+    #[test]
+    fn acoustics_builders_validate_invalid_inputs_and_dimensions() {
+        let bad_dims = StaticSvgOptions::new(0.0, 200.0);
+
+        let mut bad_bode = sample_bode();
+        bad_bode.frequencies_hz[0] = 0.0;
+        assert!(matches!(bad_bode.to_svg(), Err(ChartError::InvalidData { .. })));
+        assert!(matches!(
+            sample_bode().to_svg_with_options(bad_dims),
+            Err(ChartError::InvalidDimension { .. })
+        ));
+
+        let mut bad_csd = sample_csd();
+        bad_csd.slices_db.clear();
+        assert!(matches!(bad_csd.to_svg(), Err(ChartError::EmptyData { .. })));
+        assert!(matches!(
+            sample_csd().to_svg_with_options(bad_dims),
+            Err(ChartError::InvalidDimension { .. })
+        ));
+
+        let mut bad_wavelet = sample_wavelet();
+        bad_wavelet.mags_db.pop();
+        assert!(matches!(
+            bad_wavelet.to_svg(),
+            Err(ChartError::GridDimensionMismatch { .. })
+        ));
+
+        let mut bad_campbell = sample_campbell();
+        bad_campbell.mags_db.pop();
+        assert!(matches!(
+            bad_campbell.to_svg(),
+            Err(ChartError::GridDimensionMismatch { .. })
+        ));
+
+        let mut bad_overlay = sample_multi_tier();
+        bad_overlay.tiers[0].2.pop();
+        assert!(matches!(
+            bad_overlay.to_svg(),
+            Err(ChartError::DataLengthMismatch { .. })
+        ));
+
+        let mut bad_sono = sample_sonogram(SonogramRenderMode::Heatmap);
+        bad_sono.data.freq[0] = -10.0;
+        assert!(matches!(
+            bad_sono.to_svg(),
+            Err(ChartError::InvalidData { .. })
+        ));
+    }
+
+    #[cfg(feature = "gpui")]
+    #[test]
+    fn acoustics_builders_emit_valid_accessibility_summaries_and_bridge_snapshots() {
+        use gpui_ui_kit::AriaRole;
+
+        let cases = [
+            ("bode", sample_bode().accessibility_summary()),
+            ("csd-waterfall", sample_csd().accessibility_summary()),
+            ("wavelet-decay", sample_wavelet().accessibility_summary()),
+            ("campbell", sample_campbell().accessibility_summary()),
+            ("multi-tier-overlay", sample_multi_tier().accessibility_summary()),
+            (
+                "directivity-sonogram",
+                sample_sonogram(SonogramRenderMode::Surface).accessibility_summary(),
+            ),
+        ];
+
+        for (expected_type, summary) in cases {
+            assert_eq!(summary.chart_type, expected_type);
+            assert!(summary.series_count >= 1);
+            assert!(summary.datum_count > 0);
+            assert!(summary.x_range.is_some());
+            assert!(summary.y_range.is_some());
+            assert!(!summary.series_labels.is_empty());
+            assert!(!summary.description.is_empty());
+            let snap = summary.to_bridge_snapshot(expected_type);
+            assert_eq!(snap.nodes.len(), 1);
+            assert_eq!(snap.nodes[0].role, AriaRole::Img);
+        }
+
+        // Empty / NaN inputs must summarize without panicking.
+        let empty_bode = BodePlot::new("Empty", Vec::new(), Vec::new(), &[]);
+        let summary = empty_bode.accessibility_summary();
+        assert_eq!(summary.x_range, None);
+        assert_eq!(summary.datum_count, 0);
+        assert!(!summary.description.is_empty());
+    }
+
+    #[test]
+    fn unwrap_phase_deg_handles_non_finite_and_extreme_values() {
+        let out = unwrap_phase_deg(&[
+            0.0,
+            f64::INFINITY,
+            0.5,
+            f64::NEG_INFINITY,
+            f64::NAN,
+            1e12,
+            0.5,
+        ]);
+        assert_eq!(out.len(), 7);
+        assert!(out[1].is_infinite() && out[1].is_sign_positive());
+        assert!(out[3].is_infinite() && out[3].is_sign_negative());
+        assert!(out[4].is_nan());
+        assert!(out[5].is_finite());
+        assert!(out[6].is_finite());
+
+        let leading_inf = unwrap_phase_deg(&[f64::INFINITY, 0.0, PI]);
+        assert!(leading_inf[0].is_infinite());
+        assert!((leading_inf[1] - 0.0).abs() < 1e-12);
+        assert!((leading_inf[2] - 180.0).abs() < 1e-12);
     }
 }

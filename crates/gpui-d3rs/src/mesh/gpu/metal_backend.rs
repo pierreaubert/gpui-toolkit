@@ -22,6 +22,7 @@ use std::collections::HashMap;
 use std::ffi::c_void;
 use std::ptr;
 use std::rc::{Rc, Weak};
+use std::sync::Arc;
 use web_time::Instant;
 
 #[repr(C)]
@@ -117,6 +118,11 @@ fn metal_uniform(state: &MeshSceneState, is_3d: bool, camera: Option<&Camera3D>)
         .upload
         .as_ref()
         .is_some_and(|upload| upload.values_f32.is_some() || upload.cell_values_f32.is_some());
+    let colormap = if state.color.custom_lut.is_some() {
+        -1.0
+    } else {
+        state.color.colormap as f32
+    };
     MetalUniform {
         // The dedicated 3D shader consumes this complete POD layout. The 2D
         // path deliberately keeps its smaller historical ABI in
@@ -125,7 +131,7 @@ fn metal_uniform(state: &MeshSceneState, is_3d: bool, camera: Option<&Camera3D>)
         model,
         light_dir: [0.35, 0.55, 0.75, 0.0],
         params: [
-            state.color.colormap as f32,
+            colormap,
             f32::from(u8::from(is_3d && state.color.unlit)),
             0.3,
             0.7,
@@ -136,7 +142,7 @@ fn metal_uniform(state: &MeshSceneState, is_3d: bool, camera: Option<&Camera3D>)
             if is_3d {
                 u32::from(field_enabled) as f32
             } else {
-                state.color.colormap as f32
+                colormap
             },
             if is_3d { 0.0 } else { state.color.isoline_step },
         ],
@@ -151,12 +157,17 @@ fn metal_uniform(state: &MeshSceneState, is_3d: bool, camera: Option<&Camera3D>)
 }
 
 fn metal_uniform_2d(state: &MeshSceneState) -> MetalUniform2d {
+    let colormap = if state.color.custom_lut.is_some() {
+        -1.0
+    } else {
+        state.color.colormap as f32
+    };
     MetalUniform2d {
         view_transform: state.view_transform,
         range: [
             state.color.range[0],
             state.color.range[1],
-            state.color.colormap as f32,
+            colormap,
             state.color.isoline_step,
         ],
         style: [
@@ -401,6 +412,11 @@ struct MetalResources {
     /// interleaved value ABI and leaves this unset.
     values: Option<[metal::Buffer; FIELD_RING_SLOTS]>,
     values_slot: usize,
+    /// Triple-buffered 256-entry `float4` colormap LUT ring; always non-null so
+    /// Metal fragment shaders can bind `[[buffer(2)]]` / `[[buffer(3)]]` unconditionally.
+    lut_ring: [metal::Buffer; FIELD_RING_SLOTS],
+    lut_slot: usize,
+    last_lut: Option<Arc<super::MeshColorLut>>,
     pipelines: Rc<MetalPipelines>,
     depth: Texture,
     vertex_count: usize,
@@ -605,6 +621,13 @@ impl MetalResources {
             .saturating_add(index_bytes)
             .saturating_add(edge_index_bytes)
             .saturating_add(line_bytes);
+        let lut_byte_len = (256 * std::mem::size_of::<[f32; 4]>()) as u64;
+        let lut_ring = [
+            device.new_buffer(lut_byte_len, options),
+            device.new_buffer(lut_byte_len, options),
+            device.new_buffer(lut_byte_len, options),
+        ];
+        let lut_ring_bytes = lut_byte_len.saturating_mul(FIELD_RING_SLOTS as u64);
         Some(Self {
             geometry_rev: revision,
             field_rev: FieldRevision::default(),
@@ -614,6 +637,9 @@ impl MetalResources {
             lines: line_buffer,
             values: value_buffers,
             values_slot: 0,
+            lut_ring,
+            lut_slot: 0,
+            last_lut: None,
             pipelines,
             depth,
             vertex_count,
@@ -634,8 +660,36 @@ impl MetalResources {
             },
             resident_bytes: geometry_bytes
                 .saturating_add(value_ring_bytes)
+                .saturating_add(lut_ring_bytes)
                 .saturating_add(depth_bytes),
         })
+    }
+
+    fn update_lut(&mut self, custom_lut: Option<&Arc<super::MeshColorLut>>) {
+        let Some(lut) = custom_lut else {
+            return;
+        };
+        let unchanged = self
+            .last_lut
+            .as_ref()
+            .is_some_and(|prev| Arc::ptr_eq(prev, lut) || prev.as_ref() == lut.as_ref());
+        if unchanged {
+            return;
+        }
+        let next_slot = (self.lut_slot + 1) % FIELD_RING_SLOTS;
+        let buffer = &self.lut_ring[next_slot];
+        // SAFETY: every slot in `lut_ring` is allocated with
+        // `256 * size_of::<[f32; 4]>()` bytes in `StorageModeShared`, matching
+        // `MeshColorLut` (`[[f32; 4]; 256]`) with no padding.
+        unsafe {
+            ptr::copy_nonoverlapping(
+                lut.as_ptr().cast::<f32>(),
+                buffer.contents().cast::<f32>(),
+                256 * 4,
+            );
+        }
+        self.lut_slot = next_slot;
+        self.last_lut = Some(Arc::clone(lut));
     }
 
     fn create_depth_texture(device: &DeviceRef, width: u64, height: u64) -> Texture {
@@ -876,6 +930,7 @@ impl MetalCustomDraw for MetalMeshDraw {
             field_write_bytes = resources.update_values(upload);
             resources.field_rev = state.field_rev;
         }
+        resources.update_lut(state.color.custom_lut.as_ref());
         let field_write_time = field_write_started.elapsed();
         let resident_bytes = resources.resident_bytes;
         let field_capacity_bytes = resources.field_capacity_bytes;
@@ -953,6 +1008,7 @@ impl MetalCustomDraw for MetalMeshDraw {
         encoder.set_vertex_buffer(0, Some(&resources.vertices), 0);
         // Pass small uniforms (<4 KiB) inline via command-buffer bytes so
         // per-frame uniform updates never race with in-flight GPU frames.
+        let active_lut = &resources.lut_ring[resources.lut_slot];
         if self.is_3d {
             let uniform = metal_uniform(&state, true, camera.as_ref());
             let uniform_len = std::mem::size_of::<MetalUniform>() as u64;
@@ -964,12 +1020,14 @@ impl MetalCustomDraw for MetalMeshDraw {
                 .as_ref()
                 .map(|ring| ring[resources.values_slot].as_ref());
             encoder.set_vertex_buffer(2, active_values, 0);
+            encoder.set_fragment_buffer(3, Some(active_lut), 0);
         } else {
             let uniform = metal_uniform_2d(&state);
             let uniform_len = std::mem::size_of::<MetalUniform2d>() as u64;
             let uniform_ptr = (&raw const uniform).cast::<c_void>();
             encoder.set_vertex_bytes(1, uniform_len, uniform_ptr);
             encoder.set_fragment_bytes(1, uniform_len, uniform_ptr);
+            encoder.set_fragment_buffer(2, Some(active_lut), 0);
         }
         if let Some(index_buffer) = resources.indices.as_ref() {
             if resources.index_count != 0 {

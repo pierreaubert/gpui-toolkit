@@ -216,7 +216,13 @@ impl ButtonSet {
     }
 
     /// Build into element
-    fn build(self, theme: &ButtonSetTheme, design: &DesignSystem, cx: &mut App) -> Stateful<Div> {
+    fn build(
+        self,
+        theme: &ButtonSetTheme,
+        design: &DesignSystem,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Stateful<Div> {
         let min_height = crate::ComponentSize::from(self.size).control_height_rems(design);
         let (px_val, py_val) = match self.size {
             ButtonSetSize::Xs => (
@@ -274,8 +280,15 @@ impl ButtonSet {
 
             let option_id: ElementId =
                 SharedString::from(format!("{group_id:?}-option-{idx}")).into();
-            let focus =
-                crate::Button::focus_handle_for(option_id.clone(), cx).tab_stop(!is_disabled);
+            let focus = window
+                .use_keyed_state(
+                    ElementId::from((option_id.clone(), "button-state")),
+                    cx,
+                    |_, cx| cx.focus_handle(),
+                )
+                .read(cx)
+                .clone()
+                .tab_stop(!is_disabled);
             cx.register_accessible(AccessibilityNode {
                 element_id: option_id.clone(),
                 label: option.label.clone(),
@@ -398,7 +411,7 @@ impl ButtonSet {
 }
 
 impl RenderOnce for ButtonSet {
-    fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let global_theme = cx.theme();
         let mut this = self;
         let theme = this
@@ -407,6 +420,6 @@ impl RenderOnce for ButtonSet {
             .unwrap_or_else(|| ButtonSetTheme::from(global_theme.as_ref()));
         let design = crate::design::resolve_design(this.design.clone(), cx);
 
-        this.build(&theme, &design, cx)
+        this.build(&theme, &design, window, cx)
     }
 }

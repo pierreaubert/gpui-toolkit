@@ -8,10 +8,15 @@
 
 use crate::collection_diff::{CollectionPatch, diff_by_key};
 use gpui::prelude::StatefulInteractiveElement;
-use gpui::{App, Div, ElementId, EntityId, Global, Role, SharedString, Stateful, Window};
-use smallvec::SmallVec;
+use gpui::{
+    AnyElement, App, Bounds, Div, Element, ElementId, EntityId, Global, GlobalElementId,
+    InspectorElementId, IntoElement, LayoutId, Pixels, Role, SharedString, Stateful, Window,
+};
 use rustc_hash::FxHashMap;
+use smallvec::SmallVec;
+use std::cell::RefCell;
 use std::collections::VecDeque;
+use std::rc::Rc;
 
 /// Schema version for platform-neutral accessibility bridge snapshots.
 pub const ACCESSIBILITY_BRIDGE_SCHEMA_VERSION: u32 = 1;
@@ -934,6 +939,30 @@ fn escape_markdown_cell(value: &str) -> String {
 
 const MAX_ACCESSIBILITY_TREE_NODES: usize = 4096;
 
+#[derive(Default)]
+struct EntitySweepTracker {
+    entity_stack: Vec<(EntityId, u64)>,
+    entity_generation: u64,
+    seen_by_entity: FxHashMap<EntityId, FxHashMap<ElementId, u64>>,
+}
+
+impl EntitySweepTracker {
+    fn clear(&mut self) {
+        self.entity_stack.clear();
+        self.entity_generation = 0;
+        self.seen_by_entity.clear();
+    }
+
+    fn record_seen(&mut self, entity_id: EntityId, generation: u64, element_id: &ElementId) {
+        let seen = self.seen_by_entity.entry(entity_id).or_default();
+        if let Some(entry) = seen.get_mut(element_id) {
+            *entry = generation;
+        } else {
+            seen.insert(element_id.clone(), generation);
+        }
+    }
+}
+
 /// Runtime accessibility tree with bounded unscoped capacity and per-entity
 /// partitioning for `gpui-fast` retained views.
 pub struct AccessibilityTree {
@@ -943,6 +972,7 @@ pub struct AccessibilityTree {
     entity_partitions: FxHashMap<EntityId, Vec<ElementId>>,
     generation: u64,
     frame_active: bool,
+    tracker: Rc<RefCell<EntitySweepTracker>>,
 }
 
 impl Global for AccessibilityTree {}
@@ -956,6 +986,7 @@ impl AccessibilityTree {
             entity_partitions: FxHashMap::default(),
             generation: 0,
             frame_active: false,
+            tracker: Rc::new(RefCell::new(EntitySweepTracker::default())),
         }
     }
 
@@ -965,18 +996,110 @@ impl AccessibilityTree {
         self.last_seen.clear();
         self.entity_partitions.clear();
         self.frame_active = false;
+        self.tracker.borrow_mut().clear();
     }
 
     /// Clear only the accessibility nodes owned by a specific `EntityId` (e.g.
     /// when a retained view re-renders or releases), leaving sibling retained
     /// views' nodes intact.
     pub fn clear_entity(&mut self, entity_id: EntityId) {
+        self.tracker.borrow_mut().seen_by_entity.remove(&entity_id);
         if let Some(owned) = self.entity_partitions.remove(&entity_id) {
             for id in &owned {
+                let shared = self.entity_partitions.values().any(|ids| ids.contains(id));
+                if !shared {
+                    self.nodes.remove(id);
+                    self.last_seen.remove(id);
+                }
+            }
+            self.order.retain(|id| self.nodes.contains_key(id));
+        }
+    }
+
+    fn has_entity_partition(&self, entity_id: EntityId) -> bool {
+        self.entity_partitions.contains_key(&entity_id)
+    }
+
+    fn clear_entity_tracker(&self, entity_id: EntityId) {
+        self.tracker.borrow_mut().seen_by_entity.remove(&entity_id);
+    }
+
+    /// Begin an entity-scoped accessibility frame without mutating the global
+    /// tree so unchanged frames never invalidate `AccessibilityTree` readers.
+    pub fn begin_entity_frame(&self, entity_id: EntityId) {
+        let mut tracker = self.tracker.borrow_mut();
+        tracker.entity_generation = tracker.entity_generation.wrapping_add(1);
+        if tracker.entity_generation == 0 {
+            tracker.seen_by_entity.clear();
+            tracker.entity_generation = 1;
+        }
+        let generation = tracker.entity_generation;
+        tracker.entity_stack.push((entity_id, generation));
+    }
+
+    fn check_end_entity_frame(&self, entity_id: EntityId) -> Option<u64> {
+        let generation = {
+            let mut tracker = self.tracker.borrow_mut();
+            let pos = tracker
+                .entity_stack
+                .iter()
+                .rposition(|(id, _)| *id == entity_id)?;
+            let (_, generation) = tracker.entity_stack[pos];
+            tracker.entity_stack.truncate(pos);
+            generation
+        };
+        let has_stale = self.entity_partitions.get(&entity_id).is_some_and(|ids| {
+            let tracker = self.tracker.borrow();
+            let seen = tracker.seen_by_entity.get(&entity_id);
+            ids.iter()
+                .any(|id| seen.and_then(|map| map.get(id)).copied() != Some(generation))
+        });
+        has_stale.then_some(generation)
+    }
+
+    fn prune_entity_frame(&mut self, entity_id: EntityId, generation: u64) {
+        let stale_ids = {
+            let tracker = self.tracker.borrow();
+            let seen = tracker.seen_by_entity.get(&entity_id);
+            let Some(owned) = self.entity_partitions.get_mut(&entity_id) else {
+                return;
+            };
+            let mut stale = Vec::new();
+            owned.retain(|id| {
+                let keep = seen.and_then(|map| map.get(id)).copied() == Some(generation);
+                if !keep {
+                    stale.push(id.clone());
+                }
+                keep
+            });
+            if owned.is_empty() {
+                self.entity_partitions.remove(&entity_id);
+            }
+            stale
+        };
+        if stale_ids.is_empty() {
+            return;
+        }
+        if let Some(seen) = self.tracker.borrow_mut().seen_by_entity.get_mut(&entity_id) {
+            for id in &stale_ids {
+                seen.remove(id);
+            }
+        }
+        for id in &stale_ids {
+            let shared = self.entity_partitions.values().any(|ids| ids.contains(id));
+            if !shared {
                 self.nodes.remove(id);
                 self.last_seen.remove(id);
             }
-            self.order.retain(|id| self.nodes.contains_key(id));
+        }
+        self.order.retain(|id| self.nodes.contains_key(id));
+    }
+
+    /// Finish an entity-scoped accessibility frame and discard nodes in
+    /// `entity_id`'s partition that were not registered during the scope.
+    pub fn end_entity_frame(&mut self, entity_id: EntityId) {
+        if let Some(generation) = self.check_end_entity_frame(entity_id) {
+            self.prune_entity_frame(entity_id, generation);
         }
     }
 
@@ -985,7 +1108,18 @@ impl AccessibilityTree {
         let id = node.element_id.clone();
         let list = self.entity_partitions.entry(entity_id).or_default();
         if !list.contains(&id) {
-            list.push(id);
+            list.push(id.clone());
+        }
+        {
+            let mut tracker = self.tracker.borrow_mut();
+            if let Some(&(_, generation)) = tracker
+                .entity_stack
+                .iter()
+                .rev()
+                .find(|(eid, _)| *eid == entity_id)
+            {
+                tracker.record_seen(entity_id, generation, &id);
+            }
         }
         self.register(node);
     }
@@ -1020,6 +1154,10 @@ impl AccessibilityTree {
             ids.retain(|id| self.nodes.contains_key(id));
             !ids.is_empty()
         });
+        self.tracker.borrow_mut().seen_by_entity.retain(|_, seen| {
+            seen.retain(|id, _| self.nodes.contains_key(id));
+            !seen.is_empty()
+        });
         self.frame_active = false;
     }
 
@@ -1035,7 +1173,52 @@ impl AccessibilityTree {
         if self.nodes.get(id).is_none_or(|existing| existing != node) {
             return true;
         }
-        self.frame_active && self.last_seen.get(id) != Some(&self.generation)
+        if self.frame_active && self.last_seen.get(id) != Some(&self.generation) {
+            return true;
+        }
+        if let Some(&(entity_id, _)) = self.tracker.borrow().entity_stack.last()
+            && !self
+                .entity_partitions
+                .get(&entity_id)
+                .is_some_and(|ids| ids.contains(id))
+        {
+            return true;
+        }
+        false
+    }
+
+    fn prepare_register(&self, node: &AccessibilityNode) -> (bool, Option<EntityId>) {
+        let active = {
+            let mut tracker = self.tracker.borrow_mut();
+            let active = tracker.entity_stack.last().copied();
+            if let Some((entity_id, generation)) = active {
+                tracker.record_seen(entity_id, generation, &node.element_id);
+            }
+            active
+        };
+        let needs = self.needs_register(node);
+        (needs, active.map(|(entity_id, _)| entity_id))
+    }
+
+    fn prepare_register_for_entity(&self, entity_id: EntityId, node: &AccessibilityNode) -> bool {
+        {
+            let mut tracker = self.tracker.borrow_mut();
+            if let Some(&(_, generation)) = tracker
+                .entity_stack
+                .iter()
+                .rev()
+                .find(|(id, _)| *id == entity_id)
+            {
+                tracker.record_seen(entity_id, generation, &node.element_id);
+            }
+        }
+        let id = &node.element_id;
+        self.nodes.get(id).is_none_or(|existing| existing != node)
+            || (self.frame_active && self.last_seen.get(id) != Some(&self.generation))
+            || !self
+                .entity_partitions
+                .get(&entity_id)
+                .is_some_and(|ids| ids.contains(id))
     }
 
     pub fn register(&mut self, node: AccessibilityNode) {
@@ -1063,6 +1246,11 @@ impl AccessibilityTree {
                     self.entity_partitions.retain(|_, ids| {
                         ids.retain(|entry| entry != &evicted);
                         !ids.is_empty()
+                    });
+                    let mut tracker = self.tracker.borrow_mut();
+                    tracker.seen_by_entity.retain(|_, seen| {
+                        seen.remove(&evicted);
+                        !seen.is_empty()
                     });
                     break;
                 }
@@ -1214,7 +1402,140 @@ impl AccessibilityTree {
             ids.retain(|id| self.nodes.contains_key(id));
             !ids.is_empty()
         });
+        self.tracker.borrow_mut().seen_by_entity.retain(|_, seen| {
+            seen.retain(|id, _| self.nodes.contains_key(id));
+            !seen.is_empty()
+        });
         patches
+    }
+}
+
+/// Element wrapper that scopes child `RenderOnce` and nested view accessibility
+/// registrations to `entity_id` during `Element::request_layout`, sweeping
+/// unmounted nodes in that entity partition without disturbing sibling retained
+/// `gpui-fast` partitions or dirtying `AccessibilityTree` on unchanged frames.
+pub struct AccessibilityScope {
+    entity_id: EntityId,
+    nodes: SmallVec<[AccessibilityNode; 1]>,
+    child: AnyElement,
+}
+
+impl AccessibilityScope {
+    /// Wrap `child` in an accessibility scope owned by `entity_id`.
+    pub fn new(entity_id: EntityId, child: impl IntoElement) -> Self {
+        Self {
+            entity_id,
+            nodes: SmallVec::new(),
+            child: child.into_any_element(),
+        }
+    }
+
+    /// Register a root [`AccessibilityNode`] inside this entity's scope during
+    /// `Element::request_layout`.
+    pub fn node(mut self, node: AccessibilityNode) -> Self {
+        self.nodes.push(node);
+        self
+    }
+
+    /// Register multiple root [`AccessibilityNode`]s inside this entity's scope
+    /// during `Element::request_layout`.
+    pub fn nodes(mut self, nodes: impl IntoIterator<Item = AccessibilityNode>) -> Self {
+        self.nodes.extend(nodes);
+        self
+    }
+}
+
+impl IntoElement for AccessibilityScope {
+    type Element = Self;
+
+    fn into_element(self) -> Self::Element {
+        self
+    }
+}
+
+struct EntityScopeGuard {
+    tracker: Option<Rc<RefCell<EntitySweepTracker>>>,
+    entity_id: EntityId,
+}
+
+impl EntityScopeGuard {
+    fn disarm(&mut self) {
+        self.tracker = None;
+    }
+}
+
+impl Drop for EntityScopeGuard {
+    fn drop(&mut self) {
+        if let Some(tracker) = self.tracker.take()
+            && let Ok(mut tracker) = tracker.try_borrow_mut()
+            && let Some(pos) = tracker
+                .entity_stack
+                .iter()
+                .rposition(|(id, _)| *id == self.entity_id)
+        {
+            tracker.entity_stack.truncate(pos);
+        }
+    }
+}
+
+impl Element for AccessibilityScope {
+    type RequestLayoutState = ();
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, Self::RequestLayoutState) {
+        cx.begin_entity_accessibility_frame(self.entity_id);
+        let mut guard = EntityScopeGuard {
+            tracker: cx
+                .try_global::<AccessibilityTree>()
+                .map(|tree| Rc::clone(&tree.tracker)),
+            entity_id: self.entity_id,
+        };
+        for node in self.nodes.drain(..) {
+            cx.register_accessible(node);
+        }
+        let layout_id = self.child.request_layout(window, cx);
+        guard.disarm();
+        cx.end_entity_accessibility_frame(self.entity_id);
+        (layout_id, ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        _bounds: Bounds<Pixels>,
+        _request_layout: &mut Self::RequestLayoutState,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Self::PrepaintState {
+        self.child.prepaint(window, cx);
+    }
+
+    fn paint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        _bounds: Bounds<Pixels>,
+        _request_layout: &mut Self::RequestLayoutState,
+        _prepaint: &mut Self::PrepaintState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        self.child.paint(window, cx);
     }
 }
 
@@ -1222,6 +1543,12 @@ impl AccessibilityTree {
 pub trait AccessibilityExt {
     fn register_accessible(&mut self, node: AccessibilityNode);
     fn accessibility_tree(&self) -> Option<&AccessibilityTree>;
+    fn begin_accessibility_frame(&mut self);
+    fn end_accessibility_frame(&mut self);
+    fn begin_entity_accessibility_frame(&mut self, entity_id: EntityId);
+    fn end_entity_accessibility_frame(&mut self, entity_id: EntityId);
+    fn register_accessible_for_entity(&mut self, entity_id: EntityId, node: AccessibilityNode);
+    fn clear_accessible_entity(&mut self, entity_id: EntityId);
 }
 
 impl AccessibilityExt for App {
@@ -1230,16 +1557,78 @@ impl AccessibilityExt for App {
         // retained rendering rebuilds every view that read the tree. Most
         // registrations repeat the previous frame's node verbatim, so only
         // take the mutable borrow when registration would change something.
-        let needs = self
+        let Some((needs, active_entity)) = self
             .try_global::<AccessibilityTree>()
-            .is_some_and(|tree| tree.needs_register(&node));
+            .map(|tree| tree.prepare_register(&node))
+        else {
+            return;
+        };
         if needs {
-            self.global_mut::<AccessibilityTree>().register(node);
+            if let Some(entity_id) = active_entity {
+                self.global_mut::<AccessibilityTree>()
+                    .register_for_entity(entity_id, node);
+            } else {
+                self.global_mut::<AccessibilityTree>().register(node);
+            }
         }
     }
 
     fn accessibility_tree(&self) -> Option<&AccessibilityTree> {
         self.try_global::<AccessibilityTree>()
+    }
+
+    fn begin_accessibility_frame(&mut self) {
+        if self.try_global::<AccessibilityTree>().is_some() {
+            self.global_mut::<AccessibilityTree>().begin_frame();
+        }
+    }
+
+    fn end_accessibility_frame(&mut self) {
+        if self
+            .try_global::<AccessibilityTree>()
+            .is_some_and(|tree| tree.frame_active)
+        {
+            self.global_mut::<AccessibilityTree>().end_frame();
+        }
+    }
+
+    fn begin_entity_accessibility_frame(&mut self, entity_id: EntityId) {
+        if let Some(tree) = self.try_global::<AccessibilityTree>() {
+            tree.begin_entity_frame(entity_id);
+        }
+    }
+
+    fn end_entity_accessibility_frame(&mut self, entity_id: EntityId) {
+        let stale_generation = self
+            .try_global::<AccessibilityTree>()
+            .and_then(|tree| tree.check_end_entity_frame(entity_id));
+        if let Some(generation) = stale_generation {
+            self.global_mut::<AccessibilityTree>()
+                .prune_entity_frame(entity_id, generation);
+        }
+    }
+
+    fn register_accessible_for_entity(&mut self, entity_id: EntityId, node: AccessibilityNode) {
+        let needs = self
+            .try_global::<AccessibilityTree>()
+            .is_some_and(|tree| tree.prepare_register_for_entity(entity_id, &node));
+        if needs {
+            self.global_mut::<AccessibilityTree>()
+                .register_for_entity(entity_id, node);
+        }
+    }
+
+    fn clear_accessible_entity(&mut self, entity_id: EntityId) {
+        let Some(has_partition) = self.try_global::<AccessibilityTree>().map(|tree| {
+            tree.clear_entity_tracker(entity_id);
+            tree.has_entity_partition(entity_id)
+        }) else {
+            return;
+        };
+        if has_partition {
+            self.global_mut::<AccessibilityTree>()
+                .clear_entity(entity_id);
+        }
     }
 }
 
@@ -1817,6 +2206,227 @@ mod tests {
         assert!(
             !capped_tree.entity_partitions.contains_key(&entity_evict),
             "FIFO eviction must prune evicted IDs from entity_partitions"
+        );
+    }
+
+    #[gpui::test]
+    fn entity_frame_sweeps_unmounted_nodes_and_preserves_sibling_partitions(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use gpui::AppContext;
+
+        let entity_a = cx.new(|_| ()).entity_id();
+        let entity_b = cx.new(|_| ()).entity_id();
+        let node = |id: &'static str| AccessibilityNode {
+            element_id: ElementId::Name(id.into()),
+            label: id.into(),
+            props: AriaProps::with_role(AriaRole::Button),
+        };
+
+        let mut tree = AccessibilityTree::new();
+        tree.begin_entity_frame(entity_a);
+        tree.register_for_entity(entity_a, node("a-keep"));
+        tree.register_for_entity(entity_a, node("a-stale"));
+        tree.end_entity_frame(entity_a);
+
+        tree.begin_entity_frame(entity_b);
+        tree.register_for_entity(entity_b, node("b-retained"));
+        tree.end_entity_frame(entity_b);
+
+        assert_eq!(tree.len(), 3);
+
+        // Steady-state frame for entity_a: prepare_register reports needs=false
+        // and check_end_entity_frame reports no stale nodes.
+        tree.begin_entity_frame(entity_a);
+        assert!(!tree.prepare_register_for_entity(entity_a, &node("a-keep")));
+        assert!(!tree.prepare_register_for_entity(entity_a, &node("a-stale")));
+        assert_eq!(tree.check_end_entity_frame(entity_a), None);
+
+        // Re-render entity_a without "a-stale": only "a-stale" is pruned;
+        // sibling entity_b's partition remains untouched.
+        tree.begin_entity_frame(entity_a);
+        assert!(!tree.prepare_register_for_entity(entity_a, &node("a-keep")));
+        tree.end_entity_frame(entity_a);
+
+        assert!(tree.get(&ElementId::Name("a-keep".into())).is_some());
+        assert!(tree.get(&ElementId::Name("a-stale".into())).is_none());
+        assert!(tree.get(&ElementId::Name("b-retained".into())).is_some());
+        assert_eq!(tree.len(), 2);
+
+        // Clearing entity_b drops its partition immediately while keeping entity_a.
+        tree.clear_entity(entity_b);
+        assert!(tree.get(&ElementId::Name("b-retained".into())).is_none());
+        assert!(tree.get(&ElementId::Name("a-keep".into())).is_some());
+        assert_eq!(tree.len(), 1);
+    }
+
+    #[gpui::test]
+    async fn accessibility_scope_sweeps_unmounted_and_skips_steady_state_global_mut(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use super::{AccessibilityExt, AccessibilityScope};
+        use gpui::prelude::*;
+        use gpui::{AppContext, Context, Entity, Render, VisualTestContext, Window, div};
+        use std::cell::Cell;
+        use std::rc::Rc;
+
+        struct ChildHost;
+        impl Render for ChildHost {
+            fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                AccessibilityScope::new(cx.entity_id(), div().id("child-root")).node(
+                    AccessibilityNode {
+                        element_id: ElementId::Name("retained-child-node".into()),
+                        label: "Child".into(),
+                        props: AriaProps::with_role(AriaRole::Button),
+                    },
+                )
+            }
+        }
+
+        struct ParentHost {
+            show_extra: bool,
+            child: Option<Entity<ChildHost>>,
+        }
+        impl Render for ParentHost {
+            fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                let mut root = div().id("parent-root");
+                if let Some(child) = &self.child {
+                    root = root.child(child.clone());
+                }
+                let mut scope =
+                    AccessibilityScope::new(cx.entity_id(), root).node(AccessibilityNode {
+                        element_id: ElementId::Name("keep-node".into()),
+                        label: "Keep".into(),
+                        props: AriaProps::with_role(AriaRole::Button),
+                    });
+                if self.show_extra {
+                    scope = scope.node(AccessibilityNode {
+                        element_id: ElementId::Name("extra-node".into()),
+                        label: "Extra".into(),
+                        props: AriaProps::with_role(AriaRole::Button),
+                    });
+                }
+                scope
+            }
+        }
+
+        let mutations = Rc::new(Cell::new(0usize));
+        let child = cx.new(|cx| {
+            let id = cx.entity_id();
+            cx.on_release(move |_, cx| {
+                cx.clear_accessible_entity(id);
+            })
+            .detach();
+            ChildHost
+        });
+        let child_id = child.entity_id();
+
+        let window = cx.add_window(|_, cx| {
+            cx.set_global(AccessibilityTree::new());
+            let mutations_observer = mutations.clone();
+            cx.observe_global::<AccessibilityTree>(move |_, _| {
+                mutations_observer.set(mutations_observer.get() + 1);
+            })
+            .detach();
+            let id = cx.entity_id();
+            cx.on_release(move |_, cx| {
+                cx.clear_accessible_entity(id);
+            })
+            .detach();
+            ParentHost {
+                show_extra: true,
+                child: Some(child),
+            }
+        });
+
+        let mut vcx = VisualTestContext::from_window(window.into(), cx);
+        vcx.run_until_parked();
+
+        vcx.update(|_, app| {
+            let tree = app.accessibility_tree().expect("AccessibilityTree global");
+            assert!(tree.get(&ElementId::Name("keep-node".into())).is_some());
+            assert!(tree.get(&ElementId::Name("extra-node".into())).is_some());
+            assert!(
+                tree.get(&ElementId::Name("retained-child-node".into()))
+                    .is_some()
+            );
+            assert!(tree.has_entity_partition(child_id));
+        });
+
+        // Steady-state re-render with unchanged nodes must NOT trigger global_mut.
+        mutations.set(0);
+        window
+            .update(&mut vcx, |_, _, cx| {
+                cx.notify();
+            })
+            .expect("update parent");
+        vcx.run_until_parked();
+        assert_eq!(
+            mutations.get(),
+            0,
+            "steady-state entity render must not trigger global_mut::<AccessibilityTree>()"
+        );
+
+        // Unmounting "extra-node" sweeps only "extra-node" while keeping
+        // retained ChildHost's node intact.
+        window
+            .update(&mut vcx, |host, _, cx| {
+                host.show_extra = false;
+                cx.notify();
+            })
+            .expect("hide extra");
+        vcx.run_until_parked();
+
+        vcx.update(|_, app| {
+            let tree = app.accessibility_tree().expect("AccessibilityTree global");
+            assert!(tree.get(&ElementId::Name("keep-node".into())).is_some());
+            assert!(tree.get(&ElementId::Name("extra-node".into())).is_none());
+            assert!(
+                tree.get(&ElementId::Name("retained-child-node".into()))
+                    .is_some()
+            );
+        });
+
+        // Dropping ChildHost clears its entity partition via on_release.
+        window
+            .update(&mut vcx, |host, _, cx| {
+                host.child = None;
+                cx.notify();
+            })
+            .expect("drop child");
+        vcx.run_until_parked();
+
+        vcx.update(|_, app| {
+            let tree = app.accessibility_tree().expect("AccessibilityTree global");
+            assert!(tree.get(&ElementId::Name("keep-node".into())).is_some());
+            assert!(
+                tree.get(&ElementId::Name("retained-child-node".into()))
+                    .is_none()
+            );
+            assert!(!tree.has_entity_partition(child_id));
+        });
+    }
+
+    #[gpui::test]
+    fn entity_scope_guard_pops_entity_stack_on_panic_unwind(cx: &mut gpui::TestAppContext) {
+        use gpui::AppContext;
+
+        let entity_id = cx.new(|_| ()).entity_id();
+        let tree = AccessibilityTree::new();
+        tree.begin_entity_frame(entity_id);
+        let guard = super::EntityScopeGuard {
+            tracker: Some(std::rc::Rc::clone(&tree.tracker)),
+            entity_id,
+        };
+        assert_eq!(tree.tracker.borrow().entity_stack.len(), 1);
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = guard;
+            panic!("simulated request_layout panic");
+        }));
+        assert!(result.is_err());
+        assert!(
+            tree.tracker.borrow().entity_stack.is_empty(),
+            "EntityScopeGuard must pop entity_stack when unwinding from request_layout"
         );
     }
 }
