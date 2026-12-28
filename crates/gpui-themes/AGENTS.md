@@ -1,4 +1,4 @@
-# gpui-themes (lib: `gpui_themes`, version: 0.11.1)
+# gpui-themes (lib: `gpui_themes`, version: 0.12.0)
 
 Theme editor and management for GPUI applications.
 
@@ -9,7 +9,7 @@ Theme editor and management for GPUI applications.
 
 ## Purpose
 
-Provides the theming infrastructure for all GPUI-based applications in the project. Read `GPUI.md` at the project root before working on GPUI code.
+Provides the theming infrastructure for all GPUI-based applications in the project. Read `../../gpui-skill.md` and `../../AGENTS.md` at the workspace root before working on GPUI code.
 
 ## Testing
 

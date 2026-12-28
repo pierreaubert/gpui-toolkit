@@ -330,7 +330,7 @@ pub const fn dependency_hygiene_report() -> DependencyHygieneReport {
     DependencyHygieneReport {
         schema_version: DEPENDENCY_HYGIENE_SCHEMA_VERSION,
         report_type: DEPENDENCY_HYGIENE_REPORT_TYPE,
-        reviewed_on: "2026-12-10",
+        reviewed_on: "2026-12-28",
         cargo_deny_policy_path: "deny.toml",
         checks: DEPENDENCY_HYGIENE_CHECKS,
         advisory_triage: DEPENDENCY_ADVISORY_TRIAGE,
@@ -357,7 +357,7 @@ mod tests {
 
         assert_eq!(report.schema_version, DEPENDENCY_HYGIENE_SCHEMA_VERSION);
         assert_eq!(report.report_type, DEPENDENCY_HYGIENE_REPORT_TYPE);
-        assert_eq!(report.reviewed_on, "2026-12-10");
+        assert_eq!(report.reviewed_on, "2026-12-28");
         assert_eq!(report.cargo_deny_policy_path, "deny.toml");
         assert!(!report.checks.is_empty());
         assert!(!report.advisory_triage.is_empty());

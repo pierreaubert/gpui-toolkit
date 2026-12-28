@@ -10,7 +10,7 @@ Built on top of [gpui-d3rs](https://crates.io/crates/gpui-d3rs) primitives.
 
 ## Features
 
-- **11 chart families**: Scatter, Line, Area, Bar, Heatmap, Contour, Isoline, Pie/Donut, Box Plot, Treemap, and Surface 3D
+- **12 core chart families** (plus 22 `express::*` and 6 `acoustics::*` builders): Scatter, Line, Area, Bar, Heatmap, Contour, Isoline, Pie/Donut, Box Plot, Treemap, Surface 3D, and unstructured `MeshPlot`
 - **Fluent builder API**: Chain methods for easy configuration
 - **Color scales**: Viridis, Plasma, Inferno, Magma, Heat, Coolwarm, Greys, or custom
 - **Logarithmic scales**: Both axes support log scaling for multi-magnitude data
@@ -38,7 +38,8 @@ host/native accessibility adapters.
 
 ```toml
 [dependencies]
-gpui-px = "0.8"
+gpui-px = { git = "https://github.com/pierreaubert/gpui-toolkit", version = "0.12.0" }
+gpui = { package = "sotf-gpui-toolkit-gpui", git = "https://github.com/pierreaubert/sotf-3rdparties", rev = "e2bd32ed1594103ad31a77b79ae078ff0cf8f395", version = "0.2.3", default-features = false }
 ```
 
 ## Quick Start
@@ -320,10 +321,10 @@ For 1D charts (scatter, line, bar, isoline), colors use 24-bit RGB hex values:
 Run the interactive showcase to see all chart types:
 
 ```bash
-cargo run --bin gpui-px-showcase
+cargo run -p gpui-px --bin px-showcase --features gpui
 ```
 
-![Showcase Gallery](docs/gallery.png)
+See [TUTORIAL.md](TUTORIAL.md) in this crate or the [live WASM charts demo](https://gpui-toolkit.spinorama.org/px/) for interactive examples.
 
 ## API Overview
 

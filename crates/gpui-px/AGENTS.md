@@ -1,10 +1,10 @@
-# gpui-px (lib: `gpui-px`, version: 0.11.2)
+# gpui-px (lib: `gpui-px`, version: 0.12.0)
 
 High-level Plotly Express-style charting API built on gpui-d3rs.
 
 ## Purpose
 
-Provides a simple, high-level API for creating charts, similar to Plotly Express in Python. Built on top of `gpui-d3rs`. Read `GPUI.md` at the project root before working on GPUI code.
+Provides a simple, high-level API for creating charts, similar to Plotly Express in Python. Built on top of `gpui-d3rs`. Read `../../gpui-skill.md` and `../../AGENTS.md` at the workspace root before working on GPUI code.
 
 ## Features
 

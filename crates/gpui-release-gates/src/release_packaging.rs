@@ -128,8 +128,8 @@ const RELEASE_PACKAGING_ENTRIES: &[ReleasePackagingEntry] = &[
         lane: "public-core",
         command_or_action: "cargo publish --dry-run -p gpui-layout-expr",
         status: ReleasePackagingStatus::Passed,
-        evidence: "Verified at 0.11.8 on 2026-12-10: clean GPUI-free `.crate` archive builds and verifies offline.",
-        release_requirement: "Re-run from the clean 0.11.8 release commit immediately before publishing wave 1.",
+        evidence: "Verified at 0.12.0 on 2026-12-28: clean GPUI-free `.crate` archive builds and verifies offline.",
+        release_requirement: "Re-run from the clean 0.12.0 release commit immediately before publishing wave 1.",
     },
     ReleasePackagingEntry {
         id: "gpui-profiler-dry-run",
@@ -137,8 +137,8 @@ const RELEASE_PACKAGING_ENTRIES: &[ReleasePackagingEntry] = &[
         lane: "public-core",
         command_or_action: "cargo publish --dry-run -p gpui-profiler",
         status: ReleasePackagingStatus::Passed,
-        evidence: "Verified at 0.11.8 on 2026-12-10: clean GPUI-free `.crate` archive builds and verifies offline.",
-        release_requirement: "Re-run from the clean 0.11.8 release commit and publish before any later gpui-pretext registry wave.",
+        evidence: "Verified at 0.12.0 on 2026-12-28: clean GPUI-free `.crate` archive builds and verifies offline.",
+        release_requirement: "Re-run from the clean 0.12.0 release commit and publish before any later gpui-pretext registry wave.",
     },
     ReleasePackagingEntry {
         id: "gpui-ui-kit-macros-dry-run",
@@ -146,7 +146,7 @@ const RELEASE_PACKAGING_ENTRIES: &[ReleasePackagingEntry] = &[
         lane: "deferred-registry",
         command_or_action: "cargo publish --dry-run -p gpui-ui-kit-macros",
         status: ReleasePackagingStatus::Blocked,
-        evidence: "Blocked on 2026-12-10 until wave-1 predecessor `gpui-layout-expr` is published on crates.io; crate carries `publish = false` until wave 2.",
+        evidence: "Blocked on 2026-12-28 until wave-1 predecessor `gpui-layout-expr` is published on crates.io; crate carries `publish = false` until wave 2.",
         release_requirement: "Publish gpui-layout-expr, remove publish=false, and require a clean locked dry-run before wave 2.",
     },
     ReleasePackagingEntry {
@@ -155,7 +155,7 @@ const RELEASE_PACKAGING_ENTRIES: &[ReleasePackagingEntry] = &[
         lane: "deferred-registry",
         command_or_action: "cargo publish --dry-run -p gpui-design",
         status: ReleasePackagingStatus::Deferred,
-        evidence: "Deferred on 2026-12-10 because optional `gpui` feature references the unpublished `sotf-gpui-toolkit-gpui` git dependency; crate carries `publish = false`.",
+        evidence: "Deferred on 2026-12-28 because optional `gpui` feature references the unpublished `sotf-gpui-toolkit-gpui` git dependency; crate carries `publish = false`.",
         release_requirement: "Publish the GPUI fork or split the `gpui` feature out, remove publish=false, then require a clean locked dry-run.",
     },
     ReleasePackagingEntry {
@@ -237,7 +237,7 @@ pub const fn release_packaging_report() -> ReleasePackagingReport {
     ReleasePackagingReport {
         schema_version: RELEASE_PACKAGING_SCHEMA_VERSION,
         report_type: RELEASE_PACKAGING_REPORT_TYPE,
-        reviewed_on: "2026-12-10",
+        reviewed_on: "2026-12-28",
         entries: RELEASE_PACKAGING_ENTRIES,
     }
 }
@@ -257,7 +257,7 @@ mod tests {
 
         assert_eq!(report.schema_version, RELEASE_PACKAGING_SCHEMA_VERSION);
         assert_eq!(report.report_type, RELEASE_PACKAGING_REPORT_TYPE);
-        assert_eq!(report.reviewed_on, "2026-12-10");
+        assert_eq!(report.reviewed_on, "2026-12-28");
         assert!(!report.entries.is_empty());
         assert!(!report.all_release_ready());
 
@@ -334,6 +334,8 @@ mod tests {
         let markdown = release_packaging_report().to_markdown_table();
 
         assert!(markdown.contains(RELEASE_PACKAGING_REPORT_TYPE));
+        assert!(markdown.contains("0.12.0"));
+        assert!(!markdown.contains("0.11.8"));
         assert!(markdown.contains("cargo publish --dry-run -p gpui-design"));
         assert!(markdown.contains("gpui-profiler"));
         assert!(markdown.contains("support-tooling"));

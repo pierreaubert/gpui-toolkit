@@ -131,8 +131,8 @@ const PUBLISH_PLAN_ENTRIES: &[PublishPlanEntry] = &[
         command: "cargo publish --dry-run -p gpui-layout-expr",
         status: PublishPlanStatus::DryRunPassed,
         reason: "GPUI-free layout-expression crate; registry predecessor for gpui-ui-kit-macros.",
-        evidence: "Verified at 0.11.8 on 2026-12-10: offline `cargo package` and unit/fuzz-boundary suites pass cleanly with zero GPUI or git dependencies.",
-        release_requirement: "Re-run locked `cargo publish --dry-run` from the clean 0.11.8 release commit, then publish before gpui-ui-kit-macros.",
+        evidence: "Verified at 0.12.0 on 2026-12-28: offline `cargo package` and unit/fuzz-boundary suites pass cleanly with zero GPUI or git dependencies.",
+        release_requirement: "Re-run locked `cargo publish --dry-run` from the clean 0.12.0 release commit, then publish before gpui-ui-kit-macros.",
     },
     PublishPlanEntry {
         crate_name: "gpui-profiler",
@@ -141,7 +141,7 @@ const PUBLISH_PLAN_ENTRIES: &[PublishPlanEntry] = &[
         command: "cargo publish --dry-run -p gpui-profiler",
         status: PublishPlanStatus::DryRunPassed,
         reason: "GPUI-free allocation profiling support and a dev-dependency predecessor for gpui-pretext.",
-        evidence: "Verified at 0.11.8 on 2026-12-10: offline `cargo package` and feature/no-feature allocation-budget suites pass cleanly.",
+        evidence: "Verified at 0.12.0 on 2026-12-28: offline `cargo package` and feature/no-feature allocation-budget suites pass cleanly.",
         release_requirement: "Publish before attempting the deferred gpui-pretext registry wave.",
     },
     PublishPlanEntry {
@@ -151,7 +151,7 @@ const PUBLISH_PLAN_ENTRIES: &[PublishPlanEntry] = &[
         command: "cargo publish --dry-run -p gpui-ui-kit-macros",
         status: PublishPlanStatus::BlockedByPredecessor,
         reason: "Proc-macro package whose only toolkit dependency is gpui-layout-expr.",
-        evidence: "`cargo package --no-verify` fails on 2026-12-10 with 'no matching package gpui-layout-expr' because gpui-layout-expr is not yet on crates.io; earlier DryRunPassed evidence was stale.",
+        evidence: "`cargo package --no-verify` fails on 2026-12-28 with 'no matching package gpui-layout-expr' because gpui-layout-expr is not yet on crates.io; earlier DryRunPassed evidence was stale.",
         release_requirement: "Publish gpui-layout-expr, remove publish=false, then require a clean locked dry-run before publishing.",
     },
     PublishPlanEntry {
@@ -161,7 +161,7 @@ const PUBLISH_PLAN_ENTRIES: &[PublishPlanEntry] = &[
         command: "cargo publish --dry-run -p gpui-design",
         status: PublishPlanStatus::Deferred,
         reason: "Leaf design crate used by builder and UI kit, but its optional `gpui` feature depends on the unpublished sotf-3rdparties fork.",
-        evidence: "`cargo package --no-verify` and `cargo publish --dry-run` fail on 2026-12-10 with 'no matching package sotf-gpui-toolkit-gpui'; crate is publish=false until the fork is on crates.io or the `gpui` code is split into a separate crate.",
+        evidence: "`cargo package --no-verify` and `cargo publish --dry-run` fail on 2026-12-28 with 'no matching package sotf-gpui-toolkit-gpui'; crate is publish=false until the fork is on crates.io or the `gpui` code is split into a separate crate.",
         release_requirement: "Publish the GPUI fork or split the `gpui` feature out, remove publish=false, then require a clean locked dry-run.",
     },
     PublishPlanEntry {
@@ -251,7 +251,7 @@ pub const fn publish_plan() -> PublishPlan {
     PublishPlan {
         schema_version: PUBLISH_PLAN_SCHEMA_VERSION,
         report_type: PUBLISH_PLAN_REPORT_TYPE,
-        reviewed_on: "2026-12-10",
+        reviewed_on: "2026-12-28",
         entries: PUBLISH_PLAN_ENTRIES,
     }
 }
@@ -271,7 +271,7 @@ mod tests {
 
         assert_eq!(plan.schema_version, PUBLISH_PLAN_SCHEMA_VERSION);
         assert_eq!(plan.report_type, PUBLISH_PLAN_REPORT_TYPE);
-        assert_eq!(plan.reviewed_on, "2026-12-10");
+        assert_eq!(plan.reviewed_on, "2026-12-28");
         assert!(!plan.entries.is_empty());
 
         for entry in plan.entries {
@@ -349,6 +349,8 @@ mod tests {
         let markdown = publish_plan().to_markdown_table();
 
         assert!(markdown.contains(PUBLISH_PLAN_REPORT_TYPE));
+        assert!(markdown.contains("0.12.0"));
+        assert!(!markdown.contains("0.11.8"));
         assert!(markdown.contains("gpui-design"));
         assert!(markdown.contains("dry-run-passed"));
         assert!(markdown.contains("source-release-ready"));

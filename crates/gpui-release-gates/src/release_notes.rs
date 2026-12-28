@@ -226,8 +226,8 @@ const RELEASE_NOTES_ENTRIES: &[ReleaseNotesEntry] = &[
         stability: "release-candidate",
         platform_support: "all Rust targets; zero GPUI dependencies",
         required_sections: "stability, grammar/depth-cap guarantees, MSRV 1.100, publish dry-run",
-        evidence: "Parser depth-cap, fuzz-target, and offline 0.11.8 `.crate` package verification pass cleanly.",
-        release_requirement: "Re-run locked publish dry-run at the signed 0.11.8 tag before uploading wave 1.",
+        evidence: "Parser depth-cap, fuzz-target, and offline 0.12.0 `.crate` package verification pass cleanly.",
+        release_requirement: "Re-run locked publish dry-run at the signed 0.12.0 tag before uploading wave 1.",
     },
     ReleaseNotesEntry {
         crate_name: "gpui-profiler",
@@ -236,8 +236,8 @@ const RELEASE_NOTES_ENTRIES: &[ReleaseNotesEntry] = &[
         stability: "release-candidate",
         platform_support: "all Rust targets; opt-in global-allocator tracking",
         required_sections: "stability, allocator opt-in caveat, MSRV 1.100, publish dry-run",
-        evidence: "Bounded thread-registry, allocation-budget, and offline 0.11.8 `.crate` package verification pass cleanly.",
-        release_requirement: "Re-run locked publish dry-run at the signed 0.11.8 tag before uploading wave 1.",
+        evidence: "Bounded thread-registry, allocation-budget, and offline 0.12.0 `.crate` package verification pass cleanly.",
+        release_requirement: "Re-run locked publish dry-run at the signed 0.12.0 tag before uploading wave 1.",
     },
     ReleaseNotesEntry {
         crate_name: "gpui-design",
@@ -247,7 +247,7 @@ const RELEASE_NOTES_ENTRIES: &[ReleaseNotesEntry] = &[
         platform_support: "all Rust targets; optional GPUI integration behind the gpui feature",
         required_sections: "stability, generated conformance artifact, deferred-registry rationale",
         evidence: "Design documentation report exists, while crates.io publication is deferred (`publish = false`) until the optional `sotf-gpui-toolkit-gpui` git dependency is published or split out.",
-        release_requirement: "Keep source-beta distribution explicit in 0.11.8 notes and attach generated conformance Markdown.",
+        release_requirement: "Keep source-beta distribution explicit in 0.12.0 notes and attach generated conformance Markdown.",
     },
     ReleaseNotesEntry {
         crate_name: "gpui-builder",
@@ -458,7 +458,7 @@ pub const fn release_notes_report() -> ReleaseNotesReport {
     ReleaseNotesReport {
         schema_version: RELEASE_NOTES_SCHEMA_VERSION,
         report_type: RELEASE_NOTES_REPORT_TYPE,
-        reviewed_on: "2026-12-10",
+        reviewed_on: "2026-12-28",
         entries: RELEASE_NOTES_ENTRIES,
     }
 }
@@ -473,7 +473,7 @@ pub const fn release_notes_artifact_report() -> ReleaseNotesArtifactReport {
     ReleaseNotesArtifactReport {
         schema_version: RELEASE_NOTES_SCHEMA_VERSION,
         report_type: RELEASE_NOTES_ARTIFACT_REPORT_TYPE,
-        reviewed_on: "2026-12-10",
+        reviewed_on: "2026-12-28",
         artifacts: RELEASE_NOTES_ARTIFACTS,
     }
 }
@@ -493,7 +493,7 @@ mod tests {
 
         assert_eq!(report.schema_version, RELEASE_NOTES_SCHEMA_VERSION);
         assert_eq!(report.report_type, RELEASE_NOTES_REPORT_TYPE);
-        assert_eq!(report.reviewed_on, "2026-12-10");
+        assert_eq!(report.reviewed_on, "2026-12-28");
         assert!(!report.entries.is_empty());
         assert!(!report.all_release_ready());
     }
@@ -565,7 +565,7 @@ mod tests {
 
         assert_eq!(report.schema_version, RELEASE_NOTES_SCHEMA_VERSION);
         assert_eq!(report.report_type, RELEASE_NOTES_ARTIFACT_REPORT_TYPE);
-        assert_eq!(report.reviewed_on, "2026-12-10");
+        assert_eq!(report.reviewed_on, "2026-12-28");
         assert!(!report.artifacts.is_empty());
     }
 
@@ -637,6 +637,8 @@ mod tests {
         let markdown = release_notes_report().to_markdown_table();
 
         assert!(markdown.contains(RELEASE_NOTES_REPORT_TYPE));
+        assert!(markdown.contains("0.12.0"));
+        assert!(!markdown.contains("0.11.8"));
         assert!(markdown.contains("focus integration report"));
         assert!(markdown.contains("feature/option parity reports"));
         assert!(markdown.contains("platform support matrix"));

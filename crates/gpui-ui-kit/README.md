@@ -16,7 +16,8 @@ Add to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-gpui-ui-kit = { version = "0.6.12", git="https://github.com/pierreaubert/sotf/tree/master/crates/gpui-toolkit/gpui-ui-kit" }
+gpui-ui-kit = { git = "https://github.com/pierreaubert/gpui-toolkit", version = "0.12.0" }
+gpui = { package = "sotf-gpui-toolkit-gpui", git = "https://github.com/pierreaubert/sotf-3rdparties", rev = "e2bd32ed1594103ad31a77b79ae078ff0cf8f395", version = "0.2.3", default-features = false }
 ```
 
 ## Components
@@ -1229,14 +1230,16 @@ cargo test --test component_tests  # Component API tests
 - ✅ **Library Tests** (10 tests): Verify MiniApp configuration and utilities
 - ✅ **310 total tests** covering critical functionality
 
-See [`TESTING.md`](TESTING.md) for detailed testing guide and [`tests/README.md`](tests/README.md) for quick reference.
+See [`tests/README.md`](tests/README.md) for the detailed testing guide and quick reference.
 
 ## Development
 
 ### Running the Showcase
 
 ```bash
-cargo run --example showcase
+cargo run -p gpui-showcase --release
+# Or run an individual component example, such as:
+cargo run -p gpui-ui-kit --example button_debug
 ```
 
 The showcase demonstrates all components with:

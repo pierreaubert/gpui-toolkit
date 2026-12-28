@@ -8,28 +8,28 @@ The `gpui-toolkit` workspace contains several related crates for building GPUI a
 
 | Crate | Purpose | Documentation |
 |-------|---------|---------------|
-| `gpui-au` | macOS Audio Unit platform backend — embeds GPUI inside AUv3 ViewControllers via Metal/wgpu | [lib.rs](gpui-au/src/lib.rs) |
+| `gpui-au` | macOS Audio Unit platform backend — embeds GPUI inside AUv3 ViewControllers via Metal/wgpu | [lib.rs](crates/gpui-au/src/lib.rs) |
 | `gpui-hello-web` | Minimal wasm/browser spike app (gpui_web + gpui_wgpu canvas) | this repo, `just wasm-serve-hello` |
 | `gpui-showcase` | Component showcase with a wasm/browser entry point (gpui_web + gpui_wgpu canvas) | `just wasm-serve-showcase` |
 | `gpui-px` (px-showcase) | Chart showcase with a wasm/browser entry point | `just wasm-serve-px` |
-| `gpui-builder` | Generic constraint-based layout solver — priority collapse, auto-axis, display tiers, dividers | [README](gpui-builder/README.md) |
-| `gpui-d3rs` | Low-level D3.js-inspired visualization primitives, incl. vello-backed 2D rasterization (`vello2d` module, zero-copy via `WgpuCustomDraw`, vello_cpu fallback); `d3rs-showcase` example doubles as the wasm demo (route `/d3rs/`) | [README](gpui-d3rs/README.md) |
-| `gpui-design` | Platform-adaptive design system (Apple HIG, Material 3, Fluent, Neutral) — spacing, corners, typography, animation | [README](gpui-design/README.md) |
+| `gpui-builder` | Generic constraint-based layout solver — priority collapse, auto-axis, display tiers, dividers | [README](crates/gpui-builder/README.md) |
+| `gpui-d3rs` | Low-level D3.js-inspired visualization primitives, incl. vello-backed 2D rasterization (`vello2d` module, zero-copy via `WgpuCustomDraw`, vello_cpu fallback); `d3rs-showcase` example doubles as the wasm demo (route `/d3rs/`) | [README](crates/gpui-d3rs/README.md) |
+| `gpui-design` | Platform-adaptive design system (Apple HIG, Material 3, Fluent, Neutral) — spacing, corners, typography, animation | [README](crates/gpui-design/README.md) |
 | `gpui-foreign-parent` | Platform-neutral core for foreign-parent editor embedding (registry, frame throttle, resize debounce, callback slots, FFI helpers) | [contract](docs/foreign-parent-editor-embedding.md) |
 | `gpui-web-foreign` | Browser binding: page-owned canvas host shell (observers, rAF pump, listeners) plus DOM input tables; renderer provider needs the §16 fork change | [contract](docs/foreign-parent-editor-embedding.md) |
 | `gpui-win-foreign` | Windows binding: GPUI editors in host-owned HWNDs (VST3); WS_CHILD creation hook in the gpui_windows fork | [contract](docs/foreign-parent-editor-embedding.md) |
 | `gpui-linux-foreign` | Linux binding: X11 child windows (VST3/CLAP-x11) and Wayland subsurfaces (CLAP-wayland); creation hooks in the gpui_linux fork | [contract](docs/foreign-parent-editor-embedding.md) |
 | `gpui-macos-platform-view` | Embed AppKit NSViews next to GPUI content on macOS: ViewHandle, per-frame frame reporting for the host's follows-the-view loop, VerticalStack, JSON C ABI | [README](crates/gpui-macos-platform-view/README.md) |
-| `gpui-ios` | iOS platform backend (Metal rendering, touch, text) | [README](gpui-ios/README.md), [AGENTS.md](gpui-ios/AGENTS.md) |
-| `gpui-pretext` | High-performance text measurement and multiline layout (Rust port of chenglou/pretext) | [README](gpui-pretext/README.md) |
-| `gpui-profiler` | Lightweight allocation profiling utilities for interactive UI hot paths | [README](gpui-profiler/README.md) |
-| `gpui-px` | High-level Plotly Express-style charting API, including unstructured `MeshPlot` | [README](gpui-px/README.md) |
+| `gpui-ios` | iOS platform backend (Metal rendering, touch, text) | [README](crates/gpui-ios/README.md), [AGENTS.md](crates/gpui-ios/AGENTS.md) |
+| `gpui-pretext` | High-performance text measurement and multiline layout (Rust port of chenglou/pretext) | [README](crates/gpui-pretext/README.md) |
+| `gpui-profiler` | Lightweight allocation profiling utilities for interactive UI hot paths | [README](crates/gpui-profiler/README.md) |
+| `gpui-px` | High-level Plotly Express-style charting API, including unstructured `MeshPlot` | [README](crates/gpui-px/README.md) |
 | `gpui-mesh` | Mesh data model only: VTK-style cells (tet/hex/wedge/pyramid), scalar/vector/tensor/complex fields, boundary extraction, bounded surface chunking for large datasets; no GPUI/wgpu/IO, wasm-safe | [README](crates/gpui-mesh/README.md) |
 | `gpui-dataset-transformation` | Pure `DataSet -> DataSet` filters: plane slice/clip, threshold, marching-tet isosurface, calculators, flow diagnostics (vorticity/Q/divergence, optional wgpu compute via `gpu` feature), warp, glyphs, streamlines, probe, VTK/VTU/XDMF I/O; wasm-safe by default | [README](crates/gpui-dataset-transformation/README.md) |
 | `gpui-scene3d` | Scene rendering only: orbit camera, transfer functions, WGSL clipping-plane shaders, chunked GPU-ready buffers, software rasterizer (clipping + sorted transparency), volume raycasting, time playback, PNG sequences and MP4 muxing (`mp4` feature, native ffmpeg), optional GPUI element (`gpui` feature); wasm-safe by default; mesh browser demo via `just wasm-serve-mesh` | [README](crates/gpui-scene3d/README.md) |
-| `gpui-themes` | Theme editor and management infrastructure | [AGENTS.md](gpui-themes/AGENTS.md) |
-| `gpui-ui-kit` | Reusable UI components (buttons, forms, layout) with ARIA accessibility support | [lib.rs](gpui-ui-kit/src/lib.rs), [AGENTS.md](crates/gpui-ui-kit/AGENTS.md) |
-| `gpui-ui-kit-macros` | Procedural macros for theme derivation and the `layout!` DSL | [README](gpui-ui-kit-macros/README.md) |
+| `gpui-themes` | Theme editor and management infrastructure | [AGENTS.md](crates/gpui-themes/AGENTS.md) |
+| `gpui-ui-kit` | Reusable UI components (buttons, forms, layout) with ARIA accessibility support | [lib.rs](crates/gpui-ui-kit/src/lib.rs), [AGENTS.md](crates/gpui-ui-kit/AGENTS.md) |
+| `gpui-ui-kit-macros` | Procedural macros for theme derivation and the `layout!` DSL | [README](crates/gpui-ui-kit-macros/README.md) |
 | `gpui-toolkit-cli` | Unified `gpui-toolkit` binary: catalog, templates, themes, doctor, upgrade, layout tools | [README](README.md#toolkit-cli), [TUTORIAL](TUTORIAL.md) §15 |
 | `gpui-layout-expr` | Layout-expression AST, parser, validation, custom aliases (no GPUI deps) | [layout spec](docs/superpowers/2026-10-07-layout-expressions.md) |
 | `gpui-android` | Android platform backend for GPUI | [lib.rs](crates/gpui-android/src/lib.rs) |
@@ -47,7 +47,7 @@ The `gpui-toolkit` workspace contains several related crates for building GPUI a
 | `gpui-showcase-ios` | iOS/tvOS static library and Swift host for the GPUI showcase | [Cargo.toml](crates/gpui-showcase/ios/Cargo.toml) |
 | `gpui-showcase-tvos` | tvOS static library and Swift host for the GPUI showcase | [Cargo.toml](crates/gpui-showcase/tvos/Cargo.toml) |
 | `gpui-toolkit` | Convenience aggregate crate re-exporting the toolkit libraries | [lib.rs](crates/gpui-toolkit/src/lib.rs) |
-| `figma/` | Figma-to-GPUI design system rules and Code Connect mappings | [DESIGN_SYSTEM_RULES.md](figma/DESIGN_SYSTEM_RULES.md), [CODE_CONNECT_MAPPINGS.md](figma/CODE_CONNECT_MAPPINGS.md) |
+| `figma/` | Figma-to-GPUI design system rules and Code Connect mappings | [DESIGN_SYSTEM_RULES.md](crates/figma/DESIGN_SYSTEM_RULES.md), [CODE_CONNECT_MAPPINGS.md](figma/CODE_CONNECT_MAPPINGS.md) |
 
 **Key Principle**: All crates use GPUI's native `div()`-based rendering, not HTML/SVG. Components return `impl IntoElement`.
 
@@ -80,7 +80,7 @@ on prose. Useful calls: `component <id> --props`, `search <query>`,
 `layout check '<expr>'`, and `upgrade --detect --dir <src>`.
 Project overrides live in `toolkit.toml` (custom layout components,
 tracker URL, extra upgrade rules). Before changing CLI behavior, read
-the [API conventions](docs/superpowers/2026-10-07-api-conventions.md)
+the [CLI contracts](specs/010-cli-scaffolder-showcases/contracts/cli-and-lab-contracts.md)
 and keep envelopes, codes, and the manifest drift test in sync.
 
 ## Forms
@@ -204,7 +204,7 @@ cargo check -p gpui-ui-kit
 cargo test -p gpui-px --features=gpui
 
 # Build showcase (visual verification)
-cargo run --bin gpui-px-showcase
+cargo run -p gpui-px --bin px-showcase
 
 # Check the wasm/web backend closure (nightly + build-std, injected by the recipe)
 just wasm-check
@@ -222,8 +222,8 @@ just wasm-visual           # positional args: `just wasm-visual hello 8080 gpui-
 ```
 
 The browser target is WebGPU-only (Chrome/Edge 113+, Firefox 141+ on Windows,
-Safari 26+); design in
-[docs/superpowers/2026-08-15-wasm-browser-target-design.md](docs/superpowers/2026-08-15-wasm-browser-target-design.md).
+Safari 26+); see [builds/wasm.just](builds/wasm.just) and the
+[mobile and web backends specification](specs/008-mobile-and-web-backends/spec.md).
 wasm builds need nightly (`-Z build-std`), env-injected by the `just` recipes
 so the stable host toolchain is untouched. Visual QA baselines live at
 `qa/visual/wasm/baselines/`. The px showcase honors `PX_SHOWCASE_SECTION`
@@ -241,7 +241,7 @@ toolkit code paths still assume native time APIs.
 
 - [GPUI Documentation](https://github.com/zed-industries/zed/tree/main/crates/gpui)
 - [D3.js Reference](https://d3js.org/) (for understanding gpui-d3rs concepts)
-- Main project [GPUI.md](../../GPUI.md) for project-wide GPUI conventions
+- [GPUI Toolkit Skill](gpui-skill.md) and [Architecture Map](SPECS.md) for workspace GPUI conventions
 
 <!-- SPECKIT START -->
 For additional context about technologies to be used, project structure,

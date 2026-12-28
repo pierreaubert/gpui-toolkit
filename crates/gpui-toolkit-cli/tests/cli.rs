@@ -508,7 +508,12 @@ fn theme_build_check_and_targets() {
     assert!(build.path.ends_with("dark.tokens.json"));
     let content = std::fs::read_to_string(&build.path).unwrap();
     let value: serde_json::Value = serde_json::from_str(&content).unwrap();
-    assert_eq!(value["color"].as_array().unwrap().len(), build.token_count);
+    let presets = value["presets"].as_array().unwrap();
+    assert_eq!(presets.len(), 1);
+    assert_eq!(presets[0]["preset_id"], "dark");
+    let tokens = presets[0]["tokens"].as_array().unwrap();
+    assert_eq!(tokens.len(), build.token_count);
+    assert_eq!(tokens[0]["token_type"], "color");
 
     let check = theme_check("dark", dir.path(), None).unwrap();
     assert!(check.up_to_date);

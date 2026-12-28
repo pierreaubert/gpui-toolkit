@@ -72,17 +72,9 @@ projects/
     └── android/gradle/    # Android host
 ```
 
-One alignment step before building: the generator emits an upstream Zed
-GPUI dependency, while the toolkit uses its renamed fork. Replace **only
-the `gpui = …` line** under `[dependencies]` in the generated `Cargo.toml`
-with the value from `[workspace.dependencies]` in the checkout's
-`Cargo.toml`; for this revision:
-
-```toml
-gpui = { package = "sotf-gpui-toolkit-gpui", git = "https://github.com/pierreaubert/sotf-3rdparties", version = "0.2.3", default-features = false }
-```
-
-Keep the generated local toolkit paths and pins. Then:
+The generator already pins the `gpui` dependency (`sotf-gpui-toolkit-gpui`)
+and `[patch.crates-io]` settings to match this workspace checkout, keeping
+local toolkit paths intact. From `toolkit-counter/`:
 
 ```bash
 cargo check
