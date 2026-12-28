@@ -1,3 +1,5 @@
+#![cfg(feature = "ui")]
+
 use gpui::{TestAppContext, VisualTestContext};
 use gpui_themes::{ComponentShowcase, EditorTab, EditorTheme, ThemeEditor};
 use std::sync::Arc;

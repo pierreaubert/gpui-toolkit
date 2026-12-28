@@ -226,17 +226,14 @@ mod tests {
         };
         for _ in 0..depth {
             node = LayoutNode {
+                name: "V".to_owned(),
+                id: None,
+                modifier: None,
+                payload: None,
+                attrs: Vec::new(),
+                repeat: 1,
                 children: vec![node],
-                ..LayoutNode {
-                    name: "V".to_owned(),
-                    id: None,
-                    modifier: None,
-                    payload: None,
-                    attrs: Vec::new(),
-                    repeat: 1,
-                    children: Vec::new(),
-                    offset: 0,
-                }
+                offset: 0,
             };
         }
         vec![node]
@@ -251,8 +248,6 @@ mod tests {
         let canonical = canonical_layout(&nodes);
         assert!(canonical.starts_with("V > V > V"));
         assert_eq!(canonical.matches(" > ").count(), 1_000);
-        // Avoid recursive Vec drop of the 1000-deep tree itself.
-        std::mem::forget(nodes);
     }
 
     /// Parses, canonicalizes, and reparses, returning both forests.

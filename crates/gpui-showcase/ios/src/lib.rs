@@ -8,8 +8,10 @@ mod imp {
     use super::misc::ffi_guard;
     use gpui::*;
     use gpui_showcase::Showcase;
+    use gpui_ui_kit::accessibility::AccessibilityTree;
     use gpui_ui_kit::i18n::I18nState;
     use gpui_ui_kit::theme::{ThemeState, ThemeVariant};
+    use gpui_ui_kit::DesignSystemState;
 
     /// Called from Swift to start the GPUI application.
     #[unsafe(no_mangle)]
@@ -26,8 +28,10 @@ mod imp {
             gpui_ios::ios::ffi::set_app_callback(Box::new(|cx: &mut App| {
                 log::info!("GPUI app callback: setting up showcase");
 
-                // Initialize theme and i18n
+                // Initialize theme, design system, accessibility tree, and i18n
                 cx.set_global(ThemeState::with_variant(ThemeVariant::Dark));
+                cx.set_global(DesignSystemState::new());
+                cx.set_global(AccessibilityTree::new());
                 cx.set_global(I18nState::new());
 
                 // Open a fullscreen window with the full showcase

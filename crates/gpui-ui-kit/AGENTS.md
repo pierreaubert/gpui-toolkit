@@ -19,7 +19,10 @@ Read `../../gpui-skill.md` and `../../AGENTS.md` at the workspace root before wo
 ## Accessibility
 
 All components support ARIA roles and labels via the `accessibility` module.
-GPUI has no native accessibility support; this is a UI-kit-level data layer.
+Components register into the UI-kit `AccessibilityTree` (via `AccessibilityScope`
+for entity-scoped sweeps) and forward supported roles, labels, states, values,
+and heading levels to GPUI's native AccessKit element API via
+`apply_native_accessibility()`.
 
 ### Adding accessibility to a component
 
@@ -438,7 +441,10 @@ let input = MyInput::new("my-id")
 
 ## NumberInput Text Editing in App Context
 
-NumberInput uses `RenderOnce` with thread-local state for editing. Three mechanisms interact to make text editing work inside a full application:
+NumberInput uses `RenderOnce` with `window.use_keyed_state` (keyed by
+`(WindowId, ElementId)` and tracked in a window-scoped weak registry for
+`is_number_input_editing()`) for editing. Three mechanisms interact to make
+text editing work inside a full application:
 
 ### 1. Key Binding Bypass
 

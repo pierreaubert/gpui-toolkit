@@ -1782,6 +1782,70 @@ class V2DataTests(unittest.TestCase):
         self.assertRaisesRegex(data.DataError, "shape mismatch", data.ArrayData.from_sequence, [[1.0]], shape=(2, 2), dtype="f32")
         self.assertRaises(data.DataError, data.ArrayData.from_sequence, [1.0, "bad"], shape=(2,), dtype="f32")
 
+    def test_dataframe_and_arrow_fast_paths_avoid_tolist_and_to_pydict(self) -> None:
+        import array as py_array
+
+        class FastArrow:
+            column_names = ("x", "y")
+            column_types = {"x": "int64", "y": "float64"}
+            num_rows = 2
+
+            def to_arrow_ipc(self) -> bytes:
+                return data.Dataset.from_mapping({"x": [1, 2], "y": [3.0, 4.0]}).to_arrow_ipc()
+
+            def to_pydict(self):  # pragma: no cover - fast path must skip this
+                raise AssertionError("to_pydict() must not be called when to_arrow_ipc() succeeds")
+
+        arrow_ds = data.Dataset.from_arrow(FastArrow(), id="fast-arrow")
+        self.assertEqual(arrow_ds.schema, ("x", "y"))
+        self.assertEqual(arrow_ds.row_count, 2)
+        self.assertTrue(arrow_ds.to_arrow_ipc())
+
+        class ZeroCopySeries:
+            def __init__(self, buf: py_array.array) -> None:
+                self._buf = buf
+
+            def to_numpy(self, zero_copy_only: bool = True):
+                return memoryview(self._buf)
+
+            def tolist(self):  # pragma: no cover
+                raise AssertionError("tolist() must not be called for contiguous buffers")
+
+            def to_list(self):  # pragma: no cover
+                raise AssertionError("to_list() must not be called for contiguous buffers")
+
+        class FastPandas:
+            columns = ["x", "y"]
+
+            def __getitem__(self, name: str):
+                return ZeroCopySeries(
+                    py_array.array("q", [10, 20]) if name == "x" else py_array.array("d", [1.5, 2.5])
+                )
+
+            def to_dict(self, orient: str = "list"):  # pragma: no cover
+                raise AssertionError("to_dict() must not be called for contiguous columns")
+
+        pandas_ds = data.Dataset.from_pandas(FastPandas(), id="fast-pandas")
+        self.assertEqual(pandas_ds.column_types, {"x": "int64", "y": "float64"})
+        self.assertEqual(pandas_ds.row_count, 2)
+        self.assertTrue(pandas_ds.to_arrow_ipc())
+
+        class FastPolars:
+            columns = ["x", "y"]
+
+            def get_column(self, name: str):
+                return ZeroCopySeries(
+                    py_array.array("q", [30, 40]) if name == "x" else py_array.array("d", [3.5, 4.5])
+                )
+
+            def to_dict(self, as_series: bool = False):  # pragma: no cover
+                raise AssertionError("to_dict() must not be called for contiguous columns")
+
+        polars_ds = data.Dataset.from_polars(FastPolars(), id="fast-polars")
+        self.assertEqual(polars_ds.column_types, {"x": "int64", "y": "float64"})
+        self.assertEqual(polars_ds.row_count, 2)
+        self.assertTrue(polars_ds.to_arrow_ipc())
+
 
 if __name__ == "__main__":
     unittest.main()

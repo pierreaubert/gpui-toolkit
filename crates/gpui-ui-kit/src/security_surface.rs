@@ -142,7 +142,7 @@ pub const fn security_surface_report() -> SecuritySurfaceReport {
     SecuritySurfaceReport {
         schema_version: SECURITY_SURFACE_SCHEMA_VERSION,
         report_type: SECURITY_SURFACE_REPORT_TYPE,
-        reviewed_on: "2026-07-08",
+        reviewed_on: "2026-12-28",
         entries: SECURITY_SURFACE_ENTRIES,
     }
 }
@@ -162,7 +162,7 @@ mod tests {
 
         assert_eq!(report.schema_version, SECURITY_SURFACE_SCHEMA_VERSION);
         assert_eq!(report.report_type, SECURITY_SURFACE_REPORT_TYPE);
-        assert_eq!(report.reviewed_on, "2026-07-08");
+        assert_eq!(report.reviewed_on, "2026-12-28");
         assert!(!report.entries.is_empty());
         assert!(report.all_release_ready());
         assert_eq!(report.blocking_entries().count(), 0);

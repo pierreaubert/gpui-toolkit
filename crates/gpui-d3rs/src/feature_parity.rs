@@ -675,6 +675,69 @@ const D3_OPTION_PARITY_ENTRIES: &[D3OptionParityEntry] = &[
         status: D3OptionParityStatus::Supported,
         notes: "Voronoi exposes checked bounds, whole-diagram rendering, bounds rendering, individual cell rendering, indexed cell polygons, containment, and neighbors.",
     },
+    D3OptionParityEntry {
+        module: "scale",
+        d3_option: "linear/log/pow/sqrt/symlog/identity/radial/piecewise continuous scales",
+        gpui_surface: "LinearScale, LogScale, PowScale, SqrtScale, SymlogScale, IdentityScale, RadialScale, PiecewiseScale",
+        status: D3OptionParityStatus::Supported,
+        notes: "Continuous scales cover domain, range, clamp, nice, ticks, tick formatting, and invert.",
+    },
+    D3OptionParityEntry {
+        module: "scale",
+        d3_option: "sequential, diverging, quantize, quantile, threshold, ordinal, band, point scales",
+        gpui_surface: "SequentialScale, DivergingScale, QuantizeScale, QuantileScale, ThresholdScale, OrdinalScale, BandScale, PointScale",
+        status: D3OptionParityStatus::Supported,
+        notes: "Color-interpolated, quantizing, and categorical band/point scales cover padding, alignment, rounding, bandwidth, and step.",
+    },
+    D3OptionParityEntry {
+        module: "shape",
+        d3_option: "path builder, arc, pie, area, line, scatter, curve, stack, symbol, link, radial",
+        gpui_surface: "shape::{PathBuilder, Arc, Pie, Area, SimpleArea, Curve, Stack, Symbol, Link, RadialLink, radial_line, radial_area}",
+        status: D3OptionParityStatus::Supported,
+        notes: "Covers SVG path roundtrips, tangent-rounded arcs, Steffen monotone and Catmull-Rom/natural curves, streamgraph stacks, and checked input APIs.",
+    },
+    D3OptionParityEntry {
+        module: "contour",
+        d3_option: "contours, contourDensity, thresholdSturges/Scott/FreedmanDiaconis",
+        gpui_surface: "contour::{ContourGenerator, DensityEstimator, density_2d, try_density_2d, threshold_*}",
+        status: D3OptionParityStatus::Supported,
+        notes: "Bidirectional marching squares isolines/bands and separable Gaussian/Epanechnikov KDE density estimation are covered by golden tests.",
+    },
+    D3OptionParityEntry {
+        module: "geo",
+        d3_option: "projections, geoPath, geoGraticule, geoDistance/Area/Bounds/Centroid/Circle/Contains, TopoJSON, Versor",
+        gpui_surface: "geo::{Mercator, EqualEarth, NaturalEarth1, Orthographic, Albers, GeoPath, Graticule, geo_*, topojson, versor}",
+        status: D3OptionParityStatus::Supported,
+        notes: "Includes antimeridian-aware spherical bounds/area/contains, adaptive resampling streams, and budgeted TopoJSON parsing.",
+    },
+    D3OptionParityEntry {
+        module: "chord",
+        d3_option: "chord, chordDirected, chordTranspose, padAngle, sortGroups/Subgroups/Chords, ribbon/ribbonArrow",
+        gpui_surface: "chord::{ChordLayout, RibbonGenerator}",
+        status: D3OptionParityStatus::Supported,
+        notes: "Supports symmetric, directed, and transposed matrices, arrow-headed ribbons, and ChordLayout::try_compute validation.",
+    },
+    D3OptionParityEntry {
+        module: "quadtree",
+        d3_option: "quadtree add/addAll/extent/find/visit/visitAfter",
+        gpui_surface: "quadtree::QuadTree",
+        status: D3OptionParityStatus::Supported,
+        notes: "Covers nearest-neighbor search, radius queries, pre/post-order traversal, and checked non-finite coordinate rejection.",
+    },
+    D3OptionParityEntry {
+        module: "axis",
+        d3_option: "axisTop/Right/Bottom/Left, ticks/tickSize/tickPadding/tickFormat",
+        gpui_surface: "axis::{AxisOrientation, AxisConfig, AxisLayout, axis_layout, render_axis}",
+        status: D3OptionParityStatus::Supported,
+        notes: "Provides renderer-independent checked geometry for all four orientations plus GPUI rendering.",
+    },
+    D3OptionParityEntry {
+        module: "tile",
+        d3_option: "tile size/extent/scale/translate/tileSize/zoomDelta/clamp",
+        gpui_surface: "tile::{TileLayout, TileSet, Tile, tiles_for_viewport}",
+        status: D3OptionParityStatus::Supported,
+        notes: "Computes visible slippy-map tiles and screen bounds with checked zoom and tile-allocation limits.",
+    },
 ];
 
 const D3_BENCHMARK_COVERAGE_CASES: &[D3BenchmarkCoverageCase] = &[
@@ -795,7 +858,7 @@ pub const fn feature_parity_report() -> FeatureParityReport {
     FeatureParityReport {
         schema_version: FEATURE_PARITY_SCHEMA_VERSION,
         report_type: FEATURE_PARITY_REPORT_TYPE,
-        reviewed_on: "2026-07-08",
+        reviewed_on: "2026-12-28",
         entries: FEATURE_PARITY_ENTRIES,
     }
 }
@@ -810,7 +873,7 @@ pub const fn d3_option_parity_report() -> D3OptionParityReport {
     D3OptionParityReport {
         schema_version: D3_OPTION_PARITY_SCHEMA_VERSION,
         report_type: D3_OPTION_PARITY_REPORT_TYPE,
-        reviewed_on: "2026-07-08",
+        reviewed_on: "2026-12-28",
         entries: D3_OPTION_PARITY_ENTRIES,
     }
 }
@@ -825,7 +888,7 @@ pub const fn d3_benchmark_coverage_report() -> D3BenchmarkCoverageReport {
     D3BenchmarkCoverageReport {
         schema_version: D3_BENCHMARK_COVERAGE_SCHEMA_VERSION,
         report_type: D3_BENCHMARK_COVERAGE_REPORT_TYPE,
-        reviewed_on: "2026-07-08",
+        reviewed_on: "2026-12-28",
         command: "cargo bench -p gpui-d3rs --bench d3_large_datasets -- --save-baseline release-YYYYMMDD",
         baseline_policy: "Run before each toolkit release candidate, attach Criterion HTML/JSON artifacts, and compare against the previous release baseline for large-dataset regressions.",
         cases: D3_BENCHMARK_COVERAGE_CASES,
@@ -852,7 +915,7 @@ mod tests {
 
         assert_eq!(report.schema_version, FEATURE_PARITY_SCHEMA_VERSION);
         assert_eq!(report.report_type, FEATURE_PARITY_REPORT_TYPE);
-        assert_eq!(report.reviewed_on, "2026-07-08");
+        assert_eq!(report.reviewed_on, "2026-12-28");
         assert!(!report.entries.is_empty());
         assert!(!report.all_release_ready());
     }
@@ -980,7 +1043,7 @@ mod tests {
 
         assert_eq!(report.schema_version, D3_OPTION_PARITY_SCHEMA_VERSION);
         assert_eq!(report.report_type, D3_OPTION_PARITY_REPORT_TYPE);
-        assert_eq!(report.reviewed_on, "2026-07-08");
+        assert_eq!(report.reviewed_on, "2026-12-28");
         assert!(!report.entries.is_empty());
     }
 
@@ -990,7 +1053,21 @@ mod tests {
         let modules: std::collections::BTreeSet<_> =
             report.entries.iter().map(|entry| entry.module).collect();
 
-        for module in ["force", "hierarchy", "sankey", "hexbin", "delaunay"] {
+        for module in [
+            "force",
+            "hierarchy",
+            "sankey",
+            "hexbin",
+            "delaunay",
+            "scale",
+            "shape",
+            "contour",
+            "geo",
+            "chord",
+            "quadtree",
+            "axis",
+            "tile",
+        ] {
             assert!(
                 modules.contains(module),
                 "missing option table for {module}"
@@ -1050,7 +1127,7 @@ mod tests {
 
         assert_eq!(report.schema_version, D3_BENCHMARK_COVERAGE_SCHEMA_VERSION);
         assert_eq!(report.report_type, D3_BENCHMARK_COVERAGE_REPORT_TYPE);
-        assert_eq!(report.reviewed_on, "2026-07-08");
+        assert_eq!(report.reviewed_on, "2026-12-28");
         assert!(report.command.contains("d3_large_datasets"));
         assert!(report.case_count() >= 8);
     }

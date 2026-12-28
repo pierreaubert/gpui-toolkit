@@ -663,7 +663,7 @@ impl RenderOnce for VolumeKnob {
             container = container.cursor_not_allowed().opacity(0.5);
         }
 
-        container = container.track_focus(&focus_handle).focusable();
+        container = container.track_focus_element(&focus_handle).focusable();
 
         container = wire_volume_press(container, &handlers);
         container = wire_volume_scroll(container, &handlers);

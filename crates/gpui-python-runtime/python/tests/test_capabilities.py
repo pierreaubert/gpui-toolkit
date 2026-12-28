@@ -26,6 +26,7 @@ class CapabilityTests(unittest.TestCase):
             "gpui-win-foreign.platform": "platform-unavailable",
             "gpui-web-foreign.platform": "platform-unavailable",
             "gpui-macos-platform-view.platform": "platform-unavailable",
+            "gpui-audio-kit.auralization": "non-consumer",
         }
         for capability_id, disposition in expected.items():
             self.assertIn(capability_id, entries)

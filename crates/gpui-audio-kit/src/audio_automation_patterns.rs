@@ -184,6 +184,22 @@ pub const AUDIO_AUTOMATION_PATTERNS: &[AudioAutomationPattern] = &[
         release_evidence: "Level meter and horizontal meter accessibility tests",
         status: AudioAutomationPatternStatus::Implemented,
     },
+    AudioAutomationPattern {
+        id: "auralization-audition",
+        parameter_family: "loudness-matched Dry / A / B / Measured auralization slot selection and nonlinear audition",
+        recommended_control: "AuralizationDeck",
+        scale: "ITU-R BS.1770 LUFS",
+        automation_sources: &["slot switch", "crossfade", "host automation"],
+        expected_interactions: &[
+            "Dry / SlotA / SlotB / Measured audition",
+            "LUFS-matched makeup gain",
+            "Gardner 64-sample hop convolution",
+            "Hammerstein harmonic distortion toggle",
+        ],
+        accessibility_summary_contract: "AudioAccessibilitySummary reports slot selector state, active LUFS target/gain text, and audition status.",
+        release_evidence: "AuralizationDeck, GardnerConvolver, StereoImpulseSpec, HammersteinConfig, measure_lufs_i, and lufs_match_gain unit tests",
+        status: AudioAutomationPatternStatus::Implemented,
+    },
 ];
 
 #[cfg(test)]
@@ -214,6 +230,7 @@ mod tests {
             "channel-fader",
             "monitor-volume",
             "meter-feedback",
+            "auralization-audition",
         ] {
             let pattern = report.pattern(id).expect("pattern should be present");
             assert_eq!(pattern.status, AudioAutomationPatternStatus::Implemented);
@@ -236,6 +253,11 @@ mod tests {
                 .expected_interactions
                 .contains(&"mute toggling")
         );
+        let auralization = report
+            .pattern("auralization-audition")
+            .expect("auralization-audition pattern should be present");
+        assert_eq!(auralization.recommended_control, "AuralizationDeck");
+        assert_eq!(auralization.status, AudioAutomationPatternStatus::Implemented);
     }
 
     #[test]

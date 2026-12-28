@@ -531,9 +531,9 @@ fn build_chassis(
             .border_color(palette.border);
     }
 
-    // Both track_focus (for focus observation) and focusable (for key events)
-    // are needed.
-    container = container.track_focus(focus_handle).focusable();
+    // Both track_focus_element (for focus observation and element-id focus
+    // queries) and focusable (for key events) are needed.
+    container = container.track_focus_element(focus_handle).focusable();
 
     // Add shadow when selected (chassis-only).
     if spec.selected && !spec.underlined {

@@ -13,13 +13,39 @@
 //! non-goal for this state machine; renderers that shape bidirectional
 //! text must map visual directions to logical movement themselves.
 
+use std::cell::Cell;
 use std::collections::VecDeque;
 use unicode_segmentation::GraphemeCursor;
 
-/// An internal point-in-time text state for undo/redo.
+/// Cached `(char_idx, byte_idx)` anchor for incremental non-ASCII index mapping.
+#[derive(Clone, Copy, Default)]
+struct IndexAnchor {
+    char_idx: usize,
+    byte_idx: usize,
+    text_len: usize,
+    valid: bool,
+}
+
+/// An internal point-in-time undo/redo entry.
+///
+/// `EditState` methods push incremental byte-range `Delta` entries to avoid
+/// cloning large buffers on every edit. `Snapshot` is retained only as a
+/// fallback for `begin_text_edit()` callers that mutate `text` directly.
 #[derive(Clone)]
-struct EditSnapshot {
-    text: String,
+enum UndoKind {
+    Delta {
+        byte_start: usize,
+        deleted: String,
+        inserted: String,
+    },
+    Snapshot {
+        text: String,
+    },
+}
+
+#[derive(Clone)]
+struct UndoEntry {
+    kind: UndoKind,
     cursor: usize,
     selection_anchor: Option<usize>,
 }
@@ -46,13 +72,15 @@ pub struct EditState {
     pub(super) is_dragging: bool,
     /// Cursor index right after the previous coalesced single-char insertion.
     /// Consecutive non-whitespace character insertions at this exact cursor
-    /// coalesce into a single undo snapshot.
+    /// coalesce into a single undo entry.
     coalesce_insert_cursor: Option<usize>,
-    /// Previous text states. This is intentionally not exposed through Debug:
+    /// Previous edit entries. This is intentionally not exposed through Debug:
     /// password inputs may retain their own undo history here.
-    undo_stack: VecDeque<EditSnapshot>,
-    /// States reverted by undo that may be restored by redo.
-    redo_stack: Vec<EditSnapshot>,
+    undo_stack: VecDeque<UndoEntry>,
+    /// Edits reverted by undo that may be restored by redo.
+    redo_stack: Vec<UndoEntry>,
+    /// Cached char<->byte anchor to avoid repeated O(N) scans on non-ASCII text.
+    anchor: Cell<IndexAnchor>,
 }
 
 impl std::fmt::Debug for EditState {
@@ -72,7 +100,7 @@ impl std::fmt::Debug for EditState {
             .field("coalesce_insert_cursor", &self.coalesce_insert_cursor)
             .field("undo_depth", &self.undo_stack.len())
             .field("redo_depth", &self.redo_stack.len())
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 
@@ -85,6 +113,9 @@ impl EditState {
         if previous != current && self.editing && self.text != current {
             current.clone_into(&mut self.text);
             current.clone_into(&mut self.initial_text);
+            self.invalidate_anchor();
+            self.undo_stack.clear();
+            self.redo_stack.clear();
             self.cursor = self.cursor.min(self.char_count());
             self.marked_range = None;
             self.coalesce_insert_cursor = None;
@@ -92,75 +123,247 @@ impl EditState {
         }
     }
 
+    /// Replace `text` directly and invalidate any cached index anchor so
+    /// byte-length-preserving replacements (e.g. `"🔥"` -> `"αβ"`) cannot
+    /// leave a stale anchor.
+    pub(super) fn set_text(&mut self, text: impl Into<String>) {
+        self.text = text.into();
+        self.invalidate_anchor();
+    }
+
+    #[inline]
+    fn get_valid_anchor(&self) -> Option<(usize, usize)> {
+        let a = self.anchor.get();
+        (a.valid
+            && a.text_len == self.text.len()
+            && a.byte_idx <= self.text.len()
+            && self.text.is_char_boundary(a.byte_idx))
+        .then_some((a.char_idx, a.byte_idx))
+    }
+
+    #[inline]
+    fn set_anchor(&self, char_idx: usize, byte_idx: usize) {
+        self.anchor.set(IndexAnchor {
+            char_idx,
+            byte_idx,
+            text_len: self.text.len(),
+            valid: true,
+        });
+    }
+
+    #[inline]
+    fn invalidate_anchor(&self) {
+        self.anchor.set(IndexAnchor::default());
+    }
+
     #[inline]
     fn char_count(&self) -> usize {
         if self.text.is_ascii() {
             self.text.len()
+        } else if let Some((a_char, a_byte)) = self.get_valid_anchor() {
+            let total = a_char + self.text[a_byte..].chars().count();
+            self.set_anchor(total, self.text.len());
+            total
         } else {
-            self.text.chars().count()
+            let total = self.text.chars().count();
+            self.set_anchor(total, self.text.len());
+            total
         }
     }
 
-    fn snapshot(&self) -> EditSnapshot {
-        EditSnapshot {
-            text: self.text.clone(),
+    fn snapshot_entry(&self) -> UndoEntry {
+        UndoEntry {
+            kind: UndoKind::Snapshot {
+                text: self.text.clone(),
+            },
             cursor: self.cursor,
             selection_anchor: self.selection_anchor,
         }
     }
 
-    fn restore_snapshot(&mut self, snapshot: EditSnapshot) {
-        self.text = snapshot.text;
-        self.cursor = snapshot.cursor;
-        self.selection_anchor = snapshot.selection_anchor;
-        self.marked_range = None;
-        self.is_dragging = false;
-        self.coalesce_insert_cursor = None;
-    }
-
-    /// Start a single undoable text mutation. Cursor-only operations must not
-    /// call this, so undo returns to the previous text edit rather than a
-    /// navigation position.
+    /// Start a single undoable text mutation for external callers that mutate
+    /// `self.text` directly. Cursor-only operations must not call this.
     pub(super) fn begin_text_edit(&mut self) {
         self.coalesce_insert_cursor = None;
+        self.invalidate_anchor();
         self.push_undo_snapshot();
     }
 
     fn push_undo_snapshot(&mut self) {
         if self.undo_stack.len() == Self::MAX_UNDO_HISTORY {
-            // Recycle the evicted snapshot's text allocation in O(1) via VecDeque.
-            // Once the bounded history is warm, routine edits do not allocate.
-            if let Some(mut snapshot) = self.undo_stack.pop_front() {
-                snapshot.text.clear();
-                snapshot.text.push_str(&self.text);
-                snapshot.cursor = self.cursor;
-                snapshot.selection_anchor = self.selection_anchor;
-                self.undo_stack.push_back(snapshot);
+            // Recycle the evicted entry's allocation in O(1) via VecDeque.
+            if let Some(mut entry) = self.undo_stack.pop_front() {
+                entry.cursor = self.cursor;
+                entry.selection_anchor = self.selection_anchor;
+                match &mut entry.kind {
+                    UndoKind::Snapshot { text } => {
+                        text.clear();
+                        text.push_str(&self.text);
+                    }
+                    UndoKind::Delta { deleted, .. } => {
+                        let mut buf = std::mem::take(deleted);
+                        buf.clear();
+                        buf.push_str(&self.text);
+                        entry.kind = UndoKind::Snapshot { text: buf };
+                    }
+                }
+                self.undo_stack.push_back(entry);
             }
         } else {
-            self.undo_stack.push_back(self.snapshot());
+            self.undo_stack.push_back(self.snapshot_entry());
+        }
+        self.redo_stack.clear();
+    }
+
+    fn push_undo_delta(
+        &mut self,
+        byte_start: usize,
+        deleted: &str,
+        inserted: &str,
+        cursor: usize,
+        selection_anchor: Option<usize>,
+    ) {
+        if self.undo_stack.len() == Self::MAX_UNDO_HISTORY {
+            // Recycle the evicted delta buffers in O(1) via VecDeque so warmed
+            // edit cycles perform zero heap allocations.
+            if let Some(mut entry) = self.undo_stack.pop_front() {
+                entry.cursor = cursor;
+                entry.selection_anchor = selection_anchor;
+                match &mut entry.kind {
+                    UndoKind::Delta {
+                        byte_start: bs,
+                        deleted: del,
+                        inserted: ins,
+                    } => {
+                        *bs = byte_start;
+                        del.clear();
+                        del.push_str(deleted);
+                        ins.clear();
+                        ins.push_str(inserted);
+                    }
+                    UndoKind::Snapshot { text } => {
+                        let mut del = std::mem::take(text);
+                        del.clear();
+                        del.push_str(deleted);
+                        entry.kind = UndoKind::Delta {
+                            byte_start,
+                            deleted: del,
+                            inserted: inserted.to_string(),
+                        };
+                    }
+                }
+                self.undo_stack.push_back(entry);
+            }
+        } else {
+            self.undo_stack.push_back(UndoEntry {
+                kind: UndoKind::Delta {
+                    byte_start,
+                    deleted: deleted.to_string(),
+                    inserted: inserted.to_string(),
+                },
+                cursor,
+                selection_anchor,
+            });
         }
         self.redo_stack.clear();
     }
 
     pub fn undo(&mut self) -> bool {
-        let Some(previous) = self.undo_stack.pop_back() else {
+        let Some(entry) = self.undo_stack.pop_back() else {
             return false;
         };
-        self.redo_stack.push(self.snapshot());
-        self.restore_snapshot(previous);
+        let current_cursor = self.cursor;
+        let current_selection = self.selection_anchor;
+        match entry.kind {
+            UndoKind::Delta {
+                byte_start,
+                deleted,
+                inserted,
+            } => {
+                let end = byte_start + inserted.len();
+                if byte_start <= self.text.len()
+                    && end <= self.text.len()
+                    && self.text.is_char_boundary(byte_start)
+                    && self.text.is_char_boundary(end)
+                {
+                    self.text.replace_range(byte_start..end, &deleted);
+                }
+                self.redo_stack.push(UndoEntry {
+                    kind: UndoKind::Delta {
+                        byte_start,
+                        deleted,
+                        inserted,
+                    },
+                    cursor: current_cursor,
+                    selection_anchor: current_selection,
+                });
+            }
+            UndoKind::Snapshot { text } => {
+                let current_text = std::mem::replace(&mut self.text, text);
+                self.redo_stack.push(UndoEntry {
+                    kind: UndoKind::Snapshot { text: current_text },
+                    cursor: current_cursor,
+                    selection_anchor: current_selection,
+                });
+            }
+        }
+        self.cursor = entry.cursor;
+        self.selection_anchor = entry.selection_anchor;
+        self.marked_range = None;
+        self.is_dragging = false;
+        self.coalesce_insert_cursor = None;
+        self.invalidate_anchor();
         true
     }
 
     pub fn redo(&mut self) -> bool {
-        let Some(next) = self.redo_stack.pop() else {
+        let Some(entry) = self.redo_stack.pop() else {
             return false;
         };
+        let current_cursor = self.cursor;
+        let current_selection = self.selection_anchor;
         if self.undo_stack.len() == Self::MAX_UNDO_HISTORY {
             let _ = self.undo_stack.pop_front();
         }
-        self.undo_stack.push_back(self.snapshot());
-        self.restore_snapshot(next);
+        match entry.kind {
+            UndoKind::Delta {
+                byte_start,
+                deleted,
+                inserted,
+            } => {
+                let end = byte_start + deleted.len();
+                if byte_start <= self.text.len()
+                    && end <= self.text.len()
+                    && self.text.is_char_boundary(byte_start)
+                    && self.text.is_char_boundary(end)
+                {
+                    self.text.replace_range(byte_start..end, &inserted);
+                }
+                self.undo_stack.push_back(UndoEntry {
+                    kind: UndoKind::Delta {
+                        byte_start,
+                        deleted,
+                        inserted,
+                    },
+                    cursor: current_cursor,
+                    selection_anchor: current_selection,
+                });
+            }
+            UndoKind::Snapshot { text } => {
+                let current_text = std::mem::replace(&mut self.text, text);
+                self.undo_stack.push_back(UndoEntry {
+                    kind: UndoKind::Snapshot { text: current_text },
+                    cursor: current_cursor,
+                    selection_anchor: current_selection,
+                });
+            }
+        }
+        self.cursor = entry.cursor;
+        self.selection_anchor = entry.selection_anchor;
+        self.marked_range = None;
+        self.is_dragging = false;
+        self.coalesce_insert_cursor = None;
+        self.invalidate_anchor();
         true
     }
 
@@ -177,6 +380,7 @@ impl EditState {
         self.undo_stack.clear();
         self.redo_stack.clear();
         self.cursor = 0;
+        self.invalidate_anchor();
         std::mem::take(&mut self.text)
     }
 
@@ -191,6 +395,7 @@ impl EditState {
         self.undo_stack.clear();
         self.redo_stack.clear();
         self.cursor = 0;
+        self.invalidate_anchor();
         self.text.clear();
     }
     pub fn new(value: &str) -> Self {
@@ -210,6 +415,12 @@ impl EditState {
             coalesce_insert_cursor: None,
             undo_stack: VecDeque::new(),
             redo_stack: Vec::new(),
+            anchor: Cell::new(IndexAnchor {
+                char_idx: len,
+                byte_idx: value.len(),
+                text_len: value.len(),
+                valid: true,
+            }),
         }
     }
 
@@ -220,13 +431,51 @@ impl EditState {
             let c = char_idx.min(self.text.len());
             return (c, c);
         }
+        if char_idx == 0 {
+            return (0, 0);
+        }
+        if let Some((a_char, a_byte)) = self.get_valid_anchor() {
+            if char_idx == a_char {
+                return (a_char, a_byte);
+            }
+            if char_idx > a_char {
+                let target = char_idx - a_char;
+                let mut stepped = 0usize;
+                for (rel_byte, _) in self.text[a_byte..].char_indices() {
+                    if stepped == target {
+                        let byte_idx = a_byte + rel_byte;
+                        self.set_anchor(char_idx, byte_idx);
+                        return (char_idx, byte_idx);
+                    }
+                    stepped += 1;
+                }
+                let total = a_char + stepped;
+                self.set_anchor(total, self.text.len());
+                return (total, self.text.len());
+            }
+            let back_steps = a_char - char_idx;
+            if back_steps <= char_idx {
+                let mut cur_char = a_char;
+                for (byte_idx, _) in self.text[..a_byte].char_indices().rev() {
+                    cur_char -= 1;
+                    if cur_char == char_idx {
+                        self.set_anchor(char_idx, byte_idx);
+                        return (char_idx, byte_idx);
+                    }
+                }
+                self.set_anchor(0, 0);
+                return (0, 0);
+            }
+        }
         let mut count = 0usize;
         for (byte_idx, _) in self.text.char_indices() {
             if count == char_idx {
+                self.set_anchor(char_idx, byte_idx);
                 return (char_idx, byte_idx);
             }
             count += 1;
         }
+        self.set_anchor(count, self.text.len());
         (count, self.text.len())
     }
 
@@ -242,10 +491,32 @@ impl EditState {
     fn byte_to_char_index(&self, byte_idx: usize) -> usize {
         let clamped = byte_idx.min(self.text.len());
         if self.text.is_ascii() {
-            clamped
-        } else {
-            self.text[..clamped].chars().count()
+            return clamped;
         }
+        if clamped == 0 {
+            return 0;
+        }
+        if let Some((a_char, a_byte)) = self.get_valid_anchor() {
+            if clamped == a_byte {
+                return a_char;
+            }
+            let res = if clamped > a_byte {
+                a_char + self.text[a_byte..clamped].chars().count()
+            } else if a_byte - clamped <= clamped {
+                a_char - self.text[clamped..a_byte].chars().count()
+            } else {
+                self.text[..clamped].chars().count()
+            };
+            if self.text.is_char_boundary(clamped) {
+                self.set_anchor(res, clamped);
+            }
+            return res;
+        }
+        let res = self.text[..clamped].chars().count();
+        if self.text.is_char_boundary(clamped) {
+            self.set_anchor(res, clamped);
+        }
+        res
     }
 
     /// Start of the grapheme cluster at or before `char_idx`.
@@ -274,24 +545,24 @@ impl EditState {
         }
     }
 
-    /// Step to the next extended grapheme cluster boundary, returning `(new_char_idx, start_byte, next_byte)`.
-    fn step_next_grapheme(&self, char_idx: usize) -> (usize, usize, usize) {
+    /// Step to the next extended grapheme cluster boundary, returning `(start_char_idx, new_char_idx, start_byte, next_byte)`.
+    fn step_next_grapheme(&self, char_idx: usize) -> (usize, usize, usize, usize) {
         if self.text.is_ascii() {
             let bytes = self.text.as_bytes();
             let b = char_idx.min(bytes.len());
             if b >= bytes.len() {
-                return (bytes.len(), bytes.len(), bytes.len());
+                return (bytes.len(), bytes.len(), bytes.len(), bytes.len());
             }
             let next = if bytes[b] == b'\r' && b + 1 < bytes.len() && bytes[b + 1] == b'\n' {
                 b + 2
             } else {
                 b + 1
             };
-            return (next, b, next);
+            return (b, next, b, next);
         }
         let (clamped_char, byte) = self.char_index_to_clamped_char_and_byte(char_idx);
         if byte >= self.text.len() {
-            return (clamped_char, byte, byte);
+            return (clamped_char, clamped_char, byte, byte);
         }
         let mut gc = GraphemeCursor::new(byte, self.text.len(), true);
         let next_byte = gc
@@ -300,7 +571,7 @@ impl EditState {
             .flatten()
             .unwrap_or(self.text.len());
         let delta_chars = self.text[byte..next_byte].chars().count();
-        (clamped_char + delta_chars, byte, next_byte)
+        (clamped_char, clamped_char + delta_chars, byte, next_byte)
     }
 
     /// Step to the previous extended grapheme cluster boundary, returning `(new_char_idx, prev_byte, end_byte)`.
@@ -330,7 +601,7 @@ impl EditState {
 
     /// Character index one grapheme cluster after `char_idx`.
     fn next_grapheme(&self, char_idx: usize) -> usize {
-        self.step_next_grapheme(char_idx).0
+        self.step_next_grapheme(char_idx).1
     }
 
     /// Character index one grapheme cluster before `char_idx`.
@@ -446,17 +717,25 @@ impl EditState {
     }
 
     pub fn kill_to_end(&mut self) {
-        self.begin_text_edit();
-        let byte_pos = self.char_index_to_byte(self.cursor);
+        self.coalesce_insert_cursor = None;
+        let (clamped_cursor, byte_pos) = self.char_index_to_clamped_char_and_byte(self.cursor);
+        let prev_cursor = self.cursor;
+        let prev_sel = self.selection_anchor;
+        self.record_delta_range(byte_pos, self.text.len(), "", prev_cursor, prev_sel);
         self.text.truncate(byte_pos);
+        self.set_anchor(clamped_cursor, byte_pos);
         self.clear_selection();
     }
 
     pub fn kill_to_start(&mut self) {
-        self.begin_text_edit();
+        self.coalesce_insert_cursor = None;
         let byte_pos = self.char_index_to_byte(self.cursor);
+        let prev_cursor = self.cursor;
+        let prev_sel = self.selection_anchor;
+        self.record_delta_range(0, byte_pos, "", prev_cursor, prev_sel);
         self.text.replace_range(0..byte_pos, "");
         self.cursor = 0;
+        self.set_anchor(0, 0);
         self.clear_selection();
     }
 
@@ -464,21 +743,29 @@ impl EditState {
         if self.cursor == 0 {
             return;
         }
-        self.begin_text_edit();
+        self.coalesce_insert_cursor = None;
         let new_pos = self.word_start_backward();
         let start_byte = self.char_index_to_byte(new_pos);
         let end_byte = self.char_index_to_byte(self.cursor);
+        let prev_cursor = self.cursor;
+        let prev_sel = self.selection_anchor;
+        self.record_delta_range(start_byte, end_byte, "", prev_cursor, prev_sel);
         self.text.replace_range(start_byte..end_byte, "");
         self.cursor = new_pos;
+        self.set_anchor(new_pos, start_byte);
         self.clear_selection();
     }
 
     pub fn kill_word_forward(&mut self) {
-        self.begin_text_edit();
+        self.coalesce_insert_cursor = None;
         let new_pos = self.word_end_forward();
-        let start_byte = self.char_index_to_byte(self.cursor);
+        let (clamped_cursor, start_byte) = self.char_index_to_clamped_char_and_byte(self.cursor);
         let end_byte = self.char_index_to_byte(new_pos);
+        let prev_cursor = self.cursor;
+        let prev_sel = self.selection_anchor;
+        self.record_delta_range(start_byte, end_byte, "", prev_cursor, prev_sel);
         self.text.replace_range(start_byte..end_byte, "");
+        self.set_anchor(clamped_cursor, start_byte);
         self.clear_selection();
     }
 
@@ -574,103 +861,189 @@ impl EditState {
         self.extend_selection_to(new);
     }
 
+    /// Record a byte-range replacement delta in `undo_stack` before mutating `self.text`.
+    fn record_delta_range(
+        &mut self,
+        start_byte: usize,
+        end_byte: usize,
+        inserted: &str,
+        prev_cursor: usize,
+        prev_selection: Option<usize>,
+    ) {
+        let len = self.text.len();
+        let s = start_byte.min(len);
+        let e = end_byte.min(len).max(s);
+        if self.undo_stack.len() == Self::MAX_UNDO_HISTORY {
+            if let Some(mut entry) = self.undo_stack.pop_front() {
+                entry.cursor = prev_cursor;
+                entry.selection_anchor = prev_selection;
+                match &mut entry.kind {
+                    UndoKind::Delta {
+                        byte_start: bs,
+                        deleted: del,
+                        inserted: ins,
+                    } => {
+                        *bs = s;
+                        del.clear();
+                        del.push_str(&self.text[s..e]);
+                        ins.clear();
+                        ins.push_str(inserted);
+                    }
+                    UndoKind::Snapshot { text } => {
+                        let mut del = std::mem::take(text);
+                        del.clear();
+                        del.push_str(&self.text[s..e]);
+                        entry.kind = UndoKind::Delta {
+                            byte_start: s,
+                            deleted: del,
+                            inserted: inserted.to_string(),
+                        };
+                    }
+                }
+                self.undo_stack.push_back(entry);
+            }
+            self.redo_stack.clear();
+        } else {
+            // Borrow `&self.text[s..e]` to construct `deleted` before pushing.
+            let deleted = self.text[s..e].to_string();
+            self.push_undo_delta(s, &deleted, inserted, prev_cursor, prev_selection);
+        }
+    }
+
     /// Delete selected text, returning true if something was deleted
     pub fn delete_selection(&mut self) -> bool {
-        if self
-            .selection_range()
-            .is_some_and(|(start, end)| start != end)
+        if let Some((start, end)) = self.selection_range()
+            && start != end
         {
-            self.begin_text_edit();
-            self.delete_selection_inner()
+            self.coalesce_insert_cursor = None;
+            let start_byte = self.char_index_to_byte(start);
+            let end_byte = self.char_index_to_byte(end);
+            let prev_cursor = self.cursor;
+            let prev_sel = self.selection_anchor;
+            self.record_delta_range(start_byte, end_byte, "", prev_cursor, prev_sel);
+            self.text.replace_range(start_byte..end_byte, "");
+            self.cursor = start;
+            self.set_anchor(start, start_byte);
+            self.clear_selection();
+            true
         } else {
             false
         }
     }
 
-    fn delete_selection_inner(&mut self) -> bool {
-        if let Some((start, end)) = self.selection_range()
-            && start != end
-        {
-            let start_byte = self.char_index_to_byte(start);
-            let end_byte = self.char_index_to_byte(end);
-            self.text.replace_range(start_byte..end_byte, "");
-            self.cursor = start;
-            self.clear_selection();
-            return true;
-        }
-        false
-    }
-
     pub fn do_backspace(&mut self) {
-        if self
-            .selection_range()
-            .is_some_and(|(start, end)| start != end)
-        {
-            self.begin_text_edit();
-            self.delete_selection_inner();
+        if self.delete_selection() {
             return;
         }
         if self.cursor > 0 {
             let (new_char, start_byte, end_byte) = self.step_prev_grapheme(self.cursor);
             if start_byte < end_byte {
-                self.begin_text_edit();
+                self.coalesce_insert_cursor = None;
+                let prev_cursor = self.cursor;
+                let prev_sel = self.selection_anchor;
+                self.record_delta_range(start_byte, end_byte, "", prev_cursor, prev_sel);
                 self.text.replace_range(start_byte..end_byte, "");
                 self.cursor = new_char;
+                self.set_anchor(new_char, start_byte);
             }
         }
     }
 
     pub fn do_delete(&mut self) {
-        if self
-            .selection_range()
-            .is_some_and(|(start, end)| start != end)
-        {
-            self.begin_text_edit();
-            self.delete_selection_inner();
+        if self.delete_selection() {
             return;
         }
-        let (_, start_byte, end_byte) = self.step_next_grapheme(self.cursor);
+        let (start_char, _, start_byte, end_byte) = self.step_next_grapheme(self.cursor);
         if start_byte < end_byte {
-            self.begin_text_edit();
+            self.coalesce_insert_cursor = None;
+            let prev_cursor = self.cursor;
+            let prev_sel = self.selection_anchor;
+            self.record_delta_range(start_byte, end_byte, "", prev_cursor, prev_sel);
             self.text.replace_range(start_byte..end_byte, "");
+            self.set_anchor(start_char, start_byte);
         }
     }
 
     pub fn insert_text(&mut self, char_text: &str) {
-        self.begin_text_edit();
-        self.delete_selection_inner();
-        let (clamped_cursor, byte_pos) = self.char_index_to_clamped_char_and_byte(self.cursor);
-        self.text.insert_str(byte_pos, char_text);
+        self.coalesce_insert_cursor = None;
+        let prev_cursor = self.cursor;
+        let prev_sel = self.selection_anchor;
+        let (new_cursor_base, start_byte, end_byte) =
+            if let Some((start, end)) = self.selection_range()
+                && start != end
+            {
+                (start, self.char_index_to_byte(start), self.char_index_to_byte(end))
+            } else {
+                let (clamped_cursor, byte_pos) =
+                    self.char_index_to_clamped_char_and_byte(self.cursor);
+                (clamped_cursor, byte_pos, byte_pos)
+            };
+        self.record_delta_range(start_byte, end_byte, char_text, prev_cursor, prev_sel);
+        self.text.replace_range(start_byte..end_byte, char_text);
+        self.clear_selection();
         let added = if char_text.is_ascii() {
             char_text.len()
         } else {
             char_text.chars().count()
         };
-        self.cursor = clamped_cursor + added;
+        self.cursor = new_cursor_base + added;
+        self.set_anchor(self.cursor, start_byte + char_text.len());
     }
 
     /// Insert a single character without allocating a temporary `String`.
     /// Consecutive non-whitespace character insertions at the advancing cursor
-    /// coalesce into one undo snapshot (word-level typing undo).
+    /// coalesce into one undo delta (word-level typing undo).
     pub fn insert_char(&mut self, ch: char) {
-        let has_sel = self
+        let prev_cursor = self.cursor;
+        let prev_sel = self.selection_anchor;
+        let sel = self
             .selection_range()
-            .is_some_and(|(start, end)| start != end);
-        let can_coalesce = !has_sel
+            .filter(|(start, end)| start != end);
+        let has_sel = sel.is_some();
+        let (new_cursor_base, start_byte, end_byte) = if let Some((start, end)) = sel {
+            (start, self.char_index_to_byte(start), self.char_index_to_byte(end))
+        } else {
+            let (clamped_cursor, byte_pos) =
+                self.char_index_to_clamped_char_and_byte(self.cursor);
+            (clamped_cursor, byte_pos, byte_pos)
+        };
+
+        let coalesced = !has_sel
             && !ch.is_whitespace()
             && self.coalesce_insert_cursor == Some(self.cursor)
-            && !self.undo_stack.is_empty();
+            && matches!(
+                self.undo_stack.back_mut(),
+                Some(UndoEntry {
+                    kind: UndoKind::Delta { byte_start, inserted, .. },
+                    ..
+                }) if *byte_start + inserted.len() == start_byte
+            );
 
-        if can_coalesce {
+        if coalesced {
+            if let Some(UndoEntry {
+                kind: UndoKind::Delta { inserted, .. },
+                ..
+            }) = self.undo_stack.back_mut()
+            {
+                inserted.push(ch);
+            }
             self.redo_stack.clear();
         } else {
-            self.push_undo_snapshot();
+            let mut ch_buf = [0u8; 4];
+            let ch_str = ch.encode_utf8(&mut ch_buf);
+            self.record_delta_range(start_byte, end_byte, ch_str, prev_cursor, prev_sel);
         }
-        self.delete_selection_inner();
-        let (clamped_cursor, byte_pos) = self.char_index_to_clamped_char_and_byte(self.cursor);
-        self.text.insert(byte_pos, ch);
-        let next_cursor = clamped_cursor + 1;
+
+        if start_byte == end_byte {
+            self.text.insert(start_byte, ch);
+        } else {
+            self.text.replace_range(start_byte..end_byte, "");
+            self.text.insert(start_byte, ch);
+        }
+        self.clear_selection();
+        let next_cursor = new_cursor_base + 1;
         self.cursor = next_cursor;
+        self.set_anchor(next_cursor, start_byte + ch.len_utf8());
         self.coalesce_insert_cursor = if ch.is_whitespace() {
             None
         } else {
@@ -1159,5 +1532,97 @@ mod password_history_tests {
         assert!(state.text.is_empty());
         assert!(!state.undo());
         assert!(!state.redo());
+    }
+
+    #[test]
+    fn non_ascii_20k_char_edits_and_undo_redo_stay_accurate() {
+        let base = "αβγδεζηθικ".repeat(2_000); // 20,000 non-ASCII chars (40,000 UTF-8 bytes)
+        let mut state = EditState::new(&base);
+        state.clear_selection();
+        state.cursor = 10_000;
+
+        // Incremental anchor-accelerated inserts, backspaces, and deletes around the midpoint.
+        for ch in ['🔥', 'é', '日', '本'] {
+            state.insert_char(ch);
+        }
+        state.insert_text("語 ");
+        state.move_backward();
+        state.do_backspace();
+        state.move_forward();
+        state.do_delete();
+
+        let edited_text = state.text.clone();
+        let edited_cursor = state.cursor;
+        assert_ne!(edited_text, base);
+
+        // Undo every edit back to the original 20,000-char non-ASCII buffer.
+        let mut steps = 0usize;
+        while state.undo() {
+            steps += 1;
+        }
+        assert!(steps >= 3);
+        assert_eq!(state.text, base);
+        assert_eq!(state.cursor, 10_000);
+
+        // Redo back to the edited state.
+        for _ in 0..steps {
+            assert!(state.redo());
+        }
+        assert_eq!(state.text, edited_text);
+        assert_eq!(state.cursor, edited_cursor);
+    }
+
+    #[test]
+    fn set_text_invalidates_anchor_on_same_byte_len_different_char_count() {
+        // "🔥x" = 5 bytes, 2 chars. Position anchor at (char=1, byte=4).
+        let mut state = EditState::new("🔥x");
+        state.clear_selection();
+        assert_eq!(state.char_index_to_byte(1), 4);
+        assert_eq!(state.get_valid_anchor(), Some((1, 4)));
+
+        // "αβx" = 5 bytes, 3 chars; byte 4 is still a valid char boundary ('x').
+        state.set_text("αβx");
+        assert_eq!(state.get_valid_anchor(), None);
+        assert_eq!(state.char_index_to_byte(1), 2);
+        assert_eq!(state.char_index_to_byte(2), 4);
+        assert_eq!(state.byte_to_char_index(4), 2);
+
+        state.cursor = 1;
+        state.insert_char('δ');
+        assert_eq!(state.text, "αδβx");
+        assert_eq!(state.cursor, 2);
+    }
+
+    #[test]
+    fn do_delete_updates_anchor_and_cursor_accurately_on_multibyte_utf8() {
+        let mut state = EditState::new("αe\u{301}🔥βγ");
+        state.clear_selection();
+        state.cursor = 1;
+
+        // Forward-delete removes the entire "e\u{301}" grapheme cluster.
+        state.do_delete();
+        assert_eq!(state.text, "α🔥βγ");
+        assert_eq!(state.cursor, 1);
+        assert_eq!(state.get_valid_anchor(), Some((1, 2)));
+
+        // Second forward-delete removes "🔥" (4 bytes).
+        state.do_delete();
+        assert_eq!(state.text, "αβγ");
+        assert_eq!(state.cursor, 1);
+        assert_eq!(state.get_valid_anchor(), Some((1, 2)));
+
+        // Subsequent insert and move rely on the updated O(1) anchor.
+        state.insert_char('δ');
+        assert_eq!(state.text, "αδβγ");
+        assert_eq!(state.cursor, 2);
+        state.move_forward();
+        assert_eq!(state.cursor, 3);
+
+        assert!(state.undo());
+        assert_eq!(state.text, "αβγ");
+        assert!(state.undo());
+        assert_eq!(state.text, "α🔥βγ");
+        assert!(state.undo());
+        assert_eq!(state.text, "αe\u{301}🔥βγ");
     }
 }

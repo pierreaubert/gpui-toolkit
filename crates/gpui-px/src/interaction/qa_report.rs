@@ -156,7 +156,7 @@ pub const fn interaction_qa_report() -> InteractionQaReport {
     InteractionQaReport {
         schema_version: INTERACTION_QA_SCHEMA_VERSION,
         report_type: INTERACTION_QA_REPORT_TYPE,
-        reviewed_on: "2026-07-08",
+        reviewed_on: "2026-12-28",
         entries: INTERACTION_QA_ENTRIES,
     }
 }
@@ -176,7 +176,7 @@ mod tests {
 
         assert_eq!(report.schema_version, INTERACTION_QA_SCHEMA_VERSION);
         assert_eq!(report.report_type, INTERACTION_QA_REPORT_TYPE);
-        assert_eq!(report.reviewed_on, "2026-07-08");
+        assert_eq!(report.reviewed_on, "2026-12-28");
         assert!(report.state_helpers_ready());
 
         for entry in report.entries {

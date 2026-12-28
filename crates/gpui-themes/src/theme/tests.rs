@@ -14,7 +14,7 @@ use super::time_of_day::TimeOfDay;
 use super::tui_theme_preset::TuiThemePreset;
 use super::types::AccentSource;
 use super::types::ThemeAppearance;
-pub use gpui_ui_kit::Color;
+pub use super::Color;
 
 #[test]
 fn from_json_validates_and_rejects_unknown_fields() {
@@ -120,6 +120,7 @@ fn terminal_presets_convert_to_accessible_editor_themes() {
             .unwrap_or_else(|error| panic!("{}: {error}", preset.name()));
     }
 }
+#[cfg(feature = "ui")]
 fn assert_rgba_eq(actual: gpui::Rgba, expected: gpui::Rgba) {
     assert!((actual.r - expected.r).abs() <= f32::EPSILON);
     assert!((actual.g - expected.g).abs() <= f32::EPSILON);
@@ -182,6 +183,7 @@ fn test_to_rust_code_band_colors_are_indented() {
     );
 }
 
+#[cfg(feature = "ui")]
 #[test]
 fn test_to_accordion_theme_maps_accent_fields() {
     let theme = EditorTheme::dark();
@@ -525,6 +527,7 @@ fn test_editor_theme_appearance_and_accessibility() {
     assert_eq!(preset.name, "Nord");
 }
 
+#[cfg(feature = "ui")]
 #[test]
 fn test_editor_theme_conversions() {
     let theme = EditorTheme::dark();
@@ -552,6 +555,7 @@ fn test_editor_theme_with_accent_seed() {
     assert_eq!(theme.accent, Color::from_hex(0xf0e442));
 }
 
+#[cfg(feature = "ui")]
 #[test]
 fn test_color_field_registry_is_cached_and_unique() {
     use super::color_group::ColorGroup;

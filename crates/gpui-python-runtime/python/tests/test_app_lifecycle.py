@@ -575,6 +575,56 @@ class RunReversePipeTests(unittest.TestCase):
             ["/opt/bin/gpui-python-showcase", expected_script, "--preset", "dark", "--port", "8080"],
         )
 
+    def test_close_guard_handles_close_requested_and_dispatches_cancel_or_confirm(self):
+        class GuardedApp(App):
+            def __init__(self, *, allow_close: bool) -> None:
+                super().__init__(
+                    title="Guarded",
+                    root={"kind": "text", "id": "doc", "text": "unsaved"},
+                )
+                self.allow_close = allow_close
+
+            def on_action(self, event: Event, context: SessionContext) -> None:
+                if event.event == "close_requested":
+                    if self.allow_close:
+                        context.command("close-1", "window.confirm_close")
+                    else:
+                        context.command("close-1", "window.cancel_close")
+
+        close_event = {
+            "type": "event",
+            "id": "ev-close",
+            "sequence": 1,
+            "node_id": "window",
+            "event": "close_requested",
+            "action": "window_close_requested",
+            "payload": {"active_jobs": False, "close_guard": True},
+        }
+
+        out_cancel = io.BytesIO()
+        GuardedApp(allow_close=False).serve(
+            input_stream=io.BytesIO(_wire(INITIALIZE, close_event, SHUTDOWN)),
+            output_stream=out_cancel,
+        )
+        cmds_cancel = [
+            json.loads(line)["command"]
+            for line in out_cancel.getvalue().splitlines()
+            if json.loads(line).get("type") == "command"
+        ]
+        self.assertEqual(cmds_cancel, ["window.cancel_close"])
+
+        out_confirm = io.BytesIO()
+        GuardedApp(allow_close=True).serve(
+            input_stream=io.BytesIO(_wire(INITIALIZE, close_event, SHUTDOWN)),
+            output_stream=out_confirm,
+        )
+        cmds_confirm = [
+            json.loads(line)["command"]
+            for line in out_confirm.getvalue().splitlines()
+            if json.loads(line).get("type") == "command"
+        ]
+        self.assertEqual(cmds_confirm, ["window.confirm_close"])
+
 
 if __name__ == "__main__":
     unittest.main()

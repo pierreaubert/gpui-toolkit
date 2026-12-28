@@ -14,7 +14,7 @@ use gpui::{
 };
 use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::rc::Rc;
 
@@ -192,7 +192,7 @@ pub const fn accessibility_readiness_report() -> AccessibilityReadinessReport {
     AccessibilityReadinessReport {
         schema_version: ACCESSIBILITY_READINESS_SCHEMA_VERSION,
         report_type: ACCESSIBILITY_READINESS_REPORT_TYPE,
-        reviewed_on: "2026-08-07",
+        reviewed_on: "2026-12-28",
         entries: ACCESSIBILITY_READINESS_ENTRIES,
     }
 }
@@ -963,6 +963,146 @@ impl EntitySweepTracker {
     }
 }
 
+struct AccessibilityWriteShadow {
+    nodes: FxHashMap<ElementId, AccessibilityNode>,
+    last_seen: FxHashMap<ElementId, u64>,
+    entity_partitions: FxHashMap<EntityId, Vec<ElementId>>,
+    generation: u64,
+    frame_active: bool,
+    tracker: Rc<RefCell<EntitySweepTracker>>,
+}
+
+impl AccessibilityWriteShadow {
+    fn new(tracker: Rc<RefCell<EntitySweepTracker>>) -> Self {
+        Self {
+            nodes: FxHashMap::default(),
+            last_seen: FxHashMap::default(),
+            entity_partitions: FxHashMap::default(),
+            generation: 0,
+            frame_active: false,
+            tracker,
+        }
+    }
+
+    fn has_entity_partition(&self, entity_id: EntityId) -> bool {
+        self.entity_partitions.contains_key(&entity_id)
+    }
+
+    fn clear_entity_tracker(&self, entity_id: EntityId) {
+        self.tracker.borrow_mut().seen_by_entity.remove(&entity_id);
+    }
+
+    fn begin_entity_frame(&self, entity_id: EntityId) {
+        let mut tracker = self.tracker.borrow_mut();
+        tracker.entity_generation = tracker.entity_generation.wrapping_add(1);
+        if tracker.entity_generation == 0 {
+            tracker.seen_by_entity.clear();
+            tracker.entity_generation = 1;
+        }
+        let generation = tracker.entity_generation;
+        tracker.entity_stack.push((entity_id, generation));
+    }
+
+    fn check_end_entity_frame(&self, entity_id: EntityId) -> Option<u64> {
+        let generation = {
+            let mut tracker = self.tracker.borrow_mut();
+            let pos = tracker
+                .entity_stack
+                .iter()
+                .rposition(|(id, _)| *id == entity_id)?;
+            let (_, generation) = tracker.entity_stack[pos];
+            tracker.entity_stack.truncate(pos);
+            generation
+        };
+        let has_stale = self.entity_partitions.get(&entity_id).is_some_and(|ids| {
+            let tracker = self.tracker.borrow();
+            let seen = tracker.seen_by_entity.get(&entity_id);
+            ids.iter()
+                .any(|id| seen.and_then(|map| map.get(id)).copied() != Some(generation))
+        });
+        has_stale.then_some(generation)
+    }
+
+    fn needs_register(&self, node: &AccessibilityNode) -> bool {
+        let id = &node.element_id;
+        if self.nodes.get(id).is_none_or(|existing| existing != node) {
+            return true;
+        }
+        if self.frame_active && self.last_seen.get(id) != Some(&self.generation) {
+            return true;
+        }
+        if let Some(&(entity_id, _)) = self.tracker.borrow().entity_stack.last()
+            && !self
+                .entity_partitions
+                .get(&entity_id)
+                .is_some_and(|ids| ids.contains(id))
+        {
+            return true;
+        }
+        false
+    }
+
+    fn prepare_register(&self, node: &AccessibilityNode) -> (bool, Option<EntityId>) {
+        let active = {
+            let mut tracker = self.tracker.borrow_mut();
+            let active = tracker.entity_stack.last().copied();
+            if let Some((entity_id, generation)) = active {
+                tracker.record_seen(entity_id, generation, &node.element_id);
+            }
+            active
+        };
+        let needs = self.needs_register(node);
+        (needs, active.map(|(entity_id, _)| entity_id))
+    }
+
+    fn prepare_register_for_entity(&self, entity_id: EntityId, node: &AccessibilityNode) -> bool {
+        {
+            let mut tracker = self.tracker.borrow_mut();
+            if let Some(&(_, generation)) = tracker
+                .entity_stack
+                .iter()
+                .rev()
+                .find(|(id, _)| *id == entity_id)
+            {
+                tracker.record_seen(entity_id, generation, &node.element_id);
+            }
+        }
+        let id = &node.element_id;
+        self.nodes.get(id).is_none_or(|existing| existing != node)
+            || (self.frame_active && self.last_seen.get(id) != Some(&self.generation))
+            || !self
+                .entity_partitions
+                .get(&entity_id)
+                .is_some_and(|ids| ids.contains(id))
+    }
+}
+
+/// Write-side handle stored as its own never-mutated GPUI `Global` so widgets
+/// registering accessibility nodes never record a `gpui-fast` read dependency
+/// on `AccessibilityTree` itself (which would otherwise invalidate `.cached()`
+/// views whenever any sibling widget mutates the tree).
+struct AccessibilityWriteChannel {
+    alive: Rc<Cell<bool>>,
+    shadow: Rc<RefCell<AccessibilityWriteShadow>>,
+}
+
+impl Global for AccessibilityWriteChannel {}
+
+fn accessibility_write_shadow(cx: &mut App) -> Option<Rc<RefCell<AccessibilityWriteShadow>>> {
+    if !cx.has_global::<AccessibilityTree>() {
+        return None;
+    }
+    if let Some(channel) = cx.try_global::<AccessibilityWriteChannel>()
+        && channel.alive.get()
+    {
+        return Some(Rc::clone(&channel.shadow));
+    }
+    let channel = cx.global_mut::<AccessibilityTree>().write_channel();
+    let shadow = Rc::clone(&channel.shadow);
+    cx.set_global(channel);
+    Some(shadow)
+}
+
 /// Runtime accessibility tree with bounded unscoped capacity and per-entity
 /// partitioning for `gpui-fast` retained views.
 pub struct AccessibilityTree {
@@ -973,12 +1113,24 @@ pub struct AccessibilityTree {
     generation: u64,
     frame_active: bool,
     tracker: Rc<RefCell<EntitySweepTracker>>,
+    alive: Rc<Cell<bool>>,
+    shadow: Rc<RefCell<AccessibilityWriteShadow>>,
+}
+
+impl Drop for AccessibilityTree {
+    fn drop(&mut self) {
+        self.alive.set(false);
+    }
 }
 
 impl Global for AccessibilityTree {}
 
 impl AccessibilityTree {
     pub fn new() -> Self {
+        let tracker = Rc::new(RefCell::new(EntitySweepTracker::default()));
+        let shadow = Rc::new(RefCell::new(AccessibilityWriteShadow::new(Rc::clone(
+            &tracker,
+        ))));
         Self {
             nodes: FxHashMap::default(),
             order: VecDeque::new(),
@@ -986,7 +1138,16 @@ impl AccessibilityTree {
             entity_partitions: FxHashMap::default(),
             generation: 0,
             frame_active: false,
-            tracker: Rc::new(RefCell::new(EntitySweepTracker::default())),
+            tracker,
+            alive: Rc::new(Cell::new(true)),
+            shadow,
+        }
+    }
+
+    fn write_channel(&self) -> AccessibilityWriteChannel {
+        AccessibilityWriteChannel {
+            alive: Rc::clone(&self.alive),
+            shadow: Rc::clone(&self.shadow),
         }
     }
 
@@ -997,6 +1158,11 @@ impl AccessibilityTree {
         self.entity_partitions.clear();
         self.frame_active = false;
         self.tracker.borrow_mut().clear();
+        let mut shadow = self.shadow.borrow_mut();
+        shadow.nodes.clear();
+        shadow.last_seen.clear();
+        shadow.entity_partitions.clear();
+        shadow.frame_active = false;
     }
 
     /// Clear only the accessibility nodes owned by a specific `EntityId` (e.g.
@@ -1004,24 +1170,25 @@ impl AccessibilityTree {
     /// views' nodes intact.
     pub fn clear_entity(&mut self, entity_id: EntityId) {
         self.tracker.borrow_mut().seen_by_entity.remove(&entity_id);
+        let mut shadow = self.shadow.borrow_mut();
+        shadow.entity_partitions.remove(&entity_id);
         if let Some(owned) = self.entity_partitions.remove(&entity_id) {
             for id in &owned {
                 let shared = self.entity_partitions.values().any(|ids| ids.contains(id));
                 if !shared {
                     self.nodes.remove(id);
                     self.last_seen.remove(id);
+                    shadow.nodes.remove(id);
+                    shadow.last_seen.remove(id);
                 }
             }
             self.order.retain(|id| self.nodes.contains_key(id));
         }
     }
 
+    #[cfg(test)]
     fn has_entity_partition(&self, entity_id: EntityId) -> bool {
         self.entity_partitions.contains_key(&entity_id)
-    }
-
-    fn clear_entity_tracker(&self, entity_id: EntityId) {
-        self.tracker.borrow_mut().seen_by_entity.remove(&entity_id);
     }
 
     /// Begin an entity-scoped accessibility frame without mutating the global
@@ -1085,11 +1252,19 @@ impl AccessibilityTree {
                 seen.remove(id);
             }
         }
+        let mut shadow = self.shadow.borrow_mut();
+        if let Some(owned) = self.entity_partitions.get(&entity_id) {
+            shadow.entity_partitions.insert(entity_id, owned.clone());
+        } else {
+            shadow.entity_partitions.remove(&entity_id);
+        }
         for id in &stale_ids {
             let shared = self.entity_partitions.values().any(|ids| ids.contains(id));
             if !shared {
                 self.nodes.remove(id);
                 self.last_seen.remove(id);
+                shadow.nodes.remove(id);
+                shadow.last_seen.remove(id);
             }
         }
         self.order.retain(|id| self.nodes.contains_key(id));
@@ -1109,6 +1284,12 @@ impl AccessibilityTree {
         let list = self.entity_partitions.entry(entity_id).or_default();
         if !list.contains(&id) {
             list.push(id.clone());
+            self.shadow
+                .borrow_mut()
+                .entity_partitions
+                .entry(entity_id)
+                .or_default()
+                .push(id.clone());
         }
         {
             let mut tracker = self.tracker.borrow_mut();
@@ -1137,6 +1318,12 @@ impl AccessibilityTree {
             self.generation = 1;
         }
         self.frame_active = true;
+        let mut shadow = self.shadow.borrow_mut();
+        if self.generation == 1 && self.last_seen.is_empty() {
+            shadow.last_seen.clear();
+        }
+        shadow.generation = self.generation;
+        shadow.frame_active = true;
     }
 
     /// Finish the current frame and discard nodes that were not rendered.
@@ -1159,6 +1346,16 @@ impl AccessibilityTree {
             !seen.is_empty()
         });
         self.frame_active = false;
+        let mut shadow = self.shadow.borrow_mut();
+        shadow.nodes.retain(|id, _| self.nodes.contains_key(id));
+        shadow
+            .last_seen
+            .retain(|id, _| self.last_seen.contains_key(id));
+        shadow.entity_partitions.retain(|_, ids| {
+            ids.retain(|id| self.nodes.contains_key(id));
+            !ids.is_empty()
+        });
+        shadow.frame_active = false;
     }
 
     /// Whether [`Self::register`] would change anything for `node`.
@@ -1187,19 +1384,7 @@ impl AccessibilityTree {
         false
     }
 
-    fn prepare_register(&self, node: &AccessibilityNode) -> (bool, Option<EntityId>) {
-        let active = {
-            let mut tracker = self.tracker.borrow_mut();
-            let active = tracker.entity_stack.last().copied();
-            if let Some((entity_id, generation)) = active {
-                tracker.record_seen(entity_id, generation, &node.element_id);
-            }
-            active
-        };
-        let needs = self.needs_register(node);
-        (needs, active.map(|(entity_id, _)| entity_id))
-    }
-
+    #[cfg(test)]
     fn prepare_register_for_entity(&self, entity_id: EntityId, node: &AccessibilityNode) -> bool {
         {
             let mut tracker = self.tracker.borrow_mut();
@@ -1225,6 +1410,10 @@ impl AccessibilityTree {
         let id = node.element_id.clone();
         if self.frame_active {
             self.last_seen.insert(id.clone(), self.generation);
+            self.shadow
+                .borrow_mut()
+                .last_seen
+                .insert(id.clone(), self.generation);
         }
         // Components register on every render. When a node's semantic data is
         // unchanged, preserve the existing allocation and map entry rather
@@ -1247,6 +1436,13 @@ impl AccessibilityTree {
                         ids.retain(|entry| entry != &evicted);
                         !ids.is_empty()
                     });
+                    let mut shadow = self.shadow.borrow_mut();
+                    shadow.nodes.remove(&evicted);
+                    shadow.last_seen.remove(&evicted);
+                    shadow.entity_partitions.retain(|_, ids| {
+                        ids.retain(|entry| entry != &evicted);
+                        !ids.is_empty()
+                    });
                     let mut tracker = self.tracker.borrow_mut();
                     tracker.seen_by_entity.retain(|_, seen| {
                         seen.remove(&evicted);
@@ -1257,6 +1453,10 @@ impl AccessibilityTree {
             }
             self.order.push_back(id.clone());
         }
+        self.shadow
+            .borrow_mut()
+            .nodes
+            .insert(id.clone(), node.clone());
         self.nodes.insert(id, node);
     }
 
@@ -1499,9 +1699,8 @@ impl Element for AccessibilityScope {
     ) -> (LayoutId, Self::RequestLayoutState) {
         cx.begin_entity_accessibility_frame(self.entity_id);
         let mut guard = EntityScopeGuard {
-            tracker: cx
-                .try_global::<AccessibilityTree>()
-                .map(|tree| Rc::clone(&tree.tracker)),
+            tracker: accessibility_write_shadow(cx)
+                .map(|shadow| Rc::clone(&shadow.borrow().tracker)),
             entity_id: self.entity_id,
         };
         for node in self.nodes.drain(..) {
@@ -1553,16 +1752,16 @@ pub trait AccessibilityExt {
 
 impl AccessibilityExt for App {
     fn register_accessible(&mut self, node: AccessibilityNode) {
-        // `global_mut` marks the global changed on every call, which under
-        // retained rendering rebuilds every view that read the tree. Most
-        // registrations repeat the previous frame's node verbatim, so only
-        // take the mutable borrow when registration would change something.
-        let Some((needs, active_entity)) = self
-            .try_global::<AccessibilityTree>()
-            .map(|tree| tree.prepare_register(&node))
-        else {
+        // `global_mut` marks the global changed on every call, and
+        // `try_global::<AccessibilityTree>()` records a read dependency on the
+        // currently rendering view so any later tree mutation invalidates
+        // `.cached()` views. Inspect the never-mutated write shadow instead so
+        // writers never subscribe to tree updates, and only take `global_mut`
+        // when registration actually mutates the tree.
+        let Some(shadow) = accessibility_write_shadow(self) else {
             return;
         };
+        let (needs, active_entity) = shadow.borrow().prepare_register(&node);
         if needs {
             if let Some(entity_id) = active_entity {
                 self.global_mut::<AccessibilityTree>()
@@ -1578,30 +1777,28 @@ impl AccessibilityExt for App {
     }
 
     fn begin_accessibility_frame(&mut self) {
-        if self.try_global::<AccessibilityTree>().is_some() {
+        if accessibility_write_shadow(self).is_some() {
             self.global_mut::<AccessibilityTree>().begin_frame();
         }
     }
 
     fn end_accessibility_frame(&mut self) {
-        if self
-            .try_global::<AccessibilityTree>()
-            .is_some_and(|tree| tree.frame_active)
-        {
+        let active = accessibility_write_shadow(self)
+            .is_some_and(|shadow| shadow.borrow().frame_active);
+        if active {
             self.global_mut::<AccessibilityTree>().end_frame();
         }
     }
 
     fn begin_entity_accessibility_frame(&mut self, entity_id: EntityId) {
-        if let Some(tree) = self.try_global::<AccessibilityTree>() {
-            tree.begin_entity_frame(entity_id);
+        if let Some(shadow) = accessibility_write_shadow(self) {
+            shadow.borrow().begin_entity_frame(entity_id);
         }
     }
 
     fn end_entity_accessibility_frame(&mut self, entity_id: EntityId) {
-        let stale_generation = self
-            .try_global::<AccessibilityTree>()
-            .and_then(|tree| tree.check_end_entity_frame(entity_id));
+        let stale_generation = accessibility_write_shadow(self)
+            .and_then(|shadow| shadow.borrow().check_end_entity_frame(entity_id));
         if let Some(generation) = stale_generation {
             self.global_mut::<AccessibilityTree>()
                 .prune_entity_frame(entity_id, generation);
@@ -1609,9 +1806,8 @@ impl AccessibilityExt for App {
     }
 
     fn register_accessible_for_entity(&mut self, entity_id: EntityId, node: AccessibilityNode) {
-        let needs = self
-            .try_global::<AccessibilityTree>()
-            .is_some_and(|tree| tree.prepare_register_for_entity(entity_id, &node));
+        let needs = accessibility_write_shadow(self)
+            .is_some_and(|shadow| shadow.borrow().prepare_register_for_entity(entity_id, &node));
         if needs {
             self.global_mut::<AccessibilityTree>()
                 .register_for_entity(entity_id, node);
@@ -1619,11 +1815,13 @@ impl AccessibilityExt for App {
     }
 
     fn clear_accessible_entity(&mut self, entity_id: EntityId) {
-        let Some(has_partition) = self.try_global::<AccessibilityTree>().map(|tree| {
-            tree.clear_entity_tracker(entity_id);
-            tree.has_entity_partition(entity_id)
-        }) else {
+        let Some(shadow) = accessibility_write_shadow(self) else {
             return;
+        };
+        let has_partition = {
+            let shadow = shadow.borrow();
+            shadow.clear_entity_tracker(entity_id);
+            shadow.has_entity_partition(entity_id)
         };
         if has_partition {
             self.global_mut::<AccessibilityTree>()
@@ -1978,7 +2176,7 @@ mod tests {
             ACCESSIBILITY_READINESS_SCHEMA_VERSION
         );
         assert_eq!(report.report_type, ACCESSIBILITY_READINESS_REPORT_TYPE);
-        assert_eq!(report.reviewed_on, "2026-08-07");
+        assert_eq!(report.reviewed_on, "2026-12-28");
         assert!(!report.entries.is_empty());
         assert!(!report.all_release_ready());
     }
@@ -2388,6 +2586,9 @@ mod tests {
         });
 
         // Dropping ChildHost clears its entity partition via on_release.
+        // In GPUI test mode, the redraw that releases `rendered_frame`'s last
+        // `Rebuild` reference runs inside `flush_effects`, so one empty app
+        // update flushes `release_dropped_entities()`.
         window
             .update(&mut vcx, |host, _, cx| {
                 host.child = None;
@@ -2395,6 +2596,7 @@ mod tests {
             })
             .expect("drop child");
         vcx.run_until_parked();
+        vcx.update(|_, _| {});
 
         vcx.update(|_, app| {
             let tree = app.accessibility_tree().expect("AccessibilityTree global");

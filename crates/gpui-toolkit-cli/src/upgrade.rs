@@ -4,8 +4,7 @@
 //! registered [`MigrationNote`]. Notes land here as breaking changes
 //! ship, oldest first. [`upgrade_detect`] scans a tree for deprecated
 //! patterns — built-in rules plus `[upgrade.rules]` from `toolkit.toml` —
-//! so `upgrade` output carries consumers across releases. The note
-//! registry is empty today: no migration has been needed yet.
+//! so `upgrade` output carries consumers across releases.
 
 // Rust guideline compliant 2026-02-21
 
@@ -35,12 +34,32 @@ pub struct UpgradeRule {
 }
 
 /// Built-in rule definitions: id, pattern, message, fix.
-const BUILTIN_RULE_DEFS: &[(&str, &str, &str, &str)] = &[(
-    "no-build-with-theme",
-    "build_with_theme(",
-    "prefer RenderOnce over build_with_theme: the helper bypasses accessibility registration",
-    "implement RenderOnce and call cx.register_accessible in render()",
-)];
+const BUILTIN_RULE_DEFS: &[(&str, &str, &str, &str)] = &[
+    (
+        "no-build-with-theme",
+        "build_with_theme(",
+        "prefer RenderOnce over build_with_theme: the helper bypasses accessibility registration",
+        "implement RenderOnce and call cx.register_accessible in render()",
+    ),
+    (
+        "no-unscoped-drag-state",
+        "store_drag_state(",
+        "prefer store_drag_state_for_window over store_drag_state: bare ElementId keys collide across windows",
+        "pass window.window_id() to store_drag_state_for_window",
+    ),
+    (
+        "no-unscoped-focus-handle",
+        "Button::focus_handle_for(",
+        "prefer window-keyed focus handles inside RenderOnce::render instead of Button::focus_handle_for",
+        "store the FocusHandle via window.use_keyed_state in render()",
+    ),
+    (
+        "no-clear-all-input-states",
+        "clear_all_input_states(",
+        "prefer window-scoped keyed input state over process-global clear_all_input_states",
+        "migrate custom Input/NumberInput integrations to RenderOnce::render and window.use_keyed_state",
+    ),
+];
 
 /// Built-in detection rules shipped with the CLI.
 ///
@@ -99,25 +118,62 @@ pub struct UpgradeDetect {
 }
 
 /// One version-to-version migration note.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MigrationNote {
-    /// Stable note id, such as `theme-export-v2`.
-    pub id: String,
+    /// Stable note id, such as `style-dictionary-presets-v2`.
+    pub id: &'static str,
     /// One-line title.
-    pub title: String,
+    pub title: &'static str,
     /// Version range the note migrates from.
-    pub from_version: String,
+    pub from_version: &'static str,
     /// Version range the note migrates to.
-    pub to_version: String,
+    pub to_version: &'static str,
     /// What changed and why.
-    pub summary: String,
+    pub summary: &'static str,
     /// Ordered remediation steps.
-    pub items: Vec<String>,
+    pub items: &'static [&'static str],
 }
 
-/// Registered notes, oldest first; empty until the first migration.
-pub const MIGRATIONS: &[MigrationNote] = &[];
+/// Registered notes, oldest first.
+pub const MIGRATIONS: &[MigrationNote] = &[
+    MigrationNote {
+        id: "style-dictionary-presets-v2",
+        title: "Unified Style Dictionary presets wrapper",
+        from_version: "0.11.x",
+        to_version: "0.12.0",
+        summary: "EditorTheme::to_style_dictionary_json() and `gpui-toolkit theme build` now wrap tokens in `{\"presets\": [{\"preset_id\", \"tokens\"}]}` with `token_type` matching gpui-design-tools.",
+        items: &[
+            "Re-export theme token JSON with `gpui-toolkit theme build <preset> --out <dir>`.",
+            "Update consumers parsing `color` at the JSON root to read `presets[0].tokens` and `token_type`.",
+            "Validate exported files with `gpui-design-tools` under `DesignTokenFormat::StyleDictionaryJson`.",
+        ],
+    },
+    MigrationNote {
+        id: "workspace-version-inheritance",
+        title: "Workspace version lockstep and aggregate facade",
+        from_version: "0.11.x",
+        to_version: "0.12.0",
+        summary: "All 38 workspace crates inherit `version.workspace = true` (0.12.0) and `gpui-toolkit` exposes feature-gated re-exports for all 30 library crates.",
+        items: &[
+            "Update workspace dependencies to `0.12.0` (`sotf-gpui-toolkit-gpui` 0.2.3, `rust-version = \"1.100\"`).",
+            "Enable the specific `gpui-toolkit` facade features (`ui`, `charts-core`, `charts-3d`, `mesh`, `toolkit-cli`) instead of unpublished path workarounds.",
+            "Run `gpui-toolkit doctor` to confirm catalog and story coverage match the 0.12.0 baseline.",
+        ],
+    },
+    MigrationNote {
+        id: "window-scoped-widget-state",
+        title: "Window-scoped widget state and entity ARIA sweeps",
+        from_version: "0.11.x",
+        to_version: "0.12.0",
+        summary: "UI-kit, audio-kit, and scene3d widgets store focus, edit, scroll, and drag state in `window.use_keyed_state` and `(WindowId, ElementId)` instead of bare ElementId globals, and views register `AccessibilityScope`.",
+        items: &[
+            "Replace `build_with_theme(` calls with `RenderOnce::render` and register accessibility metadata via `AccessibilityScope`.",
+            "Replace bare `store_drag_state(` / `Button::focus_handle_for(` calls with `store_drag_state_for_window(window.window_id(), ...)` and `window.use_keyed_state`.",
+            "Run `gpui-toolkit upgrade --detect --dir <src>` to flag remaining unscoped helpers.",
+        ],
+    },
+];
 
 /// Upgrade payload: running version plus registered notes.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -386,7 +442,7 @@ pub fn render_upgrade_list_text(list: &UpgradeList, dense: bool) -> String {
                 "{} — {} ({} → {})\n{}\n",
                 note.id, note.title, note.from_version, note.to_version, note.summary
             ));
-            for item in &note.items {
+            for item in note.items {
                 text.push_str(&format!("  - {item}\n"));
             }
         }

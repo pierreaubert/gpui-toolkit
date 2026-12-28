@@ -8,14 +8,19 @@
 
 #![forbid(unsafe_code)]
 
+#[cfg(feature = "ui")]
 mod editor;
+#[cfg(feature = "ui")]
 mod showcase;
 mod theme;
 
 // Re-export ColorPickerView from gpui-ui-kit
+#[cfg(feature = "ui")]
 pub use gpui_ui_kit::{ColorPickerMode, ColorPickerView};
 
+#[cfg(feature = "ui")]
 pub use editor::{EditorTab, ExportFormat, ThemeEditor};
+#[cfg(feature = "ui")]
 pub use showcase::ComponentShowcase;
 pub use theme::{
     AccentPalette, AccentSource, AccessibilityPalette, BuiltInThemePreset,

@@ -60,6 +60,17 @@ pub mod zoom;
 // Note: text and the GPUI-backed axis/grid renderers are excluded from test
 // builds due to a known gpui_macros proc macro stack overflow issue in debug
 // compilation. Renderer-independent axis/grid layout remains available everywhere.
+// Note: `gpu2d`, `gpu3d`, `sphere_gallery`, and `text` retain `cfg(not(test))`
+// under Zed `v1.25.2` because:
+// 1. `gpu2d` calls `axis::render_axis` and `grid::render_grid` (gated `not(test)` in
+//    `axis/mod.rs` and `grid/mod.rs`), and `gpu3d`/`sphere_gallery` call
+//    `gputext::billboard` (gated `not(test)` in `gputext/mod.rs`).
+// 2. `text` unit tests in `text/glyph_text/paint.rs` reference removed `BucketCache::len`,
+//    and `gpui-miniapp` in `[dev-dependencies]` unifies `gpui` even under
+//    `--no-default-features`.
+// Public-surface tests for all four modules are extracted into `crates/gpui-d3rs/tests/`
+// (`gpu2d_line_tests.rs`, `gpu3d_camera_tests.rs`, `glyph_text_tests.rs`, `vector_font_tests.rs`)
+// so CI executes them without `not(test)` skips.
 pub mod axis;
 pub mod contour;
 pub mod delaunay;

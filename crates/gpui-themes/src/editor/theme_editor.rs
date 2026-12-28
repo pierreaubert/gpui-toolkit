@@ -831,7 +831,8 @@ impl ThemeEditor {
                                         let (filename, write_result) = cx
                                             .background_executor()
                                             .spawn(async move {
-                                                let result = std::fs::write(&filename, content);
+                                                let result =
+                                                    write_export_file_atomically(&filename, &content);
                                                 (filename, result)
                                             })
                                             .await;
@@ -1131,6 +1132,50 @@ impl Render for ThemeEditor {
     }
 }
 
+fn validate_plain_export_filename(filename: &str) -> std::io::Result<()> {
+    use std::path::Component;
+
+    if filename.is_empty()
+        || filename.contains('\0')
+        || filename.contains('/')
+        || filename.contains('\\')
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "export filename must be a plain filename without path separators",
+        ));
+    }
+
+    let mut components = std::path::Path::new(filename).components();
+    match (components.next(), components.next()) {
+        (Some(Component::Normal(_)), None) => Ok(()),
+        _ => Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "export filename must not contain path traversal segments",
+        )),
+    }
+}
+
+fn write_export_file_in_dir(
+    dir: &std::path::Path,
+    filename: &str,
+    content: &str,
+) -> std::io::Result<()> {
+    use std::io::Write as _;
+
+    validate_plain_export_filename(filename)?;
+    let target = dir.join(filename);
+    let mut temp = tempfile::NamedTempFile::new_in(dir)?;
+    temp.write_all(content.as_bytes())?;
+    temp.as_file().sync_all()?;
+    temp.persist(&target).map_err(|err| err.error)?;
+    Ok(())
+}
+
+fn write_export_file_atomically(filename: &str, content: &str) -> std::io::Result<()> {
+    write_export_file_in_dir(std::path::Path::new("."), filename, content)
+}
+
 #[cfg(test)]
 mod theme_editor_tests {
     use super::ColorGroup;
@@ -1186,5 +1231,47 @@ mod theme_editor_tests {
         assert_eq!(ExportFormat::Rust.extension(), "rs");
         assert_eq!(ExportFormat::Css.extension(), "css");
         assert_eq!(ExportFormat::Tokens.extension(), "tokens.json");
+    }
+
+    #[test]
+    fn test_write_export_file_in_dir_is_atomic_and_rejects_path_traversal() {
+        let dir = tempfile::tempdir().unwrap();
+        super::write_export_file_in_dir(dir.path(), "dark_theme.json", "{\"name\":\"Dark\"}")
+            .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("dark_theme.json")).unwrap(),
+            "{\"name\":\"Dark\"}"
+        );
+
+        super::write_export_file_in_dir(dir.path(), "dark_theme.json", "{\"name\":\"Updated\"}")
+            .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("dark_theme.json")).unwrap(),
+            "{\"name\":\"Updated\"}"
+        );
+
+        let entries: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(entries.len(), 1);
+
+        for invalid in [
+            "",
+            ".",
+            "..",
+            "../escape.json",
+            "sub/file.json",
+            "sub\\file.json",
+            "/tmp/abs.json",
+            "bad\0name.json",
+        ] {
+            let err = super::write_export_file_in_dir(dir.path(), invalid, "payload").unwrap_err();
+            assert_eq!(
+                err.kind(),
+                std::io::ErrorKind::InvalidInput,
+                "expected InvalidInput for {invalid:?}"
+            );
+        }
     }
 }

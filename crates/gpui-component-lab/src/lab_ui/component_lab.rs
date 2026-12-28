@@ -88,9 +88,13 @@ use gpui_audio_kit::{
 };
 use gpui_miniapp::{MiniApp, MiniAppConfig};
 use gpui_px::{
-    ColorScale, LegendPosition, MeshPlotPick, MeshPlotView, PlotInteractions, StrokeDashArray,
-    area, bar, boxplot, contour, donut, heatmap, isoline, line, mesh_plot, pie, scatter, surface3d,
-    treemap,
+    BodePlot, CampbellDiagram, ColorScale, ContourPlotData, CsdWaterfallChart,
+    DirectivitySonogram, GeoFeature, HierarchyInputNode, LegendPosition, MeshPlotPick,
+    MeshPlotView, MultiTierOverlay, PlotInteractions, StrokeDashArray, WaveletDecayChart, area,
+    bar, boxplot, chord, choropleth, contour, dendrogram, density_contour, donut, facet_grid,
+    heatmap, hexbin, histogram, icicle, isoline, line, line3d, mesh_plot, network, pack, pie,
+    polar, radar, ridgeline, sankey, scatter, scatter_geo, scatter3d, sunburst,
+    surface_isometric, surface3d, tree, treemap, violin, voronoi,
 };
 use gpui_showcase::showcase::{Showcase, ShowcaseSection};
 use gpui_ui_kit::qr::AnimatedQrCode;
@@ -2618,6 +2622,64 @@ impl ComponentLab {
                 self.render_surface3d_chart_story(story, scope, design, cx)
             }
             StoryPreviewKind::MeshPlot => self.render_mesh_plot_story(story, scope, design, cx),
+            StoryPreviewKind::Histogram => {
+                self.render_histogram_chart_story(story, scope, design, cx)
+            }
+            StoryPreviewKind::Violin => self.render_violin_chart_story(story, scope, design, cx),
+            StoryPreviewKind::Ridgeline => {
+                self.render_ridgeline_chart_story(story, scope, design, cx)
+            }
+            StoryPreviewKind::Hexbin => self.render_hexbin_chart_story(story, scope, design, cx),
+            StoryPreviewKind::DensityContour => {
+                self.render_density_contour_chart_story(story, scope, design, cx)
+            }
+            StoryPreviewKind::Voronoi => self.render_voronoi_chart_story(story, scope, design, cx),
+            StoryPreviewKind::Sankey => self.render_sankey_chart_story(story, scope, design, cx),
+            StoryPreviewKind::Chord => self.render_chord_chart_story(story, scope, design, cx),
+            StoryPreviewKind::Network => self.render_network_chart_story(story, scope, design, cx),
+            StoryPreviewKind::Sunburst => {
+                self.render_sunburst_chart_story(story, scope, design, cx)
+            }
+            StoryPreviewKind::Icicle => self.render_icicle_chart_story(story, scope, design, cx),
+            StoryPreviewKind::Pack => self.render_pack_chart_story(story, scope, design, cx),
+            StoryPreviewKind::Tree => self.render_tree_chart_story(story, scope, design, cx),
+            StoryPreviewKind::Dendrogram => {
+                self.render_dendrogram_chart_story(story, scope, design, cx)
+            }
+            StoryPreviewKind::Polar => self.render_polar_chart_story(story, scope, design, cx),
+            StoryPreviewKind::Radar => self.render_radar_chart_story(story, scope, design, cx),
+            StoryPreviewKind::Choropleth => {
+                self.render_choropleth_chart_story(story, scope, design, cx)
+            }
+            StoryPreviewKind::ScatterGeo => {
+                self.render_scatter_geo_chart_story(story, scope, design, cx)
+            }
+            StoryPreviewKind::Line3d => self.render_line3d_chart_story(story, scope, design, cx),
+            StoryPreviewKind::Scatter3d => {
+                self.render_scatter3d_chart_story(story, scope, design, cx)
+            }
+            StoryPreviewKind::SurfaceIsometric => {
+                self.render_surface_isometric_chart_story(story, scope, design, cx)
+            }
+            StoryPreviewKind::FacetGrid => {
+                self.render_facet_grid_chart_story(story, scope, design, cx)
+            }
+            StoryPreviewKind::BodePlot => self.render_bode_plot_chart_story(story, scope, cx),
+            StoryPreviewKind::CsdWaterfall => {
+                self.render_csd_waterfall_chart_story(story, scope, cx)
+            }
+            StoryPreviewKind::WaveletDecay => {
+                self.render_wavelet_decay_chart_story(story, scope, cx)
+            }
+            StoryPreviewKind::CampbellDiagram => {
+                self.render_campbell_diagram_chart_story(story, scope, cx)
+            }
+            StoryPreviewKind::DirectivitySonogram => {
+                self.render_directivity_sonogram_chart_story(story, scope, cx)
+            }
+            StoryPreviewKind::MultiTierOverlay => {
+                self.render_multi_tier_overlay_chart_story(story, scope, cx)
+            }
             StoryPreviewKind::RendererFallback => div()
                 .child(
                     Text::new("Renderer metadata exists, but no preview handler is wired")
@@ -4827,6 +4889,819 @@ impl ComponentLab {
         };
 
         render_chart_result(chart.build(), theme)
+    }
+
+    pub(super) fn render_histogram_chart_story(
+        &self,
+        story: &ComponentStory,
+        scope: &str,
+        design: Arc<DesignSystem>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = cx.theme();
+        let fill = bool_prop(story, "fill", true);
+        let (min_width, min_height) = self.chart_minimum(scope);
+        let values: Vec<f64> = (0..48)
+            .map(|i| ((i as f64 * 0.37).sin() + (i as f64 * 0.13).cos()) * 10.0)
+            .collect();
+        let mut chart = histogram(&values)
+            .title("Distribution Histogram")
+            .color(px_primary_hex(&theme))
+            .bins(10)
+            .design(design);
+        chart = if fill {
+            chart
+                .fill()
+                .min_size(min_width, min_height)
+                .aspect_ratio(self.layout_constraints.aspect_ratio)
+        } else {
+            chart.size(min_width, min_height)
+        };
+        render_chart_result(chart.build(), theme)
+    }
+
+    pub(super) fn render_violin_chart_story(
+        &self,
+        story: &ComponentStory,
+        scope: &str,
+        design: Arc<DesignSystem>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = cx.theme();
+        let fill = bool_prop(story, "fill", true);
+        let (min_width, min_height) = self.chart_minimum(scope);
+        let categories = ["Low", "Mid", "High"];
+        let groups = vec![
+            (0..24).map(|i| (i as f64 * 0.4).sin() * 2.0 + 3.0).collect(),
+            (0..24).map(|i| (i as f64 * 0.3).cos() * 2.5 + 5.0).collect(),
+            (0..24).map(|i| (i as f64 * 0.5).sin() * 1.8 + 7.0).collect(),
+        ];
+        let mut chart = violin(&categories, &groups)
+            .title("Group Density")
+            .design(design);
+        chart = if fill {
+            chart
+                .fill()
+                .min_size(min_width, min_height)
+                .aspect_ratio(self.layout_constraints.aspect_ratio)
+        } else {
+            chart.size(min_width, min_height)
+        };
+        render_chart_result(chart.build(), theme)
+    }
+
+    pub(super) fn render_ridgeline_chart_story(
+        &self,
+        story: &ComponentStory,
+        scope: &str,
+        design: Arc<DesignSystem>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = cx.theme();
+        let fill = bool_prop(story, "fill", true);
+        let (min_width, min_height) = self.chart_minimum(scope);
+        let labels = ["Band A", "Band B", "Band C"];
+        let series = vec![
+            (0..24).map(|i| (i as f64 * 0.35).sin() * 1.5 + 2.0).collect(),
+            (0..24).map(|i| (i as f64 * 0.42).cos() * 1.8 + 4.5).collect(),
+            (0..24).map(|i| (i as f64 * 0.28).sin() * 2.0 + 6.5).collect(),
+        ];
+        let mut chart = ridgeline(&labels, &series)
+            .title("Ridgeline Density")
+            .design(design);
+        chart = if fill {
+            chart
+                .fill()
+                .min_size(min_width, min_height)
+                .aspect_ratio(self.layout_constraints.aspect_ratio)
+        } else {
+            chart.size(min_width, min_height)
+        };
+        render_chart_result(chart.build(), theme)
+    }
+
+    pub(super) fn render_hexbin_chart_story(
+        &self,
+        story: &ComponentStory,
+        scope: &str,
+        design: Arc<DesignSystem>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = cx.theme();
+        let fill = bool_prop(story, "fill", true);
+        let (min_width, min_height) = self.chart_minimum(scope);
+        let (x, y) = scatter_story_data(64);
+        let mut chart = hexbin(&x, &y)
+            .title("Hexbin Density")
+            .radius(0.9)
+            .design(design);
+        chart = if fill {
+            chart
+                .fill()
+                .min_size(min_width, min_height)
+                .aspect_ratio(self.layout_constraints.aspect_ratio)
+        } else {
+            chart.size(min_width, min_height)
+        };
+        render_chart_result(chart.build(), theme)
+    }
+
+    pub(super) fn render_density_contour_chart_story(
+        &self,
+        story: &ComponentStory,
+        scope: &str,
+        design: Arc<DesignSystem>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = cx.theme();
+        let fill = bool_prop(story, "fill", true);
+        let (min_width, min_height) = self.chart_minimum(scope);
+        let (x, y) = scatter_story_data(48);
+        let mut chart = density_contour(&x, &y)
+            .title("Density Contours")
+            .thresholds(6)
+            .design(design);
+        chart = if fill {
+            chart
+                .fill()
+                .min_size(min_width, min_height)
+                .aspect_ratio(self.layout_constraints.aspect_ratio)
+        } else {
+            chart.size(min_width, min_height)
+        };
+        render_chart_result(chart.build(), theme)
+    }
+
+    pub(super) fn render_voronoi_chart_story(
+        &self,
+        story: &ComponentStory,
+        scope: &str,
+        design: Arc<DesignSystem>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = cx.theme();
+        let fill = bool_prop(story, "fill", true);
+        let (min_width, min_height) = self.chart_minimum(scope);
+        let (x, y) = scatter_story_data(18);
+        let mut chart = voronoi(&x, &y)
+            .title("Voronoi Tessellation")
+            .show_delaunay(true)
+            .design(design);
+        chart = if fill {
+            chart
+                .fill()
+                .min_size(min_width, min_height)
+                .aspect_ratio(self.layout_constraints.aspect_ratio)
+        } else {
+            chart.size(min_width, min_height)
+        };
+        render_chart_result(chart.build(), theme)
+    }
+
+    pub(super) fn render_sankey_chart_story(
+        &self,
+        story: &ComponentStory,
+        scope: &str,
+        design: Arc<DesignSystem>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = cx.theme();
+        let fill = bool_prop(story, "fill", true);
+        let (min_width, min_height) = self.chart_minimum(scope);
+        let nodes = ["Source", "Stage A", "Stage B", "Output"];
+        let links = [(0, 1, 24.0), (0, 2, 16.0), (1, 3, 20.0), (2, 3, 14.0)];
+        let mut chart = sankey(&nodes, &links)
+            .title("Signal Flow")
+            .colors(&px_category_palette(&theme))
+            .design(design);
+        chart = if fill {
+            chart
+                .fill()
+                .min_size(min_width, min_height)
+                .aspect_ratio(self.layout_constraints.aspect_ratio)
+        } else {
+            chart.size(min_width, min_height)
+        };
+        render_chart_result(chart.build(), theme)
+    }
+
+    pub(super) fn render_chord_chart_story(
+        &self,
+        story: &ComponentStory,
+        scope: &str,
+        design: Arc<DesignSystem>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = cx.theme();
+        let fill = bool_prop(story, "fill", true);
+        let (min_width, min_height) = self.chart_minimum(scope);
+        let labels = ["L", "R", "C", "LFE"];
+        let matrix = vec![
+            vec![0.0, 8.0, 5.0, 2.0],
+            vec![8.0, 0.0, 5.0, 2.0],
+            vec![5.0, 5.0, 0.0, 3.0],
+            vec![2.0, 2.0, 3.0, 0.0],
+        ];
+        let mut chart = chord(&labels, &matrix)
+            .title("Channel Coupling")
+            .colors(&px_category_palette(&theme))
+            .design(design);
+        chart = if fill {
+            chart
+                .fill()
+                .min_size(min_width, min_height)
+                .aspect_ratio(self.layout_constraints.aspect_ratio)
+        } else {
+            chart.size(min_width, min_height)
+        };
+        render_chart_result(chart.build(), theme)
+    }
+
+    pub(super) fn render_network_chart_story(
+        &self,
+        story: &ComponentStory,
+        scope: &str,
+        design: Arc<DesignSystem>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = cx.theme();
+        let fill = bool_prop(story, "fill", true);
+        let (min_width, min_height) = self.chart_minimum(scope);
+        let nodes = ["In", "EQ", "Comp", "Limiter", "Out"];
+        let edges = [(0, 1), (1, 2), (2, 3), (3, 4), (1, 3)];
+        let mut chart = network(&nodes, &edges)
+            .title("Routing Graph")
+            .colors(&px_category_palette(&theme))
+            .design(design);
+        chart = if fill {
+            chart
+                .fill()
+                .min_size(min_width, min_height)
+                .aspect_ratio(self.layout_constraints.aspect_ratio)
+        } else {
+            chart.size(min_width, min_height)
+        };
+        render_chart_result(chart.build(), theme)
+    }
+
+    fn sample_hierarchy_root() -> HierarchyInputNode {
+        HierarchyInputNode::branch(
+            "Workspace",
+            [
+                HierarchyInputNode::branch(
+                    "UI",
+                    [
+                        HierarchyInputNode::new("Button", 18.0),
+                        HierarchyInputNode::new("Slider", 14.0),
+                    ],
+                ),
+                HierarchyInputNode::branch(
+                    "Charts",
+                    [
+                        HierarchyInputNode::new("Line", 20.0),
+                        HierarchyInputNode::new("Mesh", 24.0),
+                    ],
+                ),
+            ],
+        )
+    }
+
+    pub(super) fn render_sunburst_chart_story(
+        &self,
+        story: &ComponentStory,
+        scope: &str,
+        design: Arc<DesignSystem>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = cx.theme();
+        let fill = bool_prop(story, "fill", true);
+        let (min_width, min_height) = self.chart_minimum(scope);
+        let root = Self::sample_hierarchy_root();
+        let mut chart = sunburst(&root).title("Sunburst").design(design);
+        chart = if fill {
+            chart
+                .fill()
+                .min_size(min_width, min_height)
+                .aspect_ratio(self.layout_constraints.aspect_ratio)
+        } else {
+            chart.size(min_width, min_height)
+        };
+        render_chart_result(chart.build(), theme)
+    }
+
+    pub(super) fn render_icicle_chart_story(
+        &self,
+        story: &ComponentStory,
+        scope: &str,
+        design: Arc<DesignSystem>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = cx.theme();
+        let fill = bool_prop(story, "fill", true);
+        let (min_width, min_height) = self.chart_minimum(scope);
+        let root = Self::sample_hierarchy_root();
+        let mut chart = icicle(&root).title("Icicle").design(design);
+        chart = if fill {
+            chart
+                .fill()
+                .min_size(min_width, min_height)
+                .aspect_ratio(self.layout_constraints.aspect_ratio)
+        } else {
+            chart.size(min_width, min_height)
+        };
+        render_chart_result(chart.build(), theme)
+    }
+
+    pub(super) fn render_pack_chart_story(
+        &self,
+        story: &ComponentStory,
+        scope: &str,
+        design: Arc<DesignSystem>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = cx.theme();
+        let fill = bool_prop(story, "fill", true);
+        let (min_width, min_height) = self.chart_minimum(scope);
+        let root = Self::sample_hierarchy_root();
+        let mut chart = pack(&root).title("Circle Pack").design(design);
+        chart = if fill {
+            chart
+                .fill()
+                .min_size(min_width, min_height)
+                .aspect_ratio(self.layout_constraints.aspect_ratio)
+        } else {
+            chart.size(min_width, min_height)
+        };
+        render_chart_result(chart.build(), theme)
+    }
+
+    pub(super) fn render_tree_chart_story(
+        &self,
+        story: &ComponentStory,
+        scope: &str,
+        design: Arc<DesignSystem>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = cx.theme();
+        let fill = bool_prop(story, "fill", true);
+        let (min_width, min_height) = self.chart_minimum(scope);
+        let root = Self::sample_hierarchy_root();
+        let mut chart = tree(&root).title("Tree").design(design);
+        chart = if fill {
+            chart
+                .fill()
+                .min_size(min_width, min_height)
+                .aspect_ratio(self.layout_constraints.aspect_ratio)
+        } else {
+            chart.size(min_width, min_height)
+        };
+        render_chart_result(chart.build(), theme)
+    }
+
+    pub(super) fn render_dendrogram_chart_story(
+        &self,
+        story: &ComponentStory,
+        scope: &str,
+        design: Arc<DesignSystem>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = cx.theme();
+        let fill = bool_prop(story, "fill", true);
+        let (min_width, min_height) = self.chart_minimum(scope);
+        let root = Self::sample_hierarchy_root();
+        let mut chart = dendrogram(&root).title("Dendrogram").design(design);
+        chart = if fill {
+            chart
+                .fill()
+                .min_size(min_width, min_height)
+                .aspect_ratio(self.layout_constraints.aspect_ratio)
+        } else {
+            chart.size(min_width, min_height)
+        };
+        render_chart_result(chart.build(), theme)
+    }
+
+    pub(super) fn render_polar_chart_story(
+        &self,
+        story: &ComponentStory,
+        scope: &str,
+        design: Arc<DesignSystem>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = cx.theme();
+        let fill = bool_prop(story, "fill", true);
+        let (min_width, min_height) = self.chart_minimum(scope);
+        let angles: Vec<f64> = (0..37).map(|i| i as f64 * 10.0).collect();
+        let radii: Vec<f64> = angles
+            .iter()
+            .map(|deg| 0.55 + 0.45 * deg.to_radians().cos())
+            .collect();
+        let mut chart = polar(&angles, &radii).title("Cardioid Polar").design(design);
+        chart = if fill {
+            chart
+                .fill()
+                .min_size(min_width, min_height)
+                .aspect_ratio(self.layout_constraints.aspect_ratio)
+        } else {
+            chart.size(min_width, min_height)
+        };
+        render_chart_result(chart.build(), theme)
+    }
+
+    pub(super) fn render_radar_chart_story(
+        &self,
+        story: &ComponentStory,
+        scope: &str,
+        design: Arc<DesignSystem>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = cx.theme();
+        let fill = bool_prop(story, "fill", true);
+        let (min_width, min_height) = self.chart_minimum(scope);
+        let axes = ["Bass", "Mids", "Presence", "Brilliance", "Air"];
+        let values = [0.85, 0.72, 0.9, 0.68, 0.76];
+        let mut chart = radar(&axes, &values).title("Tonal Balance").design(design);
+        chart = if fill {
+            chart
+                .fill()
+                .min_size(min_width, min_height)
+                .aspect_ratio(self.layout_constraints.aspect_ratio)
+        } else {
+            chart.size(min_width, min_height)
+        };
+        render_chart_result(chart.build(), theme)
+    }
+
+    pub(super) fn render_choropleth_chart_story(
+        &self,
+        story: &ComponentStory,
+        scope: &str,
+        design: Arc<DesignSystem>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = cx.theme();
+        let fill = bool_prop(story, "fill", true);
+        let (min_width, min_height) = self.chart_minimum(scope);
+        let features = vec![
+            GeoFeature::polygon(
+                "West",
+                vec![
+                    (-120.0, 20.0),
+                    (-60.0, 20.0),
+                    (-60.0, 55.0),
+                    (-120.0, 55.0),
+                    (-120.0, 20.0),
+                ],
+            ),
+            GeoFeature::polygon(
+                "East",
+                vec![
+                    (-10.0, 35.0),
+                    (40.0, 35.0),
+                    (40.0, 62.0),
+                    (-10.0, 62.0),
+                    (-10.0, 35.0),
+                ],
+            ),
+        ];
+        let values = [0.42, 0.84];
+        let mut chart = choropleth(&features, &values)
+            .title("Regional Coverage")
+            .design(design);
+        chart = if fill {
+            chart
+                .fill()
+                .min_size(min_width, min_height)
+                .aspect_ratio(self.layout_constraints.aspect_ratio)
+        } else {
+            chart.size(min_width, min_height)
+        };
+        render_chart_result(chart.build(), theme)
+    }
+
+    pub(super) fn render_scatter_geo_chart_story(
+        &self,
+        story: &ComponentStory,
+        scope: &str,
+        design: Arc<DesignSystem>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = cx.theme();
+        let fill = bool_prop(story, "fill", true);
+        let (min_width, min_height) = self.chart_minimum(scope);
+        let lons = [-122.4, -74.0, 2.35, 139.69, 151.2];
+        let lats = [37.77, 40.71, 48.85, 35.68, -33.86];
+        let mut chart = scatter_geo(&lons, &lats)
+            .title("Listening Rooms")
+            .color(px_primary_hex(&theme))
+            .design(design);
+        chart = if fill {
+            chart
+                .fill()
+                .min_size(min_width, min_height)
+                .aspect_ratio(self.layout_constraints.aspect_ratio)
+        } else {
+            chart.size(min_width, min_height)
+        };
+        render_chart_result(chart.build(), theme)
+    }
+
+    pub(super) fn render_line3d_chart_story(
+        &self,
+        story: &ComponentStory,
+        scope: &str,
+        design: Arc<DesignSystem>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = cx.theme();
+        let fill = bool_prop(story, "fill", true);
+        let (min_width, min_height) = self.chart_minimum(scope);
+        let (x, y, z): (Vec<f64>, Vec<f64>, Vec<f64>) = (0..48)
+            .map(|i| {
+                let t = i as f64 * 0.25;
+                (t.cos(), t.sin(), t * 0.1)
+            })
+            .fold((Vec::new(), Vec::new(), Vec::new()), |mut acc, p| {
+                acc.0.push(p.0);
+                acc.1.push(p.1);
+                acc.2.push(p.2);
+                acc
+            });
+        let mut chart = line3d(&x, &y, &z).title("3D Helix").design(design);
+        chart = if fill {
+            chart
+                .fill()
+                .min_size(min_width, min_height)
+                .aspect_ratio(self.layout_constraints.aspect_ratio)
+        } else {
+            chart.size(min_width, min_height)
+        };
+        render_chart_result(chart.build(), theme)
+    }
+
+    pub(super) fn render_scatter3d_chart_story(
+        &self,
+        story: &ComponentStory,
+        scope: &str,
+        design: Arc<DesignSystem>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = cx.theme();
+        let fill = bool_prop(story, "fill", true);
+        let (min_width, min_height) = self.chart_minimum(scope);
+        let (x, y) = scatter_story_data(36);
+        let z: Vec<f64> = x
+            .iter()
+            .zip(y.iter())
+            .map(|(xv, yv)| (xv * 0.4).sin() + (yv * 0.3).cos())
+            .collect();
+        let mut chart = scatter3d(&x, &y, &z).title("3D Point Cloud").design(design);
+        chart = if fill {
+            chart
+                .fill()
+                .min_size(min_width, min_height)
+                .aspect_ratio(self.layout_constraints.aspect_ratio)
+        } else {
+            chart.size(min_width, min_height)
+        };
+        render_chart_result(chart.build(), theme)
+    }
+
+    pub(super) fn render_surface_isometric_chart_story(
+        &self,
+        story: &ComponentStory,
+        scope: &str,
+        design: Arc<DesignSystem>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = cx.theme();
+        let fill = bool_prop(story, "fill", true);
+        let (min_width, min_height) = self.chart_minimum(scope);
+        let size = 16usize;
+        let z = scalar_field_data(size, size);
+        let mut chart = surface_isometric(&z, size, size)
+            .title("Isometric Surface")
+            .design(design);
+        chart = if fill {
+            chart
+                .fill()
+                .min_size(min_width, min_height)
+                .aspect_ratio(self.layout_constraints.aspect_ratio)
+        } else {
+            chart.size(min_width, min_height)
+        };
+        render_chart_result(chart.build(), theme)
+    }
+
+    pub(super) fn render_facet_grid_chart_story(
+        &self,
+        story: &ComponentStory,
+        scope: &str,
+        design: Arc<DesignSystem>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = cx.theme();
+        let fill = bool_prop(story, "fill", true);
+        let (min_width, min_height) = self.chart_minimum(scope);
+        let (x, y) = scatter_story_data(24);
+        let hist_a = match histogram(&x).title("X").build() {
+            Ok(c) => c,
+            Err(err) => return render_chart_error(err, theme),
+        };
+        let hist_b = match histogram(&y).title("Y").build() {
+            Ok(c) => c,
+            Err(err) => return render_chart_error(err, theme),
+        };
+        let mut grid = facet_grid(1, 2)
+            .title("Facet Grid")
+            .col_labels(&["X Dist", "Y Dist"])
+            .design(design)
+            .push(hist_a)
+            .push(hist_b)
+            .size(min_width, min_height);
+        if fill {
+            grid = grid.fill();
+        }
+        render_chart_result(grid.build(), theme)
+    }
+
+    pub(super) fn render_bode_plot_chart_story(
+        &self,
+        _story: &ComponentStory,
+        scope: &str,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = cx.theme();
+        let (min_width, min_height) = self.chart_minimum(scope);
+        let freqs: Vec<f64> = (0..32)
+            .map(|i| 20.0 * (1000.0_f64).powf(i as f64 / 31.0))
+            .collect();
+        let mags: Vec<f64> = freqs
+            .iter()
+            .map(|&f| -3.0 * (1.0 + (f / 2000.0).powi(2)).log10())
+            .collect();
+        let phases: Vec<f64> = freqs.iter().map(|&f| -(f / 2000.0).atan()).collect();
+        let plot = BodePlot::new("Bode Response", freqs, mags, &phases);
+        render_chart_result(
+            plot.build(min_width.max(320.0), min_height.max(280.0)),
+            theme,
+        )
+    }
+
+    pub(super) fn render_csd_waterfall_chart_story(
+        &self,
+        _story: &ComponentStory,
+        scope: &str,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = cx.theme();
+        let (min_width, min_height) = self.chart_minimum(scope);
+        let freqs: Vec<f64> = (0..24)
+            .map(|i| 100.0 * (100.0_f64).powf(i as f64 / 23.0))
+            .collect();
+        let slice_times_ms = vec![0.0, 1.5, 3.0, 4.5];
+        let slices_db = slice_times_ms
+            .iter()
+            .map(|&t| {
+                freqs
+                    .iter()
+                    .map(|&f| -t * 4.5 - (f / 1000.0).ln().abs() * 3.0)
+                    .collect()
+            })
+            .collect();
+        let chart = CsdWaterfallChart {
+            frequencies_hz: freqs,
+            slice_times_ms,
+            slices_db,
+            title: "CSD Waterfall".into(),
+            cursor: None,
+        };
+        render_chart_result(chart.build(min_width, min_height), theme)
+    }
+
+    pub(super) fn render_wavelet_decay_chart_story(
+        &self,
+        _story: &ComponentStory,
+        scope: &str,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = cx.theme();
+        let (min_width, min_height) = self.chart_minimum(scope);
+        let times_ms: Vec<f64> = (0..12).map(|i| i as f64 * 2.0).collect();
+        let frequencies_hz: Vec<f64> = (0..10)
+            .map(|i| 50.0 * (200.0_f64).powf(i as f64 / 9.0))
+            .collect();
+        let mut mags_db = Vec::with_capacity(times_ms.len() * frequencies_hz.len());
+        for &f in &frequencies_hz {
+            for &t in &times_ms {
+                mags_db.push(-t * 1.4 - (f / 400.0).ln().abs() * 4.0);
+            }
+        }
+        let chart = WaveletDecayChart {
+            times_ms,
+            frequencies_hz,
+            mags_db,
+            title: "Wavelet Decay".into(),
+        };
+        render_chart_result(chart.build(min_width, min_height), theme)
+    }
+
+    pub(super) fn render_campbell_diagram_chart_story(
+        &self,
+        _story: &ComponentStory,
+        scope: &str,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = cx.theme();
+        let (min_width, min_height) = self.chart_minimum(scope);
+        let rpms: Vec<f64> = (0..12).map(|i| 600.0 + i as f64 * 300.0).collect();
+        let frequencies_hz: Vec<f64> = (0..12).map(|i| 20.0 + i as f64 * 40.0).collect();
+        let mut mags_db = Vec::with_capacity(rpms.len() * frequencies_hz.len());
+        for &f in &frequencies_hz {
+            for &r in &rpms {
+                let order_f = CampbellDiagram::order_frequency_hz(2.0, r);
+                mags_db.push(-((f - order_f).abs() * 0.15).min(40.0));
+            }
+        }
+        let chart = CampbellDiagram {
+            rpms,
+            frequencies_hz,
+            mags_db,
+            order_lines: vec![1.0, 2.0, 4.0],
+            title: "Campbell Diagram".into(),
+            cursor: None,
+        };
+        render_chart_result(chart.build(min_width, min_height), theme)
+    }
+
+    pub(super) fn render_directivity_sonogram_chart_story(
+        &self,
+        _story: &ComponentStory,
+        scope: &str,
+        _cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let (min_width, min_height) = self.chart_minimum(scope);
+        let freq: Vec<f64> = (0..12)
+            .map(|i| 100.0 * (100.0_f64).powf(i as f64 / 11.0))
+            .collect();
+        let angles: Vec<f64> = (-9..=9).map(|i| i as f64 * 10.0).collect();
+        let mut spl = Vec::with_capacity(freq.len() * angles.len());
+        for &angle in &angles {
+            for &f in &freq {
+                let beam = (angle.abs() / 45.0) * (f / 1000.0).max(0.2);
+                spl.push(-beam * 6.0);
+            }
+        }
+        let data = ContourPlotData {
+            freq_count: freq.len(),
+            angle_count: angles.len(),
+            freq,
+            angles,
+            spl,
+        };
+        let sonogram = DirectivitySonogram::new(data, min_width, min_height);
+        div()
+            .w_full()
+            .h_full()
+            .min_w_0()
+            .min_h_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(sonogram.render())
+            .into_any_element()
+    }
+
+    pub(super) fn render_multi_tier_overlay_chart_story(
+        &self,
+        _story: &ComponentStory,
+        scope: &str,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = cx.theme();
+        let (min_width, min_height) = self.chart_minimum(scope);
+        let freqs: Vec<f64> = (0..24)
+            .map(|i| 20.0 * (1000.0_f64).powf(i as f64 / 23.0))
+            .collect();
+        let ref_spl: Vec<f64> = freqs
+            .iter()
+            .map(|&f| 85.0 - 0.8 * (f / 1000.0).ln().abs())
+            .collect();
+        let tier_s: Vec<f64> = ref_spl.iter().map(|v| v + 0.4).collect();
+        let tier_r: Vec<f64> = ref_spl.iter().map(|v| v - 0.6).collect();
+        let overlay = MultiTierOverlay {
+            frequencies_hz: freqs,
+            tiers: vec![
+                ("Tier S".into(), px_primary_hex(&theme), tier_s),
+                ("Tier R".into(), px_secondary_hex(&theme), tier_r),
+            ],
+            reference_spl_db: ref_spl,
+            reference_label: "Measured".into(),
+            tolerance_db: 1.5,
+            title: "Multi-Tier Overlay".into(),
+            cursor: None,
+        };
+        render_chart_result(overlay.build(min_width.max(320.0), min_height.max(220.0)), theme)
     }
 
     pub(super) fn chart_minimum(&self, scope: &str) -> (f32, f32) {

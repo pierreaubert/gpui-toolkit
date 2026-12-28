@@ -18,7 +18,7 @@ pub const COMPONENT_LAB_VISUAL_DIFF_REPORT_TYPE: &str = "gpui-component-lab-visu
 /// alphabetically last stories from default runs, so raise it whenever the
 /// registered story inventory grows past it. Release jobs pass an explicit
 /// zero limit (full manifest) and are unaffected.
-pub const COMPONENT_LAB_REPRESENTATIVE_PR_LIMIT: usize = 204;
+pub const COMPONENT_LAB_REPRESENTATIVE_PR_LIMIT: usize = 232;
 
 /// One deterministic screenshot capture expected by CI visual regression jobs.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

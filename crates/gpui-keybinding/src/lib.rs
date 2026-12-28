@@ -34,7 +34,10 @@ mod registry;
 
 pub mod presets;
 
-pub use conflict::{KeyConflict, detect_conflicts};
+pub use conflict::{
+    KeyConflict, MAX_WHEN_DEPTH, WhenExpr, WhenParseError, detect_conflicts,
+    detect_conflicts_with_shadowing,
+};
 pub use discovery::{
     CommandPaletteEntry, KeybindingHint, clear_discovery_caches, command_palette_entries,
     keybinding_hints, keybinding_hints_cached, keybinding_hints_cached_rc,

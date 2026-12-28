@@ -506,3 +506,107 @@ pub extern "C" fn gpui_ios_thermal_state() -> i32 {
         }
     })
 }
+
+/// Deliver one or more URLs opened by the iOS/tvOS host to the registered
+/// GPUI `on_open_urls` callback.
+///
+/// Returns `1` when at least one valid URL was dispatched to a registered
+/// callback, or `0` when the input is null/empty or no callback is registered.
+///
+/// # Safety
+///
+/// `urls` must be null or point to `count` readable C-string pointers, each of
+/// which is null or points to a NUL-terminated UTF-8 string for the duration of
+/// this call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gpui_ios_handle_open_urls(
+    urls: *const *const c_char,
+    count: usize,
+) -> u8 {
+    gpui_foreign_parent::ffi_boundary(0, || {
+        if urls.is_null() || count == 0 {
+            return 0;
+        }
+        let count = count.min(1024);
+        // SAFETY: `urls` is null-checked above and the caller guarantees
+        // `count` readable pointers for the duration of this call.
+        let url_ptrs = unsafe { std::slice::from_raw_parts(urls, count) };
+        let mut collected = Vec::with_capacity(count);
+        for &ptr in url_ptrs {
+            if ptr.is_null() {
+                continue;
+            }
+            // SAFETY: non-null pointer guaranteed NUL-terminated by contract.
+            if let Ok(url) = unsafe { CStr::from_ptr(ptr) }.to_str()
+                && !url.is_empty()
+            {
+                collected.push(url.to_owned());
+            }
+        }
+        if collected.is_empty() {
+            return 0;
+        }
+        u8::from(crate::dispatch_open_urls(collected))
+    })
+}
+
+/// Request application shutdown via the registered GPUI `on_quit` callback.
+///
+/// Returns `1` when a quit callback is registered and allows shutdown, or `0`
+/// otherwise.
+#[unsafe(no_mangle)]
+pub extern "C" fn gpui_ios_request_quit() -> u8 {
+    gpui_foreign_parent::ffi_boundary(0, || u8::from(crate::dispatch_quit()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::RefCell;
+    use std::ffi::CString;
+    use std::rc::Rc;
+
+    #[test]
+    fn open_urls_and_request_quit_ffi_are_null_safe_and_dispatch() {
+        crate::set_open_urls_callback(None);
+        crate::set_quit_callback(None);
+
+        assert_eq!(
+            unsafe { gpui_ios_handle_open_urls(std::ptr::null(), 0) },
+            0
+        );
+        assert_eq!(
+            unsafe { gpui_ios_handle_open_urls(std::ptr::null(), 3) },
+            0
+        );
+        assert_eq!(gpui_ios_request_quit(), 0);
+
+        let received = Rc::new(RefCell::new(Vec::<String>::new()));
+        let received_clone = Rc::clone(&received);
+        crate::set_open_urls_callback(Some(Box::new(move |urls| {
+            received_clone.borrow_mut().extend(urls);
+        })));
+
+        let url1 = CString::new("gpui://open/first").unwrap();
+        let url2 = CString::new("gpui://open/second").unwrap();
+        let ptrs = [url1.as_ptr(), std::ptr::null(), url2.as_ptr()];
+        assert_eq!(
+            unsafe { gpui_ios_handle_open_urls(ptrs.as_ptr(), ptrs.len()) },
+            1
+        );
+        assert_eq!(
+            *received.borrow(),
+            vec![
+                "gpui://open/first".to_owned(),
+                "gpui://open/second".to_owned(),
+            ]
+        );
+        crate::set_open_urls_callback(None);
+
+        crate::set_quit_callback(Some(Box::new(|| true)));
+        assert_eq!(gpui_ios_request_quit(), 1);
+        crate::set_quit_callback(Some(Box::new(|| false)));
+        assert_eq!(gpui_ios_request_quit(), 0);
+        crate::set_quit_callback(None);
+    }
+}

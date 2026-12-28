@@ -116,6 +116,11 @@ qa-apple-host-contracts:
 	clang -fsyntax-only -x c crates/gpui-showcase/ios/ShowcaseApp/BridgingHeader.h
 	{{cargo}} check -p gpui-ios --tests --target aarch64-apple-ios-sim
 
+# Syntax-check the canonical C ABI headers for Linux and Windows foreign-parent bindings.
+[group('qa')]
+qa-foreign-headers:
+	clang -fsyntax-only -x c crates/gpui-linux-foreign/include/gpui_linux_foreign.h crates/gpui-win-foreign/include/gpui_win_foreign.h
+
 [group('qa')]
 qa-gpui-obvious: qa-gpui-conformance
 	{{cargo}} test -p gpui-ui-kit-macros {{features}}

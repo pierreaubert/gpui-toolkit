@@ -15,9 +15,11 @@
 //! series can be exported with [`samples_to_csv`] or
 //! [`samples_to_chrome_trace`].
 
+use std::cell::RefCell;
 use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::fmt::Write as _;
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::thread::ThreadId;
 
 /// A point-in-time snapshot of allocation counters.
@@ -380,6 +382,58 @@ struct ThreadProbeState {
     peak_bytes: usize,
 }
 
+type ThreadProbeMap = HashMap<ThreadId, ThreadProbeState>;
+
+struct ThreadExitSentinel {
+    entries: RefCell<Vec<(ThreadId, Weak<Mutex<ThreadProbeMap>>)>>,
+}
+
+impl Drop for ThreadExitSentinel {
+    fn drop(&mut self) {
+        let entries = self.entries.get_mut();
+        for (thread_id, weak_state) in entries.drain(..) {
+            if let Some(state) = weak_state.upgrade() {
+                let mut guard = state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                guard.remove(&thread_id);
+            }
+        }
+    }
+}
+
+thread_local! {
+    static THREAD_EXIT_SENTINEL: ThreadExitSentinel = const {
+        ThreadExitSentinel {
+            entries: RefCell::new(Vec::new()),
+        }
+    };
+}
+
+fn register_thread_exit_sentinel(thread: ThreadId, state: &Arc<Mutex<ThreadProbeMap>>) {
+    let weak = Arc::downgrade(state);
+    let _ = THREAD_EXIT_SENTINEL.try_with(|sentinel| {
+        let mut entries = sentinel.entries.borrow_mut();
+        entries.retain(|(_, existing)| existing.strong_count() > 0);
+        if !entries
+            .iter()
+            .any(|(id, existing)| *id == thread && existing.ptr_eq(&weak))
+        {
+            entries.push((thread, weak));
+        }
+    });
+}
+
+fn unregister_thread_exit_sentinel(thread: ThreadId, state: &Arc<Mutex<ThreadProbeMap>>) {
+    let weak = Arc::downgrade(state);
+    let _ = THREAD_EXIT_SENTINEL.try_with(|sentinel| {
+        let mut entries = sentinel.entries.borrow_mut();
+        entries.retain(|(id, existing)| {
+            existing.strong_count() > 0 && !(*id == thread && existing.ptr_eq(&weak))
+        });
+    });
+}
+
 /// Per-thread allocation probe.
 ///
 /// An `AllocProbe` baseline is per instance: sharing one across threads mixes
@@ -394,13 +448,60 @@ struct ThreadProbeState {
 /// The first `sample` on a thread behaves like a reset followed by a sample
 /// and reports a zero delta.
 ///
-/// Per-thread state is retained until [`ThreadAllocProbe::forget_current_thread`]
-/// is called: a probe shared with short-lived threads (task executors,
-/// per-request workers) otherwise grows its map by one entry per thread
-/// that ever sampled it, for the probe's whole lifetime.
+/// Each participating thread registers a thread-local exit sentinel on initial
+/// insertion so its entry is removed automatically when the thread exits.
+/// Callers can also scope tracking explicitly with
+/// [`ThreadAllocProbe::enter_thread`] or clear it eagerly with
+/// [`ThreadAllocProbe::forget_current_thread`].
 #[derive(Debug, Default)]
 pub struct ThreadAllocProbe {
-    state: Mutex<HashMap<ThreadId, ThreadProbeState>>,
+    state: Arc<Mutex<ThreadProbeMap>>,
+}
+
+/// RAII scope guard that clears the calling thread's probe entry on drop.
+#[derive(Debug)]
+pub struct ThreadAllocGuard<'a> {
+    probe: &'a ThreadAllocProbe,
+}
+
+impl ThreadAllocGuard<'_> {
+    /// Reset the guarded thread's baseline to the current counter values.
+    pub fn reset(&self) {
+        self.probe.reset();
+    }
+
+    /// Sample the guarded thread's allocation delta since its last sample or reset.
+    pub fn sample(&self, label: &'static str) -> AllocSnapshot {
+        self.probe.sample(label)
+    }
+
+    /// Return the guarded thread's delta tagged with its label.
+    pub fn sample_labeled(&self, label: &'static str) -> LabeledAllocSample {
+        self.probe.sample_labeled(label)
+    }
+
+    /// Label of the guarded thread's most recent sample, if any.
+    #[must_use]
+    pub fn last_label(&self) -> Option<&'static str> {
+        self.probe.last_label()
+    }
+
+    /// High-water mark of the guarded thread's per-sample `bytes` deltas.
+    #[must_use]
+    pub fn peak_bytes(&self) -> usize {
+        self.probe.peak_bytes()
+    }
+
+    /// Clear the guarded thread's high-water mark.
+    pub fn reset_peak(&self) {
+        self.probe.reset_peak();
+    }
+}
+
+impl Drop for ThreadAllocGuard<'_> {
+    fn drop(&mut self) {
+        self.probe.forget_current_thread();
+    }
 }
 
 impl ThreadAllocProbe {
@@ -409,16 +510,39 @@ impl ThreadAllocProbe {
         Self::default()
     }
 
+    /// Enter a scoped measurement session for the calling thread.
+    ///
+    /// Resets the calling thread's baseline and removes its tracked state when
+    /// the returned [`ThreadAllocGuard`] is dropped.
+    #[must_use]
+    pub fn enter_thread(&self) -> ThreadAllocGuard<'_> {
+        self.reset();
+        ThreadAllocGuard { probe: self }
+    }
+
     /// Reset the calling thread's baseline to the current counter values.
     pub fn reset(&self) {
         #[cfg(feature = "global-allocator")]
         {
             let thread = std::thread::current().id();
             let mut state = lock_probe(&self.state);
-            let entry = state.entry(thread).or_default();
-            // Capture the baseline after inserting into the map so first-call
-            // map growth does not pollute the measured interval.
-            entry.baseline = Some(AllocSnapshot::now());
+            match state.entry(thread) {
+                Entry::Occupied(mut occupied) => {
+                    occupied.get_mut().baseline = Some(AllocSnapshot::now());
+                }
+                Entry::Vacant(vacant) => {
+                    vacant.insert(ThreadProbeState::default());
+                    drop(state);
+                    // Register exit cleanup only on initial insertion, then
+                    // capture the baseline after both map growth and TLS
+                    // setup so first-call bookkeeping does not pollute deltas.
+                    register_thread_exit_sentinel(thread, &self.state);
+                    let mut state = lock_probe(&self.state);
+                    if let Some(entry) = state.get_mut(&thread) {
+                        entry.baseline = Some(AllocSnapshot::now());
+                    }
+                }
+            }
         }
     }
 
@@ -432,26 +556,57 @@ impl ThreadAllocProbe {
             let now = AllocSnapshot::now();
             let thread = std::thread::current().id();
             let mut state = lock_probe(&self.state);
-            let entry = state.entry(thread).or_default();
-            entry.label = Some(label);
-            if let Some(baseline) = entry.baseline {
-                let delta = AllocSnapshot::delta_between(now, baseline);
-                entry.peak_bytes = entry.peak_bytes.max(delta.bytes);
-                entry.baseline = Some(now);
-                delta
-            } else {
-                // First sample on this thread: behave like reset + sample (zero
-                // delta) and capture the baseline after map insertion so map
-                // growth does not pollute the next sample.
-                entry.baseline = Some(AllocSnapshot::now());
-                AllocSnapshot::default()
+            match state.entry(thread) {
+                Entry::Occupied(mut occupied) => {
+                    let entry = occupied.get_mut();
+                    entry.label = Some(label);
+                    if let Some(baseline) = entry.baseline {
+                        let delta = AllocSnapshot::delta_between(now, baseline);
+                        entry.peak_bytes = entry.peak_bytes.max(delta.bytes);
+                        entry.baseline = Some(now);
+                        delta
+                    } else {
+                        entry.baseline = Some(AllocSnapshot::now());
+                        AllocSnapshot::default()
+                    }
+                }
+                Entry::Vacant(vacant) => {
+                    vacant.insert(ThreadProbeState {
+                        baseline: None,
+                        label: Some(label),
+                        peak_bytes: 0,
+                    });
+                    drop(state);
+                    // First sample on this thread: register TLS cleanup and
+                    // capture the baseline afterwards so map/TLS growth does
+                    // not pollute the next sample.
+                    register_thread_exit_sentinel(thread, &self.state);
+                    let mut state = lock_probe(&self.state);
+                    if let Some(entry) = state.get_mut(&thread) {
+                        entry.baseline = Some(AllocSnapshot::now());
+                    }
+                    AllocSnapshot::default()
+                }
             }
         }
         #[cfg(not(feature = "global-allocator"))]
         {
             let thread = std::thread::current().id();
             let mut state = lock_probe(&self.state);
-            state.entry(thread).or_default().label = Some(label);
+            let is_new = match state.entry(thread) {
+                Entry::Vacant(vacant) => {
+                    vacant.insert(ThreadProbeState { label: Some(label) });
+                    true
+                }
+                Entry::Occupied(mut occupied) => {
+                    occupied.get_mut().label = Some(label);
+                    false
+                }
+            };
+            drop(state);
+            if is_new {
+                register_thread_exit_sentinel(thread, &self.state);
+            }
             AllocSnapshot::default()
         }
     }
@@ -497,20 +652,21 @@ impl ThreadAllocProbe {
 
     /// Drop every trace of the calling thread (baseline, label, peak).
     ///
-    /// Call this before a short-lived thread exits when a shared probe
-    /// would otherwise retain its entry forever; `ThreadId`s are never
-    /// reused within a process, so stale entries cannot be confused
-    /// with a later thread -- they only leak. The next `sample` on this
-    /// thread starts over as a first sample (zero delta).
+    /// Thread exit also removes the calling thread's entry automatically via a
+    /// thread-local sentinel; this method lets long-lived threads clear their
+    /// entry eagerly. The next `sample` on this thread starts over as a first
+    /// sample (zero delta).
     pub fn forget_current_thread(&self) {
-        lock_probe(&self.state).remove(&std::thread::current().id());
+        let thread = std::thread::current().id();
+        lock_probe(&self.state).remove(&thread);
+        unregister_thread_exit_sentinel(thread, &self.state);
     }
 
     /// Number of threads with retained state in this probe.
     ///
-    /// Grows by one per thread that samples and never shrinks except
-    /// through [`ThreadAllocProbe::forget_current_thread`]; exposed so
-    /// long-lived probes can be monitored for exactly that growth.
+    /// Shrinks automatically as participating threads exit or call
+    /// [`ThreadAllocProbe::forget_current_thread`] (or drop a
+    /// [`ThreadAllocGuard`]).
     #[must_use]
     pub fn tracked_thread_count(&self) -> usize {
         lock_probe(&self.state).len()
@@ -831,18 +987,58 @@ mod tests {
         worker.join().unwrap();
         assert_eq!(probe.tracked_thread_count(), 0);
 
-        // A thread that never forgets is retained (documented leak
-        // shape), and forgetting from this thread does not evict it.
-        let leaker = {
+        // A live worker thread keeps its entry while alive, and forgetting from
+        // the calling thread does not evict that live worker's entry.
+        let ready = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let done = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let live_worker = {
             let probe = std::sync::Arc::clone(&probe);
+            let ready = std::sync::Arc::clone(&ready);
+            let done = std::sync::Arc::clone(&done);
             std::thread::spawn(move || {
-                probe.sample("leaker");
+                probe.sample("live-worker");
+                ready.wait();
+                done.wait();
             })
         };
-        leaker.join().unwrap();
+        ready.wait();
         assert_eq!(probe.tracked_thread_count(), 1);
         probe.forget_current_thread();
         assert_eq!(probe.tracked_thread_count(), 1);
+        done.wait();
+        live_worker.join().unwrap();
+        assert_eq!(probe.tracked_thread_count(), 0);
+    }
+
+    #[test]
+    fn thread_probe_auto_cleans_exited_worker_threads() {
+        let _guard = test_lock();
+        let probe = std::sync::Arc::new(ThreadAllocProbe::new());
+        let handles: Vec<_> = (0..16)
+            .map(|_| {
+                let probe = std::sync::Arc::clone(&probe);
+                std::thread::spawn(move || {
+                    probe.reset();
+                    let _ = probe.sample("short-lived");
+                })
+            })
+            .collect();
+        for handle in handles {
+            handle.join().unwrap();
+        }
+        assert_eq!(probe.tracked_thread_count(), 0);
+    }
+
+    #[test]
+    fn thread_alloc_guard_forgets_on_drop() {
+        let _guard = test_lock();
+        let probe = ThreadAllocProbe::new();
+        let guard = probe.enter_thread();
+        let _ = guard.sample("scoped");
+        assert_eq!(guard.last_label(), Some("scoped"));
+        assert_eq!(probe.tracked_thread_count(), 1);
+        drop(guard);
+        assert_eq!(probe.tracked_thread_count(), 0);
     }
 
     #[test]

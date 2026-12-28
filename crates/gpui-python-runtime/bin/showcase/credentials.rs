@@ -30,7 +30,11 @@ pub fn handle(arguments: &Value) -> Result<Value, String> {
             delete(reference)?;
             Ok(json!({"ok": true, "credential_ref": reference}))
         }
-        _ => Err("credential_store operation must be store or delete".into()),
+        "exists" => {
+            let present = exists(reference)?;
+            Ok(json!({"ok": true, "credential_ref": reference, "exists": present}))
+        }
+        _ => Err("credential_store operation must be store, delete, or exists".into()),
     }
 }
 
@@ -62,12 +66,28 @@ fn delete(reference: &str) -> Result<(), String> {
         Err(error) => Err(format!("Keychain delete failed ({})", error.code())),
     }
 }
+
+#[cfg(target_os = "macos")]
+fn exists(reference: &str) -> Result<bool, String> {
+    const ITEM_NOT_FOUND: i32 = -25300;
+
+    match security_framework::passwords::get_generic_password(&service_name(), reference) {
+        Ok(_secret) => Ok(true),
+        Err(error) if error.code() == ITEM_NOT_FOUND => Ok(false),
+        Err(error) => Err(format!("Keychain lookup failed ({})", error.code())),
+    }
+}
+
 #[cfg(not(target_os = "macos"))]
 fn store(_: &str, _: &str) -> Result<(), String> {
     Err("credential_store is currently available on macOS only".into())
 }
 #[cfg(not(target_os = "macos"))]
 fn delete(_: &str) -> Result<(), String> {
+    Err("credential_store is currently available on macOS only".into())
+}
+#[cfg(not(target_os = "macos"))]
+fn exists(_: &str) -> Result<bool, String> {
     Err("credential_store is currently available on macOS only".into())
 }
 
@@ -77,9 +97,38 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn rejects_invalid_requests_before_platform_access() {
+    fn rejects_invalid_and_read_requests_before_platform_access() {
         handle(&json!({"operation": "store", "reference": ""})).unwrap_err();
-        handle(&json!({"operation": "read", "reference": "token"})).unwrap_err();
+        let read_err = handle(&json!({"operation": "read", "reference": "token"})).unwrap_err();
+        assert!(read_err.contains("store, delete, or exists"));
         handle(&json!({"operation": "store", "reference": "token"})).unwrap_err();
+        handle(&json!({"operation": "exists", "reference": "   "})).unwrap_err();
+    }
+
+    #[test]
+    fn exists_probe_returns_presence_metadata_without_secrets() {
+        let outcome = handle(&json!({
+            "operation": "exists",
+            "reference": "gpui-python-runtime-nonexistent-probe"
+        }));
+        #[cfg(target_os = "macos")]
+        {
+            if let Ok(value) = outcome {
+                assert_eq!(value["ok"], json!(true));
+                assert_eq!(
+                    value["credential_ref"],
+                    json!("gpui-python-runtime-nonexistent-probe")
+                );
+                assert!(value["exists"].is_boolean());
+                assert!(value.get("secret").is_none());
+            } else if let Err(error) = outcome {
+                assert!(error.contains("Keychain lookup failed"));
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let err = outcome.unwrap_err();
+            assert!(err.contains("macOS only"));
+        }
     }
 }

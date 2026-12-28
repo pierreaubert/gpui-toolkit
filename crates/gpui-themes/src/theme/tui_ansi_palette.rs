@@ -1,7 +1,7 @@
 use super::editor_theme::EditorTheme;
 use super::misc::{contrast_ratio, readable_text_color, relative_luminance};
 use super::tui_theme_preset::TuiThemePreset;
-pub use gpui_ui_kit::Color;
+pub use super::Color;
 use serde::{Deserialize, Serialize};
 
 /// 16-color ANSI terminal palette.

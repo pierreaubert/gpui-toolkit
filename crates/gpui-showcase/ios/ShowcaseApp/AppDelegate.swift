@@ -22,6 +22,11 @@ class AppDelegate: UIResponder, UIApplicationDelegate {
     }
 
     @objc private func renderFrame() {
+        // Gate on an active GPUI window; `gpui_ios_request_current_frame()`
+        // checks `TEXT_INPUT_DIRTY`, `forced_frame_pending`, and `needs_render`
+        // in O(1) and returns immediately when idle so foreground ticks do
+        // not pump GPUI or Metal without dirty state.
+        guard gpui_ios_get_window() != nil else { return }
         gpui_ios_request_current_frame()
     }
 

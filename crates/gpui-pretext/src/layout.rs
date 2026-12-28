@@ -259,3 +259,31 @@ pub fn layout_next_line<'a>(
         end: range.end,
     })
 }
+
+/// Layout lines together with visually ordered directional runs per line.
+///
+/// Logical [`LayoutLine::text`] is preserved; [`VisualLayoutLine::visual_runs`]
+/// reorders runs left-to-right according to Unicode Bidi Rules L1 and L2 when
+/// the prepared text contains strongly directional RTL characters, and
+/// preserves logical order with zero bidi overhead for pure-ASCII / LTR text.
+pub fn layout_visual_lines<'a>(
+    prepared: &'a PreparedTextWithSegments,
+    max_width: f64,
+    line_height: f64,
+    profile: &EngineProfile,
+) -> VisualLayoutLinesResult<'a> {
+    let logical = layout_with_lines(prepared, max_width, line_height, profile);
+    let lines = logical
+        .lines
+        .into_iter()
+        .map(|line| {
+            let visual_runs = prepared.visual_runs_for_line(&line);
+            VisualLayoutLine { line, visual_runs }
+        })
+        .collect();
+    VisualLayoutLinesResult {
+        line_count: logical.line_count,
+        height: logical.height,
+        lines,
+    }
+}

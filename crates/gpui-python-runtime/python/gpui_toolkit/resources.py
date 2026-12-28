@@ -11,6 +11,7 @@ import hashlib
 import json
 import math
 import struct
+import sys
 from collections import OrderedDict
 from dataclasses import dataclass
 from enum import Enum
@@ -487,36 +488,102 @@ def _normalize_dtype(dtype: str | MeshDtype) -> MeshDtype:
         raise ValueError(f"unsupported mesh dtype: {dtype!r}") from error
 
 
+def _buffer_matches_mesh_dtype(view: memoryview, dtype: MeshDtype) -> bool:
+    fmt = view.format
+    if fmt == "B" and view.itemsize == 1:
+        return True
+    little = sys.byteorder == "little"
+    if dtype is MeshDtype.F32LE:
+        return view.itemsize == 4 and (fmt == "<f" or (little and fmt == "f"))
+    if dtype is MeshDtype.F64LE:
+        return view.itemsize == 8 and (fmt == "<d" or (little and fmt == "d"))
+    if dtype is MeshDtype.U32LE:
+        return view.itemsize == 4 and (
+            fmt in {"<I", "<L"} or (little and fmt in {"I", "L"})
+        )
+    if dtype is MeshDtype.U64LE:
+        return view.itemsize == 8 and (
+            fmt in {"<Q", "<L"} or (little and fmt in {"Q", "L"})
+        )
+    if dtype is MeshDtype.BOOL_BYTES:
+        return view.itemsize == 1 and fmt in {"?", "B"}
+    return False
+
+
+def _dtype_name_matches_mesh_dtype(dtype_name: str, dtype: MeshDtype) -> bool:
+    name = dtype_name.strip().lower()
+    little = sys.byteorder == "little"
+    if dtype is MeshDtype.F32LE:
+        return name in {"<f4", "f32", "f32le"} or (little and name == "float32")
+    if dtype is MeshDtype.F64LE:
+        return name in {"<f8", "f64", "f64le"} or (little and name == "float64")
+    if dtype is MeshDtype.U32LE:
+        return name in {"<u4", "u32", "u32le"} or (little and name == "uint32")
+    if dtype is MeshDtype.U64LE:
+        return name in {"<u8", "u64", "u64le"} or (little and name == "uint64")
+    if dtype is MeshDtype.BOOL_BYTES:
+        return name in {"bool", "bool_", "|b1", "uint8", "|u1", "u8", "bool_bytes"}
+    if dtype is MeshDtype.BOOL_PACKED:
+        return name in {"uint8", "|u1", "u8", "bool_packed"}
+    return False
+
+
 def _pack_typed_array(values: Any, shape: tuple[int, ...], dtype: MeshDtype) -> bytes:
     elements = math.prod(shape)
-    if isinstance(values, (bytes, bytearray, memoryview)):
+    expected = _expected_bytes(elements, dtype)
+    if isinstance(values, (bytes, bytearray)):
         payload = bytes(values)
     else:
-        if hasattr(values, "tolist"):
-            values = values.tolist()
-        flat = list(_flatten(values))
-        if len(flat) != elements:
-            raise ValueError(f"typed array has {len(flat)} values; expected {elements}")
-        if dtype is MeshDtype.BOOL_PACKED:
-            packed = bytearray((elements + 7) // 8)
-            for index, value in enumerate(flat):
-                if bool(value):
-                    packed[index // 8] |= 1 << (index % 8)
-            payload = bytes(packed)
-        elif dtype is MeshDtype.BOOL_BYTES:
-            payload = bytes(1 if bool(value) else 0 for value in flat)
-        else:
-            format_code = {
-                MeshDtype.F32LE: "f",
-                MeshDtype.F64LE: "d",
-                MeshDtype.U32LE: "I",
-                MeshDtype.U64LE: "Q",
-            }[dtype]
+        payload = None
+        view: memoryview | None = None
+        if isinstance(values, memoryview):
+            view = values
+        elif not isinstance(values, (str, list, tuple)):
             try:
-                payload = struct.pack("<" + format_code * elements, *flat)
-            except (OverflowError, struct.error, TypeError, ValueError) as error:
-                raise ValueError(f"values cannot be packed as {dtype.value}") from error
-    expected = _expected_bytes(elements, dtype)
+                view = memoryview(values)
+            except TypeError:
+                view = None
+        if view is not None and view.c_contiguous and _buffer_matches_mesh_dtype(view, dtype):
+            if view.nbytes == expected:
+                payload = view.tobytes() if view.format == "B" else view.cast("B").tobytes()
+            elif view.format == "B":
+                # Preserve exact byte-length validation error for raw byte buffers.
+                payload = view.tobytes()
+        elif payload is None and hasattr(values, "tobytes"):
+            flags = getattr(values, "flags", None)
+            is_contiguous = bool(
+                getattr(values, "c_contiguous", getattr(flags, "c_contiguous", False))
+            )
+            raw_dtype = getattr(values, "dtype", None)
+            if is_contiguous and raw_dtype is not None and _dtype_name_matches_mesh_dtype(str(raw_dtype), dtype):
+                candidate = values.tobytes()
+                if isinstance(candidate, (bytes, bytearray, memoryview)) and len(candidate) == expected:
+                    payload = bytes(candidate)
+        if payload is None:
+            if hasattr(values, "tolist"):
+                values = values.tolist()
+            flat = list(_flatten(values))
+            if len(flat) != elements:
+                raise ValueError(f"typed array has {len(flat)} values; expected {elements}")
+            if dtype is MeshDtype.BOOL_PACKED:
+                packed = bytearray((elements + 7) // 8)
+                for index, value in enumerate(flat):
+                    if bool(value):
+                        packed[index // 8] |= 1 << (index % 8)
+                payload = bytes(packed)
+            elif dtype is MeshDtype.BOOL_BYTES:
+                payload = bytes(1 if bool(value) else 0 for value in flat)
+            else:
+                format_code = {
+                    MeshDtype.F32LE: "f",
+                    MeshDtype.F64LE: "d",
+                    MeshDtype.U32LE: "I",
+                    MeshDtype.U64LE: "Q",
+                }[dtype]
+                try:
+                    payload = struct.pack("<" + format_code * elements, *flat)
+                except (OverflowError, struct.error, TypeError, ValueError) as error:
+                    raise ValueError(f"values cannot be packed as {dtype.value}") from error
     if len(payload) != expected:
         raise ValueError(f"typed array has {len(payload)} bytes; expected {expected}")
     return payload

@@ -365,59 +365,64 @@ pub(super) fn distribute_remaining(
                 }
             }
             let participants = participants.as_mut_slice();
-            let mut frac_pool = distributable;
-            loop {
-                let mut unfrozen_ratio = 0.0_f32;
-                let mut unfrozen_count = 0usize;
-                for p in participants.iter() {
-                    if !p.frozen {
-                        unfrozen_ratio += p.ratio;
-                        unfrozen_count += 1;
-                    }
-                }
-                if unfrozen_count == 0 {
-                    break;
-                }
-                let unfrozen_desired = unfrozen_ratio * distributable;
-                let scale_to_pool = unfrozen_desired > frac_pool && unfrozen_ratio > 0.0;
-                let mut any_clamped = false;
-                for p in participants.iter_mut() {
-                    if p.frozen {
-                        continue;
-                    }
-                    let raw = if scale_to_pool {
-                        frac_pool * (p.ratio / unfrozen_ratio)
-                    } else {
-                        p.ratio * distributable
-                    };
-                    if raw < p.min_b {
-                        children[p.child_idx].allocated_size = p.min_b;
-                        p.frozen = true;
-                        frac_pool = (frac_pool - p.min_b).max(0.0);
-                        used_by_fractional += p.min_b;
-                        any_clamped = true;
-                    } else if raw > p.max_b {
-                        children[p.child_idx].allocated_size = p.max_b;
-                        p.frozen = true;
-                        frac_pool = (frac_pool - p.max_b).max(0.0);
-                        used_by_fractional += p.max_b;
-                        any_clamped = true;
-                    }
-                }
-                if !any_clamped {
+            if participants.len() > 64 {
+                used_by_fractional =
+                    distribute_fractional_sorted(children, participants, distributable);
+            } else {
+                let mut frac_pool = distributable;
+                loop {
+                    let mut unfrozen_ratio = 0.0_f32;
+                    let mut unfrozen_count = 0usize;
                     for p in participants.iter() {
+                        if !p.frozen {
+                            unfrozen_ratio += p.ratio;
+                            unfrozen_count += 1;
+                        }
+                    }
+                    if unfrozen_count == 0 {
+                        break;
+                    }
+                    let unfrozen_desired = unfrozen_ratio * distributable;
+                    let scale_to_pool = unfrozen_desired > frac_pool && unfrozen_ratio > 0.0;
+                    let mut any_clamped = false;
+                    for p in participants.iter_mut() {
                         if p.frozen {
                             continue;
                         }
-                        let alloc = if scale_to_pool {
+                        let raw = if scale_to_pool {
                             frac_pool * (p.ratio / unfrozen_ratio)
                         } else {
                             p.ratio * distributable
                         };
-                        children[p.child_idx].allocated_size = alloc;
-                        used_by_fractional += alloc;
+                        if raw < p.min_b {
+                            children[p.child_idx].allocated_size = p.min_b;
+                            p.frozen = true;
+                            frac_pool = (frac_pool - p.min_b).max(0.0);
+                            used_by_fractional += p.min_b;
+                            any_clamped = true;
+                        } else if raw > p.max_b {
+                            children[p.child_idx].allocated_size = p.max_b;
+                            p.frozen = true;
+                            frac_pool = (frac_pool - p.max_b).max(0.0);
+                            used_by_fractional += p.max_b;
+                            any_clamped = true;
+                        }
                     }
-                    break;
+                    if !any_clamped {
+                        for p in participants.iter() {
+                            if p.frozen {
+                                continue;
+                            }
+                            let alloc = if scale_to_pool {
+                                frac_pool * (p.ratio / unfrozen_ratio)
+                            } else {
+                                p.ratio * distributable
+                            };
+                            children[p.child_idx].allocated_size = alloc;
+                            used_by_fractional += alloc;
+                        }
+                        break;
+                    }
                 }
             }
         }
@@ -541,6 +546,142 @@ pub(super) fn distribute_remaining(
             break;
         }
     }
+}
+
+/// Fractional distribution for wide containers (> 64 fractional children).
+///
+/// Mirrors the iterative freeze loop (`raw < min_b` or `raw > max_b`) in
+/// O(F log F) time by sorting participants once along the two monotone clamp
+/// threshold orders (`min_b / ratio` descending and `max_b / ratio` ascending)
+/// and advancing two monotone cursors across freeze rounds.
+fn distribute_fractional_sorted(
+    children: &mut [ChildInfo],
+    participants: &mut [FractionalParticipant],
+    distributable: f32,
+) -> f32 {
+    let mut frac_pool = distributable;
+    let mut used_by_fractional = 0.0_f32;
+    let mut unfrozen_ratio = 0.0_f32;
+    let mut unfrozen_count = 0usize;
+
+    let mut min_order: Vec<(f64, usize)> = Vec::with_capacity(participants.len());
+    let mut max_order: Vec<(f64, usize)> = Vec::with_capacity(participants.len());
+
+    for (pi, p) in participants.iter().enumerate() {
+        unfrozen_ratio += p.ratio;
+        unfrozen_count += 1;
+        if p.ratio <= 0.0 {
+            if p.min_b > 0.0 {
+                min_order.push((f64::INFINITY, pi));
+            }
+        } else {
+            let ratio64 = f64::from(p.ratio);
+            if p.min_b > 0.0 {
+                min_order.push((f64::from(p.min_b) / ratio64, pi));
+            }
+            if p.max_b < f32::MAX {
+                let thresh = f64::from(p.max_b) / ratio64;
+                if thresh.is_finite() {
+                    max_order.push((thresh, pi));
+                }
+            }
+        }
+    }
+
+    min_order.sort_by(|a, b| b.0.total_cmp(&a.0));
+    max_order.sort_by(|a, b| a.0.total_cmp(&b.0));
+
+    let mut min_cursor = 0usize;
+    let mut max_cursor = 0usize;
+
+    while unfrozen_count > 0 {
+        let unfrozen_desired = unfrozen_ratio * distributable;
+        let scale_to_pool = unfrozen_desired > frac_pool && unfrozen_ratio > 0.0;
+        let k64 = if scale_to_pool {
+            f64::from(frac_pool) / f64::from(unfrozen_ratio)
+        } else {
+            f64::from(distributable)
+        };
+
+        let mut any_clamped = false;
+
+        while min_cursor < min_order.len() {
+            let (thresh, pi) = min_order[min_cursor];
+            if participants[pi].frozen {
+                min_cursor += 1;
+                continue;
+            }
+            if thresh <= k64 {
+                break;
+            }
+            let p = &mut participants[pi];
+            children[p.child_idx].allocated_size = p.min_b;
+            p.frozen = true;
+            frac_pool = (frac_pool - p.min_b).max(0.0);
+            used_by_fractional += p.min_b;
+            unfrozen_ratio -= p.ratio;
+            unfrozen_count -= 1;
+            any_clamped = true;
+            min_cursor += 1;
+        }
+
+        if any_clamped {
+            if unfrozen_count > 0 && unfrozen_ratio <= 0.0 {
+                unfrozen_ratio = participants
+                    .iter()
+                    .filter(|p| !p.frozen)
+                    .map(|p| p.ratio)
+                    .sum();
+            }
+            continue;
+        }
+
+        while max_cursor < max_order.len() {
+            let (thresh, pi) = max_order[max_cursor];
+            if participants[pi].frozen {
+                max_cursor += 1;
+                continue;
+            }
+            if thresh >= k64 {
+                break;
+            }
+            let p = &mut participants[pi];
+            children[p.child_idx].allocated_size = p.max_b;
+            p.frozen = true;
+            frac_pool = (frac_pool - p.max_b).max(0.0);
+            used_by_fractional += p.max_b;
+            unfrozen_ratio -= p.ratio;
+            unfrozen_count -= 1;
+            any_clamped = true;
+            max_cursor += 1;
+        }
+
+        if !any_clamped {
+            for p in participants.iter() {
+                if p.frozen {
+                    continue;
+                }
+                let alloc = if scale_to_pool {
+                    frac_pool * (p.ratio / unfrozen_ratio)
+                } else {
+                    p.ratio * distributable
+                };
+                children[p.child_idx].allocated_size = alloc;
+                used_by_fractional += alloc;
+            }
+            break;
+        }
+
+        if unfrozen_count > 0 && unfrozen_ratio <= 0.0 {
+            unfrozen_ratio = participants
+                .iter()
+                .filter(|p| !p.frozen)
+                .map(|p| p.ratio)
+                .sum();
+        }
+    }
+
+    used_by_fractional
 }
 
 /// Flex distribution for wide containers (> 64 flex children).
@@ -915,5 +1056,295 @@ mod tests {
         assert!(!children[0].solver_collapsed);
         assert!(children[1].solver_collapsed);
         assert!(children[2].solver_collapsed);
+    }
+
+    #[test]
+    fn wide_fractional_freezes_min_and_max_in_sorted_path() {
+        // 500 fractional children (> 64 sorted-path threshold) combining
+        // lower-bound (`min_b`) clamping, upper-bound (`max_b`) clamping,
+        // zero-ratio items, and free interior items across both scaled and
+        // unscaled regimes, compared against the rescan reference loop.
+        let n = 500usize;
+        let ids: Vec<String> = (0..n).map(|i| format!("frac-{i}")).collect();
+        let nodes: Vec<LayoutNode<'_>> = ids
+            .iter()
+            .enumerate()
+            .map(|(i, id)| match i % 5 {
+                0 => fractional_slot(id, 0.001, 12.0, 100.0), // min-clamped
+                1 => fractional_slot(id, 0.01, 0.0, 5.0),     // max-clamped
+                2 => fractional_slot(id, 0.0, 4.0, 20.0),     // zero-ratio with min
+                3 => fractional_slot(id, 0.004, 1.0, 9.0),    // cascading max-clamped
+                _ => fractional_slot(id, 0.003, 0.5, 50.0),   // interior
+            })
+            .collect();
+
+        for &distributable in &[3_000.0_f32, 6_000.0, 12_000.0] {
+            let prefs = LayoutPreferences::default();
+            let mut sorted_children = infos(n);
+            distribute_remaining(
+                &mut sorted_children,
+                &nodes,
+                distributable,
+                Axis::Horizontal,
+                &prefs,
+            );
+
+            // Reference rescan loop matching the <= 64 path.
+            let mut ref_children = infos(n);
+            let mut ref_participants: Vec<FractionalParticipant> = nodes
+                .iter()
+                .enumerate()
+                .map(|(idx, node)| match node.sizing() {
+                    Sizing::Fractional { initial, min, max } => {
+                        let (min_b, max_b) = fractional_bounds(min, max);
+                        FractionalParticipant {
+                            child_idx: idx,
+                            ratio: sanitize_ratio(initial),
+                            min_b,
+                            max_b,
+                            frozen: false,
+                        }
+                    }
+                    _ => unreachable!(),
+                })
+                .collect();
+            let mut frac_pool = distributable;
+            loop {
+                let mut unfrozen_ratio = 0.0_f32;
+                let mut unfrozen_count = 0usize;
+                for p in &ref_participants {
+                    if !p.frozen {
+                        unfrozen_ratio += p.ratio;
+                        unfrozen_count += 1;
+                    }
+                }
+                if unfrozen_count == 0 {
+                    break;
+                }
+                let unfrozen_desired = unfrozen_ratio * distributable;
+                let scale_to_pool = unfrozen_desired > frac_pool && unfrozen_ratio > 0.0;
+                let mut any_clamped = false;
+                for p in &mut ref_participants {
+                    if p.frozen {
+                        continue;
+                    }
+                    let raw = if scale_to_pool {
+                        frac_pool * (p.ratio / unfrozen_ratio)
+                    } else {
+                        p.ratio * distributable
+                    };
+                    if raw < p.min_b {
+                        ref_children[p.child_idx].allocated_size = p.min_b;
+                        p.frozen = true;
+                        frac_pool = (frac_pool - p.min_b).max(0.0);
+                        any_clamped = true;
+                    } else if raw > p.max_b {
+                        ref_children[p.child_idx].allocated_size = p.max_b;
+                        p.frozen = true;
+                        frac_pool = (frac_pool - p.max_b).max(0.0);
+                        any_clamped = true;
+                    }
+                }
+                if !any_clamped {
+                    for p in &ref_participants {
+                        if !p.frozen {
+                            ref_children[p.child_idx].allocated_size = if scale_to_pool {
+                                frac_pool * (p.ratio / unfrozen_ratio)
+                            } else {
+                                p.ratio * distributable
+                            };
+                        }
+                    }
+                    break;
+                }
+            }
+
+            for i in 0..n {
+                let diff = (sorted_children[i].allocated_size - ref_children[i].allocated_size).abs();
+                assert!(
+                    diff < 1e-3,
+                    "distributable={distributable} child {i} mismatch: sorted={}, ref={}, diff={diff}",
+                    sorted_children[i].allocated_size,
+                    ref_children[i].allocated_size
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn wide_fractional_sorted_300_randomized_cases_never_overallocate_and_match_reference() {
+        struct XorShift64(u64);
+        impl XorShift64 {
+            fn next_u64(&mut self) -> u64 {
+                let mut x = self.0;
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                self.0 = x;
+                x
+            }
+            fn next_usize(&mut self, bound: usize) -> usize {
+                (self.next_u64() % (bound as u64)) as usize
+            }
+            fn next_f32(&mut self) -> f32 {
+                ((self.next_u64() >> 40) as f32) / ((1u32 << 24) as f32)
+            }
+        }
+
+        let mut rng = XorShift64(0x9e37_79b9_7f4a_7c15);
+        for case in 0..300 {
+            let n = 65 + rng.next_usize(180);
+            let ids: Vec<String> = (0..n).map(|i| format!("r{i}")).collect();
+            let nodes: Vec<LayoutNode<'_>> = ids
+                .iter()
+                .map(|id| {
+                    let ratio = match rng.next_usize(8) {
+                        0 => 0.0,
+                        1 => -0.05,
+                        2 => f32::NAN,
+                        3 => 0.001 + rng.next_f32() * 0.05,
+                        _ => 0.0005 + rng.next_f32() * 0.02,
+                    };
+                    let min = if rng.next_usize(3) == 0 {
+                        0.0
+                    } else {
+                        rng.next_f32() * 20.0
+                    };
+                    let max = if rng.next_usize(3) == 0 {
+                        f32::INFINITY
+                    } else {
+                        min + rng.next_f32() * 80.0
+                    };
+                    fractional_slot(id, ratio, min, max)
+                })
+                .collect();
+            let distributable = match case % 4 {
+                0 => 0.0,
+                1 => 500.0 + rng.next_f32() * 1500.0,
+                2 => 2000.0 + rng.next_f32() * 5000.0,
+                _ => 20_000.0,
+            };
+
+            let prefs = LayoutPreferences::default();
+            let mut sorted_children = infos(n);
+            distribute_remaining(
+                &mut sorted_children,
+                &nodes,
+                distributable,
+                Axis::Horizontal,
+                &prefs,
+            );
+
+            // Reference: round-consistent min-cascade then max-check rescan.
+            let mut ref_children = infos(n);
+            let mut frac_min_sum = 0.0_f32;
+            let mut ref_participants: Vec<FractionalParticipant> = nodes
+                .iter()
+                .enumerate()
+                .map(|(idx, node)| match node.sizing() {
+                    Sizing::Fractional { initial, min, max } => {
+                        let (min_b, max_b) = fractional_bounds(min, max);
+                        frac_min_sum += min_b;
+                        FractionalParticipant {
+                            child_idx: idx,
+                            ratio: sanitize_ratio(initial),
+                            min_b,
+                            max_b,
+                            frozen: false,
+                        }
+                    }
+                    _ => unreachable!(),
+                })
+                .collect();
+
+            if frac_min_sum > distributable && frac_min_sum > 0.0 {
+                for p in &ref_participants {
+                    ref_children[p.child_idx].allocated_size =
+                        distributable * (p.min_b / frac_min_sum);
+                }
+            } else {
+                let mut frac_pool = distributable;
+                loop {
+                    let mut unfrozen_ratio = 0.0_f32;
+                    let mut unfrozen_count = 0usize;
+                    for p in &ref_participants {
+                        if !p.frozen {
+                            unfrozen_ratio += p.ratio;
+                            unfrozen_count += 1;
+                        }
+                    }
+                    if unfrozen_count == 0 {
+                        break;
+                    }
+                    let unfrozen_desired = unfrozen_ratio * distributable;
+                    let scale_to_pool = unfrozen_desired > frac_pool && unfrozen_ratio > 0.0;
+                    let round_pool = frac_pool;
+                    let mut min_clamped = false;
+                    for p in &mut ref_participants {
+                        if p.frozen {
+                            continue;
+                        }
+                        let raw = if scale_to_pool {
+                            round_pool * (p.ratio / unfrozen_ratio)
+                        } else {
+                            p.ratio * distributable
+                        };
+                        if raw < p.min_b {
+                            ref_children[p.child_idx].allocated_size = p.min_b;
+                            p.frozen = true;
+                            frac_pool = (frac_pool - p.min_b).max(0.0);
+                            min_clamped = true;
+                        }
+                    }
+                    if min_clamped {
+                        continue;
+                    }
+                    let mut max_clamped = false;
+                    for p in &mut ref_participants {
+                        if p.frozen {
+                            continue;
+                        }
+                        let raw = if scale_to_pool {
+                            round_pool * (p.ratio / unfrozen_ratio)
+                        } else {
+                            p.ratio * distributable
+                        };
+                        if raw > p.max_b {
+                            ref_children[p.child_idx].allocated_size = p.max_b;
+                            p.frozen = true;
+                            frac_pool = (frac_pool - p.max_b).max(0.0);
+                            max_clamped = true;
+                        }
+                    }
+                    if !max_clamped {
+                        for p in &ref_participants {
+                            if !p.frozen {
+                                ref_children[p.child_idx].allocated_size = if scale_to_pool {
+                                    frac_pool * (p.ratio / unfrozen_ratio)
+                                } else {
+                                    p.ratio * distributable
+                                };
+                            }
+                        }
+                        break;
+                    }
+                }
+            }
+
+            let total: f32 = sorted_children.iter().map(|c| c.allocated_size).sum();
+            assert!(
+                total <= distributable + 1e-2,
+                "case {case}: total={total} > distributable={distributable}"
+            );
+            for i in 0..n {
+                let diff = (sorted_children[i].allocated_size - ref_children[i].allocated_size).abs();
+                assert!(
+                    diff < 1e-3,
+                    "case {case} (n={n}, distributable={distributable}) child {i} mismatch: sorted={}, ref={}, diff={diff}",
+                    sorted_children[i].allocated_size,
+                    ref_children[i].allocated_size
+                );
+            }
+        }
     }
 }

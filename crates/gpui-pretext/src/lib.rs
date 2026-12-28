@@ -56,8 +56,9 @@ pub use language_support::{
 };
 pub use layout::{
     LayoutCursor, LayoutLine, LayoutLineRange, LayoutLinesResult, LayoutResult, PrepareOptions,
-    PrepareProfile, PreparedText, PreparedTextWithSegments, TextBudget, TextPrepareError, layout,
-    layout_next_line, layout_optimal, layout_with_lines, layout_with_lines_and_strategy,
+    PrepareProfile, PreparedText, PreparedTextWithSegments, TextBudget, TextPrepareError,
+    VisualLayoutLine, VisualLayoutLinesResult, VisualRun, layout, layout_next_line, layout_optimal,
+    layout_visual_lines, layout_with_lines, layout_with_lines_and_strategy,
     layout_with_lines_optimal, layout_with_strategy, prepare, prepare_for_min_width, prepare_lazy,
     prepare_with_budget, prepare_with_budget_and_cancel, prepare_with_cache,
     prepare_with_segments, prepare_with_segments_for_min_width, prepare_with_segments_lazy,

@@ -68,7 +68,7 @@ impl LabAppConfig {
 impl Default for LabAppConfig {
     fn default() -> Self {
         Self {
-            stories_dir: PathBuf::from("crates/gpui-toolkit/stories"),
+            stories_dir: PathBuf::from("stories"),
             token_paths: Vec::new(),
             watch: false,
             show_alloc_overlay: false,

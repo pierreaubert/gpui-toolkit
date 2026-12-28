@@ -34,6 +34,7 @@ gpui = { workspace = true, optional = true }
 serde = { workspace = true }
 
 [dev-dependencies]
+gpui-profiler = { workspace = true, features = ["global-allocator"] }
 serde_json = { workspace = true }
 
 [lib]

@@ -215,7 +215,7 @@ pub const fn focus_integration_report() -> FocusIntegrationReport {
     FocusIntegrationReport {
         schema_version: FOCUS_INTEGRATION_SCHEMA_VERSION,
         report_type: FOCUS_INTEGRATION_REPORT_TYPE,
-        reviewed_on: "2026-07-08",
+        reviewed_on: "2026-12-28",
         entries: FOCUS_INTEGRATION_ENTRIES,
     }
 }
@@ -771,7 +771,7 @@ mod tests {
 
         assert_eq!(report.schema_version, FOCUS_INTEGRATION_SCHEMA_VERSION);
         assert_eq!(report.report_type, FOCUS_INTEGRATION_REPORT_TYPE);
-        assert_eq!(report.reviewed_on, "2026-07-08");
+        assert_eq!(report.reviewed_on, "2026-12-28");
         assert!(!report.entries.is_empty());
         assert!(!report.all_release_ready());
     }

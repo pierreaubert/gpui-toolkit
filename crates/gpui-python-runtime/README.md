@@ -158,8 +158,8 @@ Run the Python-authored native GPUI showcase with retained 3D scenes and
 embedded `gpui-px` charts:
 
 ```bash
-cargo run -p gpui-python-runtime --features showcase --bin gpui-python-showcase -- crates/gpui-toolkit/gpui-python-runtime/python/showcase.py
-PYTHONPATH=crates/gpui-toolkit/gpui-python-runtime/python ./venv/bin/python crates/gpui-toolkit/gpui-python-runtime/python/showcase.py
+cargo run -p gpui-python-runtime --features showcase --bin gpui-python-showcase -- crates/gpui-python-runtime/python/showcase.py
+PYTHONPATH=crates/gpui-python-runtime/python ./venv/bin/python crates/gpui-python-runtime/python/showcase.py
 ```
 
 The complete `gpui-d3rs` gallery can use the same generic host with no
@@ -380,9 +380,6 @@ Mobile support has deliberate boundaries:
   acknowledgements, and backpressure.
 - Store signing, accounts, metadata, and privacy answers remain the app
   owner's responsibility. See [`mobile/STORE.md`](mobile/STORE.md).
-- Android activity recreation after the process is frozen in the
-  background does not yet re-enter cleanly. Tracked in
-  [#12](http://192.168.1.32:3001/pierre/gpui-toolkit/issues/12).
 
 Architecture, bundle layout, limitations, and phase-by-phase verification are
 recorded in [`MOBILE.md`](MOBILE.md).

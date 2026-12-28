@@ -1,8 +1,8 @@
 # Public API, CLI, and lab contracts: Partition 010
 
 * **Author:** Pierre F. Aubert and contributors
-* **Date:** 2026-12-27
-* **Version:** 1.1.0
+* **Date:** 2026-12-28
+* **Version:** 1.2.0
 * **Partition:** `010-cli-scaffolder-showcases`
 
 ## Unified CLI wire and library contract (`gpui-toolkit-cli`) { #cli-contract }
@@ -121,7 +121,7 @@ pub fn preview_scaffold(options: &ScaffoldOptions) -> anyhow::Result<ScaffoldPre
 pub fn preview_scaffold_with_flags(options: &ScaffoldOptions, flags: &ScaffoldFlags) -> anyhow::Result<ScaffoldPreview>;
 ```
 
-At `HEAD`, `gpui-scaffolder` pins `RUST_VERSION = "1.100"`, `GPUI_PACKAGE = "sotf-gpui-toolkit-gpui"`, `GPUI_VERSION = "0.2.3"`, `GPUI_GIT = "https://github.com/pierreaubert/sotf-3rdparties"`, `GPUI_REV = "e2bd32ed1594103ad31a77b79ae078ff0cf8f395"`, and `SCAFFOLD_TEMPLATE_VERSION = "4"`. Native `default` scaffolds emit `28` files (`8` desktop-only, `15` with `--no-android`, `21` with `--no-ios`) plus `[patch.crates-io]` entries for `12` workspace crates (`gpui-android`, `gpui-builder`, `gpui-d3rs`, `gpui-design`, `gpui-foreign-parent`, `gpui-ios`, `gpui-layout-expr`, `gpui-miniapp`, `gpui-pretext`, `gpui-profiler`, `gpui-ui-kit`, `gpui-ui-kit-macros`).
+At `HEAD`, `gpui-scaffolder` pins `RUST_VERSION = "1.100"`, `GPUI_PACKAGE = "sotf-gpui-toolkit-gpui"`, `GPUI_VERSION = "0.2.3"`, `GPUI_GIT = "https://github.com/pierreaubert/sotf-3rdparties"`, `GPUI_REV = "e2bd32ed1594103ad31a77b79ae078ff0cf8f395"`, and `SCAFFOLD_TEMPLATE_VERSION = "4"`. Native `default` scaffolds emit `28` files (`8` desktop-only, `15` with `--no-android`, `21` with `--no-ios`) with Android Gradle `compileSdk = 36` / `targetSdk = 36` (matching `python-mobile`, whereas `gpui-showcase-android` remains on `35`) plus `[patch.crates-io]` entries for `block` and `12` workspace crates (`gpui-android`, `gpui-builder`, `gpui-d3rs`, `gpui-design`, `gpui-foreign-parent`, `gpui-ios`, `gpui-layout-expr`, `gpui-miniapp`, `gpui-pretext`, `gpui-profiler`, `gpui-ui-kit`, `gpui-ui-kit-macros`).
 
 ## Component lab and visual regression contract (`gpui-component-lab`) { #lab-contract }
 
@@ -132,7 +132,7 @@ pub const MAX_STORY_JSON_BYTES: u64 = 4 * 1024 * 1024;
 pub const COMPONENT_LAB_VISUAL_MANIFEST_SCHEMA_VERSION: u32 = 2;
 pub const COMPONENT_LAB_VISUAL_DIFF_SCHEMA_VERSION: u32 = 2;
 pub const COMPONENT_LAB_VISUAL_DIFF_REPORT_TYPE: &str = "gpui-component-lab-visual-diff";
-pub const COMPONENT_LAB_REPRESENTATIVE_PR_LIMIT: usize = 204;
+pub const COMPONENT_LAB_REPRESENTATIVE_PR_LIMIT: usize = 232;
 pub const COMPONENT_LAB_BASELINE_INDEX_SCHEMA_VERSION: u32 = 1;
 pub const COMPONENT_LAB_GALLERY_SCHEMA_VERSION: u32 = 1;
 
@@ -243,7 +243,7 @@ Embedded `gpui-toolkit-cli` templates (`TEMPLATES`, `5` total): `settings-page` 
 
 | Report struct | Crate | `report_type` constant | `schema_version` | Coverage (`HEAD`) |
 | :--- | :--- | :--- | :---: | :--- |
-| `ComponentLabVisualManifest` | `gpui-component-lab` | none (struct field) | `2` | `204` stories (`COMPONENT_LAB_REPRESENTATIVE_PR_LIMIT = 204`) |
+| `ComponentLabVisualManifest` | `gpui-component-lab` | none (struct field) | `2` | `232` stories (`COMPONENT_LAB_REPRESENTATIVE_PR_LIMIT = 232`) |
 | `ComponentLabVisualDiffReport` | `gpui-component-lab` | `gpui-component-lab-visual-diff` | `2` | `10` `ComponentLabVisualDiffStatus` variants |
 | `ComponentLabBaselineIndex` | `gpui-component-lab` | none (struct field) | `1` | Renderer-scoped `baseline/index.json` + `fnv1a64` checksums |
 | `ComponentLabGalleryReport` | `gpui-component-lab` | none (struct field) | `1` | 4x3 PNG contact sheets (`320x200` tiles, `16px` gutter) |
@@ -258,7 +258,7 @@ Embedded `gpui-toolkit-cli` templates (`TEMPLATES`, `5` total): `settings-page` 
 | :--- | :--- | :--- | :--- |
 | `gpui-showcase-ios` | `staticlib`, `cdylib` (`libshowcase_ios.a`) | `#[unsafe(no_mangle)] pub extern "C" fn showcase_ios_start()` | XcodeGen `GPUIShowcase`, iOS `15.0`, Swift `5.10`, `arm64`, bundle `org.spinorama.gpui-showcase` |
 | `gpui-showcase-tvos` | `staticlib` (`libshowcase_tvos.a`) | `#[unsafe(no_mangle)] pub extern "C" fn showcase_tvos_start()` | XcodeGen `GPUIShowcaseTV`, tvOS `15.0`, Swift `5.10`, nightly `-Zbuild-std`, bundle `org.spinorama.gpui-showcase.tv` |
-| `gpui-showcase-android` | `cdylib` (`libshowcase_android.so`) | `#[unsafe(no_mangle)] pub fn android_main(app: AndroidApp)` | Gradle `compileSdk = 35`, `minSdk = 26`, `targetSdk = 35`, `arm64-v8a`, `org.spinorama.gpui.showcase` |
+| `gpui-showcase-android` | `cdylib` (`libshowcase_android.so`) | `#[unsafe(no_mangle)] pub fn android_main(app: AndroidApp)` | Gradle `compileSdk = 35`, `minSdk = 26`, `targetSdk = 35`, `arm64-v8a`, `org.spinorama.gpui.showcase` (while `gpui-scaffolder` generates `compileSdk = 36` / `targetSdk = 36`) |
 | `gpui-showcase` (WASM) | Trunk web bundle (`data-wasm-opt="2"`) | `#[wasm_bindgen(start)] pub fn start()` | Port `8081`, `COOP: same-origin`, `COEP: require-corp`, `demo-shell.js`, `?section=`, `?theme=`, `?style=`, `?qa=1` |
 | `docs/demos/catalog.json` | Hosted demo site (`target/demo-site/`) | `just demo-site` / `just docs-site` | `6` apps (`showcase`, `d3rs`, `mesh`, `spinorama`, `px`, `hello`), `11` featured captures, `/docs/` static guides |
 

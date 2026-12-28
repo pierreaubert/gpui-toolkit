@@ -1,5 +1,5 @@
 use super::accessibility_palette::AccessibilityPalette;
-pub use gpui_ui_kit::Color;
+pub use super::Color;
 use serde::{Deserialize, Serialize};
 
 /// Plugin type color mapping

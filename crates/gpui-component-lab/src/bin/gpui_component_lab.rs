@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 
 use anyhow::{Context, Result};
-use clap::Parser;
+use clap::{CommandFactory, FromArgMatches, Parser, parser::ValueSource};
 #[cfg(feature = "visual-capture")]
 use gpui_component_lab::lab_ui::{ComponentLabCaptureReport, capture_component_lab_cases};
 use gpui_component_lab::lab_ui::{LabAppConfig, run_lab_app};
@@ -23,7 +23,7 @@ use std::time::Duration;
 #[derive(Parser)]
 struct Args {
     /// Directory containing `*.story.json` designer state.
-    #[arg(long, default_value = "crates/gpui-toolkit/stories")]
+    #[arg(long, default_value = "stories")]
     stories_dir: PathBuf,
     /// Watch story/token state and print reload events.
     #[arg(long)]
@@ -38,7 +38,7 @@ struct Args {
     #[arg(long)]
     supervise_rust: bool,
     /// Root scanned by `--supervise-rust`.
-    #[arg(long, default_value = "crates/gpui-toolkit")]
+    #[arg(long, default_value = "crates")]
     rust_watch_root: PathBuf,
     /// Shell-style child command relaunched by `--supervise-rust`.
     #[arg(long)]
@@ -133,7 +133,13 @@ struct Args {
 }
 
 fn main() -> Result<()> {
-    let args = Args::parse();
+    let matches = Args::command().get_matches();
+    let stories_dir_explicit =
+        matches.value_source("stories_dir") == Some(ValueSource::CommandLine);
+    let args = Args::from_arg_matches(&matches)?;
+    if let Some(warning) = missing_stories_dir_warning(stories_dir_explicit, &args.stories_dir) {
+        eprintln!("{warning}");
+    }
     if args.supervise_rust {
         return supervise_rust_source(&args.rust_watch_root, args.child_command.as_deref());
     }
@@ -582,9 +588,44 @@ fn parse_child_command(command: &str) -> Result<(String, Vec<String>)> {
     Ok((program.clone(), args.to_vec()))
 }
 
+fn missing_stories_dir_warning(explicit: bool, stories_dir: &Path) -> Option<String> {
+    if explicit && !stories_dir.exists() {
+        Some(format!(
+            "warning: --stories-dir '{}' does not exist; using built-in stories only",
+            stories_dir.display()
+        ))
+    } else {
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::parse_child_command;
+    use super::{Args, missing_stories_dir_warning, parse_child_command};
+    use clap::{CommandFactory, FromArgMatches};
+    use std::path::{Path, PathBuf};
+
+    #[test]
+    fn default_paths_point_to_stories_and_crates() {
+        let matches = Args::command()
+            .try_get_matches_from(["gpui-component-lab"])
+            .expect("default args");
+        let args = Args::from_arg_matches(&matches).expect("parsed default args");
+        assert_eq!(args.stories_dir, PathBuf::from("stories"));
+        assert_eq!(args.rust_watch_root, PathBuf::from("crates"));
+    }
+
+    #[test]
+    fn missing_user_supplied_stories_dir_emits_diagnostic_warning() {
+        let missing = Path::new("definitely-missing-stories-dir");
+        let warning = missing_stories_dir_warning(true, missing);
+        assert!(
+            warning
+                .as_deref()
+                .is_some_and(|msg| msg.contains("does not exist"))
+        );
+        assert!(missing_stories_dir_warning(false, missing).is_none());
+    }
 
     #[test]
     fn child_command_preserves_quoted_arguments() {

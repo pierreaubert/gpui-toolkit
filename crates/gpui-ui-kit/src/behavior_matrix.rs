@@ -403,7 +403,7 @@ pub const fn component_behavior_report() -> ComponentBehaviorReport {
     ComponentBehaviorReport {
         schema_version: COMPONENT_BEHAVIOR_SCHEMA_VERSION,
         report_type: COMPONENT_BEHAVIOR_REPORT_TYPE,
-        reviewed_on: "2026-08-07",
+        reviewed_on: "2026-12-28",
         entries: COMPONENT_BEHAVIOR_ENTRIES,
     }
 }
@@ -421,7 +421,7 @@ mod tests {
         let report = component_behavior_report();
         assert_eq!(report.schema_version, COMPONENT_BEHAVIOR_SCHEMA_VERSION);
         assert_eq!(report.report_type, COMPONENT_BEHAVIOR_REPORT_TYPE);
-        assert_eq!(report.reviewed_on, "2026-08-07");
+        assert_eq!(report.reviewed_on, "2026-12-28");
 
         let mut ids = std::collections::BTreeSet::new();
         for entry in report.entries {

@@ -97,6 +97,57 @@ pub struct MiniApp;
 pub(super) const QUIT_KEYSTROKE: &str = "secondary-q";
 pub(super) const TOGGLE_THEME_KEYSTROKE: &str = "secondary-t";
 
+/// Tracked live bounds sizes keyed by `WindowId` so `save_window_state`
+/// persists the user's actual resized dimensions after the window closes.
+#[derive(Default)]
+pub(super) struct TrackedWindowSizes {
+    sizes: std::collections::HashMap<WindowId, (f32, f32)>,
+}
+
+impl Global for TrackedWindowSizes {}
+
+impl TrackedWindowSizes {
+    pub(super) fn record(&mut self, window_id: WindowId, size: Size<Pixels>) {
+        let width: f32 = size.width.into();
+        let height: f32 = size.height.into();
+        if width.is_finite() && height.is_finite() && width > 0.0 && height > 0.0 {
+            self.sizes.insert(window_id, (width, height));
+        }
+    }
+
+    pub(super) fn take_or_fallback(
+        &mut self,
+        window_id: WindowId,
+        config: &MiniAppConfig,
+    ) -> (f32, f32) {
+        let (raw_width, raw_height) = self
+            .sizes
+            .remove(&window_id)
+            .unwrap_or((config.width, config.height));
+        clamp_persisted_window_size(raw_width, raw_height)
+    }
+}
+
+pub(super) fn clamp_persisted_window_size(width: f32, height: f32) -> (f32, f32) {
+    let clamp_axis = |value: f32| {
+        if value.is_finite() {
+            value.max(1.0)
+        } else {
+            1.0
+        }
+    };
+    (clamp_axis(width), clamp_axis(height))
+}
+
+fn record_window_size(cx: &mut App, window_id: WindowId, size: Size<Pixels>) {
+    if cx.try_global::<TrackedWindowSizes>().is_none() {
+        cx.set_global(TrackedWindowSizes::default());
+    }
+    cx.update_global::<TrackedWindowSizes, _>(|tracked, _| {
+        tracked.record(window_id, size);
+    });
+}
+
 /// Checked-state signature of the last applied menu bar.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct AppliedMenuSignature {
@@ -481,6 +532,12 @@ impl MiniApp {
                         cx.clear_accessible_entity(shell_id);
                     })
                     .detach();
+                    let window_id = window.window_handle().window_id();
+                    record_window_size(cx, window_id, window.bounds().size);
+                    cx.observe_window_bounds(window, move |_, window, cx| {
+                        record_window_size(cx, window_id, window.bounds().size);
+                    })
+                    .detach();
                     MiniAppShell {
                         inner: inner_view.into(),
                         scrollable,
@@ -551,7 +608,14 @@ impl MiniApp {
     }
 
     /// Persist session state for `config` if `config.state_file` is set.
-    fn save_window_state(cx: &App, config: &MiniAppConfig) {
+    fn save_window_state(cx: &mut App, window_id: WindowId, config: &MiniAppConfig) {
+        let (width, height) = if cx.try_global::<TrackedWindowSizes>().is_some() {
+            cx.update_global::<TrackedWindowSizes, _>(|tracked, _| {
+                tracked.take_or_fallback(window_id, config)
+            })
+        } else {
+            clamp_persisted_window_size(config.width, config.height)
+        };
         let Some(path) = config.state_file.as_deref() else {
             return;
         };
@@ -564,7 +628,7 @@ impl MiniApp {
         let language = cx
             .try_global::<I18nState>()
             .map_or(config.initial_language, |state| state.language);
-        let snapshot = MiniAppState::snapshot(config.width, config.height, theme, follow, language);
+        let snapshot = MiniAppState::snapshot(width, height, theme, follow, language);
         if let Err(error) = save_miniapp_state(path, &snapshot) {
             eprintln!("MiniApp state save error: {error}");
         }
@@ -584,7 +648,7 @@ impl MiniApp {
         let config = Rc::clone(config);
         let mut on_close = on_close;
         std::mem::forget(cx.on_window_closed(move |cx: &mut App, window_id| {
-            Self::save_window_state(cx, &config);
+            Self::save_window_state(cx, window_id, &config);
             on_close(cx, window_id);
         }));
     }
@@ -600,7 +664,7 @@ impl MiniApp {
         std::mem::forget(cx.on_window_closed(move |cx: &mut App, window_id| {
             let config = window_configs.borrow_mut().remove(&window_id);
             if let Some(config) = config {
-                Self::save_window_state(cx, &config);
+                Self::save_window_state(cx, window_id, &config);
             }
         }));
     }
@@ -879,4 +943,69 @@ where
         }
     }
     Ok(min_size)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    #[::core::prelude::v1::test]
+    fn tracked_window_sizes_prefers_live_resized_bounds_and_clamps_invalid_values() {
+        let mut tracked = TrackedWindowSizes::default();
+        let config = MiniAppConfig::new("Resize Test").size(900.0, 700.0);
+        let id1 = WindowId::from(1);
+        let id2 = WindowId::from(2);
+
+        // Initial size followed by a user resize.
+        tracked.record(id1, size(px(900.0), px(700.0)));
+        tracked.record(id1, size(px(1440.0), px(920.0)));
+        // Non-positive or non-finite transient bounds must not clobber the valid resize.
+        tracked.record(id1, size(px(0.0), px(0.0)));
+        tracked.record(id1, size(px(-10.0), px(500.0)));
+        tracked.record(id1, size(px(f32::NAN), px(500.0)));
+
+        assert_eq!(tracked.take_or_fallback(id1, &config), (1440.0, 920.0));
+        // Entry is removed once consumed on close; fallback uses config size.
+        assert_eq!(tracked.take_or_fallback(id1, &config), (900.0, 700.0));
+
+        // Invalid config fallback is clamped to positive finite bounds.
+        let invalid_config = MiniAppConfig::new("Bad").size(-5.0, f32::NAN);
+        assert_eq!(
+            tracked.take_or_fallback(id2, &invalid_config),
+            (1.0, 1.0)
+        );
+    }
+
+    #[::core::prelude::v1::test]
+    fn persisted_state_round_trips_live_resized_dimensions() {
+        let seq = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "miniapp-live-resize-{}-{seq}.txt",
+            std::process::id()
+        ));
+        let config = MiniAppConfig::new("Persist Resize")
+            .size(900.0, 700.0)
+            .state_file(&path);
+        let mut tracked = TrackedWindowSizes::default();
+        let window_id = WindowId::from(42);
+        tracked.record(window_id, size(px(1280.0), px(840.0)));
+
+        let (width, height) = tracked.take_or_fallback(window_id, &config);
+        let snapshot = MiniAppState::snapshot(
+            width,
+            height,
+            config.initial_theme,
+            config.follow_system_theme,
+            config.initial_language,
+        );
+        save_miniapp_state(&path, &snapshot).expect("save resized state");
+
+        let restored = MiniApp::config_with_persisted_state(config);
+        assert_eq!(restored.width, 1280.0);
+        assert_eq!(restored.height, 840.0);
+        let _ = std::fs::remove_file(&path);
+    }
 }

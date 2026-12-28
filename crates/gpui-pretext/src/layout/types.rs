@@ -36,6 +36,242 @@ pub struct PreparedTextWithSegments {
     pub segments: Vec<String>,
 }
 
+/// A single directional run within a laid-out line, ordered visually from left
+/// to right according to Unicode Bidirectional Algorithm Rules L1 and L2.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VisualRun<'a> {
+    /// Segment text for this run (or slice/hyphen for partial breaks).
+    pub text: Cow<'a, str>,
+    /// Logical index into [`PreparedTextWithSegments::segments`].
+    pub segment_index: usize,
+    /// Starting grapheme offset inside `segment_index` when split across lines.
+    pub start_grapheme: usize,
+    /// Ending grapheme offset inside `segment_index` (`0` means end of segment).
+    pub end_grapheme: usize,
+    /// Unicode Bidi embedding level (`0` = LTR, odd = RTL, even > 0 = nested LTR).
+    pub bidi_level: i8,
+}
+
+impl VisualRun<'_> {
+    /// Returns `true` when this run has an odd (right-to-left) embedding level.
+    #[must_use]
+    pub const fn is_rtl(&self) -> bool {
+        self.bidi_level % 2 != 0
+    }
+}
+
+/// A laid-out line paired with its visually ordered directional runs.
+#[derive(Debug, Clone, PartialEq)]
+pub struct VisualLayoutLine<'a> {
+    /// Logical line text, width, and segment/grapheme cursor bounds.
+    pub line: LayoutLine<'a>,
+    /// Directional runs ordered visually from left to right.
+    pub visual_runs: Vec<VisualRun<'a>>,
+}
+
+impl VisualLayoutLine<'_> {
+    /// Concatenate the visual runs left-to-right into a display string.
+    #[must_use]
+    pub fn visual_text(&self) -> String {
+        let cap: usize = self.visual_runs.iter().map(|run| run.text.len()).sum();
+        let mut out = String::with_capacity(cap);
+        for run in &self.visual_runs {
+            out.push_str(&run.text);
+        }
+        out
+    }
+}
+
+/// Full layout output with both logical line text and visually ordered runs.
+#[derive(Debug, Clone, PartialEq)]
+pub struct VisualLayoutLinesResult<'a> {
+    pub line_count: usize,
+    pub height: f64,
+    pub lines: Vec<VisualLayoutLine<'a>>,
+}
+
+fn grapheme_slice(segment: &str, start_grapheme: usize, end_grapheme: Option<usize>) -> &str {
+    let mut start_byte = if start_grapheme == 0 {
+        0
+    } else {
+        segment.len()
+    };
+    let mut end_byte = segment.len();
+    for (idx, (byte_idx, _)) in segment.grapheme_indices(true).enumerate() {
+        if idx == start_grapheme {
+            start_byte = byte_idx;
+        }
+        if let Some(end) = end_grapheme
+            && idx == end
+        {
+            end_byte = byte_idx;
+            break;
+        }
+    }
+    if start_byte > end_byte {
+        ""
+    } else {
+        &segment[start_byte..end_byte]
+    }
+}
+
+impl PreparedTextWithSegments {
+    /// Per-prepared-segment bidi embedding levels, or `None` when the text is
+    /// pure ASCII or contains no strongly directional RTL characters.
+    #[must_use]
+    pub fn segment_bidi_levels(&self) -> Option<&[i8]> {
+        self.core.segment_bidi_levels.as_deref()
+    }
+
+    /// Paragraph base bidi embedding level (`0` = LTR, `1` = RTL) for the
+    /// first paragraph.
+    #[must_use]
+    pub fn paragraph_bidi_level(&self) -> i8 {
+        self.core.paragraph_base_level_for_segment(0)
+    }
+
+    /// Paragraph base bidi embedding level (`0` = LTR, `1` = RTL) for the
+    /// paragraph containing `line`.
+    #[must_use]
+    pub fn paragraph_bidi_level_for_line(&self, line: &LayoutLine<'_>) -> i8 {
+        self.core
+            .paragraph_base_level_for_segment(line.start.segment_index)
+    }
+
+    /// Populate `out` with visually ordered runs for the line range `[start, end)`.
+    ///
+    /// Clears `out` before appending so callers can reuse `out` across lines
+    /// without reallocating. For pure-ASCII or uniform-LTR text, runs remain in
+    /// logical order with `bidi_level == 0`.
+    pub fn visual_runs_into<'a>(
+        &'a self,
+        start: LayoutCursor,
+        end: LayoutCursor,
+        out: &mut Vec<VisualRun<'a>>,
+    ) {
+        out.clear();
+        let levels = self.core.segment_bidi_levels.as_deref();
+        let level_for = |seg_idx: usize| -> i8 {
+            levels
+                .and_then(|l| l.get(seg_idx).copied())
+                .unwrap_or(0)
+        };
+        let kinds = &self.core.kinds;
+        let has_hyphen = super::misc::line_has_discretionary_hyphen(kinds, end.segment_index);
+
+        for i in start.segment_index..end.segment_index {
+            if kinds[i] == SegmentBreakKind::SoftHyphen || kinds[i] == SegmentBreakKind::HardBreak {
+                continue;
+            }
+            if i == start.segment_index && start.grapheme_index > 0 {
+                let text = grapheme_slice(&self.segments[i], start.grapheme_index, None);
+                out.push(VisualRun {
+                    text: Cow::Borrowed(text),
+                    segment_index: i,
+                    start_grapheme: start.grapheme_index,
+                    end_grapheme: 0,
+                    bidi_level: level_for(i),
+                });
+            } else {
+                out.push(VisualRun {
+                    text: Cow::Borrowed(&self.segments[i]),
+                    segment_index: i,
+                    start_grapheme: 0,
+                    end_grapheme: 0,
+                    bidi_level: level_for(i),
+                });
+            }
+        }
+
+        if end.grapheme_index > 0 && end.segment_index < self.segments.len() {
+            let skip = if start.segment_index == end.segment_index {
+                start.grapheme_index
+            } else {
+                0
+            };
+            let take_count = end.grapheme_index.saturating_sub(skip);
+            if has_hyphen && take_count == 0 {
+                let prev_seg = end.segment_index.saturating_sub(1);
+                out.push(VisualRun {
+                    text: Cow::Borrowed("-"),
+                    segment_index: prev_seg,
+                    start_grapheme: 0,
+                    end_grapheme: 0,
+                    bidi_level: level_for(prev_seg),
+                });
+            }
+            if take_count > 0 {
+                let text = grapheme_slice(
+                    &self.segments[end.segment_index],
+                    skip,
+                    Some(end.grapheme_index),
+                );
+                out.push(VisualRun {
+                    text: Cow::Borrowed(text),
+                    segment_index: end.segment_index,
+                    start_grapheme: skip,
+                    end_grapheme: end.grapheme_index,
+                    bidi_level: level_for(end.segment_index),
+                });
+            }
+            if has_hyphen && take_count > 0 {
+                out.push(VisualRun {
+                    text: Cow::Borrowed("-"),
+                    segment_index: end.segment_index,
+                    start_grapheme: 0,
+                    end_grapheme: 0,
+                    bidi_level: level_for(end.segment_index),
+                });
+            }
+        } else if has_hyphen {
+            let prev_seg = end.segment_index.saturating_sub(1);
+            out.push(VisualRun {
+                text: Cow::Borrowed("-"),
+                segment_index: prev_seg,
+                start_grapheme: 0,
+                end_grapheme: 0,
+                bidi_level: level_for(prev_seg),
+            });
+        }
+
+        if levels.is_some() && !out.is_empty() {
+            let line_base_level = self
+                .core
+                .paragraph_base_level_for_segment(start.segment_index);
+            // Unicode Bidi Rule L1: reset trailing whitespace runs on the line
+            // to this line's paragraph base embedding level.
+            for run in out.iter_mut().rev() {
+                if matches!(
+                    kinds.get(run.segment_index),
+                    Some(SegmentBreakKind::Space | SegmentBreakKind::PreservedSpace)
+                ) {
+                    run.bidi_level = line_base_level;
+                } else {
+                    break;
+                }
+            }
+            // Unicode Bidi Rule L2: reverse contiguous runs by level.
+            crate::bidi::reorder_visual_runs_by_level(out, |run| run.bidi_level);
+        }
+    }
+
+    /// Return visually ordered left-to-right runs for a laid-out line.
+    #[must_use]
+    pub fn visual_runs_for_line<'a>(&'a self, line: &LayoutLine<'_>) -> Vec<VisualRun<'a>> {
+        let mut runs = Vec::new();
+        self.visual_runs_into(line.start, line.end, &mut runs);
+        runs
+    }
+
+    /// Return visually ordered left-to-right runs for a line range.
+    #[must_use]
+    pub fn visual_runs_for_range<'a>(&'a self, range: &LayoutLineRange) -> Vec<VisualRun<'a>> {
+        let mut runs = Vec::new();
+        self.visual_runs_into(range.start, range.end, &mut runs);
+        runs
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(super) struct LazyBreakableCandidate {
     /// Byte range `(start, end)` in `LazyBreakable::normalized`.
@@ -92,11 +328,36 @@ pub(super) struct PreparedCore {
     pub(super) discretionary_hyphen_width: f64,
     pub(super) tab_stop_advance: f64,
     pub(super) chunks: Vec<PreparedLineChunk>,
+    pub(super) paragraph_bidi_levels: Option<Vec<(usize, i8)>>,
+    pub(super) segment_bidi_levels: Option<Vec<i8>>,
     /// Cache for Knuth-Plass breakpoint candidate lists. The cache is keyed by
     /// the segment range being laid out and the parameters that affect item
     /// construction, so repeated optimal layouts of the same prepared text with
     /// the same parameters avoid rebuilding the item vector.
     pub(super) kp_item_cache: RefCell<KpItemCacheStore>,
+}
+
+thread_local! {
+    /// Reusable scratch buffer for prepared segment start offsets on non-ASCII inputs.
+    static SEG_STARTS_SCRATCH: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
+}
+
+fn with_optional_seg_starts<R>(track: bool, f: impl FnOnce(Option<&mut Vec<usize>>) -> R) -> R {
+    if !track {
+        return f(None);
+    }
+    SEG_STARTS_SCRATCH.with(|scratch| {
+        let mut vec = scratch.borrow_mut();
+        vec.clear();
+        let out = f(Some(&mut vec));
+        const MAX_SCRATCH_BYTES: usize = 64 * 1024;
+        let max_cap = MAX_SCRATCH_BYTES / std::mem::size_of::<usize>();
+        if vec.capacity() > max_cap {
+            vec.clear();
+            vec.shrink_to(max_cap);
+        }
+        out
+    })
 }
 
 fn prefix_sum_arc(widths: &[f64]) -> Arc<[f64]> {
@@ -110,6 +371,17 @@ fn prefix_sum_arc(widths: &[f64]) -> Arc<[f64]> {
 }
 
 impl PreparedCore {
+    pub(super) fn paragraph_base_level_for_segment(&self, seg_idx: usize) -> i8 {
+        let Some(ref paras) = self.paragraph_bidi_levels else {
+            return 0;
+        };
+        if paras.is_empty() {
+            return 0;
+        }
+        let pos = paras.partition_point(|&(start_seg, _)| start_seg <= seg_idx);
+        paras[pos.saturating_sub(1)].1
+    }
+
     /// Lazily resolves per-grapheme widths for segments that can overflow
     /// `max_width` (or follow a soft hyphen), or all remaining candidates when
     /// `max_width` is `None` (Knuth-Plass optimal layout).
@@ -324,12 +596,15 @@ pub(super) fn measure_analysis_with_cache(
                 discretionary_hyphen_width: 0.0,
                 tab_stop_advance: 0.0,
                 chunks: Vec::new(),
+                paragraph_bidi_levels: None,
+                segment_bidi_levels: None,
                 kp_item_cache: RefCell::new(KpItemCacheStore::new()),
             },
             include_segments.then(Vec::new),
         );
     }
 
+    with_optional_seg_starts(!analysis.normalized.is_ascii(), |mut seg_starts| {
     let mut cache = cache_storage.scope(measure);
 
     let discretionary_hyphen_width = cache.get_width("-");
@@ -364,7 +639,7 @@ pub(super) fn measure_analysis_with_cache(
     let mut after_soft_hyphen = false;
 
     macro_rules! push_segment {
-        ($text:expr, $width:expr, $fit_adv:expr, $paint_adv:expr, $kind:expr, $breakable:expr, $breakable_prefix:expr, $lazy_cand:expr) => {{
+        ($byte_start:expr, $text:expr, $width:expr, $fit_adv:expr, $paint_adv:expr, $kind:expr, $breakable:expr, $breakable_prefix:expr, $lazy_cand:expr) => {{
             let kind = $kind;
             if kind != SegmentBreakKind::Text
                 && kind != SegmentBreakKind::Space
@@ -380,6 +655,9 @@ pub(super) fn measure_analysis_with_cache(
             kinds.push(kind);
             breakable_widths_out.push($breakable);
             breakable_prefix_widths_out.push($breakable_prefix);
+            if let Some(starts) = seg_starts.as_deref_mut() {
+                starts.push($byte_start);
+            }
             if is_lazy {
                 lazy_candidates.push($lazy_cand);
             }
@@ -400,6 +678,7 @@ pub(super) fn measure_analysis_with_cache(
             SegmentBreakKind::SoftHyphen => {
                 after_soft_hyphen = true;
                 push_segment!(
+                    seg_start,
                     seg_text,
                     0.0,
                     discretionary_hyphen_width,
@@ -414,7 +693,7 @@ pub(super) fn measure_analysis_with_cache(
             }
             SegmentBreakKind::HardBreak | SegmentBreakKind::Tab => {
                 after_soft_hyphen = false;
-                push_segment!(seg_text, 0.0, 0.0, 0.0, seg_kind, None, None, None);
+                push_segment!(seg_start, seg_text, 0.0, 0.0, 0.0, seg_kind, None, None, None);
                 prepared_end_by_analysis[mi] = widths.len();
                 continue;
             }
@@ -427,7 +706,7 @@ pub(super) fn measure_analysis_with_cache(
                     SegmentBreakKind::PreservedSpace => w,
                     _ => 0.0,
                 };
-                push_segment!(seg_text, w, 0.0, line_end_paint, seg_kind, None, None, None);
+                push_segment!(seg_start, seg_text, w, 0.0, line_end_paint, seg_kind, None, None, None);
                 prepared_end_by_analysis[mi] = widths.len();
                 continue;
             }
@@ -465,6 +744,7 @@ pub(super) fn measure_analysis_with_cache(
 
                 let w = cache.get_width(unit_text);
                 push_segment!(
+                    seg_start + unit_start,
                     unit_text,
                     w,
                     w,
@@ -483,6 +763,7 @@ pub(super) fn measure_analysis_with_cache(
                 let unit_text = &seg_text[unit_start..unit_end];
                 let w = cache.get_width(unit_text);
                 push_segment!(
+                    seg_start + unit_start,
                     unit_text,
                     w,
                     w,
@@ -538,6 +819,7 @@ pub(super) fn measure_analysis_with_cache(
         };
 
         push_segment!(
+            seg_start,
             seg_text,
             w,
             w,
@@ -568,6 +850,24 @@ pub(super) fn measure_analysis_with_cache(
         BreakableMode::EagerAbove { .. } => None,
     };
 
+    let (paragraph_bidi_levels, segment_bidi_levels) = match seg_starts {
+        Some(starts) => {
+            match crate::bidi::compute_segment_levels_with_paragraphs(&analysis.normalized, starts) {
+                Some((para_bytes, levels)) => {
+                    let para_segs = para_bytes
+                        .into_iter()
+                        .map(|(byte_start, level)| {
+                            (starts.partition_point(|&s| s < byte_start), level)
+                        })
+                        .collect();
+                    (Some(para_segs), Some(levels))
+                }
+                None => (None, None),
+            }
+        }
+        None => (None, None),
+    };
+
     let core = PreparedCore {
         widths,
         line_end_fit_advances,
@@ -581,10 +881,13 @@ pub(super) fn measure_analysis_with_cache(
         discretionary_hyphen_width,
         tab_stop_advance,
         chunks: prepared_chunks,
+        paragraph_bidi_levels,
+        segment_bidi_levels,
         kp_item_cache: RefCell::new(KpItemCacheStore::new()),
     };
 
     let segs = include_segments.then_some(segments);
 
     (core, segs)
+    })
 }

@@ -1,13 +1,12 @@
-//! Host-portable policy helpers for the Windows foreign-parent binding.
+//! Pure geometry validation and shared context helpers for the Windows
+//! foreign-parent binding.
 //!
-//! Pure geometry and editor-id validation shared by the C ABI
+//! Host-portable helpers shared by the C ABI
 //! ([`super::foreign_parent`], Windows-only) and host-side unit tests:
-//! drawable-size math (contract §5), create/resize argument validation,
-//! and editor-id allocation. No `HWND`, no GPU, no GPUI dependency.
+//! drawable-size math (contract §5) and create/resize argument validation.
+//! No `HWND`, no GPU, no GPUI dependency.
 
 // Rust guideline compliant 2026-02-21
-
-use std::sync::atomic::{AtomicU64, Ordering};
 
 #[cfg(any(target_os = "windows", test))]
 thread_local! {
@@ -135,26 +134,6 @@ pub fn drawable_size(width: f32, height: f32, scale: f32) -> (u32, u32) {
     (axis(width), axis(height))
 }
 
-/// Editor ids start at 1; 0 and negatives are always invalid.
-#[must_use]
-pub fn valid_editor_id(editor_id: i64) -> Option<u64> {
-    u64::try_from(editor_id).ok().filter(|id| *id != 0)
-}
-
-static NEXT_EDITOR_ID: AtomicU64 = AtomicU64::new(1);
-
-/// Allocate a fresh nonzero editor id.
-pub fn allocate_editor_id() -> u64 {
-    loop {
-        // Ids only need process-local uniqueness; 2^64 creates cannot
-        // happen, but 0 stays reserved as "invalid" regardless.
-        let id = NEXT_EDITOR_ID.fetch_add(1, Ordering::Relaxed);
-        if id != 0 {
-            return id;
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -232,22 +211,6 @@ mod tests {
     fn drawable_size_never_returns_zero() {
         assert_eq!(drawable_size(0.0, 0.0, 1.0), (1, 1));
         assert_eq!(drawable_size(1920.0, 1080.0, 1.5), (2880, 1620));
-    }
-
-    #[test]
-    fn editor_ids_reject_zero_and_negatives() {
-        assert_eq!(valid_editor_id(0), None);
-        assert_eq!(valid_editor_id(-1), None);
-        assert_eq!(valid_editor_id(7), Some(7));
-    }
-
-    #[test]
-    fn allocated_ids_are_nonzero_and_increasing() {
-        let first = allocate_editor_id();
-        let second = allocate_editor_id();
-        assert_ne!(first, 0);
-        assert_ne!(second, 0);
-        assert_ne!(first, second);
     }
 
     #[test]

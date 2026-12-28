@@ -2,7 +2,12 @@
 //!
 //! Provides a serializable theme structure that can be exported to JSON or Rust code.
 
+#[cfg(feature = "ui")]
 pub use gpui_ui_kit::Color;
+#[cfg(not(feature = "ui"))]
+mod color;
+#[cfg(not(feature = "ui"))]
+pub use color::Color;
 
 mod accent_palette;
 mod accessibility_palette;

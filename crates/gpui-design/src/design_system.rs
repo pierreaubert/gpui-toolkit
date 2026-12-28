@@ -1173,7 +1173,7 @@ impl DesignSystem {
     }
 
     /// Produce a lightweight conformance report for CI and docs.
-    pub fn conformance_report(&self, _reduced_motion_required: bool) -> DesignConformanceReport {
+    pub fn conformance_report(&self, reduced_motion_required: bool) -> DesignConformanceReport {
         let mut findings = Vec::new();
 
         finite_positive(
@@ -1205,6 +1205,12 @@ impl DesignSystem {
             "spacing.section_gap",
             self.spacing.section_gap,
             "section gap must be finite and non-negative",
+        );
+        finite_non_negative(
+            &mut findings,
+            "spacing.card_padding",
+            self.spacing.card_padding,
+            "card padding must be finite and non-negative",
         );
 
         for (id, value) in [
@@ -1248,9 +1254,21 @@ impl DesignSystem {
         }
         finite_non_negative(
             &mut findings,
+            "interaction.border_width",
+            self.interaction.border_width,
+            "border width must be finite and non-negative",
+        );
+        finite_non_negative(
+            &mut findings,
             "interaction.focus_ring_width",
             self.interaction.focus_ring_width,
             "focus ring width must be finite and non-negative",
+        );
+        finite_non_negative(
+            &mut findings,
+            "interaction.focus_ring_offset",
+            self.interaction.focus_ring_offset,
+            "focus ring offset must be finite and non-negative",
         );
 
         if self.language == DesignLanguage::AppleHig && self.interaction.min_touch_target < 44.0 {
@@ -1266,6 +1284,24 @@ impl DesignSystem {
             });
         }
 
+        for (id, value) in [
+            ("elevation.level_0_blur", self.elevation.level_0_blur),
+            ("elevation.level_1_blur", self.elevation.level_1_blur),
+            ("elevation.level_2_blur", self.elevation.level_2_blur),
+        ] {
+            finite_non_negative(
+                &mut findings,
+                id,
+                value,
+                "elevation blur radius must be finite and non-negative",
+            );
+        }
+        if !self.elevation.shadow_y_offset.is_finite() {
+            findings.push(ConformanceFinding {
+                id: "elevation.shadow_y_offset",
+                message: Cow::Borrowed("shadow Y offset must be finite"),
+            });
+        }
         if !(0.0..=1.0).contains(&self.elevation.shadow_opacity) {
             findings.push(ConformanceFinding {
                 id: "elevation.shadow_opacity",
@@ -1349,7 +1385,57 @@ impl DesignSystem {
             self.animation.spring_damping,
             "spring damping must be finite and positive",
         );
+        if reduced_motion_required {
+            let reduced = self.motion_spec(true);
+            if reduced.duration_ms != 0
+                || reduced.fast_ms != 0
+                || reduced.slow_ms != 0
+                || reduced.prefer_spring
+                || !reduced.reduced_motion
+            {
+                findings.push(ConformanceFinding {
+                    id: "motion.reduced_motion_unsupported",
+                    message: Cow::Borrowed(
+                        "reduced motion must zero durations and disable spring animations",
+                    ),
+                });
+            }
+        }
 
+        for (id, value, message) in [
+            (
+                "layout.vertical_threshold",
+                self.layout.vertical_threshold,
+                "vertical threshold must be finite and positive",
+            ),
+            (
+                "layout.group_stack_threshold",
+                self.layout.group_stack_threshold,
+                "group stack threshold must be finite and positive",
+            ),
+            (
+                "layout.compact_slider_threshold",
+                self.layout.compact_slider_threshold,
+                "compact slider threshold must be finite and positive",
+            ),
+            (
+                "layout.hide_viz_threshold",
+                self.layout.hide_viz_threshold,
+                "hide viz threshold must be finite and positive",
+            ),
+            (
+                "layout.compact_knob_threshold",
+                self.layout.compact_knob_threshold,
+                "compact knob threshold must be finite and positive",
+            ),
+            (
+                "layout.large_knob_threshold",
+                self.layout.large_knob_threshold,
+                "large knob threshold must be finite and positive",
+            ),
+        ] {
+            finite_positive(&mut findings, id, value, message);
+        }
         finite_positive(
             &mut findings,
             "layout.slider_height_compact",
@@ -1371,6 +1457,12 @@ impl DesignSystem {
             });
         }
 
+        if !self.audio_controls.knob_arc_start_deg.is_finite() {
+            findings.push(ConformanceFinding {
+                id: "audio.knob_arc_start_deg",
+                message: Cow::Borrowed("knob arc start angle must be finite"),
+            });
+        }
         if !(self.audio_controls.knob_arc_sweep_deg.is_finite()
             && self.audio_controls.knob_arc_sweep_deg > 0.0
             && self.audio_controls.knob_arc_sweep_deg <= 360.0)
@@ -1380,12 +1472,24 @@ impl DesignSystem {
                 message: Cow::Borrowed("knob arc sweep must be finite and in (0, 360]"),
             });
         }
+        finite_positive(
+            &mut findings,
+            "audio.knob_arc_width",
+            self.audio_controls.knob_arc_width,
+            "knob arc width must be finite and positive",
+        );
         if self.audio_controls.knob_arc_segments < 12 {
             findings.push(ConformanceFinding {
                 id: "audio.knob_arc_segments",
                 message: Cow::Borrowed("knob arc should use at least 12 segments"),
             });
         }
+        finite_non_negative(
+            &mut findings,
+            "audio.knob_border_width",
+            self.audio_controls.knob_border_width,
+            "knob border width must be finite and non-negative",
+        );
         for (index, width) in self.audio_controls.slider_track_widths.iter().enumerate() {
             if !width.is_finite() || *width <= 0.0 {
                 findings.push(ConformanceFinding {
@@ -1450,4 +1554,67 @@ pub(super) fn all_design_presets_ref() -> &'static [(&'static str, DesignSystem)
 #[cfg(test)]
 pub(super) fn all_design_presets() -> Vec<(&'static str, DesignSystem)> {
     all_design_presets_ref().to_vec()
+}
+
+#[cfg(test)]
+mod conformance_tests {
+    use super::DesignSystem;
+
+    #[test]
+    fn conformance_validates_all_spacing_elevation_interaction_audio_and_layout_fields() {
+        let mut ds = DesignSystem::neutral();
+        ds.spacing.card_padding = -1.0;
+        ds.elevation.level_0_blur = -0.5;
+        ds.elevation.level_1_blur = f32::NAN;
+        ds.elevation.level_2_blur = f32::INFINITY;
+        ds.elevation.shadow_y_offset = f32::NAN;
+        ds.interaction.border_width = -1.0;
+        ds.interaction.focus_ring_offset = f32::NEG_INFINITY;
+        ds.audio_controls.knob_arc_start_deg = f32::NAN;
+        ds.audio_controls.knob_arc_width = 0.0;
+        ds.audio_controls.knob_border_width = -0.1;
+        ds.layout.vertical_threshold = 0.0;
+        ds.layout.group_stack_threshold = -10.0;
+        ds.layout.compact_slider_threshold = f32::NAN;
+        ds.layout.hide_viz_threshold = 0.0;
+        ds.layout.compact_knob_threshold = f32::INFINITY;
+        ds.layout.large_knob_threshold = -1.0;
+
+        let report = ds.conformance_report(true);
+        assert!(!report.passed());
+        let ids: Vec<_> = report.findings.iter().map(|finding| finding.id).collect();
+        for expected in [
+            "spacing.card_padding",
+            "elevation.level_0_blur",
+            "elevation.level_1_blur",
+            "elevation.level_2_blur",
+            "elevation.shadow_y_offset",
+            "interaction.border_width",
+            "interaction.focus_ring_offset",
+            "audio.knob_arc_start_deg",
+            "audio.knob_arc_width",
+            "audio.knob_border_width",
+            "layout.vertical_threshold",
+            "layout.group_stack_threshold",
+            "layout.compact_slider_threshold",
+            "layout.hide_viz_threshold",
+            "layout.compact_knob_threshold",
+            "layout.large_knob_threshold",
+        ] {
+            assert!(ids.contains(&expected), "missing finding id: {expected}");
+        }
+        assert!(!ids.contains(&"motion.reduced_motion_unsupported"));
+    }
+
+    #[test]
+    fn conformance_passes_all_presets_with_reduced_motion_required() {
+        for (preset_id, ds) in super::all_design_presets() {
+            let report = ds.conformance_report(true);
+            assert!(
+                report.passed(),
+                "{preset_id} failed reduced-motion conformance: {:?}",
+                report.findings
+            );
+        }
+    }
 }

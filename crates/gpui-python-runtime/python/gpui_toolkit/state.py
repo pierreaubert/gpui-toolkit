@@ -52,9 +52,15 @@ class Binding(Generic[T]):
     and receive the current value, never the mutable state object itself.
     """
 
-    def __init__(self, getter: Callable[[], T], setter: Callable[[T], None] | None = None):
+    def __init__(
+        self,
+        getter: Callable[[], T],
+        setter: Callable[[T], None] | None = None,
+        unbinder: Callable[[], None] | None = None,
+    ):
         self._getter = getter
         self._setter = setter
+        self._unbinder = unbinder
 
     @property
     def value(self) -> T:
@@ -64,6 +70,10 @@ class Binding(Generic[T]):
         if self._setter is None:
             raise TypeError("computed bindings are read-only")
         self._setter(value)
+
+    def unbind(self) -> None:
+        if self._unbinder is not None:
+            self._unbinder()
 
     def to_spec(self) -> T:
         return self.value
@@ -76,6 +86,7 @@ class State(Generic[T]):
         self._value = value
         self._revision = 0
         self._subscribers: list[Callable[[T, int], None]] = []
+        self._patch_targets: list[tuple[Any, str, str]] = []
 
     @property
     def value(self) -> T:
@@ -86,20 +97,66 @@ class State(Generic[T]):
         return self._revision
 
     def set(self, value: T) -> None:
-        if value == self._value:
+        if value == self._value and (isinstance(value, bool) is isinstance(self._value, bool)):
             return
         self._value = value
         self._revision += 1
         for subscriber in tuple(self._subscribers):
             subscriber(value, self._revision)
+        if self._patch_targets:
+            serialized = value.to_spec() if hasattr(value, "to_spec") else value
+            for context, node_id, prop in tuple(self._patch_targets):
+                context.patch([{"op": "set", "id": node_id, "property": prop, "value": serialized}])
 
     def update(self, update: Callable[[T], T]) -> T:
         value = update(self._value)
         self.set(value)
         return value
 
-    def bind(self) -> Binding[T]:
-        return Binding(lambda: self.value, self.set)
+    def bind(
+        self,
+        context: Any | None = None,
+        node_id: str | None = None,
+        prop: str | None = None,
+    ) -> Binding[T]:
+        if context is None and node_id is None and prop is None:
+            return Binding(lambda: self.value, self.set)
+        if context is None or node_id is None or prop is None:
+            raise ValueError("State.bind requires context, node_id, and prop together")
+        patch_fn = getattr(context, "patch", None)
+        if not callable(patch_fn):
+            raise TypeError("State.bind context must provide a callable patch() method")
+        if not isinstance(node_id, str) or not node_id.strip():
+            raise ValueError("State.bind node_id must be a non-empty string")
+        if not isinstance(prop, str) or not prop.strip():
+            raise ValueError("State.bind prop must be a non-empty string")
+        target = (context, node_id, prop)
+        if target not in self._patch_targets:
+            self._patch_targets.append(target)
+
+        def unbind() -> None:
+            self.unbind(context, node_id, prop)
+
+        return Binding(lambda: self.value, self.set, unbind)
+
+    def unbind(
+        self,
+        context: Any | None = None,
+        node_id: str | None = None,
+        prop: str | None = None,
+    ) -> None:
+        if context is None and node_id is None and prop is None:
+            self._patch_targets.clear()
+            return
+        self._patch_targets = [
+            target
+            for target in self._patch_targets
+            if not (
+                (context is None or target[0] is context)
+                and (node_id is None or target[1] == node_id)
+                and (prop is None or target[2] == prop)
+            )
+        ]
 
     def subscribe(self, callback: Callable[[T, int], None]) -> Callable[[], None]:
         self._subscribers.append(callback)

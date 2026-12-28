@@ -9,7 +9,7 @@ use arrow_ipc::reader::StreamReader;
 use memmap2::{Mmap, MmapOptions};
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{self, OpenOptions};
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
@@ -20,6 +20,8 @@ pub const MAX_DATASET_FRAME_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_DATASET_STORE_BYTES: usize = 1 << 30;
 pub const MAX_DATASET_PREVIEW_ROWS: usize = 512;
 pub const MAX_DATASET_CHART_POINTS: usize = 4096;
+pub const MAX_DATASET_CHART_DECIMATED_POINTS: usize = 65_536;
+const MAX_TREEMAP_SCAN_ROWS: usize = 65_536;
 const MAX_DATASET_CHUNKS: u32 = 1 << 20;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -2561,8 +2563,9 @@ impl DatasetFrameStore {
     }
 
     /// Deterministically reservoir-sample finite numeric x/y values across a
-    /// completed resource. This bounds chart draw work while giving LOD a
-    /// representative view of late appends, not only the first record batch.
+    /// completed resource when `max_points <= MAX_DATASET_CHART_POINTS`, or
+    /// LTTB-decimate up to `MAX_DATASET_CHART_DECIMATED_POINTS` when
+    /// `max_points > MAX_DATASET_CHART_POINTS`.
     pub fn sample_xy(
         &self,
         resource_id: &str,
@@ -2570,55 +2573,11 @@ impl DatasetFrameStore {
         y_field: &str,
         max_points: usize,
     ) -> XySeriesSample {
-        if max_points == 0 || max_points > MAX_DATASET_CHART_POINTS {
-            return Err(DatasetFrameError::InvalidMetadata);
-        }
-        let Some(stored) = self.frames.get(resource_id) else {
-            return Ok(None);
-        };
-        let batches = self.decoded_batches(stored)?;
-        let mut x = Vec::with_capacity(max_points);
-        let mut y = Vec::with_capacity(max_points);
-        let mut seen = 0_u64;
-        for batch in batches.iter() {
-            let x_index = batch
-                .schema()
-                .index_of(x_field)
-                .map_err(|_| DatasetFrameError::InvalidMetadata)?;
-            let y_index = batch
-                .schema()
-                .index_of(y_field)
-                .map_err(|_| DatasetFrameError::InvalidMetadata)?;
-            let x_column = NumericColumn::try_new(batch.column(x_index).as_ref())?;
-            let y_column = NumericColumn::try_new(batch.column(y_index).as_ref())?;
-            for row_index in 0..batch.num_rows() {
-                let (Some(x_value), Some(y_value)) =
-                    (x_column.value(row_index), y_column.value(row_index))
-                else {
-                    continue;
-                };
-                if !x_value.is_finite() || !y_value.is_finite() {
-                    continue;
-                }
-                seen = seen.saturating_add(1);
-                if x.len() < max_points {
-                    x.push(x_value);
-                    y.push(y_value);
-                    continue;
-                }
-                // A fixed mix makes the sample deterministic for a stable
-                // generation while retaining each eligible point with its
-                // standard reservoir probability.
-                let slot = seen.wrapping_mul(0x9e37_79b9_7f4a_7c15) % seen;
-                if (slot as usize) < max_points {
-                    x[slot as usize] = x_value;
-                    y[slot as usize] = y_value;
-                }
-            }
-        }
-        Ok(Some((x, y)))
+        self.sample_xy_impl(resource_id, x_field, y_field, None, None, max_points)
     }
-    /// Deterministically reservoir-sample finite numeric x/y values only
+
+    /// Deterministically reservoir-sample (or LTTB-decimate when
+    /// `max_points > MAX_DATASET_CHART_POINTS`) finite numeric x/y values only
     /// where `predicate_field` is truthy. This is deliberately limited to
     /// the serializable `DatasetView.filter(data.col("field"))` form rather
     /// than evaluating arbitrary Python expressions in the host.
@@ -2630,58 +2589,14 @@ impl DatasetFrameStore {
         predicate_field: &str,
         max_points: usize,
     ) -> XySeriesSample {
-        if max_points == 0 || max_points > MAX_DATASET_CHART_POINTS {
-            return Err(DatasetFrameError::InvalidMetadata);
-        }
-        let Some(stored) = self.frames.get(resource_id) else {
-            return Ok(None);
-        };
-        let batches = self.decoded_batches(stored)?;
-        let mut x = Vec::with_capacity(max_points);
-        let mut y = Vec::with_capacity(max_points);
-        let mut seen = 0_u64;
-        for batch in batches.iter() {
-            let x_index = batch
-                .schema()
-                .index_of(x_field)
-                .map_err(|_| DatasetFrameError::InvalidMetadata)?;
-            let y_index = batch
-                .schema()
-                .index_of(y_field)
-                .map_err(|_| DatasetFrameError::InvalidMetadata)?;
-            let predicate_index = batch
-                .schema()
-                .index_of(predicate_field)
-                .map_err(|_| DatasetFrameError::InvalidMetadata)?;
-            let x_column = NumericColumn::try_new(batch.column(x_index).as_ref())?;
-            let y_column = NumericColumn::try_new(batch.column(y_index).as_ref())?;
-            let predicate = PredicateColumn::try_new(batch.column(predicate_index).as_ref())?;
-            for row_index in 0..batch.num_rows() {
-                if !predicate.is_truthy(row_index) {
-                    continue;
-                }
-                let (Some(x_value), Some(y_value)) =
-                    (x_column.value(row_index), y_column.value(row_index))
-                else {
-                    continue;
-                };
-                if !x_value.is_finite() || !y_value.is_finite() {
-                    continue;
-                }
-                seen = seen.saturating_add(1);
-                if x.len() < max_points {
-                    x.push(x_value);
-                    y.push(y_value);
-                } else {
-                    let slot = seen.wrapping_mul(0x9e37_79b9_7f4a_7c15) % seen;
-                    if (slot as usize) < max_points {
-                        x[slot as usize] = x_value;
-                        y[slot as usize] = y_value;
-                    }
-                }
-            }
-        }
-        Ok(Some((x, y)))
+        self.sample_xy_impl(
+            resource_id,
+            x_field,
+            y_field,
+            Some(predicate_field),
+            None,
+            max_points,
+        )
     }
 
     /// Sample a `DatasetView` row range before applying the chart LOD budget.
@@ -2697,17 +2612,112 @@ impl DatasetFrameStore {
         stop: usize,
         max_points: usize,
     ) -> XySeriesSample {
-        if max_points == 0 || max_points > MAX_DATASET_CHART_POINTS || start > stop {
+        if start > stop {
+            return Err(DatasetFrameError::InvalidMetadata);
+        }
+        self.sample_xy_impl(
+            resource_id,
+            x_field,
+            y_field,
+            predicate_field,
+            Some((start, stop)),
+            max_points,
+        )
+    }
+
+    fn sample_xy_impl(
+        &self,
+        resource_id: &str,
+        x_field: &str,
+        y_field: &str,
+        predicate_field: Option<&str>,
+        row_range: Option<(usize, usize)>,
+        max_points: usize,
+    ) -> XySeriesSample {
+        if max_points == 0 {
             return Err(DatasetFrameError::InvalidMetadata);
         }
         let Some(stored) = self.frames.get(resource_id) else {
             return Ok(None);
         };
         let batches = self.decoded_batches(stored)?;
-        let mut x = Vec::with_capacity(max_points);
-        let mut y = Vec::with_capacity(max_points);
+        if max_points <= MAX_DATASET_CHART_POINTS {
+            let mut x = Vec::with_capacity(max_points);
+            let mut y = Vec::with_capacity(max_points);
+            let mut eligible = 0_usize;
+            let mut seen = 0_u64;
+            let (start, stop) = row_range.unwrap_or((0, usize::MAX));
+            for batch in batches.iter() {
+                let x_index = batch
+                    .schema()
+                    .index_of(x_field)
+                    .map_err(|_| DatasetFrameError::InvalidMetadata)?;
+                let y_index = batch
+                    .schema()
+                    .index_of(y_field)
+                    .map_err(|_| DatasetFrameError::InvalidMetadata)?;
+                let x_column = NumericColumn::try_new(batch.column(x_index).as_ref())?;
+                let y_column = NumericColumn::try_new(batch.column(y_index).as_ref())?;
+                let predicate = predicate_field
+                    .map(|field| {
+                        let index = batch
+                            .schema()
+                            .index_of(field)
+                            .map_err(|_| DatasetFrameError::InvalidMetadata)?;
+                        PredicateColumn::try_new(batch.column(index).as_ref())
+                    })
+                    .transpose()?;
+                for row_index in 0..batch.num_rows() {
+                    if predicate
+                        .as_ref()
+                        .is_some_and(|column| !column.is_truthy(row_index))
+                    {
+                        continue;
+                    }
+                    if eligible < start {
+                        eligible += 1;
+                        continue;
+                    }
+                    if eligible >= stop {
+                        return Ok(Some((x, y)));
+                    }
+                    eligible += 1;
+                    let (Some(x_value), Some(y_value)) =
+                        (x_column.value(row_index), y_column.value(row_index))
+                    else {
+                        continue;
+                    };
+                    if !x_value.is_finite() || !y_value.is_finite() {
+                        continue;
+                    }
+                    seen = seen.saturating_add(1);
+                    if x.len() < max_points {
+                        x.push(x_value);
+                        y.push(y_value);
+                        continue;
+                    }
+                    // A fixed mix makes the sample deterministic for a stable
+                    // generation while retaining each eligible point with its
+                    // standard reservoir probability.
+                    let slot = seen.wrapping_mul(0x9e37_79b9_7f4a_7c15) % seen;
+                    if (slot as usize) < max_points {
+                        x[slot as usize] = x_value;
+                        y[slot as usize] = y_value;
+                    }
+                }
+            }
+            return Ok(Some((x, y)));
+        }
+
+        // Decimated / LTTB path for max_points > MAX_DATASET_CHART_POINTS,
+        // strictly bounded by MAX_DATASET_CHART_DECIMATED_POINTS to stay well
+        // inside frame memory limits.
+        let target_points = max_points.min(MAX_DATASET_CHART_DECIMATED_POINTS);
+        let (start, stop) = row_range.unwrap_or((0, usize::MAX));
+        let mut collected_x = Vec::with_capacity(target_points.min(1024));
+        let mut collected_y = Vec::with_capacity(target_points.min(1024));
         let mut eligible = 0_usize;
-        let mut seen = 0_u64;
+        let mut total = 0_usize;
         for batch in batches.iter() {
             let x_index = batch
                 .schema()
@@ -2740,7 +2750,7 @@ impl DatasetFrameStore {
                     continue;
                 }
                 if eligible >= stop {
-                    return Ok(Some((x, y)));
+                    break;
                 }
                 eligible += 1;
                 let (Some(x_value), Some(y_value)) =
@@ -2751,20 +2761,166 @@ impl DatasetFrameStore {
                 if !x_value.is_finite() || !y_value.is_finite() {
                     continue;
                 }
-                seen = seen.saturating_add(1);
-                if x.len() < max_points {
-                    x.push(x_value);
-                    y.push(y_value);
-                } else {
-                    let slot = seen.wrapping_mul(0x9e37_79b9_7f4a_7c15) % seen;
-                    if (slot as usize) < max_points {
-                        x[slot as usize] = x_value;
-                        y[slot as usize] = y_value;
-                    }
+                if total < target_points {
+                    collected_x.push(x_value);
+                    collected_y.push(y_value);
+                } else if total == target_points {
+                    collected_x.clear();
+                    collected_x.shrink_to_fit();
+                    collected_y.clear();
+                    collected_y.shrink_to_fit();
                 }
+                total = total.saturating_add(1);
+            }
+            if eligible >= stop {
+                break;
             }
         }
-        Ok(Some((x, y)))
+        if total <= target_points {
+            return Ok(Some((collected_x, collected_y)));
+        }
+
+        // Streaming LTTB pass over `batches` using O(target_points) output
+        // memory plus at most two adjacent bucket buffers.
+        let inner_buckets = target_points - 2;
+        let inner_total = total - 2;
+        let mut out_x = Vec::with_capacity(target_points);
+        let mut out_y = Vec::with_capacity(target_points);
+        let mut prev_selected = (0.0_f64, 0.0_f64);
+        let mut prev_bucket: Vec<(f64, f64)> = Vec::new();
+        let mut curr_bucket: Vec<(f64, f64)> = Vec::new();
+        let mut curr_bucket_idx: Option<usize> = None;
+        let mut curr_sum_x = 0.0_f64;
+        let mut curr_sum_y = 0.0_f64;
+
+        let flush_prev_bucket = |prev_sel: &mut (f64, f64),
+                                 prev_b: &mut Vec<(f64, f64)>,
+                                 avg_x: f64,
+                                 avg_y: f64,
+                                 ox: &mut Vec<f64>,
+                                 oy: &mut Vec<f64>| {
+            if prev_b.is_empty() {
+                return;
+            }
+            let mut best = prev_b[0];
+            let mut best_area = -1.0_f64;
+            for &(px_val, py_val) in prev_b.iter() {
+                let area = ((prev_sel.0 - avg_x) * (py_val - prev_sel.1)
+                    - (prev_sel.0 - px_val) * (avg_y - prev_sel.1))
+                    .abs();
+                if area > best_area {
+                    best_area = area;
+                    best = (px_val, py_val);
+                }
+            }
+            ox.push(best.0);
+            oy.push(best.1);
+            *prev_sel = best;
+            prev_b.clear();
+        };
+
+        let mut seen_idx = 0_usize;
+        let mut eligible = 0_usize;
+        let mut last_point = (0.0_f64, 0.0_f64);
+        'lttb_batches: for batch in batches.iter() {
+            let x_index = batch
+                .schema()
+                .index_of(x_field)
+                .map_err(|_| DatasetFrameError::InvalidMetadata)?;
+            let y_index = batch
+                .schema()
+                .index_of(y_field)
+                .map_err(|_| DatasetFrameError::InvalidMetadata)?;
+            let x_column = NumericColumn::try_new(batch.column(x_index).as_ref())?;
+            let y_column = NumericColumn::try_new(batch.column(y_index).as_ref())?;
+            let predicate = predicate_field
+                .map(|field| {
+                    let index = batch
+                        .schema()
+                        .index_of(field)
+                        .map_err(|_| DatasetFrameError::InvalidMetadata)?;
+                    PredicateColumn::try_new(batch.column(index).as_ref())
+                })
+                .transpose()?;
+            for row_index in 0..batch.num_rows() {
+                if predicate
+                    .as_ref()
+                    .is_some_and(|column| !column.is_truthy(row_index))
+                {
+                    continue;
+                }
+                if eligible < start {
+                    eligible += 1;
+                    continue;
+                }
+                if eligible >= stop {
+                    break 'lttb_batches;
+                }
+                eligible += 1;
+                let (Some(x_value), Some(y_value)) =
+                    (x_column.value(row_index), y_column.value(row_index))
+                else {
+                    continue;
+                };
+                if !x_value.is_finite() || !y_value.is_finite() {
+                    continue;
+                }
+                if seen_idx == 0 {
+                    out_x.push(x_value);
+                    out_y.push(y_value);
+                    prev_selected = (x_value, y_value);
+                } else if seen_idx == total - 1 {
+                    last_point = (x_value, y_value);
+                } else {
+                    let bucket = (((seen_idx - 1) as u128 * inner_buckets as u128)
+                        / inner_total as u128) as usize;
+                    if curr_bucket_idx != Some(bucket) {
+                        if !curr_bucket.is_empty() {
+                            let count = curr_bucket.len() as f64;
+                            flush_prev_bucket(
+                                &mut prev_selected,
+                                &mut prev_bucket,
+                                curr_sum_x / count,
+                                curr_sum_y / count,
+                                &mut out_x,
+                                &mut out_y,
+                            );
+                            std::mem::swap(&mut prev_bucket, &mut curr_bucket);
+                            curr_sum_x = 0.0;
+                            curr_sum_y = 0.0;
+                        }
+                        curr_bucket_idx = Some(bucket);
+                    }
+                    curr_bucket.push((x_value, y_value));
+                    curr_sum_x += x_value;
+                    curr_sum_y += y_value;
+                }
+                seen_idx += 1;
+            }
+        }
+        if !curr_bucket.is_empty() {
+            let count = curr_bucket.len() as f64;
+            flush_prev_bucket(
+                &mut prev_selected,
+                &mut prev_bucket,
+                curr_sum_x / count,
+                curr_sum_y / count,
+                &mut out_x,
+                &mut out_y,
+            );
+            std::mem::swap(&mut prev_bucket, &mut curr_bucket);
+        }
+        flush_prev_bucket(
+            &mut prev_selected,
+            &mut prev_bucket,
+            last_point.0,
+            last_point.1,
+            &mut out_x,
+            &mut out_y,
+        );
+        out_x.push(last_point.0);
+        out_y.push(last_point.1);
+        Ok(Some((out_x, out_y)))
     }
 
     /// Deterministically sample categorical labels and finite numeric values.
@@ -3227,8 +3383,9 @@ impl DatasetFrameStore {
     }
 
     /// Decode a bounded hierarchy without flattening values into UI JSON.
-    /// Hierarchies are not reservoir-sampled because dropping an ancestor can
-    /// change their meaning; oversized inputs fail explicitly.
+    /// When a hierarchy exceeds `MAX_DATASET_CHART_POINTS` (up to
+    /// `MAX_TREEMAP_SCAN_ROWS`), value-prioritized BFS sampling retains
+    /// `MAX_DATASET_CHART_POINTS` nodes while preserving every ancestor link.
     pub fn treemap_rows(
         &self,
         resource_id: &str,
@@ -3257,7 +3414,7 @@ impl DatasetFrameStore {
             let parent_column = string_col(parent_field)?;
             let value_column = NumericColumn::try_new(batch.column(value_index).as_ref())?;
             for row_index in 0..batch.num_rows() {
-                if rows.len() == MAX_DATASET_CHART_POINTS {
+                if rows.len() == MAX_TREEMAP_SCAN_ROWS {
                     return Err(DatasetFrameError::TooLarge);
                 }
                 let id = id_column.value_cow(row_index);
@@ -3279,7 +3436,54 @@ impl DatasetFrameStore {
                 });
             }
         }
-        Ok(Some(rows))
+        if rows.len() <= MAX_DATASET_CHART_POINTS {
+            return Ok(Some(rows));
+        }
+
+        // Hierarchy-preserving BFS sampling capped at MAX_DATASET_CHART_POINTS.
+        let ids: HashSet<&str> = rows.iter().map(|row| row.id.as_str()).collect();
+        let mut children: HashMap<Option<&str>, Vec<usize>> = HashMap::new();
+        for (index, row) in rows.iter().enumerate() {
+            let parent_key = row
+                .parent
+                .as_deref()
+                .filter(|parent_id| ids.contains(parent_id));
+            children.entry(parent_key).or_default().push(index);
+        }
+        for group in children.values_mut() {
+            group.sort_by(|&a, &b| {
+                rows[b]
+                    .value
+                    .total_cmp(&rows[a].value)
+                    .then_with(|| a.cmp(&b))
+            });
+        }
+
+        let mut sampled = Vec::with_capacity(MAX_DATASET_CHART_POINTS);
+        let mut visited = HashSet::with_capacity(MAX_DATASET_CHART_POINTS);
+        let mut queue = VecDeque::new();
+        if let Some(roots) = children.get(&None) {
+            for &idx in roots {
+                queue.push_back(idx);
+            }
+        }
+        while let Some(idx) = queue.pop_front() {
+            if sampled.len() >= MAX_DATASET_CHART_POINTS {
+                break;
+            }
+            if !visited.insert(idx) {
+                continue;
+            }
+            sampled.push(rows[idx].clone());
+            if let Some(child_indices) = children.get(&Some(rows[idx].id.as_str())) {
+                for &child_idx in child_indices {
+                    if !visited.contains(&child_idx) {
+                        queue.push_back(child_idx);
+                    }
+                }
+            }
+        }
+        Ok(Some(sampled))
     }
 
     pub fn clear(&mut self) {
@@ -4722,5 +4926,85 @@ mod tests {
             .decoded_batches(store.frames.get("events").unwrap())
             .unwrap();
         assert!(!Arc::ptr_eq(&cached_first, &cached_gen2));
+    }
+
+    #[test]
+    fn sample_xy_decimates_with_lttb_above_4096_and_treemap_samples_hierarchically() {
+        let count = 12_000_usize;
+        let xs = (0..count).map(|i| i as f64).collect::<Vec<_>>();
+        let ys = (0..count)
+            .map(|i| if i == 6_000 { 1_000.0 } else { (i as f64 * 0.01).sin() })
+            .collect::<Vec<_>>();
+        let batch = RecordBatch::try_from_iter(vec![
+            ("x", Arc::new(arrow_array::Float64Array::from(xs)) as ArrayRef),
+            ("y", Arc::new(arrow_array::Float64Array::from(ys)) as ArrayRef),
+        ])
+        .unwrap();
+        let mut payload = Vec::new();
+        let mut writer = StreamWriter::try_new(&mut payload, &batch.schema()).unwrap();
+        writer.write(&batch).unwrap();
+        writer.finish().unwrap();
+        let mut chart_frame = frame(1, 0, 1, &payload);
+        chart_frame.schema_fingerprint = "lttb-schema".into();
+        chart_frame.checksum = DatasetFrame::checksum(&chart_frame.payload);
+        let mut store = DatasetFrameStore::default();
+        assert!(store.ingest(chart_frame).unwrap());
+
+        // <= 4,096 stays reservoir-sampled
+        let (rx, ry) = store.sample_xy("events", "x", "y", 512).unwrap().unwrap();
+        assert_eq!((rx.len(), ry.len()), (512, 512));
+
+        // > 4,096 uses LTTB decimation preserving endpoints and the spike
+        let (dx, dy) = store.sample_xy("events", "x", "y", 5_000).unwrap().unwrap();
+        assert_eq!((dx.len(), dy.len()), (5_000, 5_000));
+        assert_eq!(dx.first().copied(), Some(0.0));
+        assert_eq!(dx.last().copied(), Some((count - 1) as f64));
+        assert!(dy.iter().any(|&v| (v - 1_000.0).abs() < 1e-6));
+
+        // Treemap > 4,096 rows preserves parent relationships and stays <= 4,096
+        let tree_count = 5_000_usize;
+        let ids = (0..tree_count).map(|i| format!("n{i}")).collect::<Vec<_>>();
+        let parents = (0..tree_count)
+            .map(|i| {
+                if i == 0 {
+                    None
+                } else {
+                    Some(format!("n{}", (i - 1) / 4))
+                }
+            })
+            .collect::<Vec<_>>();
+        let values = (0..tree_count)
+            .map(|i| (tree_count - i) as f64)
+            .collect::<Vec<_>>();
+        let tree_batch = RecordBatch::try_from_iter(vec![
+            ("id", Arc::new(StringArray::from(ids)) as ArrayRef),
+            ("parent", Arc::new(StringArray::from(parents)) as ArrayRef),
+            ("value", Arc::new(arrow_array::Float64Array::from(values)) as ArrayRef),
+        ])
+        .unwrap();
+        let mut tree_payload = Vec::new();
+        let mut tree_writer = StreamWriter::try_new(&mut tree_payload, &tree_batch.schema()).unwrap();
+        tree_writer.write(&tree_batch).unwrap();
+        tree_writer.finish().unwrap();
+        let mut tree_frame = frame(2, 0, 1, &tree_payload);
+        tree_frame.schema_fingerprint = "treemap-large".into();
+        tree_frame.checksum = DatasetFrame::checksum(&tree_frame.payload);
+        assert!(store.ingest(tree_frame).unwrap());
+
+        let sampled_tree = store
+            .treemap_rows("events", "id", "parent", "value")
+            .unwrap()
+            .unwrap();
+        assert_eq!(sampled_tree.len(), MAX_DATASET_CHART_POINTS);
+        let sampled_ids: HashSet<&str> = sampled_tree.iter().map(|r| r.id.as_str()).collect();
+        for row in &sampled_tree {
+            if let Some(parent) = &row.parent {
+                assert!(
+                    sampled_ids.contains(parent.as_str()),
+                    "parent {parent:?} of {} must be retained",
+                    row.id
+                );
+            }
+        }
     }
 }

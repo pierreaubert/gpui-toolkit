@@ -21974,6 +21974,13 @@ disposition = "direct"
 tests = ["crates/gpui-python-runtime/python/tests/test_audio.py", "crates/gpui-python-runtime/src/audio_stream.rs", "crates/gpui-audio-kit/src/audio/potentiometer.rs", "crates/gpui-audio-kit/src/audio/vertical_slider.rs", "crates/gpui-audio-kit/src/audio/volume_knob.rs"]
 
 [[capability]]
+id = "gpui-audio-kit.auralization"
+rust_path = "gpui_audio_kit::auralization::{AuralizationDeck,GardnerConvolver,HammersteinConfig,StereoImpulseSpec,measure_lufs_i,lufs_match_gain}"
+python_path = "gpui_toolkit.audio"
+disposition = "non-consumer"
+tests = ["crates/gpui-python-runtime/python/tests/test_audio.py", "crates/gpui-audio-kit/src/auralization.rs"]
+
+[[capability]]
 id = "gpui-toolkit.release-qa-snapshots"
 rust_path = "gpui_toolkit::ReleaseQaMatrix"
 python_path = "gpui_toolkit.reports.ReleaseQaMatrix"

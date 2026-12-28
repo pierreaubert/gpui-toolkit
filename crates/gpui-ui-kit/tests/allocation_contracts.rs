@@ -163,12 +163,12 @@ fn check_table_redraw_100_stays_within_budget() {
     }
 
     struct TableView {
-        rows: Vec<Row>,
+        rows: Arc<[Row]>,
     }
 
     impl Render for TableView {
         fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
-            Table::new("contract-table", self.rows.clone())
+            Table::with_shared_rows("contract-table", Arc::clone(&self.rows))
                 .columns(vec![
                     Column::new("id", "ID")
                         .width(px(60.0))
@@ -195,7 +195,7 @@ fn check_table_redraw_100_stays_within_budget() {
         app.set_global(I18nState::new());
     });
 
-    let rows: Vec<Row> = (0..100)
+    let rows: Arc<[Row]> = (0..100)
         .map(|id| Row {
             id_text: id.to_string().into(),
             name: format!("User {id:05}").into(),
@@ -230,8 +230,8 @@ fn check_table_redraw_100_stays_within_budget() {
             sample.count, sample.bytes, sample.reallocs
         );
     }
-    // Calibrated 2026-10-10 (debug): 19,260 calls / 9.09 MB warmed. Ratchet
-    // down as per-frame waste is removed; the count budget is the binding
-    // one (per-cell/per-row allocations), bytes have allocator headroom.
-    AllocationBudget::new("table-redraw-100-1x", 21_000, 12_000_000).assert_contains(sample);
+    // Calibrated 2026-12-28 (debug): sharing `Arc<[Row]>` via `Table::with_shared_rows`
+    // eliminates the per-frame `Vec<Row>` clone and `Arc::from` allocation
+    // compared to the 2026-10-10 baseline (19,260 calls / 9.09 MB).
+    AllocationBudget::new("table-redraw-100-1x", 20_500, 11_000_000).assert_contains(sample);
 }

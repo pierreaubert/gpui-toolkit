@@ -68,6 +68,20 @@ pub struct LayoutNode {
     pub offset: usize,
 }
 
+impl Drop for LayoutNode {
+    fn drop(&mut self) {
+        if self.children.is_empty() {
+            return;
+        }
+        let mut stack = std::mem::take(&mut self.children);
+        while let Some(mut node) = stack.pop() {
+            if !node.children.is_empty() {
+                stack.append(&mut node.children);
+            }
+        }
+    }
+}
+
 /// One bracket attribute: a flag or a key/value pair.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LayoutAttr {
@@ -165,7 +179,32 @@ mod tests {
         assert!(ids.contains("root"));
         assert!(ids.contains("mid"));
         assert!(ids.contains("leaf"));
-        // Avoid recursive Vec drop of the 1000-deep tree itself.
-        std::mem::forget(nodes);
+    }
+
+    #[test]
+    fn drop_deep_layout_node_does_not_overflow() {
+        let mut node = LayoutNode {
+            name: "B".to_owned(),
+            id: Some("leaf".to_owned()),
+            modifier: None,
+            payload: Some("Go".to_owned()),
+            attrs: Vec::new(),
+            repeat: 1,
+            children: Vec::new(),
+            offset: 0,
+        };
+        for _ in 0..10_000 {
+            node = LayoutNode {
+                name: "V".to_owned(),
+                id: None,
+                modifier: None,
+                payload: None,
+                attrs: Vec::new(),
+                repeat: 1,
+                children: vec![node],
+                offset: 0,
+            };
+        }
+        drop(node);
     }
 }

@@ -7,8 +7,10 @@
 mod imp {
     use gpui::{App, AppContext, WindowOptions};
     use gpui_showcase::Showcase;
+    use gpui_ui_kit::accessibility::AccessibilityTree;
     use gpui_ui_kit::i18n::I18nState;
     use gpui_ui_kit::theme::{ThemeState, ThemeVariant};
+    use gpui_ui_kit::DesignSystemState;
 
     #[unsafe(no_mangle)]
     pub fn android_main(app: android_activity::AndroidApp) {
@@ -29,6 +31,8 @@ mod imp {
             gpui_android::run_android_app(app, |cx: &mut App| {
                 log::info!("Application::run callback: opening showcase");
                 cx.set_global(ThemeState::with_variant(ThemeVariant::Dark));
+                cx.set_global(DesignSystemState::new());
+                cx.set_global(AccessibilityTree::new());
                 cx.set_global(I18nState::new());
 
                 let result = cx.open_window(

@@ -446,3 +446,86 @@ fn test_walk_line_ranges_empty() {
     let count = crate::walk_line_ranges(&prepared, 100.0, &profile, |_line| {});
     assert_eq!(count, 0);
 }
+
+#[test]
+fn mixed_rtl_ltr_line_reorders_visual_runs() {
+    let measure = TestMeasure;
+    let profile = EngineProfile::default();
+    let options = PrepareOptions::default();
+
+    // LTR paragraph with an embedded multi-word Arabic RTL span.
+    let ltr_mixed = prepare_with_segments("Hello مرحبا بالعالم world", &measure, &profile, &options);
+    assert!(ltr_mixed.segment_bidi_levels().is_some());
+    assert_eq!(ltr_mixed.paragraph_bidi_level(), 0);
+    let visual = crate::layout_visual_lines(&ltr_mixed, 10_000.0, 20.0, &profile);
+    assert_eq!(visual.line_count, 1);
+    assert_eq!(visual.lines[0].line.text, "Hello مرحبا بالعالم world");
+    let run_texts: Vec<&str> = visual.lines[0]
+        .visual_runs
+        .iter()
+        .map(|run| run.text.as_ref())
+        .collect();
+    assert_eq!(
+        run_texts,
+        vec!["Hello", " ", "بالعالم", " ", "مرحبا", " ", "world"]
+    );
+    assert!(!visual.lines[0].visual_runs[0].is_rtl());
+    assert!(visual.lines[0].visual_runs[2].is_rtl());
+    assert!(visual.lines[0].visual_runs[4].is_rtl());
+
+    // RTL paragraph (Hebrew) with an embedded multi-word LTR span: the RTL
+    // words reverse around the nested LTR phrase while the LTR phrase keeps
+    // its internal left-to-right order.
+    let rtl_mixed = prepare_with_segments("שלום hello world עולם", &measure, &profile, &options);
+    assert_eq!(rtl_mixed.paragraph_bidi_level(), 1);
+    let rtl_visual = crate::layout_visual_lines(&rtl_mixed, 10_000.0, 20.0, &profile);
+    assert_eq!(rtl_visual.line_count, 1);
+    assert_eq!(rtl_visual.lines[0].line.text, "שלום hello world עולם");
+    let rtl_run_texts: Vec<&str> = rtl_visual.lines[0]
+        .visual_runs
+        .iter()
+        .map(|run| run.text.as_ref())
+        .collect();
+    assert_eq!(
+        rtl_run_texts,
+        vec!["עולם", " ", "hello", " ", "world", " ", "שלום"]
+    );
+    assert_eq!(
+        rtl_visual.lines[0].visual_text(),
+        "עולם hello world שלום"
+    );
+
+    // Pure ASCII keeps `segment_bidi_levels() == None` and logical run order.
+    let ascii = prepare_with_segments("alpha beta gamma", &measure, &profile, &options);
+    assert!(ascii.segment_bidi_levels().is_none());
+    let ascii_visual = crate::layout_visual_lines(&ascii, 10_000.0, 20.0, &profile);
+    assert_eq!(ascii_visual.lines[0].visual_text(), "alpha beta gamma");
+}
+
+#[test]
+fn multi_paragraph_rule_l1_uses_per_line_paragraph_base_level() {
+    let measure = TestMeasure;
+    let profile = EngineProfile::default();
+    let options = PrepareOptions {
+        white_space: WhiteSpaceMode::PreWrap,
+    };
+
+    let prepared = prepare_with_segments("LTR line   \nשלום   ", &measure, &profile, &options);
+    let visual = crate::layout_visual_lines(&prepared, 10_000.0, 20.0, &profile);
+    assert_eq!(visual.line_count, 2);
+
+    // Line 0 belongs to the LTR paragraph (base level 0): trailing spaces stay level 0.
+    assert_eq!(prepared.paragraph_bidi_level_for_line(&visual.lines[0].line), 0);
+    let line0_last = visual.lines[0].visual_runs.last().unwrap();
+    assert_eq!(line0_last.text, "   ");
+    assert_eq!(line0_last.bidi_level, 0);
+
+    // Line 1 belongs to the RTL paragraph (base level 1): trailing spaces reset
+    // to RTL level 1 and sit on the visual left of the RTL word.
+    assert_eq!(prepared.paragraph_bidi_level_for_line(&visual.lines[1].line), 1);
+    let line1_first = visual.lines[1].visual_runs.first().unwrap();
+    assert_eq!(line1_first.text, "   ");
+    assert_eq!(line1_first.bidi_level, 1);
+    assert_eq!(visual.lines[1].visual_runs[1].text, "שלום");
+    assert_eq!(visual.lines[1].visual_text(), "   שלום");
+}

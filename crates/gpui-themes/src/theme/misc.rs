@@ -1,4 +1,4 @@
-pub use gpui_ui_kit::Color;
+pub use super::Color;
 
 /// Current version for shareable community theme bundles.
 pub const COMMUNITY_THEME_SCHEMA_VERSION: u32 = 1;

@@ -1941,7 +1941,7 @@ mod tests {
         let csd = sample_csd();
         let csd_svg = csd.to_svg().expect("csd svg");
         assert_eq!(csd_svg, csd.to_svg().unwrap());
-        assert!(csd_svg.contains("<path "));
+        assert!(csd_svg.contains("<polyline "));
         assert!(csd_svg.contains("CSD Decay"));
 
         let wavelet = sample_wavelet();

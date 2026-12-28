@@ -1,5 +1,11 @@
 # Code Connect Mappings — SOTF gpui-toolkit
 
+Canonical release-QA mapping contract: [`figma/CODE_CONNECT_MAPPINGS.md`](../../figma/CODE_CONNECT_MAPPINGS.md) (`gpui-toolkit-figma-code-connect-mappings`).
+Design token and translation rules: [`crates/figma/DESIGN_SYSTEM_RULES.md`](./DESIGN_SYSTEM_RULES.md).
+
+This companion document records the Figma node IDs and Code Connect Rust builder
+snippets for the component sets indexed in `figma/CODE_CONNECT_MAPPINGS.md`.
+
 Figma file: https://www.figma.com/design/c7bS9PCykhmP2pjpaT0zKu
 File key: `c7bS9PCykhmP2pjpaT0zKu`
 

@@ -375,3 +375,164 @@ fn billboard_label_opts_default_off() {
     assert!(enabled.billboard_labels);
     assert_eq!(enabled.label_size_px, 14.0);
 }
+
+#[test]
+fn camera_matrices_and_orbit_controls_extracted_from_gpu3d() {
+    let camera = Camera3D::default();
+    let view = camera.view_matrix();
+    let proj = camera.projection_matrix();
+    assert!(!view.to_cols_array().iter().any(|x| x.is_nan()));
+    assert!(!proj.to_cols_array().iter().any(|x| x.is_nan()));
+
+    let mut controls = OrbitControls::default();
+    let initial_pos = controls.camera_position();
+    controls.rotate(1.0, 0.5);
+    assert!((initial_pos - controls.camera_position()).length() > 0.01);
+    controls.reset();
+    assert!((initial_pos - controls.camera_position()).length() < 0.001);
+
+    let initial_distance = controls.distance;
+    controls.zoom(0.5);
+    assert!(controls.distance < initial_distance);
+    controls.zoom(-0.5);
+    assert!(controls.distance > initial_distance * 0.9);
+
+    controls.rotate(0.0, 1000.0);
+    assert!(controls.elevation <= controls.max_elevation);
+    controls.rotate(0.0, -2000.0);
+    assert!(controls.elevation >= controls.min_elevation);
+
+    let mut zero_cam = Camera3D::default();
+    zero_cam.aspect = 0.0;
+    let zero_proj = zero_cam.projection_matrix();
+    assert!(!zero_proj.to_cols_array().iter().any(|x| x.is_nan()));
+    zero_cam.position = Vec3::new(1.0, 1.0, 1.0);
+    zero_cam.target = Vec3::new(1.0, 1.0, 1.0);
+    let fwd = zero_cam.forward();
+    assert!(fwd.is_finite());
+    assert!(fwd.length() > 0.0);
+}
+
+#[test]
+fn top_down_xz_and_zoom_projection_extracted_from_gpu3d() {
+    let mut camera = Camera3D::new();
+    camera.position = Vec3::new(0.0, 10.0, 0.0);
+    camera.target = Vec3::ZERO;
+    camera.up = Vec3::new(0.0, 0.0, -1.0);
+
+    let width = 1000.0;
+    let height = 1000.0;
+    for corner in [
+        Vec3::new(-1.0, 0.5, -1.0),
+        Vec3::new(1.0, 0.5, -1.0),
+        Vec3::new(1.0, 0.5, 1.0),
+        Vec3::new(-1.0, 0.5, 1.0),
+    ] {
+        let s = camera.project_to_screen(corner, width, height).unwrap();
+        assert!(s.x >= 0.0 && s.x <= width);
+        assert!(s.y >= 0.0 && s.y <= height);
+    }
+    let center = camera
+        .project_to_screen(Vec3::new(0.0, 0.5, 0.0), width, height)
+        .unwrap();
+    assert!((center.x - 500.0).abs() < 1.0);
+    assert!((center.y - 500.0).abs() < 1.0);
+
+    let mut zoom_cam = Camera3D::new();
+    zoom_cam.target = Vec3::ZERO;
+    zoom_cam.up = Vec3::Y;
+    zoom_cam.fov = 45.0_f32.to_radians();
+    zoom_cam.aspect = 1.0;
+    zoom_cam.position = Vec3::new(0.0, 0.0, 10.0);
+    let p1 = zoom_cam
+        .project_to_screen(Vec3::new(1.0, 0.0, 0.0), 800.0, 800.0)
+        .unwrap();
+    zoom_cam.position = Vec3::new(0.0, 0.0, 5.0);
+    let p2 = zoom_cam
+        .project_to_screen(Vec3::new(1.0, 0.0, 0.0), 800.0, 800.0)
+        .unwrap();
+    let ratio = (p2.x - 400.0) / (p1.x - 400.0);
+    assert!((ratio - 2.0).abs() < 0.1);
+}
+
+#[test]
+fn surface_data_and_config_extracted_from_gpu3d() {
+    use d3rs::gpu3d::{Colormap, SurfaceMesh, SurfacePlotType};
+
+    let data = SurfaceData::from_function((-1.0, 1.0), (-1.0, 1.0), 10, 10, |x, y| x * x + y * y);
+    assert_eq!(data.x_count(), 10);
+    assert_eq!(data.y_count(), 10);
+    assert!(data.z_min >= 0.0 && data.z_max <= 2.0);
+
+    let log_data = SurfaceData::from_function((10.0, 1000.0), (0.0, 1.0), 3, 2, |_, _| 0.0)
+        .with_log_x(true)
+        .with_z_range(10.0, 1000.0)
+        .with_log_z(true);
+    assert!((log_data.normalize_x(10.0) + 1.0).abs() < 0.01);
+    assert!((log_data.normalize_x(100.0) - 0.0).abs() < 0.01);
+    assert!((log_data.normalize_z(100.0) - 0.5).abs() < 0.01);
+
+    let non_pos = SurfaceData::from_function((-10.0, 10.0), (-10.0, 10.0), 3, 3, |_, _| 0.0)
+        .with_log_x(true)
+        .with_log_y(true);
+    assert!(non_pos.normalize_x(0.0).is_finite());
+    assert!(non_pos.normalize_y(0.0).is_finite());
+
+    let single = SurfaceData::from_function((0.0, 10.0), (0.0, 10.0), 1, 5, |_, _| 1.0);
+    assert_eq!(single.x_count(), 1);
+    assert_eq!(single.y_count(), 5);
+
+    let cfg = Surface3DConfig::new()
+        .colormap(Colormap::Plasma)
+        .wireframe(true)
+        .ambient(1.5)
+        .msaa_samples(3)
+        .isoline_step(0.0)
+        .isoline_width_px(0.0)
+        .isoline_opacity(2.0)
+        .isoline_color(-1.0, 0.5, 2.0);
+    assert_eq!(cfg.colormap, Colormap::Plasma);
+    assert!(cfg.wireframe);
+    assert!((cfg.ambient - 1.0).abs() < 0.01);
+    assert_eq!(cfg.msaa_samples, 4);
+    assert_eq!(cfg.isoline_step, 0.001);
+    assert_eq!(cfg.isoline_width_px, 0.25);
+    assert_eq!(cfg.isoline_opacity, 1.0);
+    assert_eq!(cfg.isoline_color, [0.0, 0.5, 1.0]);
+
+    let mesh = SurfaceMesh::from_data(&data, SurfacePlotType::Cartesian);
+    assert_eq!(mesh.vertex_count, 100);
+    assert_eq!(mesh.index_count, 9 * 9 * 6);
+    assert_eq!(mesh.x_count, 10);
+    assert_eq!(mesh.y_count, 10);
+
+    let empty = SurfaceMesh::from_data(
+        &SurfaceData::from_grid(vec![0.0], vec![0.0], vec![vec![0.0]]),
+        SurfacePlotType::Cartesian,
+    );
+    assert!(empty.is_empty());
+}
+
+#[test]
+fn lines3d_and_sphere_gallery_configs_extracted_to_integration_tests() {
+    use d3rs::gpu3d::{Lines3DScene, Lines3DState};
+    use d3rs::sphere_gallery::{Projection as GalleryProjection, SphereGalleryConfig, SphereMeshConfig};
+
+    let mut state = Lines3DState::new(5.0, 90.0, 30.0);
+    assert!((state.controls.distance - 5.0).abs() < 1e-5);
+    let before = state.camera.position;
+    state.controls.azimuth += 0.5;
+    state.update_camera();
+    assert!((state.camera.position - before).length() > 1e-3);
+
+    let scene = Lines3DScene::default();
+    assert!(scene.lines.is_empty());
+    assert!(scene.polygons.is_empty());
+
+    assert!(!GalleryProjection::ALL.is_empty());
+    let mesh_cfg = SphereMeshConfig::default();
+    assert!(mesh_cfg.apex_height >= 0.0);
+    let gallery_cfg = SphereGalleryConfig::new(5, 4);
+    assert_eq!(gallery_cfg.cols, 5);
+    assert_eq!(gallery_cfg.rows, 4);
+}

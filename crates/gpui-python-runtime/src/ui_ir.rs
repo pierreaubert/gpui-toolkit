@@ -150,6 +150,10 @@ pub struct PythonAppIr {
     /// Initial foreground tick cadence in seconds, when the app needs one.
     #[serde(default)]
     pub tick_interval: Option<f64>,
+    /// Whether window closure should dispatch `close_requested` to Python even
+    /// when no background jobs are running (for unsaved non-job state).
+    #[serde(default)]
+    pub close_guard: bool,
     #[serde(default)]
     pub sections: Vec<UiSection>,
 }
@@ -1641,10 +1645,8 @@ impl UiNode {
             });
         }
         match self {
-            Self::Vstack(_)
-            | Self::Hstack(_)
-            | Self::Wrap(_)
-            | Self::Card(_)
+            Self::Vstack(node) | Self::Hstack(node) | Self::Wrap(node) => node.validate_self(),
+            Self::Card(_)
             | Self::Center(_)
             | Self::VisuallyHidden(_)
             | Self::Layer(_) => Ok(()),
@@ -2969,6 +2971,7 @@ impl UiNode {
     fn validate_inner(&self) -> Result<(), UiIrError> {
         match self {
             Self::Vstack(node) | Self::Hstack(node) | Self::Wrap(node) => {
+                node.validate_self()?;
                 for child in &node.children {
                     child.validate()?;
                 }
@@ -3120,6 +3123,46 @@ pub struct StackNode {
     pub gap: Option<f32>,
     pub width: Option<f32>,
     pub height: Option<f32>,
+    #[serde(default)]
+    pub padding: Option<f32>,
+    #[serde(default)]
+    pub background: Option<String>,
+    #[serde(default)]
+    pub border_color: Option<String>,
+    #[serde(default)]
+    pub border_width: Option<f32>,
+    #[serde(default)]
+    pub corner_radius: Option<f32>,
+    #[serde(default)]
+    pub flex_grow: Option<f32>,
+}
+
+impl StackNode {
+    fn validate_self(&self) -> Result<(), UiIrError> {
+        for (name, value) in [
+            ("padding", self.padding),
+            ("border_width", self.border_width),
+            ("corner_radius", self.corner_radius),
+            ("flex_grow", self.flex_grow),
+        ] {
+            if value.is_some_and(|v| !v.is_finite() || v < 0.0) {
+                return Err(UiIrError::InvalidPatch {
+                    message: format!("stack {name} must be finite and non-negative"),
+                });
+            }
+        }
+        for (name, color) in [
+            ("background", &self.background),
+            ("border_color", &self.border_color),
+        ] {
+            if color.as_ref().is_some_and(|value| value.trim().is_empty()) {
+                return Err(UiIrError::InvalidPatch {
+                    message: format!("stack {name} must not be empty"),
+                });
+            }
+        }
+        Ok(())
+    }
 }
 
 fn default_grid_columns() -> u32 {
@@ -7498,6 +7541,7 @@ mod tests {
             miniapp: None,
             serial_reducer: false,
             tick_interval: None,
+            close_guard: false,
             sections: vec![make_section("s1", 4_999), make_section("s2", 4_999)],
         };
         at_limit
@@ -10330,5 +10374,75 @@ mod tests {
             report.touched_table_ptrs.contains(&table_ptr),
             "empty-string table IDs are cached by AnonPtr in PythonIrShowcase and must report touched_table_ptrs on row Set"
         );
+    }
+
+    #[test]
+    fn stack_node_styling_fields_and_close_guard_preserve_v1_compatibility() {
+        let legacy: PythonAppIr = serde_json::from_value(serde_json::json!({
+            "schema_version": 1,
+            "title": "Legacy",
+            "sections": [{
+                "id": "main",
+                "label": "Main",
+                "content": {
+                    "kind": "vstack",
+                    "gap": 8.0,
+                    "children": [{"kind": "text", "text": "hello"}]
+                }
+            }]
+        }))
+        .unwrap();
+        legacy.validate().unwrap();
+        assert!(!legacy.close_guard);
+        let UiNode::Vstack(stack) = &legacy.sections[0].content else {
+            panic!("expected vstack");
+        };
+        assert_eq!(stack.padding, None);
+        assert_eq!(stack.background, None);
+        assert_eq!(stack.border_color, None);
+        assert_eq!(stack.border_width, None);
+        assert_eq!(stack.corner_radius, None);
+        assert_eq!(stack.flex_grow, None);
+
+        let styled: PythonAppIr = serde_json::from_value(serde_json::json!({
+            "schema_version": 1,
+            "title": "Styled",
+            "close_guard": true,
+            "sections": [{
+                "id": "main",
+                "label": "Main",
+                "content": {
+                    "kind": "hstack",
+                    "id": "box",
+                    "gap": 12.0,
+                    "padding": 16.0,
+                    "background": "#1e293b",
+                    "border_color": "#475569",
+                    "border_width": 1.5,
+                    "corner_radius": 8.0,
+                    "flex_grow": 1.0,
+                    "children": []
+                }
+            }]
+        }))
+        .unwrap();
+        styled.validate().unwrap();
+        assert!(styled.close_guard);
+        let UiNode::Hstack(styled_stack) = &styled.sections[0].content else {
+            panic!("expected hstack");
+        };
+        assert_eq!(styled_stack.padding, Some(16.0));
+        assert_eq!(styled_stack.background.as_deref(), Some("#1e293b"));
+        assert_eq!(styled_stack.border_color.as_deref(), Some("#475569"));
+        assert_eq!(styled_stack.border_width, Some(1.5));
+        assert_eq!(styled_stack.corner_radius, Some(8.0));
+        assert_eq!(styled_stack.flex_grow, Some(1.0));
+
+        let invalid = app_with_content(serde_json::json!({
+            "kind": "vstack",
+            "padding": -4.0,
+            "children": []
+        }));
+        assert!(invalid.validate().is_err());
     }
 }

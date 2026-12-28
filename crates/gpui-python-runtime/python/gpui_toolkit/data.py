@@ -8,8 +8,9 @@ Arrow adapters are discovered only when callers use them.
 from __future__ import annotations
 
 import struct
+import sys
 
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from contextlib import AbstractContextManager
 from dataclasses import dataclass, field as dataclass_field
 from hashlib import sha256
@@ -370,7 +371,242 @@ _IPC_TYPE_FLOATING_POINT = 3
 _IPC_TYPE_UTF8 = 5
 _IPC_TYPE_BOOL = 6
 
+_IPC_FLOATING_POINT_SINGLE = 1
 _IPC_FLOATING_POINT_DOUBLE = 2
+
+
+class _ContiguousBufferColumn(Sequence[Any]):
+    """Zero-copy wrapper around a 1D C-contiguous little-endian numeric buffer."""
+
+    __slots__ = (
+        "_view",
+        "_raw_bytes",
+        "_struct_fmt",
+        "_length",
+        "logical_type",
+        "ipc_type_id",
+        "ipc_type_slots",
+    )
+
+    def __init__(
+        self,
+        *,
+        view: memoryview | None,
+        raw_bytes: bytes | None,
+        struct_fmt: str,
+        length: int,
+        logical_type: str,
+        ipc_type_id: int,
+        ipc_type_slots: list[tuple[int, bytes]],
+    ) -> None:
+        self._view = view
+        self._raw_bytes = raw_bytes
+        self._struct_fmt = struct_fmt
+        self._length = length
+        self.logical_type = logical_type
+        self.ipc_type_id = ipc_type_id
+        self.ipc_type_slots = ipc_type_slots
+
+    def __len__(self) -> int:
+        return self._length
+
+    def __getitem__(self, index: int | slice) -> Any:  # type: ignore[override]
+        if isinstance(index, slice):
+            if self._view is not None:
+                return tuple(self._view[index])
+            indices = range(*index.indices(self._length))
+            return tuple(self[i] for i in indices)
+        if index < 0:
+            index += self._length
+        if not 0 <= index < self._length:
+            raise IndexError("buffer column index out of range")
+        if self._view is not None:
+            return self._view[index]
+        assert self._raw_bytes is not None
+        stride = struct.calcsize(self._struct_fmt)
+        offset = index * stride
+        return struct.unpack_from(self._struct_fmt, self._raw_bytes, offset)[0]
+
+    def __iter__(self) -> Iterator[Any]:
+        if self._view is not None:
+            return iter(self._view)
+        assert self._raw_bytes is not None
+        return (item[0] for item in struct.iter_unpack(self._struct_fmt, self._raw_bytes))
+
+    def tobytes(self) -> bytes:
+        if self._view is not None:
+            return self._view.cast("B").tobytes()
+        assert self._raw_bytes is not None
+        return self._raw_bytes
+
+
+def _buffer_spec_from_format(
+    fmt: str, itemsize: int
+) -> tuple[str, str, int, list[tuple[int, bytes]]] | None:
+    little = sys.byteorder == "little"
+    if fmt == "<d" or (little and fmt == "d"):
+        if itemsize == 8:
+            return (
+                "<d",
+                "float64",
+                _IPC_TYPE_FLOATING_POINT,
+                [(0, struct.pack("<h", _IPC_FLOATING_POINT_DOUBLE))],
+            )
+    elif fmt == "<f" or (little and fmt == "f"):
+        if itemsize == 4:
+            return (
+                "<f",
+                "float64",
+                _IPC_TYPE_FLOATING_POINT,
+                [(0, struct.pack("<h", _IPC_FLOATING_POINT_SINGLE))],
+            )
+    elif fmt in {"<q", "<l"} or (little and fmt in {"q", "l"}):
+        if itemsize in {4, 8}:
+            return (
+                "<q" if itemsize == 8 else "<i",
+                "int64",
+                _IPC_TYPE_INT,
+                [(0, struct.pack("<i", itemsize * 8)), (1, b"\x01")],
+            )
+    elif fmt in {"<Q", "<L"} or (little and fmt in {"Q", "L"}):
+        if itemsize in {4, 8}:
+            return (
+                "<Q" if itemsize == 8 else "<I",
+                "int64",
+                _IPC_TYPE_INT,
+                [(0, struct.pack("<i", itemsize * 8)), (1, b"\x00")],
+            )
+    elif fmt == "<i" or (little and fmt == "i"):
+        if itemsize == 4:
+            return (
+                "<i",
+                "int64",
+                _IPC_TYPE_INT,
+                [(0, struct.pack("<i", 32)), (1, b"\x01")],
+            )
+    elif fmt == "<I" or (little and fmt == "I"):
+        if itemsize == 4:
+            return (
+                "<I",
+                "int64",
+                _IPC_TYPE_INT,
+                [(0, struct.pack("<i", 32)), (1, b"\x00")],
+            )
+    elif fmt == "<h" or (little and fmt == "h"):
+        if itemsize == 2:
+            return (
+                "<h",
+                "int64",
+                _IPC_TYPE_INT,
+                [(0, struct.pack("<i", 16)), (1, b"\x01")],
+            )
+    elif fmt == "<H" or (little and fmt == "H"):
+        if itemsize == 2:
+            return (
+                "<H",
+                "int64",
+                _IPC_TYPE_INT,
+                [(0, struct.pack("<i", 16)), (1, b"\x00")],
+            )
+    elif fmt == "b" and itemsize == 1:
+        return ("<b", "int64", _IPC_TYPE_INT, [(0, struct.pack("<i", 8)), (1, b"\x01")])
+    elif fmt == "B" and itemsize == 1:
+        return ("<B", "int64", _IPC_TYPE_INT, [(0, struct.pack("<i", 8)), (1, b"\x00")])
+    return None
+
+
+def _buffer_spec_from_dtype_name(
+    dtype_name: str,
+) -> tuple[str, int, str, int, list[tuple[int, bytes]]] | None:
+    name = dtype_name.strip().lower()
+    little = sys.byteorder == "little"
+    if name in {"<f8", "f64", "f64le"} or (little and name == "float64"):
+        return ("<d", 8, "float64", _IPC_TYPE_FLOATING_POINT, [(0, struct.pack("<h", _IPC_FLOATING_POINT_DOUBLE))])
+    if name in {"<f4", "f32", "f32le"} or (little and name == "float32"):
+        return ("<f", 4, "float64", _IPC_TYPE_FLOATING_POINT, [(0, struct.pack("<h", _IPC_FLOATING_POINT_SINGLE))])
+    if name in {"<i8", "i64", "i64le"} or (little and name == "int64"):
+        return ("<q", 8, "int64", _IPC_TYPE_INT, [(0, struct.pack("<i", 64)), (1, b"\x01")])
+    if name in {"<u8", "u64", "u64le"} or (little and name == "uint64"):
+        return ("<Q", 8, "int64", _IPC_TYPE_INT, [(0, struct.pack("<i", 64)), (1, b"\x00")])
+    if name in {"<i4", "i32", "i32le"} or (little and name == "int32"):
+        return ("<i", 4, "int64", _IPC_TYPE_INT, [(0, struct.pack("<i", 32)), (1, b"\x01")])
+    if name in {"<u4", "u32", "u32le"} or (little and name == "uint32"):
+        return ("<I", 4, "int64", _IPC_TYPE_INT, [(0, struct.pack("<i", 32)), (1, b"\x00")])
+    if name in {"<i2", "i16", "i16le"} or (little and name == "int16"):
+        return ("<h", 2, "int64", _IPC_TYPE_INT, [(0, struct.pack("<i", 16)), (1, b"\x01")])
+    if name in {"<u2", "u16", "u16le"} or (little and name == "uint16"):
+        return ("<H", 2, "int64", _IPC_TYPE_INT, [(0, struct.pack("<i", 16)), (1, b"\x00")])
+    if name in {"|i1", "i8", "int8"}:
+        return ("<b", 1, "int64", _IPC_TYPE_INT, [(0, struct.pack("<i", 8)), (1, b"\x01")])
+    if name in {"|u1", "u8", "uint8"}:
+        return ("<B", 1, "int64", _IPC_TYPE_INT, [(0, struct.pack("<i", 8)), (1, b"\x00")])
+    return None
+
+
+def _try_extract_buffer_column(values: Any) -> _ContiguousBufferColumn | None:
+    if isinstance(values, _ContiguousBufferColumn):
+        return values
+    if isinstance(values, (str, bytes, bytearray, list, tuple, Mapping, Categorical)):
+        return None
+    candidate = values
+    if hasattr(values, "to_numpy"):
+        try:
+            candidate = values.to_numpy(zero_copy_only=True)
+        except TypeError:
+            try:
+                candidate = values.to_numpy()
+            except Exception:
+                candidate = values
+        except Exception:
+            candidate = values
+    view: memoryview | None = None
+    if isinstance(candidate, memoryview):
+        view = candidate
+    else:
+        try:
+            view = memoryview(candidate)
+        except TypeError:
+            view = None
+    if view is not None:
+        if view.ndim != 1 or not view.c_contiguous:
+            return None
+        # Raw byte buffers without explicit numeric dtype stay plain bytes/tuples unless typed.
+        if view.format == "B" and isinstance(candidate, (bytes, bytearray)):
+            return None
+        spec = _buffer_spec_from_format(view.format, view.itemsize)
+        if spec is None:
+            return None
+        struct_fmt, logical_type, ipc_type_id, ipc_type_slots = spec
+        return _ContiguousBufferColumn(
+            view=view,
+            raw_bytes=None,
+            struct_fmt=struct_fmt,
+            length=len(view),
+            logical_type=logical_type,
+            ipc_type_id=ipc_type_id,
+            ipc_type_slots=ipc_type_slots,
+        )
+    if hasattr(candidate, "tobytes") and hasattr(candidate, "dtype"):
+        flags = getattr(candidate, "flags", None)
+        is_contiguous = bool(
+            getattr(candidate, "c_contiguous", getattr(flags, "c_contiguous", False))
+        )
+        if is_contiguous:
+            spec2 = _buffer_spec_from_dtype_name(str(candidate.dtype))
+            if spec2 is not None:
+                struct_fmt, itemsize, logical_type, ipc_type_id, ipc_type_slots = spec2
+                raw = bytes(candidate.tobytes())
+                if len(raw) % itemsize == 0:
+                    return _ContiguousBufferColumn(
+                        view=None,
+                        raw_bytes=raw,
+                        struct_fmt=struct_fmt,
+                        length=len(raw) // itemsize,
+                        logical_type=logical_type,
+                        ipc_type_id=ipc_type_id,
+                        ipc_type_slots=ipc_type_slots,
+                    )
+    return None
 
 
 class _IpcFlatBuilder:
@@ -537,6 +773,13 @@ def _ipc_encode_column(
         f"built-in dataset transport does not support logical type {logical!r} "
         f"in column {name!r}; install pyarrow for nested or temporal values"
     )
+    if isinstance(values, _ContiguousBufferColumn):
+        return (
+            values.ipc_type_id,
+            values.ipc_type_slots,
+            [b"", values.tobytes()],
+            0,
+        )
     if logical == "null":
         return _IPC_TYPE_NULL, [], [], len(values)
     if logical == "bool":
@@ -740,6 +983,28 @@ def _builtin_dataset_arrow_ipc(
     )
 
 
+def _arrow_type_to_logical(arrow_type: Any, pa: Any) -> str:
+    if pa.types.is_null(arrow_type):
+        return "null"
+    if pa.types.is_boolean(arrow_type):
+        return "bool"
+    if pa.types.is_integer(arrow_type):
+        return "int64"
+    if pa.types.is_floating(arrow_type):
+        return "float64"
+    if pa.types.is_string(arrow_type) or pa.types.is_large_string(arrow_type):
+        return "utf8"
+    if pa.types.is_dictionary(arrow_type):
+        return "dictionary"
+    if pa.types.is_struct(arrow_type):
+        return "struct"
+    if pa.types.is_list(arrow_type) or pa.types.is_large_list(arrow_type):
+        return "list"
+    if pa.types.is_temporal(arrow_type):
+        return "temporal"
+    return "opaque"
+
+
 class Dataset:
     """Mutable, revisioned columnar data with immutable declarations around it."""
 
@@ -751,6 +1016,11 @@ class Dataset:
             raise DataError("dataset id must be non-empty")
         self._categorical_fields = {name for name, values in columns.items() if isinstance(values, Categorical)}
         self._columns = self._normalize_columns(columns)
+        self._arrow_table: Any = None
+        self._arrow_ipc_bytes: bytes | None = None
+        self._arrow_schema: tuple[str, ...] | None = None
+        self._arrow_column_types: dict[str, str] | None = None
+        self._arrow_row_count = 0
         self.key = key
         if key is not None:
             self._validate_fields((key,))
@@ -758,6 +1028,39 @@ class Dataset:
         self.generation = 1
         self._closed = False
         self._listeners: list[Any] = []
+
+    @classmethod
+    def _from_arrow_backing(
+        cls,
+        *,
+        schema: tuple[str, ...],
+        column_types: dict[str, str],
+        row_count: int,
+        arrow_table: Any = None,
+        arrow_ipc_bytes: bytes | None = None,
+        key: str | None = None,
+        id: str | None = None,
+    ) -> "Dataset":
+        if not schema:
+            raise SchemaError("dataset requires at least one column")
+        instance = cls.__new__(cls)
+        instance.id = id or f"dataset-{uuid4().hex}"
+        if not instance.id.strip():
+            raise DataError("dataset id must be non-empty")
+        instance._categorical_fields = {
+            name for name, kind in column_types.items() if kind == "dictionary"
+        }
+        instance._columns = {}
+        instance._arrow_table = arrow_table
+        instance._arrow_ipc_bytes = arrow_ipc_bytes
+        instance._arrow_schema = schema
+        instance._arrow_column_types = dict(column_types)
+        instance._arrow_row_count = int(row_count)
+        instance.key = key
+        instance.generation = 1
+        instance._closed = False
+        instance._listeners = []
+        return instance
 
     @classmethod
     def from_mapping(cls, columns: Mapping[str, Sequence[Any]], *, key: str | None = None, id: str | None = None) -> "Dataset":
@@ -775,12 +1078,78 @@ class Dataset:
 
     @classmethod
     def from_pandas(cls, frame: Any, *, key: str | None = None, id: str | None = None) -> "Dataset":
+        if not isinstance(frame, Mapping) and hasattr(frame, "columns") and hasattr(frame, "__getitem__"):
+            try:
+                import pyarrow as pa  # type: ignore[import-not-found]
+            except ImportError:
+                pa = None
+            if pa is not None and hasattr(frame, "dtypes"):
+                try:
+                    arrow_table = pa.Table.from_pandas(frame, preserve_index=False)
+                except (TypeError, ValueError, pa.ArrowException):
+                    pass
+                else:
+                    return cls.from_arrow(arrow_table, key=key, id=id)
+            try:
+                column_names = [str(name) for name in frame.columns]
+            except TypeError:
+                column_names = []
+            if column_names:
+                extracted: dict[str, Any] = {}
+                can_extract = True
+                for name in column_names:
+                    column = frame[name]
+                    buffered = _try_extract_buffer_column(column)
+                    if buffered is not None:
+                        extracted[name] = buffered
+                    elif hasattr(column, "tolist"):
+                        extracted[name] = column.tolist()
+                    elif isinstance(column, Sequence) and not isinstance(column, (str, bytes, bytearray)):
+                        extracted[name] = column
+                    else:
+                        can_extract = False
+                        break
+                if can_extract:
+                    return cls(extracted, key=key, id=id)
         if not hasattr(frame, "to_dict"):
             raise DataError("from_pandas requires a dataframe-like object with to_dict")
         return cls(frame.to_dict(orient="list"), key=key, id=id)
 
     @classmethod
     def from_polars(cls, frame: Any, *, key: str | None = None, id: str | None = None) -> "Dataset":
+        if hasattr(frame, "to_arrow"):
+            try:
+                arrow_table = frame.to_arrow()
+            except ImportError:
+                pass
+            else:
+                return cls.from_arrow(arrow_table, key=key, id=id)
+        if not isinstance(frame, Mapping) and hasattr(frame, "columns") and (
+            hasattr(frame, "get_column") or hasattr(frame, "__getitem__")
+        ):
+            try:
+                column_names = [str(name) for name in frame.columns]
+            except TypeError:
+                column_names = []
+            if column_names:
+                extracted: dict[str, Any] = {}
+                can_extract = True
+                for name in column_names:
+                    column = frame.get_column(name) if hasattr(frame, "get_column") else frame[name]
+                    buffered = _try_extract_buffer_column(column)
+                    if buffered is not None:
+                        extracted[name] = buffered
+                    elif hasattr(column, "to_list"):
+                        extracted[name] = column.to_list()
+                    elif hasattr(column, "tolist"):
+                        extracted[name] = column.tolist()
+                    elif isinstance(column, Sequence) and not isinstance(column, (str, bytes, bytearray)):
+                        extracted[name] = column
+                    else:
+                        can_extract = False
+                        break
+                if can_extract:
+                    return cls(extracted, key=key, id=id)
         if not hasattr(frame, "to_dict"):
             raise DataError("from_polars requires a dataframe-like object with to_dict")
         try:
@@ -791,6 +1160,77 @@ class Dataset:
 
     @classmethod
     def from_arrow(cls, table: Any, *, key: str | None = None, id: str | None = None) -> "Dataset":
+        try:
+            import pyarrow as pa  # type: ignore[import-not-found]
+        except ImportError:
+            pa = None
+        if pa is not None and (
+            isinstance(table, (pa.Table, pa.RecordBatch)) or hasattr(table, "__arrow_c_stream__")
+        ):
+            if not isinstance(table, (pa.Table, pa.RecordBatch)):
+                table = pa.table(table)
+            schema = tuple(table.schema.names)
+            if not schema:
+                raise SchemaError("dataset requires at least one column")
+            if key is not None:
+                if key not in schema:
+                    raise SchemaError(f"unknown dataset column(s): {key}")
+                key_values = table.column(key).to_pylist()
+                cls._assert_unique_keys(key_values)
+            column_types = {
+                field.name: _arrow_type_to_logical(field.type, pa) for field in table.schema
+            }
+            return cls._from_arrow_backing(
+                schema=schema,
+                column_types=column_types,
+                row_count=int(table.num_rows),
+                arrow_table=table,
+                key=key,
+                id=id,
+            )
+        if hasattr(table, "to_arrow_ipc") and hasattr(table, "column_names"):
+            ipc_payload = bytes(table.to_arrow_ipc())
+            schema = tuple(str(name) for name in table.column_names)
+            if not schema:
+                raise SchemaError("dataset requires at least one column")
+            raw_types = getattr(table, "column_types", None)
+            if isinstance(raw_types, Mapping):
+                column_types = {str(name): str(raw_types[name]) for name in schema}
+            else:
+                column_types = {name: "opaque" for name in schema}
+            row_count = int(getattr(table, "num_rows", 0))
+            if key is not None:
+                if key not in schema:
+                    raise SchemaError(f"unknown dataset column(s): {key}")
+                if hasattr(table, "column"):
+                    cls._assert_unique_keys(list(table.column(key)))
+            return cls._from_arrow_backing(
+                schema=schema,
+                column_types=column_types,
+                row_count=row_count,
+                arrow_ipc_bytes=ipc_payload,
+                key=key,
+                id=id,
+            )
+        if hasattr(table, "column_names") and hasattr(table, "column"):
+            names = [str(name) for name in table.column_names]
+            if names:
+                extracted: dict[str, Any] = {}
+                can_extract = True
+                for name in names:
+                    column = table.column(name)
+                    buffered = _try_extract_buffer_column(column)
+                    if buffered is not None:
+                        extracted[name] = buffered
+                    elif hasattr(column, "to_pylist"):
+                        extracted[name] = column.to_pylist()
+                    elif isinstance(column, Sequence) and not isinstance(column, (str, bytes, bytearray)):
+                        extracted[name] = column
+                    else:
+                        can_extract = False
+                        break
+                if can_extract:
+                    return cls(extracted, key=key, id=id)
         if not hasattr(table, "to_pydict"):
             raise DataError("from_arrow requires a PyArrow-compatible table with to_pydict")
         return cls(table.to_pydict(), key=key, id=id)
@@ -821,10 +1261,14 @@ class Dataset:
 
     @property
     def schema(self) -> tuple[str, ...]:
+        if self._arrow_schema is not None and not self._columns:
+            return self._arrow_schema
         return tuple(self._columns)
 
     @property
     def row_count(self) -> int:
+        if self._arrow_schema is not None and not self._columns:
+            return self._arrow_row_count
         return len(next(iter(self._columns.values())))
 
     @property
@@ -834,6 +1278,8 @@ class Dataset:
 
     @property
     def column_types(self) -> dict[str, str]:
+        if self._arrow_column_types is not None and not self._columns:
+            return dict(self._arrow_column_types)
         return {name: "dictionary" if name in self._categorical_fields else self._infer_type(values) for name, values in self._columns.items()}
 
     def view(self) -> DatasetView:
@@ -844,14 +1290,35 @@ class Dataset:
         self._ensure_open()
         return DataBinding(self)
 
+    def _ensure_materialized(self) -> None:
+        if self._columns:
+            return
+        if self._arrow_table is not None:
+            self._columns = self._normalize_columns(self._arrow_table.to_pydict())
+            self._arrow_table = None
+            self._arrow_ipc_bytes = None
+            self._arrow_schema = None
+            self._arrow_column_types = None
+            return
+        if self._arrow_ipc_bytes is not None:
+            raise DataError("dataset created from raw Arrow IPC bytes cannot be mutated in Python without pyarrow")
+
     def append(self, batch: Mapping[str, Sequence[Any]] | Iterable[Mapping[str, Any]]) -> None:
+        self._ensure_open()
+        self._ensure_materialized()
         incoming = self._batch_columns(batch)
-        merged = {name: self._columns[name] + incoming[name] for name in self.schema}
+        merged = {
+            name: (tuple(self._columns[name]) if isinstance(self._columns[name], _ContiguousBufferColumn) else self._columns[name])
+            + (tuple(incoming[name]) if isinstance(incoming[name], _ContiguousBufferColumn) else incoming[name])
+            for name in self.schema
+        }
         if self.key is not None:
             self._assert_unique_keys(merged[self.key])
         self._commit(merged)
 
     def upsert(self, batch: Mapping[str, Sequence[Any]] | Iterable[Mapping[str, Any]], *, key: str | None = None) -> None:
+        self._ensure_open()
+        self._ensure_materialized()
         key = key or self.key
         if key is None:
             raise MutationError("upsert requires a declared primary key")
@@ -870,6 +1337,8 @@ class Dataset:
         self._commit({name: tuple(row[name] for row in rows) for name in self.schema})
 
     def delete(self, keys: Iterable[Any]) -> None:
+        self._ensure_open()
+        self._ensure_materialized()
         if self.key is None:
             raise MutationError("delete requires a declared primary key")
         removed = set(keys)
@@ -891,6 +1360,10 @@ class Dataset:
                 raise SchemaError(f"migration primary key {next_key!r} is not in the new schema")
             self._assert_unique_keys(columns[next_key])
         self._columns = columns
+        self._arrow_table = None
+        self._arrow_ipc_bytes = None
+        self._arrow_schema = None
+        self._arrow_column_types = None
         self._categorical_fields = {name for name, values in snapshot.items() if isinstance(values, Categorical)}
         self.key = next_key
         self.generation += 1
@@ -899,11 +1372,16 @@ class Dataset:
 
     def transaction(self) -> "DatasetTransaction":
         self._ensure_open()
+        self._ensure_materialized()
         return DatasetTransaction(self)
 
     def close(self) -> None:
         self._closed = True
         self._columns = {}
+        self._arrow_table = None
+        self._arrow_ipc_bytes = None
+        self._arrow_schema = None
+        self._arrow_column_types = None
         self._listeners.clear()
 
     def subscribe(self, callback: Any) -> Any:
@@ -931,11 +1409,37 @@ class Dataset:
     def to_arrow_ipc(self) -> bytes:
         """Encode this generation as Arrow IPC without values in UI IR.
 
-        Prefers pyarrow, then the compiled ``gpui_toolkit._native``
+        Prefers pre-encoded Arrow IPC / zero-copy Arrow tables or contiguous
+        buffers, then pyarrow, then the compiled ``gpui_toolkit._native``
         extension, then the dependency-free built-in encoder for flat
         logical types (null, bool, int64, float64, utf8).
         """
         self._ensure_open()
+        if self._arrow_ipc_bytes is not None:
+            return self._arrow_ipc_bytes
+        if self._arrow_table is not None:
+            import pyarrow as pa  # type: ignore[import-not-found]
+
+            try:
+                sink = pa.BufferOutputStream()
+                with pa.ipc.new_stream(sink, self._arrow_table.schema) as writer:
+                    if isinstance(self._arrow_table, pa.RecordBatch):
+                        writer.write_batch(self._arrow_table)
+                    else:
+                        writer.write_table(self._arrow_table)
+                return sink.getvalue().to_pybytes()
+            except (TypeError, ValueError, pa.ArrowException) as error:
+                raise DataTransportError(
+                    f"dataset {self.id!r} cannot encode Arrow IPC: {error}"
+                ) from error
+        if any(isinstance(values, _ContiguousBufferColumn) for values in self._columns.values()):
+            return _builtin_dataset_arrow_ipc(
+                self.id,
+                [
+                    (name, self.column_types[name], values)
+                    for name, values in self._columns.items()
+                ],
+            )
         try:
             import pyarrow as pa  # type: ignore[import-not-found]
         except ImportError:
@@ -985,11 +1489,15 @@ class Dataset:
     def _commit(self, columns: Mapping[str, Sequence[Any]]) -> None:
         self._ensure_open()
         self._columns = self._normalize_columns(columns)
+        self._arrow_table = None
+        self._arrow_ipc_bytes = None
+        self._arrow_schema = None
+        self._arrow_column_types = None
         self.generation += 1
         for listener in tuple(self._listeners):
             listener(self)
 
-    def _batch_columns(self, batch: Mapping[str, Sequence[Any]] | Iterable[Mapping[str, Any]]) -> dict[str, tuple[Any, ...]]:
+    def _batch_columns(self, batch: Mapping[str, Sequence[Any]] | Iterable[Mapping[str, Any]]) -> dict[str, Sequence[Any]]:
         self._ensure_open()
         if isinstance(batch, Mapping):
             columns = self._normalize_columns(batch)
@@ -1001,10 +1509,16 @@ class Dataset:
         return columns
 
     @staticmethod
-    def _normalize_columns(columns: Mapping[str, Sequence[Any]]) -> dict[str, tuple[Any, ...]]:
+    def _normalize_columns(columns: Mapping[str, Sequence[Any]]) -> dict[str, Sequence[Any]]:
         if not all(isinstance(name, str) and name for name in columns):
             raise SchemaError("column names must be non-empty strings")
-        normalized = {name: (values.values() if isinstance(values, Categorical) else tuple(values)) for name, values in columns.items()}
+        normalized: dict[str, Sequence[Any]] = {}
+        for name, values in columns.items():
+            if isinstance(values, Categorical):
+                normalized[name] = values.values()
+            else:
+                buffered = _try_extract_buffer_column(values)
+                normalized[name] = buffered if buffered is not None else tuple(values)
         lengths = {len(values) for values in normalized.values()}
         if len(lengths) > 1:
             raise SchemaError("all dataset columns must have equal length")
@@ -1014,6 +1528,8 @@ class Dataset:
 
     @staticmethod
     def _validate_column_values(name: str, values: Sequence[Any]) -> None:
+        if isinstance(values, _ContiguousBufferColumn):
+            return
         non_null = [value for value in values if value is not None]
         if not non_null:
             return
@@ -1042,7 +1558,8 @@ class Dataset:
         return type(value).__qualname__
 
     def _validate_fields(self, fields: Iterable[str]) -> None:
-        unknown = [field for field in fields if field not in self._columns]
+        available = self.schema if not self._columns else self._columns
+        unknown = [field for field in fields if field not in available]
         if unknown:
             raise SchemaError(f"unknown dataset column(s): {', '.join(unknown)}")
 
@@ -1053,6 +1570,8 @@ class Dataset:
 
     @staticmethod
     def _infer_type(values: Sequence[Any]) -> str:
+        if isinstance(values, _ContiguousBufferColumn):
+            return values.logical_type
         non_null = [item for item in values if item is not None]
         if not non_null:
             return "null"
@@ -1080,6 +1599,7 @@ class Dataset:
 
 class DatasetTransaction(AbstractContextManager["DatasetTransaction"]):
     def __init__(self, dataset: Dataset) -> None:
+        dataset._ensure_materialized()
         self.dataset, self._columns, self._done = dataset, dict(dataset._columns), False
 
     def append(self, batch: Mapping[str, Sequence[Any]] | Iterable[Mapping[str, Any]]) -> "DatasetTransaction":

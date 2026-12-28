@@ -96,7 +96,8 @@ use gpui_ui_kit::{
     FieldStatus, FieldStatusVariant, FileInput, HoverCard, HoverCardPlacement, HoverCardSize,
     I18nState, Language, Layer, Lightbox, LightboxSize, List, ListItem, Markdown, Menu, MenuBar,
     MenuBarItem, MenuItem, MetadataEntry, MetadataList, MobileNav, MobileNavItem, Pagination,
-    Popover, PopoverPlacement, SelectableCard, Skeleton, SkeletonSize, SkeletonVariant, TimeInput,
+    Popover, PopoverPlacement, Resizable, ResizableHandle, ResizableTheme, SelectableCard,
+    Skeleton, SkeletonSize, SkeletonVariant, Spinner, SpinnerSize, TimeInput,
     Timestamp, Toast, ToastVariant, Tokenizer, TooltipPlacement, TopNav, TopNavItem, WithTooltip,
     accordion::{Accordion, AccordionItem, AccordionMode},
     chat::ChatRole,
@@ -2314,7 +2315,7 @@ mod native_mesh_plot_tests {
             }],
         };
 
-        showcase.record_mesh_patch_error(&patch, None, "invalid mesh field");
+        showcase.record_mesh_patch_error(&patch, "invalid mesh field");
 
         assert_eq!(showcase.load_error, None);
         assert_eq!(
@@ -3420,6 +3421,56 @@ mod runtime_resource_release_tests {
                     message.contains("pressure") && message.contains("evicted-field")
                 })
         );
+    }
+
+    #[test]
+    fn close_guard_intercepts_window_close_for_unsaved_non_job_state() {
+        let app: PythonAppIr = serde_json::from_value(serde_json::json!({
+            "title": "Guarded App",
+            "close_guard": true,
+            "sections": [{
+                "id": "main",
+                "label": "Main",
+                "content": {"kind": "text", "text": "Dirty"}
+            }]
+        }))
+        .unwrap();
+        let mut showcase = PythonIrShowcase::new_empty(PresentationStore::in_memory());
+        showcase.apply_snapshot_message(app);
+        assert!(showcase.close_guard);
+        assert!(!showcase.jobs.has_active_jobs());
+
+        // Intercepted when close_guard is enabled without active jobs.
+        assert!(!showcase.evaluate_window_close());
+        assert!(showcase.close_guard_pending);
+        assert!(showcase.pending_confirmation.is_none());
+
+        // Python cancels close: clears pending state and stays open.
+        let (cancel_res, quit) = showcase
+            .apply_close_guard_action("cancel_close", &serde_json::json!({}))
+            .unwrap();
+        assert_eq!(cancel_res["cancelled"], serde_json::json!(true));
+        assert!(!quit);
+        assert!(!showcase.close_guard_pending);
+        assert!(!showcase.close_approved);
+
+        // Second attempt intercepts again; Python confirms close.
+        assert!(!showcase.evaluate_window_close());
+        let (confirm_res, quit) = showcase
+            .apply_close_guard_action("confirm_close", &serde_json::json!({}))
+            .unwrap();
+        assert_eq!(confirm_res["confirmed"], serde_json::json!(true));
+        assert!(quit);
+        assert!(showcase.evaluate_window_close());
+
+        // Toggling close_guard off dynamically allows direct closure.
+        showcase.close_approved = false;
+        let (set_res, quit) = showcase
+            .apply_close_guard_action("set_close_guard", &serde_json::json!({"enabled": false}))
+            .unwrap();
+        assert_eq!(set_res["close_guard"], serde_json::json!(false));
+        assert!(!quit);
+        assert!(showcase.evaluate_window_close());
     }
 }
 
@@ -7901,6 +7952,7 @@ pub struct PythonIrShowcase {
     legacy_table_id_counter: u64,
     table_column_widths: Rc<RefCell<HashMap<(String, String), f32>>>,
     table_resize: Rc<RefCell<Option<TableResize>>>,
+    resizable_sizes: Rc<RefCell<HashMap<String, (Option<f32>, Option<f32>)>>>,
     job_log_scrolls: HashMap<String, UniformListScrollHandle>,
     superseded_requests: BoundedRequestSet,
     /// Cancellation flags for bounded host telemetry streams. The sender runs
@@ -7924,6 +7976,8 @@ pub struct PythonIrShowcase {
     content_scroll: ScrollHandle,
     close_handler_installed: bool,
     close_approved: bool,
+    close_guard: bool,
+    close_guard_pending: bool,
     qa_pointer_task: Option<Task<()>>,
     dev_api_task: Option<Task<()>>,
     dev_api_bounds: Rc<RefCell<HashMap<String, Bounds<Pixels>>>>,
@@ -8084,6 +8138,7 @@ impl PythonIrShowcase {
             legacy_table_id_counter: 0,
             table_column_widths: Rc::new(RefCell::new(HashMap::new())),
             table_resize: Rc::new(RefCell::new(None)),
+            resizable_sizes: Rc::new(RefCell::new(HashMap::new())),
             job_log_scrolls: HashMap::new(),
             superseded_requests: BoundedRequestSet::new(MAX_SUPERSEDED_REQUESTS),
             profiler_subscriptions: HashMap::new(),
@@ -8111,6 +8166,8 @@ impl PythonIrShowcase {
             content_scroll,
             close_handler_installed: false,
             close_approved: false,
+            close_guard: false,
+            close_guard_pending: false,
             qa_pointer_task: None,
             dev_api_task: None,
             dev_api_bounds: Rc::new(RefCell::new(HashMap::new())),
@@ -8267,6 +8324,8 @@ impl PythonIrShowcase {
 
     fn commit_app(&mut self, app: PythonAppIr, app_value: Option<Value>) {
         self.table_rows.clear();
+        self.close_guard = app.close_guard;
+        self.close_guard_pending = false;
         self.app = Some(app);
         self.app_value = app_value;
     }
@@ -8658,6 +8717,9 @@ impl PythonIrShowcase {
         self.shutdown_scene2d_runtime(gpui_ui_kit::Scene2DLifecycleReason::Disconnected);
         self.reset_mesh_plot_runtime_state();
         self.table_rows.clear();
+        self.resizable_sizes.borrow_mut().clear();
+        self.close_guard = false;
+        self.close_guard_pending = false;
         self.app = None;
         self.app_value = None;
         self.session = None;
@@ -8918,11 +8980,43 @@ impl PythonIrShowcase {
         });
     }
 
-    fn request_window_close(&mut self, cx: &mut Context<Self>) -> bool {
-        if self.close_approved || !self.jobs.has_active_jobs() {
+    fn evaluate_window_close(&mut self) -> bool {
+        if self.close_approved {
             return true;
         }
-        if self.pending_confirmation.is_none() {
+        let has_active_jobs = self.jobs.has_active_jobs();
+        if !has_active_jobs && !self.close_guard {
+            return true;
+        }
+        if has_active_jobs {
+            if self.pending_confirmation.is_none() {
+                if let Some(sink) = self
+                    .session
+                    .as_ref()
+                    .map(super::python::PythonSession::event_sink)
+                {
+                    let _ = sink.dispatch(
+                        "window",
+                        "close_requested",
+                        Some("window_close_requested".into()),
+                        serde_json::json!({
+                            "active_jobs": true,
+                            "close_guard": self.close_guard,
+                        }),
+                    );
+                }
+                self.pending_confirmation = Some(PendingConfirmation {
+                    request_id: "__host_close_while_jobs_running__".into(),
+                    title: "Jobs are still running".into(),
+                    message: "Closing now stops this application session. Running jobs are not marked successful.".into(),
+                    confirm_label: "Close anyway".into(),
+                    cancel_label: "Keep running".into(),
+                });
+            }
+            return false;
+        }
+        if !self.close_guard_pending {
+            self.close_guard_pending = true;
             if let Some(sink) = self
                 .session
                 .as_ref()
@@ -8932,16 +9026,68 @@ impl PythonIrShowcase {
                     "window",
                     "close_requested",
                     Some("window_close_requested".into()),
-                    serde_json::json!({"active_jobs": true}),
+                    serde_json::json!({
+                        "active_jobs": false,
+                        "close_guard": true,
+                    }),
                 );
             }
-            self.pending_confirmation = Some(PendingConfirmation {
-                request_id: "__host_close_while_jobs_running__".into(),
-                title: "Jobs are still running".into(),
-                message: "Closing now stops this application session. Running jobs are not marked successful.".into(),
-                confirm_label: "Close anyway".into(),
-                cancel_label: "Keep running".into(),
-            });
+        }
+        false
+    }
+
+    fn apply_close_guard_action(
+        &mut self,
+        action: &str,
+        arguments: &Value,
+    ) -> Result<(Value, bool), String> {
+        match action {
+            "window.set_close_guard" | "set_close_guard" => {
+                let enabled = arguments
+                    .get("enabled")
+                    .or_else(|| arguments.get("close_guard"))
+                    .and_then(Value::as_bool)
+                    .ok_or_else(|| "set_close_guard requires boolean enabled".to_string())?;
+                self.close_guard = enabled;
+                if !enabled {
+                    self.close_guard_pending = false;
+                }
+                Ok((
+                    serde_json::json!({"ok": true, "close_guard": enabled}),
+                    false,
+                ))
+            }
+            "window.confirm_close" | "confirm_close" => {
+                self.close_approved = true;
+                self.close_guard_pending = false;
+                if self
+                    .pending_confirmation
+                    .as_ref()
+                    .is_some_and(|p| p.request_id == "__host_close_while_jobs_running__")
+                {
+                    self.pending_confirmation = None;
+                }
+                Ok((serde_json::json!({"ok": true, "confirmed": true}), true))
+            }
+            "window.cancel_close" | "cancel_close" => {
+                self.close_guard_pending = false;
+                self.close_approved = false;
+                if self
+                    .pending_confirmation
+                    .as_ref()
+                    .is_some_and(|p| p.request_id == "__host_close_while_jobs_running__")
+                {
+                    self.pending_confirmation = None;
+                }
+                Ok((serde_json::json!({"ok": true, "cancelled": true}), false))
+            }
+            _ => Err(format!("unknown close guard action: {action}")),
+        }
+    }
+
+    fn request_window_close(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.evaluate_window_close() {
+            return true;
         }
         cx.notify();
         false
@@ -9484,6 +9630,19 @@ impl PythonIrShowcase {
         .into_any_element()
     }
 
+    fn resolve_stack_color(spec: &str, theme: &Theme) -> Option<Rgba> {
+        match spec.trim().to_ascii_lowercase().as_str() {
+            "background" => Some(theme.background),
+            "surface" => Some(theme.surface),
+            "surface_hover" => Some(theme.surface_hover),
+            "muted" => Some(theme.muted),
+            "accent" => Some(theme.accent),
+            "border" => Some(theme.border),
+            "transparent" => Some(gpui::transparent_black().into()),
+            _ => Color::from_hex_string(spec).map(|color| color.to_rgba()),
+        }
+    }
+
     pub(super) fn render_stack(
         &mut self,
         node: &StackNode,
@@ -9503,6 +9662,44 @@ impl PythonIrShowcase {
             StackDirection::Horizontal => element.flex_row(),
             StackDirection::Wrap => element.flex_row().flex_wrap(),
         };
+        if let Some(padding) = node.padding {
+            element = element.p(px(padding));
+        }
+        if let Some(background) = node.background.as_deref()
+            && let Some(color) = Self::resolve_stack_color(background, theme)
+        {
+            element = element.bg(color);
+        }
+        if let Some(border_color) = node.border_color.as_deref()
+            && let Some(color) = Self::resolve_stack_color(border_color, theme)
+        {
+            element = element.border_color(color);
+            if node.border_width.is_none() {
+                element = element.border_1();
+            }
+        }
+        if let Some(border_width) = node.border_width
+            && border_width > 0.0
+        {
+            let bw: AbsoluteLength = px(border_width).into();
+            element.style().border_widths = EdgesRefinement {
+                top: Some(bw),
+                right: Some(bw),
+                bottom: Some(bw),
+                left: Some(bw),
+            };
+            if node.border_color.is_none() {
+                element = element.border_color(theme.border);
+            }
+        }
+        if let Some(corner_radius) = node.corner_radius {
+            element = element.rounded(px(corner_radius));
+        }
+        if let Some(flex_grow) = node.flex_grow
+            && flex_grow > 0.0
+        {
+            element = element.flex_grow(flex_grow);
+        }
         apply_size(element, node.width, node.height).into_any_element()
     }
 
@@ -9763,13 +9960,18 @@ impl PythonIrShowcase {
                 .into_any_element();
         }
 
-        if let (Some(action), Some(sink), Some(node_id)) = (
+        if let (Some(action), Some(sink)) = (
             node.action.clone(),
             self.session
                 .as_ref()
                 .map(super::python::PythonSession::event_sink),
-            node.id.clone(),
         ) {
+            let node_id = node
+                .id
+                .as_deref()
+                .filter(|id| !id.is_empty())
+                .map(str::to_owned)
+                .unwrap_or_else(|| node.label.clone());
             let key_sink = sink.clone();
             let key_node_id = node_id.clone();
             let key_action = action.clone();
@@ -11275,24 +11477,16 @@ impl PythonIrShowcase {
         theme: &Theme,
         ds: &DesignSystem,
     ) -> AnyElement {
-        div()
-            .flex()
-            .items_center()
-            .gap(px(ds.spacing.control_gap))
-            .child(
-                div()
-                    .w(px(10.0))
-                    .h(px(10.0))
-                    .rounded(px(5.0))
-                    .bg(theme.accent),
-            )
-            .children(node.label.as_ref().map(|label| {
-                div()
-                    .text_size(px(ds.typography.small_size))
-                    .text_color(theme.text_secondary)
-                    .child(label.clone())
-            }))
-            .into_any_element()
+        let size = if ds.typography.small_size >= 14.0 {
+            SpinnerSize::Md
+        } else {
+            SpinnerSize::Sm
+        };
+        let mut spinner = Spinner::new().size(size).color(theme.accent);
+        if let Some(label) = &node.label {
+            spinner = spinner.label(label.clone());
+        }
+        spinner.build_with_theme(theme).into_any_element()
     }
 
     fn render_thinking_orb(
@@ -16367,30 +16561,77 @@ impl PythonIrShowcase {
         ds: &DesignSystem,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let mut panel = div().overflow_hidden().children(
-            node.children
-                .iter()
-                .map(|child| self.render_node(child, theme, ds, cx)),
-        );
-        if let Some(width) = node.width {
-            panel = panel.w(px(width));
+        let handle = match node.handle.as_str() {
+            "right" => ResizableHandle::Right,
+            "bottom" => ResizableHandle::Bottom,
+            _ => ResizableHandle::Corner,
+        };
+        let content = div()
+            .size_full()
+            .overflow_hidden()
+            .children(
+                node.children
+                    .iter()
+                    .map(|child| self.render_node(child, theme, ds, cx)),
+            );
+        let node_key = node
+            .id
+            .as_deref()
+            .filter(|id| !id.is_empty())
+            .map(str::to_owned);
+        let resizable_theme = ResizableTheme {
+            background: gpui::transparent_black().into(),
+            handle: theme.border,
+            handle_hover: theme.accent,
+            handle_active: theme.accent,
+        };
+        let design = Arc::new(ds.clone());
+        let (stored_w, stored_h) = node_key
+            .as_ref()
+            .and_then(|id| self.resizable_sizes.borrow().get(id).copied())
+            .unwrap_or((None, None));
+        let element_id = match &node_key {
+            Some(id) => stable_element_id(format_args!("python-resizable-{id}")),
+            None => ElementId::Name("python-resizable-anon".into()),
+        };
+        let mut resizable = Resizable::new(element_id)
+            .handle(handle)
+            .design(design.clone())
+            .theme(resizable_theme.clone())
+            .child(content);
+        if let Some(width) = stored_w.or(node.width) {
+            resizable = resizable.width(px(width));
         }
-        if let Some(height) = node.height {
-            panel = panel.h(px(height));
+        if let Some(height) = stored_h.or(node.height) {
+            resizable = resizable.height(px(height));
         }
         if let Some(min_width) = node.min_width {
-            panel = panel.min_w(px(min_width));
+            resizable = resizable.min_width(px(min_width));
         }
         if let Some(min_height) = node.min_height {
-            panel = panel.min_h(px(min_height));
+            resizable = resizable.min_height(px(min_height));
         }
         if let Some(max_width) = node.max_width {
-            panel = panel.max_w(px(max_width));
+            resizable = resizable.max_width(px(max_width));
         }
         if let Some(max_height) = node.max_height {
-            panel = panel.max_h(px(max_height));
+            resizable = resizable.max_height(px(max_height));
         }
-        panel.into_any_element()
+        if let Some(key) = node_key {
+            let sizes = self.resizable_sizes.clone();
+            resizable
+                .on_resize(move |width, height, _window, _cx| {
+                    sizes.borrow_mut().insert(
+                        key.clone(),
+                        (width.map(f32::from), height.map(f32::from)),
+                    );
+                })
+                .into_any_element()
+        } else {
+            resizable
+                .build_with_theme_and_design(&resizable_theme, &design)
+                .into_any_element()
+        }
     }
 
     pub(super) fn render_visually_hidden(
@@ -18895,6 +19136,27 @@ impl PythonIrShowcase {
                     "ok": true, "subscription_id": subscription_id, "cancelled": cancelled,
                 }));
             }
+            "window.set_close_guard"
+            | "set_close_guard"
+            | "window.confirm_close"
+            | "confirm_close"
+            | "window.cancel_close"
+            | "cancel_close" => {
+                match self.apply_close_guard_action(command.as_str(), &arguments) {
+                    Ok((result, should_quit)) => {
+                        self.send_command_result(request_id, result);
+                        if should_quit {
+                            cx.quit();
+                        } else {
+                            cx.notify();
+                        }
+                    }
+                    Err(error) => self.send_command_result(
+                        request_id,
+                        serde_json::json!({"ok": false, "error": error}),
+                    ),
+                }
+            }
             _ => self.send_command_result(
                 request_id,
                 serde_json::json!({"ok": false, "unsupported": true, "error": format!("unsupported command: {command}")}),
@@ -19090,7 +19352,29 @@ impl PythonIrShowcase {
             "close_window" => {
                 self.send_effect_result(request_id, serde_json::json!({"ok": true}));
                 self.close_approved = true;
+                self.close_guard_pending = false;
                 cx.quit();
+            }
+            "set_close_guard"
+            | "window.set_close_guard"
+            | "confirm_close"
+            | "window.confirm_close"
+            | "cancel_close"
+            | "window.cancel_close" => {
+                match self.apply_close_guard_action(effect.as_str(), &arguments) {
+                    Ok((result, should_quit)) => {
+                        self.send_effect_result(request_id, result);
+                        if should_quit {
+                            cx.quit();
+                        } else {
+                            cx.notify();
+                        }
+                    }
+                    Err(error) => self.send_effect_result(
+                        request_id,
+                        serde_json::json!({"ok": false, "error": error}),
+                    ),
+                }
             }
             _ => self.send_effect_result(
                 request_id,
@@ -19160,10 +19444,14 @@ impl PythonIrShowcase {
                 .child(confirmation.cancel_label)
                 .on_click(cx.listener(move |this, _, _, cx| {
                     if let Some(pending) = this.pending_confirmation.take() {
-                        this.send_effect_result(
-                            pending.request_id,
-                            serde_json::json!({"ok": true, "confirmed": false, "cancelled": true}),
-                        );
+                        if pending.request_id == "__host_close_while_jobs_running__" {
+                            this.close_guard_pending = false;
+                        } else {
+                            this.send_effect_result(
+                                pending.request_id,
+                                serde_json::json!({"ok": true, "confirmed": false, "cancelled": true}),
+                            );
+                        }
                     }
                     cx.notify();
                 }));
@@ -19326,6 +19614,11 @@ impl PythonIrShowcase {
         }
         if report.scene2d_ids_changed || report.structural_mutation {
             self.prune_scene2d_runtime_ids(&app);
+        }
+        if report.structural_mutation {
+            self.resizable_sizes
+                .borrow_mut()
+                .retain(|id, _| app.find_node(id).is_some());
         }
         self.invalidate_table_rows(&report);
         if let Some(mut app_value) = self.app_value.take() {

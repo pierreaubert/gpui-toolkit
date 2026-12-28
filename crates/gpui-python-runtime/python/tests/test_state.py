@@ -283,6 +283,42 @@ class StateStoreTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "exceeds"):
             context.send({"type": "log", "message": "x" * MAX_SESSION_MESSAGE_BYTES})
 
+    def test_bound_state_set_auto_emits_patch_while_unbound_stays_standalone(self):
+        standalone = State("init")
+        standalone.set("local")
+        self.assertEqual(standalone.value, "local")
+        self.assertEqual(standalone.revision, 1)
+
+        output = io.StringIO()
+        context = SessionContext(output=output)
+        bound_state = State("idle")
+        binding = bound_state.bind(context, "status-label", "text")
+        bound_state.set("running")
+        bound_state.set("running")
+        binding.set("done")
+
+        patches = [json.loads(line) for line in output.getvalue().splitlines()]
+        self.assertEqual(len(patches), 2)
+        self.assertEqual(patches[0]["type"], "patch")
+        self.assertEqual(
+            patches[0]["ops"],
+            [{"op": "set", "id": "status-label", "property": "text", "value": "running"}],
+        )
+        self.assertEqual(
+            patches[1]["ops"],
+            [{"op": "set", "id": "status-label", "property": "text", "value": "done"}],
+        )
+        self.assertEqual(binding.to_spec(), "done")
+
+        binding.unbind()
+        bound_state.set("after-unbind")
+        self.assertEqual(len(output.getvalue().splitlines()), 2)
+
+        with self.assertRaises(ValueError):
+            bound_state.bind(context, "status-label")
+        with self.assertRaises(TypeError):
+            bound_state.bind(object(), "status-label", "text")
+
 
 if __name__ == "__main__":
     unittest.main()

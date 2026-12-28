@@ -482,6 +482,7 @@ _ENTRIES = (
     ('gpui-audio-kit.bounded-binary-streams', 'host-owned', 'gpui_toolkit.audio.MeterStream'),
     ('gpui-audio-kit.accessibility-reports-and-tokens', 'command', 'gpui_toolkit.audio.AudioReports'),
     ('gpui-audio-kit.full-python-surface', 'direct', 'gpui_toolkit.audio'),
+    ('gpui-audio-kit.auralization', 'non-consumer', 'gpui_toolkit.audio'),
     ('gpui-toolkit.release-qa-snapshots', 'direct', 'gpui_toolkit.reports.ReleaseQaMatrix'),
     ('gpui-toolkit.aggregate-reports', 'direct', 'gpui_toolkit.reports.StabilityReport'),
     ('gpui-python-runtime.host-effects', 'command', 'gpui_toolkit.effects.ConfirmDialog'),

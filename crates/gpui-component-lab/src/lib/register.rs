@@ -381,6 +381,155 @@ pub fn register_px_stories(registry: &mut StoryRegistry) -> Result<()> {
     ] {
         registry.register(mesh_plot_story(id, title, description, false))?;
     }
+
+    for (id, title, description) in [
+        (
+            "px.histogram",
+            "Histogram",
+            "Responsive binned distribution histogram",
+        ),
+        (
+            "px.violin",
+            "Violin Plot",
+            "Responsive grouped kernel-density violin plot",
+        ),
+        (
+            "px.ridgeline",
+            "Ridgeline Plot",
+            "Responsive stacked ridgeline density chart",
+        ),
+        (
+            "px.hexbin",
+            "Hexbin",
+            "Responsive 2D hexagonal binned density chart",
+        ),
+        (
+            "px.density_contour",
+            "Density Contour",
+            "Responsive 2D kernel-density contour bands",
+        ),
+        (
+            "px.voronoi",
+            "Voronoi",
+            "Responsive Voronoi tessellation with optional Delaunay overlay",
+        ),
+        (
+            "px.sankey",
+            "Sankey",
+            "Responsive multi-stage flow Sankey diagram",
+        ),
+        (
+            "px.chord",
+            "Chord Diagram",
+            "Responsive circular chord relationship diagram",
+        ),
+        (
+            "px.network",
+            "Network Graph",
+            "Responsive force-directed network graph",
+        ),
+        (
+            "px.sunburst",
+            "Sunburst",
+            "Responsive radial hierarchical sunburst chart",
+        ),
+        (
+            "px.icicle",
+            "Icicle",
+            "Responsive partitioned hierarchical icicle chart",
+        ),
+        (
+            "px.pack",
+            "Circle Pack",
+            "Responsive nested circle packing hierarchy",
+        ),
+        (
+            "px.tree",
+            "Tree Layout",
+            "Responsive node-link hierarchy tree",
+        ),
+        (
+            "px.dendrogram",
+            "Dendrogram",
+            "Responsive aligned-leaf clustering dendrogram",
+        ),
+        (
+            "px.polar",
+            "Polar Plot",
+            "Responsive polar coordinate line plot",
+        ),
+        (
+            "px.radar",
+            "Radar Chart",
+            "Responsive multi-axis radar spider chart",
+        ),
+        (
+            "px.choropleth",
+            "Choropleth Map",
+            "Responsive projected geographic choropleth map",
+        ),
+        (
+            "px.scatter_geo",
+            "Geo Scatter",
+            "Responsive projected geographic scatter map",
+        ),
+        (
+            "px.line3d",
+            "3D Line",
+            "Responsive projected 3D trajectory line plot",
+        ),
+        (
+            "px.scatter3d",
+            "3D Scatter",
+            "Responsive projected 3D point cloud plot",
+        ),
+        (
+            "px.surface_isometric",
+            "Isometric Surface",
+            "Responsive isometric 3D scalar surface",
+        ),
+        (
+            "px.facet_grid",
+            "Facet Grid",
+            "Responsive small-multiples facet grid",
+        ),
+        (
+            "px.bode_plot",
+            "Bode Plot",
+            "Stacked magnitude, phase, and group delay frequency response",
+        ),
+        (
+            "px.csd_waterfall",
+            "CSD Waterfall",
+            "Cumulative spectral decay time-slice waterfall",
+        ),
+        (
+            "px.wavelet_decay",
+            "Wavelet Decay",
+            "Morlet wavelet time-frequency decay scalogram",
+        ),
+        (
+            "px.campbell_diagram",
+            "Campbell Diagram",
+            "Rotor RPM vs frequency spectrogram with tracked orders",
+        ),
+        (
+            "px.directivity_sonogram",
+            "Directivity Sonogram",
+            "Angle-frequency directivity contour sonogram",
+        ),
+        (
+            "px.multi_tier_overlay",
+            "Multi-Tier Overlay",
+            "Multi-tier SPL overlay with delta-dB tolerance corridor",
+        ),
+    ] {
+        registry.register(
+            ComponentStory::new(id, "gpui-px", title, description)
+                .props([StoryProp::new("fill", "Fill", StoryPropValue::Bool(true))]),
+        )?;
+    }
+
     Ok(())
 }
 

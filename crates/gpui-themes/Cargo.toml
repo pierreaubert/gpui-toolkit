@@ -15,8 +15,9 @@ publish = false
 workspace = true
 
 [features]
-default = ["app"]
-app = ["dep:gpui-miniapp"]
+default = ["app", "ui"]
+app = ["ui", "dep:gpui-miniapp"]
+ui = ["dep:gpui", "dep:gpui-ui-kit", "dep:tempfile", "gpui-design/gpui"]
 autoeq = []
 gpu-2d = []
 gpu-3d = []
@@ -27,14 +28,15 @@ tokio = []
 urlencoding = []
 
 [dependencies]
-# GPUI framework
-gpui = { workspace = true }
+# GPUI framework (optional so pure-data consumers like gpui-toolkit-cli avoid UI deps)
+gpui = { workspace = true, optional = true }
 
 # UI kit for components
-gpui-ui-kit = { workspace = true }
-gpui-design = { workspace = true, features = ["gpui"] }
+gpui-ui-kit = { workspace = true, optional = true }
+gpui-design = { workspace = true }
 # Application shell — bundles platform-backend selection for the binaries.
 gpui-miniapp = { workspace = true, optional = true }
+tempfile = { workspace = true, optional = true }
 
 # Serialization for JSON export/import
 serde = { workspace = true }
@@ -43,6 +45,7 @@ serde_json = { workspace = true }
 [dev-dependencies]
 gpui = { workspace = true, features = ["test-support"] }
 gpui-design-tools = { workspace = true }
+gpui-profiler = { workspace = true, features = ["global-allocator"] }
 
 [lib]
 name = "gpui_themes"

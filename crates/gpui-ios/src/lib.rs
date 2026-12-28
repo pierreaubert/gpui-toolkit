@@ -1,7 +1,7 @@
 //! iOS platform backend for GPUI.
 //!
 //! Vendored from gpui-mobile (<https://github.com/itsbalamurali/gpui-mobile>)
-//! and adapted to work with our pinned GPUI revision (dd9efd9).
+//! and adapted to work with our pinned GPUI revision (e2bd32ed).
 //!
 //! This crate provides the `IosPlatform` implementation of GPUI's `Platform`
 //! trait, enabling GPUI apps to run on iOS with Metal rendering via `gpui_wgpu`.
@@ -38,6 +38,8 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 type TextInputCallbackFn = Box<dyn FnMut(&str)>;
 type KeyboardLayoutCallbackFn = Box<dyn FnMut()>;
 type ThermalStateCallbackFn = Box<dyn FnMut()>;
+type OpenUrlsCallbackFn = Box<dyn FnMut(Vec<String>)>;
+type QuitCallbackFn = Box<dyn FnMut() -> bool>;
 
 pub static TEXT_INPUT_DIRTY: AtomicBool = AtomicBool::new(false);
 
@@ -45,9 +47,13 @@ thread_local! {
     static TEXT_INPUT_CALLBACK: RefCell<Option<TextInputCallbackFn>> = RefCell::new(None);
     static KEYBOARD_LAYOUT_CALLBACK: RefCell<Option<KeyboardLayoutCallbackFn>> = RefCell::new(None);
     static THERMAL_STATE_CALLBACK: RefCell<Option<ThermalStateCallbackFn>> = RefCell::new(None);
+    static OPEN_URLS_CALLBACK: RefCell<Option<OpenUrlsCallbackFn>> = RefCell::new(None);
+    static QUIT_CALLBACK: RefCell<Option<QuitCallbackFn>> = RefCell::new(None);
     static THERMAL_STATE_CALLBACK_GENERATION: Cell<u64> = const { Cell::new(0) };
     static TEXT_INPUT_CALLBACK_GENERATION: Cell<u64> = const { Cell::new(0) };
     static KEYBOARD_LAYOUT_CALLBACK_GENERATION: Cell<u64> = const { Cell::new(0) };
+    static OPEN_URLS_CALLBACK_GENERATION: Cell<u64> = const { Cell::new(0) };
+    static QUIT_CALLBACK_GENERATION: Cell<u64> = const { Cell::new(0) };
 }
 
 pub fn set_text_input_callback(callback: Option<TextInputCallbackFn>) {
@@ -126,6 +132,108 @@ pub fn dispatch_thermal_state_change() -> bool {
             false
         }
     })
+}
+
+pub fn set_open_urls_callback(callback: Option<OpenUrlsCallbackFn>) {
+    OPEN_URLS_CALLBACK_GENERATION.with(|generation| {
+        generation.set(generation.get().wrapping_add(1));
+    });
+    OPEN_URLS_CALLBACK.with(|cb| {
+        *cb.borrow_mut() = callback;
+    });
+}
+
+pub fn dispatch_open_urls(urls: Vec<String>) -> bool {
+    OPEN_URLS_CALLBACK.with(|cb| {
+        let generation = OPEN_URLS_CALLBACK_GENERATION.with(Cell::get);
+        let mut callback = cb.borrow_mut().take();
+        if let Some(handler) = callback.as_mut() {
+            handler(urls);
+            if OPEN_URLS_CALLBACK_GENERATION.with(Cell::get) == generation {
+                *cb.borrow_mut() = callback;
+            }
+            true
+        } else {
+            false
+        }
+    })
+}
+
+pub fn set_quit_callback(callback: Option<QuitCallbackFn>) {
+    QUIT_CALLBACK_GENERATION.with(|generation| {
+        generation.set(generation.get().wrapping_add(1));
+    });
+    QUIT_CALLBACK.with(|cb| {
+        *cb.borrow_mut() = callback;
+    });
+}
+
+pub fn dispatch_quit() -> bool {
+    QUIT_CALLBACK.with(|cb| {
+        let generation = QUIT_CALLBACK_GENERATION.with(Cell::get);
+        let mut callback = cb.borrow_mut().take();
+        if let Some(handler) = callback.as_mut() {
+            let allowed = handler();
+            if QUIT_CALLBACK_GENERATION.with(Cell::get) == generation {
+                *cb.borrow_mut() = callback;
+            }
+            allowed
+        } else {
+            false
+        }
+    })
+}
+
+// ── Keyboard mapper ──────────────────────────────────────────────────────────
+
+/// Keyboard mapper for iOS/tvOS hardware and software keyboards.
+///
+/// Maps single-character key equivalents when configured for the active
+/// layout and `use_key_equivalents` is enabled, otherwise preserves the
+/// GPUI keystroke unchanged.
+#[derive(Debug, Default, Clone)]
+pub struct IosKeyboardMapper {
+    key_equivalents: Option<std::collections::HashMap<char, char, rustc_hash::FxBuildHasher>>,
+}
+
+impl IosKeyboardMapper {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    #[must_use]
+    pub fn with_equivalents(
+        key_equivalents: std::collections::HashMap<char, char, rustc_hash::FxBuildHasher>,
+    ) -> Self {
+        Self {
+            key_equivalents: Some(key_equivalents),
+        }
+    }
+}
+
+impl gpui::PlatformKeyboardMapper for IosKeyboardMapper {
+    fn map_key_equivalent(
+        &self,
+        mut keystroke: gpui::Keystroke,
+        use_key_equivalents: bool,
+    ) -> gpui::KeybindingKeystroke {
+        if use_key_equivalents
+            && let Some(key_equivalents) = &self.key_equivalents
+            && keystroke.key.chars().count() == 1
+            && let Some(ch) = keystroke.key.chars().next()
+            && let Some(mapped) = key_equivalents.get(&ch)
+        {
+            keystroke.key = mapped.to_string();
+        }
+        gpui::KeybindingKeystroke::from_keystroke(keystroke)
+    }
+
+    fn get_key_equivalents(
+        &self,
+    ) -> Option<&std::collections::HashMap<char, char, rustc_hash::FxBuildHasher>> {
+        self.key_equivalents.as_ref()
+    }
 }
 
 /// Swift template for hosting GPUI under the `UIScene` life cycle, which
@@ -410,5 +518,101 @@ mod tests {
         assert!(dispatch_keyboard_layout_change());
         assert!(!dispatch_keyboard_layout_change());
         assert_eq!(calls.get(), 1);
+    }
+
+    #[test]
+    fn open_urls_callback_dispatches_and_supports_unregistration() {
+        set_open_urls_callback(None);
+        assert!(!dispatch_open_urls(vec!["gpui://ignored".to_owned()]));
+
+        let received = Rc::new(RefCell::new(Vec::<Vec<String>>::new()));
+        let received_clone = received.clone();
+        set_open_urls_callback(Some(Box::new(move |urls| {
+            received_clone.borrow_mut().push(urls);
+        })));
+
+        assert!(dispatch_open_urls(vec![
+            "gpui://one".to_owned(),
+            "gpui://two".to_owned(),
+        ]));
+        assert_eq!(
+            *received.borrow(),
+            vec![vec!["gpui://one".to_owned(), "gpui://two".to_owned()]]
+        );
+
+        set_open_urls_callback(None);
+        assert!(!dispatch_open_urls(vec!["gpui://after".to_owned()]));
+    }
+
+    #[test]
+    fn quit_callback_propagates_return_value_and_unregisters() {
+        set_quit_callback(None);
+        assert!(!dispatch_quit());
+
+        let calls = Rc::new(Cell::new(0));
+        let calls_clone = calls.clone();
+        set_quit_callback(Some(Box::new(move || {
+            let next = calls_clone.get() + 1;
+            calls_clone.set(next);
+            next == 1
+        })));
+
+        assert!(dispatch_quit());
+        assert!(!dispatch_quit());
+        assert_eq!(calls.get(), 2);
+
+        set_quit_callback(None);
+        assert!(!dispatch_quit());
+    }
+
+    #[test]
+    fn ios_keyboard_mapper_maps_and_passes_through_keystrokes() {
+        use gpui::{Keystroke, Modifiers, PlatformKeyboardMapper};
+
+        let plain_mapper = IosKeyboardMapper::new();
+        assert!(plain_mapper.get_key_equivalents().is_none());
+        let plain_keystroke = Keystroke {
+            modifiers: Modifiers::command(),
+            key: "s".to_owned(),
+            key_char: Some("s".to_owned()),
+        };
+        let mapped_plain = plain_mapper.map_key_equivalent(plain_keystroke.clone(), true);
+        assert_eq!(mapped_plain.inner().key, "s");
+
+        let mut equivalents =
+            std::collections::HashMap::with_hasher(rustc_hash::FxBuildHasher);
+        equivalents.insert('ö', '[');
+        let mapped_mapper = IosKeyboardMapper::with_equivalents(equivalents);
+        assert_eq!(
+            mapped_mapper.get_key_equivalents().and_then(|m| m.get(&'ö')),
+            Some(&'[')
+        );
+
+        let umlaut = Keystroke {
+            modifiers: Modifiers::command(),
+            key: "ö".to_owned(),
+            key_char: Some("ö".to_owned()),
+        };
+        assert_eq!(
+            mapped_mapper
+                .map_key_equivalent(umlaut.clone(), true)
+                .inner()
+                .key,
+            "["
+        );
+        assert_eq!(
+            mapped_mapper.map_key_equivalent(umlaut, false).inner().key,
+            "ö"
+        );
+
+        let named = Keystroke {
+            modifiers: Modifiers::default(),
+            key: "enter".to_owned(),
+            key_char: None,
+        };
+        assert_eq!(
+            mapped_mapper.map_key_equivalent(named, true).inner().key,
+            "enter"
+        );
     }
 }

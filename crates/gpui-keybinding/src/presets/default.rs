@@ -89,6 +89,9 @@ pub static DEFAULT_NAVIGATION: &[NavigationMapping] = &[
         action: NavigationAction::Search,
         primary: "secondary-f",
         alt: Some("/"),
+        #[cfg(target_os = "macos")]
+        display: "⌘F",
+        #[cfg(not(target_os = "macos"))]
         display: "Ctrl+F",
     },
     NavigationMapping {
@@ -101,12 +104,52 @@ pub static DEFAULT_NAVIGATION: &[NavigationMapping] = &[
         action: NavigationAction::Undo,
         primary: "secondary-z",
         alt: None,
+        #[cfg(target_os = "macos")]
+        display: "⌘Z",
+        #[cfg(not(target_os = "macos"))]
         display: "Ctrl+Z",
     },
     NavigationMapping {
         action: NavigationAction::Redo,
         primary: "secondary-shift-z",
         alt: None,
+        #[cfg(target_os = "macos")]
+        display: "⇧⌘Z",
+        #[cfg(not(target_os = "macos"))]
         display: "Ctrl+Shift+Z",
     },
 ];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_navigation_uses_platform_labels_for_secondary_bindings() {
+        let find = DEFAULT_NAVIGATION
+            .iter()
+            .find(|m| m.action == NavigationAction::Search)
+            .unwrap();
+        let undo = DEFAULT_NAVIGATION
+            .iter()
+            .find(|m| m.action == NavigationAction::Undo)
+            .unwrap();
+        let redo = DEFAULT_NAVIGATION
+            .iter()
+            .find(|m| m.action == NavigationAction::Redo)
+            .unwrap();
+
+        #[cfg(target_os = "macos")]
+        {
+            assert_eq!(find.display, "⌘F");
+            assert_eq!(undo.display, "⌘Z");
+            assert_eq!(redo.display, "⇧⌘Z");
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            assert_eq!(find.display, "Ctrl+F");
+            assert_eq!(undo.display, "Ctrl+Z");
+            assert_eq!(redo.display, "Ctrl+Shift+Z");
+        }
+    }
+}

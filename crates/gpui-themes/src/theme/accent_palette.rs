@@ -2,7 +2,7 @@ use super::misc::readable_text_color;
 use super::misc::shift_lightness;
 use super::types::AccentSource;
 use super::types::ThemeAppearance;
-pub use gpui_ui_kit::Color;
+pub use super::Color;
 use serde::{Deserialize, Serialize};
 
 /// Harmonized accent colors generated from a system, wallpaper, user, or preset seed.

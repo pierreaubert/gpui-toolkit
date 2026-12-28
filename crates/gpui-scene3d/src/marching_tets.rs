@@ -7,7 +7,7 @@
 // Rust guideline compliant 2026-10-09
 
 use crate::scene::ClipPlane;
-use gpui_mesh::{Cells, DataSet, Field, FieldData, MeshError, tetrahedra};
+use gpui_mesh::{Association, Cells, DataSet, Field, FieldData, MeshError, tetrahedra};
 
 /// WGSL compute shader for marching-tetrahedra plane slicing and live scalar/dB isosurfaces.
 ///
@@ -88,8 +88,20 @@ fn emit_tri(a: vec4<f32>, b: vec4<f32>, c: vec4<f32>) {
 }
 
 @compute @workgroup_size(64)
-fn cs_marching_tets(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let ti = gid.x;
+fn cs_marching_tets(
+    @builtin(global_invocation_id) gid: vec3<u32>,
+    @builtin(num_workgroups) nwg: vec3<u32>,
+) {
+    let wg_idx = gid.y * nwg.x + (gid.x >> 6u);
+    let lid = gid.x & 63u;
+    let max_wg = (params.tet_count >> 6u) + select(0u, 1u, (params.tet_count & 63u) != 0u);
+    if (wg_idx >= max_wg) {
+        return;
+    }
+    if (wg_idx == max_wg - 1u && lid >= params.tet_count - wg_idx * 64u) {
+        return;
+    }
+    let ti = gid.y * (nwg.x * 64u) + gid.x;
     if (ti >= params.tet_count) {
         return;
     }
@@ -177,15 +189,37 @@ pub fn extract_marching_tets_surface(
     iso_level: f64,
 ) -> Result<ExtractedSurface, MeshError> {
     dataset.validate()?;
-    let scalars: &[f64] = dataset
-        .point_data
-        .iter()
-        .find(|f| f.name.as_ref() == field_name)
-        .and_then(|f| match &f.data {
-            FieldData::Scalar(v) => Some(v.as_ref()),
-            _ => None,
-        })
-        .ok_or(MeshError::EmptyPositions)?;
+    let field = dataset
+        .field(Association::Point, field_name)
+        .ok_or_else(|| MeshError::MissingField {
+            field: field_name.to_owned(),
+            association: Association::Point,
+        })?;
+    let scalars: &[f64] = match &field.data {
+        FieldData::Scalar(v) => v.as_ref(),
+        FieldData::Vector(_) => {
+            return Err(MeshError::InvalidFieldType {
+                field: field_name.to_owned(),
+                actual: "vector",
+                expected: "scalar",
+            });
+        }
+        FieldData::Tensor(_) => {
+            return Err(MeshError::InvalidFieldType {
+                field: field_name.to_owned(),
+                actual: "tensor",
+                expected: "scalar",
+            });
+        }
+        FieldData::Complex(_) => {
+            return Err(MeshError::InvalidFieldType {
+                field: field_name.to_owned(),
+                actual: "complex",
+                expected: "scalar",
+            });
+        }
+    };
+    let valid = field.valid.as_deref();
 
     let mut positions = Vec::new();
     let mut out_scalars = Vec::new();
@@ -195,6 +229,11 @@ pub fn extract_marching_tets_surface(
         let kind = dataset.cells.types[cell];
         let nodes = dataset.cells.cell(cell).unwrap_or(&[]);
         for tet in tetrahedra(kind, nodes) {
+            if let Some(mask) = valid
+                && tet.iter().any(|&ni| !mask[ni as usize])
+            {
+                continue;
+            }
             let vals = tet.map(|ni| {
                 let p = dataset.positions[ni as usize];
                 match plane {
@@ -512,6 +551,74 @@ mod tests {
         let cutaway = extract_capped_box_cutaway(&ds, "spl_db", [0.2; 3], [0.8; 3]).unwrap();
         assert!(cutaway.cell_count() > 0);
         assert!(MARCHING_TETS_WGSL.contains("atomicAdd"));
+        assert!(MARCHING_TETS_WGSL.contains("@builtin(num_workgroups) nwg: vec3<u32>"));
+        assert!(MARCHING_TETS_WGSL.contains("gid.y * (nwg.x * 64u) + gid.x"));
+    }
+
+    #[test]
+    fn marching_tets_reports_missing_and_non_scalar_fields() {
+        let ds = DataSet::structured_grid("box", [2, 2, 2], [0.0; 3], [1.0, 1.0, 1.0])
+            .unwrap()
+            .with_field(Field::vector("vel", vec![[1.0, 0.0, 0.0]; 8]));
+
+        assert_eq!(
+            extract_marching_tets_surface(&ds, "absent", None, 0.5),
+            Err(MeshError::MissingField {
+                field: "absent".to_owned(),
+                association: Association::Point,
+            })
+        );
+        assert_eq!(
+            extract_marching_tets_surface(&ds, "vel", None, 0.5),
+            Err(MeshError::InvalidFieldType {
+                field: "vel".to_owned(),
+                actual: "vector",
+                expected: "scalar",
+            })
+        );
+    }
+
+    #[test]
+    fn marching_tets_skips_tetrahedra_touching_masked_vertices() {
+        // Two tetrahedra sharing face (0, 1, 2): tet 0 = [0,1,2,3], tet 1 = [0,1,2,4].
+        // Vertex 4 is masked (valid[4] == false) with a finite scalar value that would
+        // otherwise intersect both the isosurface (0.5) and the slice plane (z = 0.0).
+        let mut field = Field::scalar("spl", vec![0.0, 0.0, 0.0, 1.0, 1.0]);
+        field.valid = Some(vec![true, true, true, true, false].into());
+        let ds = DataSet::new(
+            "masked-tets",
+            vec![
+                [0.0, 0.0, 0.2],
+                [1.0, 0.0, 0.2],
+                [0.0, 1.0, 0.2],
+                [0.0, 0.0, 1.0],
+                [0.0, 0.0, -1.0],
+            ],
+            Cells::from_cells(&[
+                (gpui_mesh::CellType::Tetra, &[0, 1, 2, 3]),
+                (gpui_mesh::CellType::Tetra, &[0, 1, 2, 4]),
+            ]),
+        )
+        .with_field(field);
+
+        let iso = extract_marching_tets_surface(&ds, "spl", None, 0.5).unwrap();
+        assert_eq!(iso.triangles.len(), 1);
+        assert!(iso.positions.iter().all(|p| p[2] > 0.2));
+
+        let slice = extract_marching_tets_surface(
+            &ds,
+            "spl",
+            Some(ClipPlane {
+                origin: [0.0, 0.0, 0.0],
+                normal: [0.0, 0.0, 1.0],
+            }),
+            0.0,
+        )
+        .unwrap();
+        assert!(
+            slice.triangles.is_empty(),
+            "plane z=0 only cuts masked tet [0,1,2,4], so no triangles may be emitted"
+        );
     }
 
     #[cfg(all(feature = "gpu", not(target_family = "wasm")))]

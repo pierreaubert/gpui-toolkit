@@ -1229,9 +1229,9 @@ mod tests {
         assert_eq!(snap_a.len(), 1);
         assert_eq!(snap_b.len(), 1);
         assert_eq!(snap_a[0].frame.x, 10.0);
-        assert_eq!(snap_a[0].window_id, Some(10));
+        assert_eq!(snap_a[0].window_id, Some(win_a.as_u64()));
         assert_eq!(snap_b[0].frame.x, 200.0);
-        assert_eq!(snap_b[0].window_id, Some(20));
+        assert_eq!(snap_b[0].window_id, Some(win_b.as_u64()));
 
         assert_eq!(
             frame_for_window(win_a, "video").map(|f| f.frame.x),
@@ -1327,7 +1327,7 @@ mod tests {
             .iter()
             .find(|entry| entry["id"] == "scoped")
             .expect("scoped entry");
-        assert_eq!(scoped_entry["window_id"], 7);
+        assert_eq!(scoped_entry["window_id"], win_a.as_u64());
         assert_eq!(scoped_entry["scale_factor"], 2.0);
         clear_frames();
     }

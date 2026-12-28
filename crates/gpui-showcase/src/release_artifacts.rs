@@ -280,7 +280,7 @@ pub const SHOWCASE_RELEASE_ARTIFACTS: &[ShowcaseReleaseArtifact] = &[
         id: "release-qa-note",
         title: "Release QA readiness note",
         artifact_type: "documentation",
-        path_or_command: "docs/qa-20260707.md",
+        path_or_command: "reviews/release-hardening-review.md",
         status: ShowcaseReleaseArtifactStatus::Ready,
         release_requirement: "Records what the showcase proves and what still needs external release validation.",
     },
@@ -365,6 +365,7 @@ mod tests {
         assert!(ids.contains("desktop-showcase-binary"));
         assert!(ids.contains("embeddable-showcase-library"));
         assert!(ids.contains("story-inventory"));
+        assert!(ids.contains("release-qa-note"));
         assert!(ids.contains("visual-capture-manifest"));
         assert!(ids.contains("manual-visual-walkthrough"));
         assert!(ids.contains("visual-regression-ci-artifacts"));
@@ -374,6 +375,20 @@ mod tests {
                 .iter()
                 .any(|artifact| artifact.path_or_command.contains("gpui-showcase"))
         );
+
+        let workspace_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        for artifact in report
+            .artifacts
+            .iter()
+            .filter(|artifact| artifact.artifact_type == "documentation")
+        {
+            assert!(
+                workspace_root.join(artifact.path_or_command).is_file(),
+                "documentation artifact '{}' points to missing path '{}'",
+                artifact.id,
+                artifact.path_or_command
+            );
+        }
     }
 
     #[test]

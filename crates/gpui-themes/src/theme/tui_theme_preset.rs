@@ -1,5 +1,5 @@
 use super::tui_ansi_palette::TuiAnsiPalette;
-pub use gpui_ui_kit::Color;
+pub use super::Color;
 use serde::{Deserialize, Serialize};
 
 /// Curated ANSI terminal palette presets for `sotf-tui`.

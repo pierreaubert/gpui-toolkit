@@ -42,7 +42,7 @@ pub struct Accordion {
     /// Per-header focus handles resolved at render time (keyed by header
     /// element id). Empty when built without a render context; headers then
     /// stay mouse-only as before.
-    header_focus: FxHashMap<String, FocusHandle>,
+    header_focus: FxHashMap<SharedString, FocusHandle>,
     header_wrapper: Option<Box<dyn Fn(&SharedString, Stateful<Div>) -> AnyElement>>,
 }
 
@@ -244,7 +244,7 @@ impl Accordion {
             let item_id = item.id.clone();
             let is_first = idx == 0;
 
-            let item_focus = header_focus.get(&item_id.to_string()).cloned();
+            let item_focus = header_focus.get(&item_id).cloned();
             let header = Self::build_header_static(
                 item_id.clone(),
                 item.title,
@@ -300,7 +300,7 @@ impl Accordion {
         bordered: bool,
         rounded: bool,
         content_padding: bool,
-        header_focus: FxHashMap<String, FocusHandle>,
+        header_focus: FxHashMap<SharedString, FocusHandle>,
     ) -> Div {
         let mut container = div().flex().flex_col().w_full().min_w_0();
         if bordered {
@@ -317,7 +317,7 @@ impl Accordion {
             let is_expanded = expanded.contains(&item.id);
             let item_id = item.id.clone();
 
-            let item_focus = header_focus.get(&item_id.to_string()).cloned();
+            let item_focus = header_focus.get(&item_id).cloned();
             let header = Self::build_header_static(
                 item_id,
                 item.title,
@@ -517,7 +517,7 @@ impl Accordion {
         bordered: bool,
         rounded: bool,
         content_padding: bool,
-        header_focus: FxHashMap<String, FocusHandle>,
+        header_focus: FxHashMap<SharedString, FocusHandle>,
     ) -> Div {
         let active_index = items
             .iter()
@@ -557,7 +557,7 @@ impl Accordion {
                 right_count == 0
             };
 
-            let item_focus = header_focus.get(&item_id.to_string()).cloned();
+            let item_focus = header_focus.get(&item_id).cloned();
             let tab = Self::build_side_tab_static(
                 item_id,
                 item.title,
@@ -743,11 +743,11 @@ impl RenderOnce for Accordion {
         // Resolve stable per-header focus handles so headers are Tab-reachable
         // and Enter/Space can toggle them across re-renders.
         let mut this = self;
-        let ids: Vec<String> = this.items.iter().map(|item| item.id.to_string()).collect();
+        let ids: Vec<SharedString> = this.items.iter().map(|item| item.id.clone()).collect();
         let focus_map = window.use_keyed_state(
             ElementId::Name("accordion-focus".into()),
             cx,
-            |_, _| FxHashMap::<String, FocusHandle>::default(),
+            |_, _| FxHashMap::<SharedString, FocusHandle>::default(),
         );
         focus_map.update(cx, |map, cx| {
             for id in ids {

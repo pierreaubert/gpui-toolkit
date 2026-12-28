@@ -147,21 +147,24 @@ impl SurfaceData {
     where
         F: Fn(f64, f64) -> f64,
     {
-        if x_steps < 2 || y_steps < 2 {
-            return Self::from_grid(
-                vec![x_range.0, x_range.1],
-                vec![y_range.0, y_range.1],
-                vec![vec![0.0; x_steps.max(1)]; y_steps.max(1)],
-            );
-        }
+        let x_steps = x_steps.max(1);
+        let y_steps = y_steps.max(1);
 
-        let x_values: Vec<f64> = (0..x_steps)
-            .map(|i| x_range.0 + (x_range.1 - x_range.0) * (i as f64) / (x_steps - 1) as f64)
-            .collect();
+        let x_values: Vec<f64> = if x_steps == 1 {
+            vec![x_range.0]
+        } else {
+            (0..x_steps)
+                .map(|i| x_range.0 + (x_range.1 - x_range.0) * (i as f64) / (x_steps - 1) as f64)
+                .collect()
+        };
 
-        let y_values: Vec<f64> = (0..y_steps)
-            .map(|i| y_range.0 + (y_range.1 - y_range.0) * (i as f64) / (y_steps - 1) as f64)
-            .collect();
+        let y_values: Vec<f64> = if y_steps == 1 {
+            vec![y_range.0]
+        } else {
+            (0..y_steps)
+                .map(|i| y_range.0 + (y_range.1 - y_range.0) * (i as f64) / (y_steps - 1) as f64)
+                .collect()
+        };
 
         let z_values: Vec<Vec<f64>> = y_values
             .iter()

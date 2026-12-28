@@ -246,6 +246,37 @@ pub fn boundary_triangles(dataset: &DataSet) -> Vec<[u32; 3]> {
     }
 }
 
+/// Extracts boundary triangles as dataset point-index triples within an explicit
+/// volume-face workspace limit.
+///
+/// The ordering, culling, and triangulation match [`boundary_triangles`], while
+/// temporary volume-face storage is bounded by
+/// [`SurfaceExtractionLimits::max_face_bytes`]. Canonical hexahedral grids use
+/// constant-space traversal and require zero face-record bytes.
+///
+/// # Errors
+///
+/// Returns [`MeshError::ResourceLimit`] or [`MeshError::Allocation`] if the
+/// volume-face workspace exceeds `limits` or cannot be reserved.
+pub fn boundary_triangles_with_limits(
+    dataset: ValidatedDataSet<'_>,
+    limits: SurfaceExtractionLimits,
+) -> Result<Vec<[u32; 3]>, MeshError> {
+    let mut triangles = Vec::new();
+    visit_boundary_with_limits(
+        dataset.as_dataset(),
+        limits.max_face_bytes,
+        |_, triangle| {
+            triangles.push(triangle);
+            Ok::<(), MeshError>(())
+        },
+    )
+    .map_err(|error| match error {
+        BoundaryError::Mesh(error) | BoundaryError::Callback(error) => error,
+    })?;
+    Ok(triangles)
+}
+
 /// Face-workspace bound for the legacy infallible entry points.
 ///
 /// Legacy signatures cannot return workspace errors, so they run under the
@@ -1458,5 +1489,54 @@ mod tests {
             assert_eq!(record.face(), face_idx);
             assert_eq!(record.is_quad(), is_quad);
         }
+    }
+
+    #[test]
+    fn boundary_triangles_with_limits_enforces_workspace_budget() {
+        let tet = DataSet::new(
+            "tet",
+            vec![
+                [0.0, 0.0, 0.0],
+                [1.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0],
+                [0.0, 0.0, 1.0],
+            ],
+            Cells::from_cells(&[(CellType::Tetra, &[0, 1, 2, 3])]),
+        );
+        let validated_tet = tet.validated().unwrap();
+        let exact_bytes = 4 * size_of::<FaceRecord>() as u64;
+        assert_eq!(
+            boundary_triangles_with_limits(
+                validated_tet,
+                SurfaceExtractionLimits {
+                    max_face_bytes: exact_bytes,
+                },
+            )
+            .unwrap(),
+            boundary_triangles(&tet)
+        );
+        assert!(matches!(
+            boundary_triangles_with_limits(
+                validated_tet,
+                SurfaceExtractionLimits {
+                    max_face_bytes: exact_bytes - 1,
+                },
+            ),
+            Err(MeshError::ResourceLimit {
+                resource: "surface face workspace bytes",
+                requested,
+                limit,
+            }) if requested == exact_bytes && limit == exact_bytes - 1
+        ));
+
+        let grid = DataSet::structured_grid("grid", [3, 3, 3], [0.0; 3], [1.0; 3]).unwrap();
+        assert_eq!(
+            boundary_triangles_with_limits(
+                grid.validated().unwrap(),
+                SurfaceExtractionLimits { max_face_bytes: 0 },
+            )
+            .unwrap(),
+            boundary_triangles(&grid)
+        );
     }
 }

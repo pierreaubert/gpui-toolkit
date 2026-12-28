@@ -617,6 +617,20 @@ pub struct GpuRadiationBalloon {
     n_freqs: u32,
 }
 
+/// Computes `(gx, gy)` compute workgroup counts for 2D marching-tets dispatch
+/// so meshes exceeding `65_535 * 64 = 4_194_240` tetrahedra fit within the
+/// WebGPU/Metal per-dimension `65_535` workgroup limit.
+pub(crate) fn marching_tets_dispatch_groups(tet_count: u32) -> (u32, u32) {
+    const MAX_WORKGROUPS_PER_DIM: u32 = 65_535;
+    if tet_count == 0 {
+        return (0, 0);
+    }
+    let groups = tet_count.div_ceil(64);
+    let gx = groups.min(MAX_WORKGROUPS_PER_DIM);
+    let gy = groups.div_ceil(MAX_WORKGROUPS_PER_DIM);
+    (gx, gy)
+}
+
 impl GpuRenderer {
     /// Creates a renderer for `format` (the surface or target format).
     ///
@@ -2569,13 +2583,14 @@ impl GpuRenderer {
         let (compute_pipeline, _) = self.marching_tets_compute_pipeline();
         let render_pipeline = self.marching_tets_render_pipeline();
         if slice.tet_count > 0 {
+            let (gx, gy) = marching_tets_dispatch_groups(slice.tet_count);
             let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("marching tets compute pass"),
                 timestamp_writes: None,
             });
             cpass.set_pipeline(compute_pipeline);
             cpass.set_bind_group(0, &slice.compute_bind_group, &[]);
-            cpass.dispatch_workgroups(slice.tet_count.div_ceil(64), 1, 1);
+            cpass.dispatch_workgroups(gx, gy, 1);
         }
         let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("marching tets indirect render"),
@@ -5190,5 +5205,28 @@ mod tests {
         renderer.queue.submit([b_enc1.finish()]);
         let balloon1 = renderer.read_rgba(&target).unwrap();
         assert_ne!(balloon0.rgba, balloon1.rgba, "balloon freq index must update GPU radius/color");
+    }
+
+    #[test]
+    fn marching_tets_dispatch_splits_workgroups_across_2d_grid_above_4m_tets() {
+        assert_eq!(marching_tets_dispatch_groups(0), (0, 0));
+        assert_eq!(marching_tets_dispatch_groups(1), (1, 1));
+        assert_eq!(marching_tets_dispatch_groups(64), (1, 1));
+        assert_eq!(marching_tets_dispatch_groups(65), (2, 1));
+
+        // Exact 1D limit: 65,535 * 64 = 4,194,240 tetrahedra fits in 1 row.
+        assert_eq!(marching_tets_dispatch_groups(4_194_240), (65_535, 1));
+
+        // Exceeding 4,194,240 tets splits into (65535, gy) with gy = ceil(groups / 65535).
+        let (gx, gy) = marching_tets_dispatch_groups(4_194_241);
+        assert_eq!(gx, 65_535);
+        assert_eq!(gy, 2);
+        assert!(u64::from(gx) * u64::from(gy) * 64 >= 4_194_241);
+
+        let (gx_large, gy_large) = marching_tets_dispatch_groups(10_000_000);
+        assert_eq!(gx_large, 65_535);
+        assert_eq!(gy_large, 3);
+        assert!(gx_large <= 65_535 && gy_large <= 65_535);
+        assert!(u64::from(gx_large) * u64::from(gy_large) * 64 >= 10_000_000);
     }
 }

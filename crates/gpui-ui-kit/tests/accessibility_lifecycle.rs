@@ -197,6 +197,9 @@ async fn retained_cached_child_keeps_nodes_while_parent_tab_switch_and_entity_dr
     });
 
     // Drop the cached panel entity: `on_release` sweeps "cached-panel-action".
+    // In GPUI test mode, the redraw that releases `rendered_frame`'s last
+    // `Rebuild` reference runs inside `flush_effects`, so one empty app
+    // update flushes `release_dropped_entities()`.
     window
         .update(&mut vcx, |root, _, cx| {
             root.cached_panel = None;
@@ -204,6 +207,7 @@ async fn retained_cached_child_keeps_nodes_while_parent_tab_switch_and_entity_dr
         })
         .expect("drop cached panel");
     vcx.run_until_parked();
+    vcx.update(|_, _| {});
 
     vcx.update(|_, app| {
         let tree = app.accessibility_tree().expect("AccessibilityTree global");

@@ -169,6 +169,11 @@ fn exported_ui_kit_component_types_have_bespoke_stories() {
         assert_eq!(renderer.kind, StoryRendererKind::Component);
     }
     assert_eq!(story_ids_from_types, UI_KIT_EXPORTED_COMPONENT_STORY_IDS);
+    let story_table_ids: Vec<&str> = super::consts::UI_KIT_EXPORTED_COMPONENT_STORIES
+        .iter()
+        .map(|(id, _, _)| *id)
+        .collect();
+    assert_eq!(story_table_ids, UI_KIT_EXPORTED_COMPONENT_STORY_IDS);
 }
 
 #[test]

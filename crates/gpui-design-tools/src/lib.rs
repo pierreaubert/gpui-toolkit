@@ -15,6 +15,12 @@ use std::path::Path;
 /// Maximum accepted byte length for untrusted design token JSON documents.
 pub const MAX_DESIGN_JSON_BYTES: usize = 16 * 1024 * 1024;
 
+/// Maximum accepted nesting depth for W3C DTCG token trees.
+pub const MAX_DTCG_DEPTH: usize = 64;
+
+/// Maximum accepted token leaf count for W3C DTCG token documents.
+pub const MAX_DTCG_TOKENS: usize = 100_000;
+
 /// Current schema version for `DesignTokenValidationReport` JSON output.
 pub const DESIGN_TOKEN_VALIDATION_REPORT_SCHEMA_VERSION: u32 = 1;
 
@@ -707,29 +713,43 @@ fn inspect_dtcg_value(raw: &Value) -> (usize, usize, Vec<Cow<'static, str>>) {
     let mut token_count = 0usize;
     let mut path_buf = String::with_capacity(64);
     for (preset_id, group) in root {
+        if token_count > MAX_DTCG_TOKENS {
+            break;
+        }
         path_buf.clear();
         path_buf.push_str(preset_id);
-        inspect_dtcg_node(group, &mut path_buf, &mut token_count, &mut findings);
+        inspect_dtcg_node(group, &mut path_buf, 1, &mut token_count, &mut findings);
     }
     if token_count == 0 {
         findings.push(Cow::Borrowed(
             "token export must contain at least one token",
         ));
     }
-    (root.len(), token_count, findings)
+    (root.len(), token_count.min(MAX_DTCG_TOKENS), findings)
 }
 
 fn inspect_dtcg_node(
     node: &Value,
     path: &mut String,
+    depth: usize,
     token_count: &mut usize,
     findings: &mut Vec<Cow<'static, str>>,
 ) {
+    if *token_count > MAX_DTCG_TOKENS {
+        return;
+    }
     let Some(object) = node.as_object() else {
         findings.push(Cow::Owned(format!("{path} must be a token group object")));
         return;
     };
     if let Some(value) = object.get("$value") {
+        if *token_count >= MAX_DTCG_TOKENS {
+            *token_count = MAX_DTCG_TOKENS + 1;
+            findings.push(Cow::Owned(format!(
+                "DTCG document exceeds maximum token count of {MAX_DTCG_TOKENS}"
+            )));
+            return;
+        }
         *token_count += 1;
         if value.as_str().is_none() {
             findings.push(Cow::Owned(format!("{path}.$value must be a string")));
@@ -738,14 +758,25 @@ fn inspect_dtcg_node(
             findings.push(Cow::Owned(format!("{path}.$type must be a string")));
         }
     }
+    if depth >= MAX_DTCG_DEPTH {
+        if object.keys().any(|key| !key.starts_with('$')) {
+            findings.push(Cow::Owned(format!(
+                "{path} exceeds maximum DTCG nesting depth of {MAX_DTCG_DEPTH}"
+            )));
+        }
+        return;
+    }
     let base_len = path.len();
     for (key, child) in object {
+        if *token_count > MAX_DTCG_TOKENS {
+            break;
+        }
         if key.starts_with('$') {
             continue;
         }
         path.push('.');
         path.push_str(key);
-        inspect_dtcg_node(child, path, token_count, findings);
+        inspect_dtcg_node(child, path, depth + 1, token_count, findings);
         path.truncate(base_len);
     }
 }
@@ -922,7 +953,7 @@ fn flatten_dtcg(raw: &Value) -> Result<BTreeMap<String, (&str, &str)>> {
     for (preset_id, group) in root {
         path_buf.clear();
         path_buf.push_str(preset_id);
-        flatten_dtcg_node(group, &mut path_buf, &mut map)?;
+        flatten_dtcg_node(group, &mut path_buf, 1, &mut map)?;
     }
     Ok(map)
 }
@@ -930,12 +961,16 @@ fn flatten_dtcg(raw: &Value) -> Result<BTreeMap<String, (&str, &str)>> {
 fn flatten_dtcg_node<'a>(
     node: &'a Value,
     path: &mut String,
+    depth: usize,
     map: &mut BTreeMap<String, (&'a str, &'a str)>,
 ) -> Result<()> {
     let object = node
         .as_object()
         .with_context(|| format!("diff requires DTCG group '{path}' to be an object"))?;
     if let Some(value) = object.get("$value") {
+        if map.len() >= MAX_DTCG_TOKENS {
+            bail!("DTCG document exceeds maximum token count of {MAX_DTCG_TOKENS}");
+        }
         let value = value
             .as_str()
             .with_context(|| format!("diff requires DTCG leaf '{path}.$value' to be a string"))?;
@@ -952,6 +987,12 @@ fn flatten_dtcg_node<'a>(
             }
         }
     }
+    if depth >= MAX_DTCG_DEPTH {
+        if object.keys().any(|key| !key.starts_with('$')) {
+            bail!("DTCG group '{path}' exceeds maximum nesting depth of {MAX_DTCG_DEPTH}");
+        }
+        return Ok(());
+    }
     let base_len = path.len();
     for (key, child) in object {
         if key.starts_with('$') {
@@ -959,7 +1000,7 @@ fn flatten_dtcg_node<'a>(
         }
         path.push('.');
         path.push_str(key);
-        flatten_dtcg_node(child, path, map)?;
+        flatten_dtcg_node(child, path, depth + 1, map)?;
         path.truncate(base_len);
     }
     Ok(())
@@ -2066,5 +2107,90 @@ mod tests {
             err.to_string()
                 .contains("duplicate DTCG design token 'a.b.c'")
         );
+    }
+
+    fn build_nested_dtcg_json(depth: usize) -> String {
+        let mut json = String::from(r#"{"$value":"1","$type":"color"}"#);
+        for level in (0..depth).rev() {
+            json = format!(r#"{{"g{level}":{json}}}"#);
+        }
+        json
+    }
+
+    #[test]
+    fn dtcg_enforces_max_depth_cap() {
+        let at_limit = build_nested_dtcg_json(MAX_DTCG_DEPTH);
+        let imported = import_design_tokens(&at_limit, DesignTokenFormat::W3cDtcgJson).unwrap();
+        assert_eq!(imported.token_count, 1);
+        let diff = diff_design_tokens(&at_limit, "{}", DesignTokenFormat::W3cDtcgJson).unwrap();
+        assert_eq!(diff.removed.len(), 1);
+
+        let too_deep = build_nested_dtcg_json(MAX_DTCG_DEPTH + 1);
+        let import_err =
+            import_design_tokens(&too_deep, DesignTokenFormat::W3cDtcgJson).unwrap_err();
+        assert!(
+            import_err
+                .to_string()
+                .contains("exceeds maximum DTCG nesting depth")
+        );
+
+        let report =
+            validate_design_tokens(&too_deep, DesignTokenFormat::W3cDtcgJson, false).unwrap();
+        assert!(!report.passed);
+        assert!(
+            report
+                .findings
+                .iter()
+                .any(|f| f.contains("exceeds maximum DTCG nesting depth"))
+        );
+
+        let diff_err =
+            diff_design_tokens(&too_deep, "{}", DesignTokenFormat::W3cDtcgJson).unwrap_err();
+        assert!(diff_err.to_string().contains("exceeds maximum nesting depth"));
+    }
+
+    #[test]
+    fn dtcg_enforces_max_token_cap() {
+        let mut exact_limit = String::from(r#"{"p":{"#);
+        for i in 0..MAX_DTCG_TOKENS {
+            if i > 0 {
+                exact_limit.push(',');
+            }
+            use std::fmt::Write as _;
+            let _ = write!(&mut exact_limit, r#""t{i}":{{"$value":"1","$type":"color"}}"#);
+        }
+        exact_limit.push_str("}}");
+        assert!(exact_limit.len() < MAX_DESIGN_JSON_BYTES);
+
+        let imported =
+            import_design_tokens(&exact_limit, DesignTokenFormat::W3cDtcgJson).unwrap();
+        assert_eq!(imported.token_count, MAX_DTCG_TOKENS);
+
+        let mut over_limit = exact_limit;
+        over_limit.truncate(over_limit.len() - 2);
+        over_limit.push_str(r#","t_extra":{"$value":"1","$type":"color"}}}"#);
+        assert!(over_limit.len() < MAX_DESIGN_JSON_BYTES);
+
+        let import_err =
+            import_design_tokens(&over_limit, DesignTokenFormat::W3cDtcgJson).unwrap_err();
+        assert!(
+            import_err
+                .to_string()
+                .contains("exceeds maximum token count")
+        );
+
+        let report =
+            validate_design_tokens(&over_limit, DesignTokenFormat::W3cDtcgJson, false).unwrap();
+        assert!(!report.passed);
+        assert!(
+            report
+                .findings
+                .iter()
+                .any(|f| f.contains("exceeds maximum token count"))
+        );
+
+        let diff_err =
+            diff_design_tokens(&over_limit, "{}", DesignTokenFormat::W3cDtcgJson).unwrap_err();
+        assert!(diff_err.to_string().contains("exceeds maximum token count"));
     }
 }

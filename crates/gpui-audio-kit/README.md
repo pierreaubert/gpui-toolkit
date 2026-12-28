@@ -18,6 +18,10 @@ Audio-focused GPUI controls and visualizations for `gpui-toolkit`.
   `render_spectrum_frequency_axis`, and `render_spectrum_db_axis`
 - `TickConfig`, `TickMark`, `ScaleType`, and `render_tick_row`
 - `AudioToggleExt` for applying audio design tokens to `gpui_ui_kit::Toggle`
+- `AuralizationDeck`, `AuralizationSlot`, `AuralizationError`,
+  `GardnerConvolver`, `HammersteinConfig`, `StereoImpulseSpec`,
+  `measure_lufs_i`, and `lufs_match_gain` for real-time stereo/binaural
+  loudness-matched auralization auditioning
 
 `gpui-ui-kit` intentionally does not re-export these APIs.
 
@@ -88,3 +92,50 @@ duplicating the audio-kit coverage list.
 ## 2D renderer selection
 
 Spectrum, meters, potentiometers, and volume knobs use Vello by default when the crate's `vello` feature is enabled. Their builders expose `renderer_2d` and `vello_backend` so automated QA can force Vello CPU/WGPU or the Legacy painter. `VelloBackend::Auto` falls back safely when a custom WGPU draw is unavailable; disabling the feature preserves the Legacy implementation.
+
+## Auralization
+
+`gpui_audio_kit::auralization` provides a real-time stereo and binaural
+loudness-matched audition engine (`Dry` / `SlotA` / `SlotB` / `Measured`) built
+around non-uniform partitioned convolution:
+
+- `AuralizationDeck`: 4-slot audition engine with 10 ms equal-power Hann
+  crossfading and optional ITU-R BS.1770 LUFS matching across slots.
+- `GardnerConvolver`: non-uniform Gardner partitioned convolver (`64`-sample
+  base hop latency, zero heap allocations in `process_block`) for long room and
+  loudspeaker impulse responses.
+- `StereoImpulseSpec`: stereo/binaural impulse bundle supporting off-axis
+  blending, `.sofa` HRIR convolution, `SSIR` room tails, and nonlinear synthesis.
+- `HammersteinConfig`: 2nd- and 3rd-harmonic nonlinear loudspeaker distortion
+  parameters (`h2_coeff`, `h3_coeff`).
+- `measure_lufs_i` & `lufs_match_gain`: ITU-R BS.1770 / EBU R128 K-weighted
+  integrated loudness measurement and bounded (`±20 dB`) makeup-gain helper.
+
+```rust
+use gpui_audio_kit::{
+    AuralizationDeck, AuralizationSlot, GardnerConvolver, HammersteinConfig,
+    StereoImpulseSpec, lufs_match_gain, measure_lufs_i,
+};
+
+let sr = 48_000;
+let dry = vec![0.2_f32; 4_800];
+let target_lufs = measure_lufs_i(&dry, &dry, sr);
+
+let mut spec = StereoImpulseSpec::from_mono_ir("Candidate A", sr, vec![0.5, 0.1])?;
+spec.hammerstein = HammersteinConfig {
+    enabled: true,
+    h2_coeff: 0.02,
+    h3_coeff: -0.01,
+};
+
+let mut deck = AuralizationDeck::new(sr, dry.clone(), dry)?;
+deck.load_slot(AuralizationSlot::SlotA, spec)?;
+deck.select_slot(AuralizationSlot::SlotA);
+
+let gain = lufs_match_gain(-18.0, target_lufs);
+let mut conv = GardnerConvolver::new(&[0.8, 0.2]);
+let mut out = [0.0_f32; 64];
+conv.process_block(&[0.0_f32; 64], &mut out);
+assert!(gain > 0.0);
+# Ok::<(), gpui_audio_kit::AuralizationError>(())
+```

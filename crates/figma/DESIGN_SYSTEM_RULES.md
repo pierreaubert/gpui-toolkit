@@ -17,24 +17,32 @@ cargo run -p gpui-design-tools --bin gpui-validate-design-tokens
 ```
 
 Token JSON is backed by
-`gpui_design::DesignSystem::style_dictionary_tokens` and grouped into names
-such as `color.background`, `color.surface`, `color.text.primary`,
-`color.accent`, `space.sm`, `radius.md`, `typography.text.md`, and
-`motion.duration.fast`.
+`gpui_design::DesignSystem::style_dictionary_tokens` (65 shape, spacing,
+typography, motion, control-height, elevation, interaction, audio, and layout
+tokens) and `gpui_themes::EditorTheme::style_dictionary_tokens` (color tokens
+such as `color.background`, `color.surface`, `color.text-primary`, and
+`color.accent`, with `palette.*` aliases like `palette.text.primary`).
+Representative `gpui-design` tokens include `spacing.control_gap`,
+`spacing.card_padding`, `radius.md`, `typography.base_size`, and
+`motion.fast_ms`.
 
 ### Typography
-- Use `DesignSystem` typography tokens for family, scale, line height, and
-  weights.
+- Use `DesignSystem` typography tokens (`typography.font_family`,
+  `typography.base_size`, `typography.small_size`, `typography.large_size`,
+  `typography.dynamic_sizing`, `typography.fluid_min_size`,
+  `typography.fluid_max_size`) for family, scale, and fluid sizing.
 - Legacy `gpui-ui-kit::theme::Theme` remains an app/theme bridge, not the
   source of Figma token truth.
 
 ### Spacing
-Use `DesignSystem` spacing tokens (`space.xs`, `space.sm`, `space.md`,
-`space.lg`, `space.xl`, `space.xxl`) through component builders.
+Use `DesignSystem` spacing tokens (`spacing.grid_unit`,
+`spacing.control_padding_x`, `spacing.control_padding_y`, `spacing.control_gap`,
+`spacing.section_gap`, `spacing.card_padding`, `spacing.density`,
+`spacing.flip_in_rtl`) through component builders.
 
 ### Border Radius
 Use `DesignSystem` radius tokens (`radius.sm`, `radius.md`, `radius.lg`,
-`radius.xl`, `radius.full`).
+`radius.xl`, `radius.style`, `radius.flip_in_rtl`).
 
 ### Component Sizes
 `ComponentSize` enum: Xs (0.5x), Sm (0.75x), Md (1.0x default), Lg (1.5x), Xl (2.0x)

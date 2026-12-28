@@ -57,6 +57,40 @@ pub struct ChartCapabilityEntry {
     pub release_requirement: &'static str,
 }
 
+pub const EXPRESS_CHART_STORY_IDS: &[&str] = &[
+    "px.histogram",
+    "px.violin",
+    "px.ridgeline",
+    "px.hexbin",
+    "px.density_contour",
+    "px.voronoi",
+    "px.sankey",
+    "px.chord",
+    "px.network",
+    "px.sunburst",
+    "px.icicle",
+    "px.pack",
+    "px.tree",
+    "px.dendrogram",
+    "px.polar",
+    "px.radar",
+    "px.choropleth",
+    "px.scatter_geo",
+    "px.line3d",
+    "px.scatter3d",
+    "px.surface_isometric",
+    "px.facet_grid",
+];
+
+pub const ACOUSTICS_CHART_STORY_IDS: &[&str] = &[
+    "px.bode_plot",
+    "px.csd_waterfall",
+    "px.wavelet_decay",
+    "px.campbell_diagram",
+    "px.directivity_sonogram",
+    "px.multi_tier_overlay",
+];
+
 pub const PUBLIC_CHART_STORY_IDS: &[&str] = &[
     "px.line",
     "px.bar",
@@ -71,7 +105,46 @@ pub const PUBLIC_CHART_STORY_IDS: &[&str] = &[
     "px.treemap",
     "px.surface3d",
     "px.mesh_plot",
+    // Express builders (22)
+    "px.histogram",
+    "px.violin",
+    "px.ridgeline",
+    "px.hexbin",
+    "px.density_contour",
+    "px.voronoi",
+    "px.sankey",
+    "px.chord",
+    "px.network",
+    "px.sunburst",
+    "px.icicle",
+    "px.pack",
+    "px.tree",
+    "px.dendrogram",
+    "px.polar",
+    "px.radar",
+    "px.choropleth",
+    "px.scatter_geo",
+    "px.line3d",
+    "px.scatter3d",
+    "px.surface_isometric",
+    "px.facet_grid",
+    // Acoustics builders (6)
+    "px.bode_plot",
+    "px.csd_waterfall",
+    "px.wavelet_decay",
+    "px.campbell_diagram",
+    "px.directivity_sonogram",
+    "px.multi_tier_overlay",
 ];
+
+const _: () = {
+    assert!(EXPRESS_CHART_STORY_IDS.len() == 22);
+    assert!(ACOUSTICS_CHART_STORY_IDS.len() == 6);
+    assert!(
+        PUBLIC_CHART_STORY_IDS.len()
+            == 13 + EXPRESS_CHART_STORY_IDS.len() + ACOUSTICS_CHART_STORY_IDS.len()
+    );
+};
 
 /// Every component-lab story that exercises a `MeshPlot` product contract.
 ///
@@ -147,14 +220,14 @@ const CHART_CAPABILITY_ENTRIES: &[ChartCapabilityEntry] = &[
     ChartCapabilityEntry {
         id: "chart-builders",
         capability: "Plotly Express-style chart builders",
-        chart_families: "scatter, line, bar, area, boxplot, heatmap, contour, isoline, pie/donut, treemap, optional surface3d, mesh_plot",
+        chart_families: "scatter, line, bar, area, boxplot, heatmap, contour, isoline, pie/donut, treemap, optional surface3d, mesh_plot, 22 express builders (distributions, spatial2d, flow, hierarchy, polar_geo, 3D/facets), and 6 acoustics builders",
         story_ids: PUBLIC_CHART_STORY_IDS,
         test_contracts: &[
             "component-lab:px-story-conformance",
             "chart builder module tests",
         ],
         status: ChartCapabilityStatus::Implemented,
-        evidence: "Public builder functions exist for the listed chart families, with focused unit coverage across the chart modules.",
+        evidence: "Public builder functions exist for all 13 core, 22 express, and 6 acoustics chart families, with focused unit coverage across the chart modules.",
         release_requirement: "Keep chart builder tests green before release.",
     },
     ChartCapabilityEntry {
@@ -374,7 +447,7 @@ pub const fn chart_capability_report() -> ChartCapabilityReport {
     ChartCapabilityReport {
         schema_version: CHART_CAPABILITY_SCHEMA_VERSION,
         report_type: CHART_CAPABILITY_REPORT_TYPE,
-        reviewed_on: "2026-08-10",
+        reviewed_on: "2026-12-28",
         entries: CHART_CAPABILITY_ENTRIES,
     }
 }
@@ -394,7 +467,7 @@ mod tests {
 
         assert_eq!(report.schema_version, CHART_CAPABILITY_SCHEMA_VERSION);
         assert_eq!(report.report_type, CHART_CAPABILITY_REPORT_TYPE);
-        assert_eq!(report.reviewed_on, "2026-08-10");
+        assert_eq!(report.reviewed_on, "2026-12-28");
         assert!(!report.entries.is_empty());
         assert!(!report.all_release_ready());
     }
@@ -426,6 +499,18 @@ mod tests {
             .find(|entry| entry.id == "chart-builders")
             .unwrap();
         assert_eq!(builders.story_ids, PUBLIC_CHART_STORY_IDS);
+        assert_eq!(EXPRESS_CHART_STORY_IDS.len(), 22);
+        assert_eq!(ACOUSTICS_CHART_STORY_IDS.len(), 6);
+        assert_eq!(PUBLIC_CHART_STORY_IDS.len(), 41);
+        for id in EXPRESS_CHART_STORY_IDS
+            .iter()
+            .chain(ACOUSTICS_CHART_STORY_IDS.iter())
+        {
+            assert!(
+                PUBLIC_CHART_STORY_IDS.contains(id),
+                "missing story id {id} from PUBLIC_CHART_STORY_IDS"
+            );
+        }
         let unique = builders
             .story_ids
             .iter()

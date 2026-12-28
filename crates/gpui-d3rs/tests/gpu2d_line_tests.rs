@@ -62,3 +62,18 @@ fn native_new_constructs_renderer_eagerly() {
         let _element = d3rs::gpu2d::Chart2DElement::new(|_, _| {});
     }
 }
+
+#[allow(deprecated)]
+#[test]
+fn gpu2d_render_axis_orientations_build() {
+    use d3rs::gpu2d::{AxisConfig, GpuAxisTheme, render_axis};
+    use d3rs::scale::LinearScale;
+
+    let scale = LinearScale::new().domain(0.0, 100.0).range(0.0, 400.0);
+    let theme = GpuAxisTheme::light();
+
+    let _ = render_axis(&scale, &AxisConfig::bottom().with_ticks(5), 400.0, &theme);
+    let _ = render_axis(&scale, &AxisConfig::top().with_ticks(5), 400.0, &theme);
+    let _ = render_axis(&scale, &AxisConfig::left().with_ticks(5), 300.0, &theme);
+    let _ = render_axis(&scale, &AxisConfig::right().with_ticks(5), 300.0, &theme);
+}

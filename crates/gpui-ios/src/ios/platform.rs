@@ -4,13 +4,17 @@ use super::{IosDispatcher, IosDisplay, IosWindow};
 use anyhow::anyhow;
 use futures::channel::oneshot;
 use gpui::{
-    Action, ActivityGuard, AnyWindowHandle, BackgroundExecutor, ClipboardItem, CursorStyle,
-    DummyKeyboardMapper, ForegroundExecutor, Keymap, Menu, MenuItem, PathPromptOptions, Platform,
-    PlatformDisplay, PlatformKeyboardLayout, PlatformKeyboardMapper, PlatformTextSystem,
-    PlatformWindow, Result, Task, ThermalState, WindowAppearance, WindowParams,
+    Action, ActivityGuard, AnyWindowHandle, BackgroundExecutor, Bounds, ClipboardItem, CursorStyle,
+    DispatchEventResult, ForegroundExecutor, GpuSpecs, Keymap, Menu, MenuItem, PathPromptOptions,
+    Pixels, Platform, PlatformAtlas, PlatformDisplay, PlatformInput, PlatformInputHandler,
+    PlatformKeyboardLayout, PlatformKeyboardMapper, PlatformTextSystem, PlatformWindow, Point,
+    PromptButton, PromptLevel, RequestFrameOptions, Result, Scene, Size, Task, ThermalState,
+    WindowAppearance, WindowBackgroundAppearance, WindowBounds, WindowControlArea, WindowParams,
+    WindowVisibility,
 };
 use objc::{class, msg_send, runtime::Object, sel, sel_impl};
 use parking_lot::Mutex;
+use raw_window_handle::{DisplayHandle, HandleError, HasDisplayHandle, HasWindowHandle, WindowHandle};
 use std::{
     ffi::OsString,
     path::{Path, PathBuf},
@@ -32,7 +36,7 @@ pub struct IosPlatform {
     background_executor: BackgroundExecutor,
     foreground_executor: ForegroundExecutor,
     text_system: Arc<dyn PlatformTextSystem>,
-    state: Mutex<IosPlatformState>,
+    state: Arc<Mutex<IosPlatformState>>,
     /// Foreign-parent mode: no app-delegate launch flow. `run()` invokes
     /// the launch callback synchronously (the host owns the loop) and
     /// `open_window` routes to the foreign constructor when the create
@@ -42,8 +46,7 @@ pub struct IosPlatform {
 
 pub(crate) struct IosPlatformState {
     finish_launching: Option<Box<dyn FnOnce()>>,
-    quit_callback: Option<Box<dyn FnMut() -> bool>>,
-    open_urls_callback: Option<Box<dyn FnMut(Vec<String>)>>,
+    active_window: Option<AnyWindowHandle>,
 }
 
 impl Default for IosPlatform {
@@ -63,11 +66,10 @@ impl IosPlatform {
             background_executor,
             foreground_executor,
             text_system,
-            state: Mutex::new(IosPlatformState {
+            state: Arc::new(Mutex::new(IosPlatformState {
                 finish_launching: None,
-                quit_callback: None,
-                open_urls_callback: None,
-            }),
+                active_window: None,
+            })),
             foreign: false,
         }
     }
@@ -150,7 +152,7 @@ impl Platform for IosPlatform {
     }
 
     fn active_window(&self) -> Option<AnyWindowHandle> {
-        None
+        self.state.lock().active_window
     }
 
     fn open_window(
@@ -160,13 +162,23 @@ impl Platform for IosPlatform {
     ) -> anyhow::Result<Box<dyn PlatformWindow>> {
         if let Some(info) = super::window::take_pending_parent() {
             let editor_id = info.editor_id;
-            let window = Box::new(IosWindow::new_in_parent_view(handle, options, info)?);
-            super::ffi::register_foreign_window(editor_id, &window);
-            window.register_foreign_with_ffi();
+            let window = Box::new(TrackedIosWindow {
+                inner: IosWindow::new_in_parent_view(handle, options, info)?,
+                handle,
+                state: Arc::clone(&self.state),
+            });
+            super::ffi::register_foreign_window(editor_id, &window.inner);
+            window.inner.register_foreign_with_ffi();
+            self.state.lock().active_window = Some(handle);
             return Ok(window);
         }
-        let window = Box::new(IosWindow::new(handle, options)?);
-        window.register_with_ffi();
+        let window = Box::new(TrackedIosWindow {
+            inner: IosWindow::new(handle, options)?,
+            handle,
+            state: Arc::clone(&self.state),
+        });
+        window.inner.register_with_ffi();
+        self.state.lock().active_window = Some(handle);
         Ok(window)
     }
 
@@ -206,7 +218,7 @@ impl Platform for IosPlatform {
     }
 
     fn on_open_urls(&self, callback: Box<dyn FnMut(Vec<String>)>) {
-        self.state.lock().open_urls_callback = Some(callback);
+        crate::set_open_urls_callback(Some(callback));
     }
 
     fn register_url_scheme(&self, _url: &str) -> Task<Result<()>> {
@@ -257,7 +269,7 @@ impl Platform for IosPlatform {
     fn open_with_system(&self, _path: &Path) {}
 
     fn on_quit(&self, callback: Box<dyn FnMut() -> bool>) {
-        self.state.lock().quit_callback = Some(callback);
+        crate::set_quit_callback(Some(callback));
     }
 
     fn on_reopen(&self, _callback: Box<dyn FnMut()>) {}
@@ -388,7 +400,249 @@ impl Platform for IosPlatform {
     }
 
     fn keyboard_mapper(&self) -> Rc<dyn PlatformKeyboardMapper> {
-        Rc::new(DummyKeyboardMapper)
+        Rc::new(crate::IosKeyboardMapper::new())
+    }
+}
+
+fn clear_active_window_if_matching(
+    state: &Mutex<IosPlatformState>,
+    window_id: gpui::WindowId,
+) {
+    let mut guard = state.lock();
+    if guard
+        .active_window
+        .is_some_and(|active| active.window_id() == window_id)
+    {
+        guard.active_window = None;
+    }
+}
+
+struct TrackedIosWindow {
+    inner: IosWindow,
+    handle: AnyWindowHandle,
+    state: Arc<Mutex<IosPlatformState>>,
+}
+
+impl Drop for TrackedIosWindow {
+    fn drop(&mut self) {
+        clear_active_window_if_matching(&self.state, self.handle.window_id());
+    }
+}
+
+impl HasWindowHandle for TrackedIosWindow {
+    fn window_handle(&self) -> std::result::Result<WindowHandle<'_>, HandleError> {
+        self.inner.window_handle()
+    }
+}
+
+impl HasDisplayHandle for TrackedIosWindow {
+    fn display_handle(&self) -> std::result::Result<DisplayHandle<'_>, HandleError> {
+        self.inner.display_handle()
+    }
+}
+
+impl PlatformWindow for TrackedIosWindow {
+    fn visibility(&self) -> WindowVisibility {
+        self.inner.visibility()
+    }
+
+    fn on_visibility_change(&self, callback: Box<dyn FnMut(WindowVisibility)>) {
+        self.inner.on_visibility_change(callback);
+    }
+
+    fn on_display_changed(&self, callback: Box<dyn FnMut()>) {
+        self.inner.on_display_changed(callback);
+    }
+
+    fn bounds(&self) -> Bounds<Pixels> {
+        self.inner.bounds()
+    }
+
+    fn is_maximized(&self) -> bool {
+        self.inner.is_maximized()
+    }
+
+    fn window_bounds(&self) -> WindowBounds {
+        self.inner.window_bounds()
+    }
+
+    fn content_size(&self) -> Size<Pixels> {
+        self.inner.content_size()
+    }
+
+    fn resize(&mut self, size: Size<Pixels>) {
+        self.inner.resize(size);
+    }
+
+    fn a11y_init(&self, callbacks: gpui::A11yCallbacks) {
+        self.inner.a11y_init(callbacks);
+    }
+
+    fn a11y_tree_update(&self, tree_update: accesskit::TreeUpdate) {
+        self.inner.a11y_tree_update(tree_update);
+    }
+
+    fn a11y_update_window_bounds(&self) {
+        self.inner.a11y_update_window_bounds();
+    }
+
+    fn scale_factor(&self) -> f32 {
+        self.inner.scale_factor()
+    }
+
+    fn appearance(&self) -> WindowAppearance {
+        self.inner.appearance()
+    }
+
+    fn display(&self) -> Option<Rc<dyn PlatformDisplay>> {
+        self.inner.display()
+    }
+
+    fn mouse_position(&self) -> Point<Pixels> {
+        self.inner.mouse_position()
+    }
+
+    fn modifiers(&self) -> gpui::Modifiers {
+        self.inner.modifiers()
+    }
+
+    fn capslock(&self) -> gpui::Capslock {
+        self.inner.capslock()
+    }
+
+    fn set_input_handler(&mut self, input_handler: PlatformInputHandler) {
+        self.inner.set_input_handler(input_handler);
+    }
+
+    fn take_input_handler(&mut self) -> Option<PlatformInputHandler> {
+        self.inner.take_input_handler()
+    }
+
+    fn prompt(
+        &self,
+        level: PromptLevel,
+        msg: &str,
+        detail: Option<&str>,
+        answers: &[PromptButton],
+    ) -> Option<oneshot::Receiver<usize>> {
+        self.inner.prompt(level, msg, detail, answers)
+    }
+
+    fn activate(&self) {
+        self.state.lock().active_window = Some(self.handle);
+        self.inner.activate();
+    }
+
+    fn is_active(&self) -> bool {
+        self.inner.is_active()
+    }
+
+    fn is_hovered(&self) -> bool {
+        self.inner.is_hovered()
+    }
+
+    fn set_title(&mut self, title: &str) {
+        self.inner.set_title(title);
+    }
+
+    fn background_appearance(&self) -> WindowBackgroundAppearance {
+        self.inner.background_appearance()
+    }
+
+    fn set_background_appearance(&self, background_appearance: WindowBackgroundAppearance) {
+        self.inner.set_background_appearance(background_appearance);
+    }
+
+    fn minimize(&self) {
+        self.inner.minimize();
+    }
+
+    fn zoom(&self) {
+        self.inner.zoom();
+    }
+
+    fn toggle_fullscreen(&self) {
+        self.inner.toggle_fullscreen();
+    }
+
+    fn is_fullscreen(&self) -> bool {
+        self.inner.is_fullscreen()
+    }
+
+    fn schedule_frame(&self) {
+        self.inner.schedule_frame();
+    }
+
+    fn on_request_frame(&self, callback: Box<dyn FnMut(RequestFrameOptions)>) {
+        self.inner.on_request_frame(callback);
+    }
+
+    fn on_input(&self, callback: Box<dyn FnMut(PlatformInput) -> DispatchEventResult>) {
+        self.inner.on_input(callback);
+    }
+
+    fn on_active_status_change(&self, mut callback: Box<dyn FnMut(bool)>) {
+        let handle = self.handle;
+        let state = Arc::clone(&self.state);
+        self.inner.on_active_status_change(Box::new(move |is_active| {
+            if is_active {
+                state.lock().active_window = Some(handle);
+            }
+            callback(is_active);
+        }));
+    }
+
+    fn on_hover_status_change(&self, callback: Box<dyn FnMut(bool)>) {
+        self.inner.on_hover_status_change(callback);
+    }
+
+    fn on_resize(&self, callback: Box<dyn FnMut(Size<Pixels>, f32)>) {
+        self.inner.on_resize(callback);
+    }
+
+    fn on_moved(&self, callback: Box<dyn FnMut()>) {
+        self.inner.on_moved(callback);
+    }
+
+    fn on_should_close(&self, callback: Box<dyn FnMut() -> bool>) {
+        self.inner.on_should_close(callback);
+    }
+
+    fn on_hit_test_window_control(&self, callback: Box<dyn FnMut() -> Option<WindowControlArea>>) {
+        self.inner.on_hit_test_window_control(callback);
+    }
+
+    fn on_close(&self, callback: Box<dyn FnOnce()>) {
+        let window_id = self.handle.window_id();
+        let state = Arc::clone(&self.state);
+        self.inner.on_close(Box::new(move || {
+            clear_active_window_if_matching(&state, window_id);
+            callback();
+        }));
+    }
+
+    fn on_appearance_changed(&self, callback: Box<dyn FnMut()>) {
+        self.inner.on_appearance_changed(callback);
+    }
+
+    fn draw(&self, scene: &Scene) {
+        self.inner.draw(scene);
+    }
+
+    fn sprite_atlas(&self) -> Arc<dyn PlatformAtlas> {
+        self.inner.sprite_atlas()
+    }
+
+    fn is_subpixel_rendering_supported(&self) -> bool {
+        self.inner.is_subpixel_rendering_supported()
+    }
+
+    fn gpu_specs(&self) -> Option<GpuSpecs> {
+        self.inner.gpu_specs()
+    }
+
+    fn update_ime_position(&self, bounds: Bounds<Pixels>) {
+        self.inner.update_ime_position(bounds);
     }
 }
 
@@ -414,5 +668,42 @@ pub(crate) fn current_thermal_state() -> ThermalState {
         }
         let value: isize = msg_send![info, thermalState];
         thermal_state_from_ns(value)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui::WindowId;
+
+    #[test]
+    fn active_window_starts_none_and_clear_on_unopened_window_is_noop() {
+        let platform = IosPlatform::new();
+        assert_eq!(platform.active_window(), None);
+        clear_active_window_if_matching(&platform.state, WindowId::from(1));
+        assert_eq!(platform.active_window(), None);
+
+        let foreign = IosPlatform::new_foreign();
+        assert!(foreign.foreign);
+        assert_eq!(foreign.active_window(), None);
+    }
+
+    #[test]
+    fn platform_keyboard_mapper_and_callbacks_wire_through() {
+        let platform = IosPlatform::new();
+        assert!(platform.keyboard_mapper().get_key_equivalents().is_none());
+
+        let received = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let received_clone = Arc::clone(&received);
+        platform.on_open_urls(Box::new(move |urls| {
+            received_clone.lock().extend(urls);
+        }));
+        assert!(crate::dispatch_open_urls(vec!["gpui://sim".to_owned()]));
+        assert_eq!(*received.lock(), vec!["gpui://sim".to_owned()]);
+        crate::set_open_urls_callback(None);
+
+        platform.on_quit(Box::new(|| true));
+        assert!(crate::dispatch_quit());
+        crate::set_quit_callback(None);
     }
 }

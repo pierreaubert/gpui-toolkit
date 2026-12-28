@@ -289,18 +289,22 @@ impl Platform for AuPlatform {
     }
 
     fn write_to_clipboard(&self, item: ClipboardItem) {
+        let Some(text) = clipboard_text_to_write(&item) else {
+            return;
+        };
         // SAFETY: `NSPasteboard`/`NSArray` classes and selectors always
         // exist; the array holds the freshly created string for the call.
         unsafe {
             let pasteboard: *mut objc::runtime::Object =
                 msg_send![class!(NSPasteboard), generalPasteboard];
-            let _: () = msg_send![pasteboard, clearContents];
-            if let Some(text) = item.text() {
-                let ns_string = crate::helpers::ns_string_from_str(&text);
-                let array: *mut objc::runtime::Object =
-                    msg_send![class!(NSArray), arrayWithObject: ns_string];
-                let _: bool = msg_send![pasteboard, writeObjects: array];
+            if pasteboard.is_null() {
+                return;
             }
+            let _: () = msg_send![pasteboard, clearContents];
+            let ns_string = crate::helpers::ns_string_from_str(&text);
+            let array: *mut objc::runtime::Object =
+                msg_send![class!(NSArray), arrayWithObject: ns_string];
+            let _: bool = msg_send![pasteboard, writeObjects: array];
         }
     }
 
@@ -369,6 +373,13 @@ impl Platform for AuPlatform {
     }
 
     fn write_to_find_pasteboard(&self, _item: ClipboardItem) {}
+}
+
+/// Returns the plain-text payload to write to `NSPasteboard`, or `None` when
+/// the clipboard item has no text content so the existing pasteboard is left
+/// intact.
+fn clipboard_text_to_write(item: &ClipboardItem) -> Option<String> {
+    item.text()
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -527,6 +538,21 @@ mod tests {
         assert!(
             !std::sync::Arc::ptr_eq(&first.parameters, &second.parameters),
             "each AU instance must keep an isolated parameter tree"
+        );
+    }
+
+    #[test]
+    fn non_text_and_empty_clipboard_items_skip_pasteboard_clear() {
+        let empty = gpui::ClipboardItem { entries: vec![] };
+        assert_eq!(super::clipboard_text_to_write(&empty), None);
+
+        let blank = gpui::ClipboardItem::new_string(String::new());
+        assert_eq!(super::clipboard_text_to_write(&blank), None);
+
+        let non_empty = gpui::ClipboardItem::new_string("hello au".to_owned());
+        assert_eq!(
+            super::clipboard_text_to_write(&non_empty),
+            Some("hello au".to_owned())
         );
     }
 }

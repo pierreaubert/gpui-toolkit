@@ -708,10 +708,11 @@ fn build_pot_chassis(spec: ChassisSpec, palette: &KnobPalette) -> Stateful<Div> 
             .border_color(palette.border);
     }
 
-    // Track focus if handle provided. Both track_focus (for focus
-    // observation) and focusable (for key events) are needed.
+    // Track focus if handle provided. Both track_focus_element (for focus
+    // observation and element-id focus queries) and focusable (for key events)
+    // are needed.
     if let Some(ref focus_handle) = spec.focus_handle {
-        container = container.track_focus(focus_handle).focusable();
+        container = container.track_focus_element(focus_handle).focusable();
     }
 
     // Add shadow when selected (chassis only — underlined style stays flat).

@@ -22,8 +22,9 @@ mod structured_boundary;
 mod time_series;
 
 pub use chunk::{
-    SurfaceChunk, SurfaceExtractionLimits, boundary_triangles, surface_chunks,
-    surface_chunks_with_limits, try_for_each_surface_chunk, try_for_each_surface_chunk_with_limits,
+    SurfaceChunk, SurfaceExtractionLimits, boundary_triangles, boundary_triangles_with_limits,
+    surface_chunks, surface_chunks_with_limits, try_for_each_surface_chunk,
+    try_for_each_surface_chunk_with_limits,
 };
 pub use composite::{Block, CompositeDataSet};
 pub use dataset::{Bounds, CellType, Cells, DataSet, DataSetKind, MeshError, ValidatedDataSet};

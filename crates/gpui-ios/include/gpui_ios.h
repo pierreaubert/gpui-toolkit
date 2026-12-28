@@ -23,6 +23,8 @@ void gpui_ios_will_resign_active(void *app_ptr);
 void gpui_ios_did_enter_background(void *app_ptr);
 void gpui_ios_will_terminate(void *app_ptr);
 void gpui_ios_finish_launching(void);
+uint8_t gpui_ios_handle_open_urls(const char *const *urls, size_t count);
+uint8_t gpui_ios_request_quit(void);
 
 /* UIScene lifecycle forwarding */
 void gpui_ios_scene_will_connect(void *scene_ptr);

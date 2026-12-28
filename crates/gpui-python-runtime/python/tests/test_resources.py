@@ -1,6 +1,15 @@
+import array
+import struct
 import unittest
 
-from gpui_toolkit.resources import ResourceError, ResourceKind, ResourceStore, StaleResourceError
+from gpui_toolkit.resources import (
+    MeshDtype,
+    ResourceError,
+    ResourceKind,
+    ResourceStore,
+    StaleResourceError,
+    _pack_typed_array,
+)
 
 
 class ResourceStoreTests(unittest.TestCase):
@@ -110,6 +119,36 @@ class ResourceStoreTests(unittest.TestCase):
         store.clear()
         self.assertEqual(store.stats().entries, 0)
         self.assertEqual(store.stats().bytes_used, 0)
+
+    def test_pack_typed_array_uses_contiguous_memoryview_and_tobytes_without_tolist(self):
+        class NoToListBuffer(array.array):
+            def tolist(self):  # pragma: no cover - must not be called
+                raise AssertionError("tolist() must not be called for contiguous buffer")
+
+        arr = NoToListBuffer("f", [1.0, 2.5, -3.0, 4.0])
+        packed = _pack_typed_array(memoryview(arr), (2, 2), MeshDtype.F32LE)
+        self.assertEqual(packed, struct.pack("<4f", 1.0, 2.5, -3.0, 4.0))
+
+        packed_direct = _pack_typed_array(arr, (4,), MeshDtype.F32LE)
+        self.assertEqual(packed_direct, struct.pack("<4f", 1.0, 2.5, -3.0, 4.0))
+
+        class ToBytesBuffer:
+            dtype = "uint32"
+            c_contiguous = True
+
+            def tobytes(self):
+                return struct.pack("<3I", 10, 20, 30)
+
+            def tolist(self):  # pragma: no cover - must not be called
+                raise AssertionError("tolist() must not be called when tobytes() succeeds")
+
+        packed_u32 = _pack_typed_array(ToBytesBuffer(), (3,), MeshDtype.U32LE)
+        self.assertEqual(packed_u32, struct.pack("<3I", 10, 20, 30))
+
+        # Non-contiguous slice falls back safely to tolist()
+        strided = memoryview(array.array("d", [1.0, 2.0, 3.0, 4.0]))[::2]
+        packed_strided = _pack_typed_array(strided, (2,), MeshDtype.F64LE)
+        self.assertEqual(packed_strided, struct.pack("<2d", 1.0, 3.0))
 
 
 if __name__ == "__main__":

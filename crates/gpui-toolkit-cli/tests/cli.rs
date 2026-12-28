@@ -633,7 +633,18 @@ fn doctor_reports_and_codes() {
 
     let list = upgrade_list();
     assert!(!list.toolkit_version.is_empty());
-    assert_eq!(list.count, 0);
+    assert!(list.count > 0);
+    assert_eq!(list.count, list.migrations.len());
+    for expected_id in [
+        "style-dictionary-presets-v2",
+        "workspace-version-inheritance",
+        "window-scoped-widget-state",
+    ] {
+        assert!(
+            list.migrations.iter().any(|note| note.id == expected_id),
+            "missing migration note {expected_id}"
+        );
+    }
 }
 
 #[test]
@@ -1001,7 +1012,10 @@ fn upgrade_detect_honors_config_rules() {
     let report = upgrade_detect(dir.path(), &loaded.upgrade_rules().unwrap()).unwrap();
     assert_eq!(report.count, 1);
     assert_eq!(report.findings[0].rule, "no-legacy");
-    assert_eq!(report.rules.len(), 2);
+    assert_eq!(
+        report.rules.len(),
+        gpui_toolkit_cli::builtin_rules().len() + 1
+    );
 }
 
 #[test]
@@ -1180,5 +1194,70 @@ fn layout_expand_to_file_cli_receipt_reports_exact_node_count() {
         output.text.contains("(5 nodes)"),
         "unexpected receipt text: {}",
         output.text
+    );
+}
+
+#[test]
+fn upgrade_list_renders_migrations_and_builtin_rules_detect_unscoped_helpers() {
+    use gpui_toolkit_cli::{
+        builtin_rules, render_upgrade_list_text, upgrade_detect, upgrade_list,
+    };
+
+    let list = upgrade_list();
+    assert_eq!(list.count, 3);
+    let rendered = render_upgrade_list_text(&list, false);
+    assert!(rendered.contains("style-dictionary-presets-v2"));
+    assert!(rendered.contains("workspace-version-inheritance"));
+    assert!(rendered.contains("window-scoped-widget-state"));
+    let dense = render_upgrade_list_text(&list, true);
+    assert!(dense.contains("style-dictionary-presets-v2 0.11.x 0.12.0"));
+
+    let rules = builtin_rules();
+    assert_eq!(rules.len(), 4);
+
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("legacy.rs"),
+        "fn demo() {\n\
+         \tstore_drag_state(id, 0.0, 1.0);\n\
+         \tstore_drag_state_for_window(win, id, 0.0, 1.0);\n\
+         \tlet _ = Button::focus_handle_for(\"ok\", cx);\n\
+         \tclear_all_input_states();\n\
+         }\n",
+    )
+    .unwrap();
+    let report = upgrade_detect(dir.path(), &[]).unwrap();
+    assert_eq!(report.count, 3);
+    let rule_ids: Vec<&str> = report.findings.iter().map(|f| f.rule.as_str()).collect();
+    assert!(rule_ids.contains(&"no-unscoped-drag-state"));
+    assert!(rule_ids.contains(&"no-unscoped-focus-handle"));
+    assert!(rule_ids.contains(&"no-clear-all-input-states"));
+}
+
+#[test]
+fn doctor_checks_all_exported_ui_kit_story_ids() {
+    use gpui_component_lab::{
+        UI_KIT_EXPORTED_COMPONENT_STORIES, UI_KIT_EXPORTED_COMPONENT_STORY_IDS,
+        UI_KIT_SHOWCASE_STORIES,
+    };
+    use gpui_toolkit_cli::run_doctor;
+
+    assert_eq!(UI_KIT_EXPORTED_COMPONENT_STORY_IDS.len(), 101);
+    assert_eq!(
+        UI_KIT_EXPORTED_COMPONENT_STORIES.len(),
+        UI_KIT_EXPORTED_COMPONENT_STORY_IDS.len()
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let report = run_doctor(dir.path());
+    let coverage = report
+        .checks
+        .iter()
+        .find(|check| check.id == "story-coverage")
+        .unwrap();
+    let expected_total = UI_KIT_EXPORTED_COMPONENT_STORY_IDS.len() + UI_KIT_SHOWCASE_STORIES.len();
+    assert!(
+        coverage.message.contains(&format!("all {expected_total}")),
+        "unexpected story-coverage message: {}",
+        coverage.message
     );
 }

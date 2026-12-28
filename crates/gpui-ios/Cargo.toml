@@ -45,6 +45,7 @@ gpui = { workspace = true }
 
 # Text / font stack
 smallvec = { workspace = true, features = ["union", "const_new"] }
+rustc-hash = { workspace = true }
 
 # UUID for display identification
 uuid = { workspace = true, features = ["v5"] }

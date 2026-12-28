@@ -1280,7 +1280,7 @@ impl InputEntity {
 
         let mut state = self.edit_state.borrow_mut();
         if !state.editing {
-            state.text = self.props.value.to_string();
+            state.set_text(self.props.value.as_ref());
             let initial_text = state.text.clone();
             state.initial_text = initial_text;
             state.editing = true;

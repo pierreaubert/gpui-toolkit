@@ -5,8 +5,8 @@
 
 use gpui_pretext::measurement::{MeasureCache, TextMeasure};
 use gpui_pretext::{
-    EngineProfile, KnuthPlassParams, PrepareOptions, prepare_with_segments,
-    walk_line_ranges_optimal,
+    EngineProfile, KnuthPlassParams, PrepareOptions, VisualRun, prepare_with_segments,
+    walk_line_ranges, walk_line_ranges_optimal,
 };
 use gpui_profiler::{AllocProbe, AllocationBudget};
 use std::hint::black_box;
@@ -190,6 +190,38 @@ fn bounded_cache_caps_adversarial_growth() {
     );
 }
 
+/// Warmed ASCII line walks and visual run extraction (`visual_runs_into`)
+/// take the zero-overhead pure-LTR path without allocating.
+fn warmed_ascii_visual_runs_are_allocation_free() {
+    if std::env::var_os("CARGO_LLVM_COV").is_some() {
+        return;
+    }
+    let measure = FixedMeasure;
+    let profile = EngineProfile::default();
+    let options = PrepareOptions::default();
+    let prepared = prepare_with_segments("alpha bravo charlie delta echo", &measure, &profile, &options);
+    assert!(prepared.segment_bidi_levels().is_none());
+
+    let mut runs: Vec<VisualRun<'_>> = Vec::with_capacity(16);
+    walk_line_ranges(&prepared, 200.0, &profile, |range| {
+        prepared.visual_runs_into(range.start, range.end, &mut runs);
+    });
+
+    let mut probe = AllocProbe::new();
+    probe.reset();
+    let mut total_runs = 0usize;
+    for _ in 0..500 {
+        walk_line_ranges(&prepared, 200.0, &profile, |range| {
+            prepared.visual_runs_into(range.start, range.end, &mut runs);
+            total_runs += runs.len();
+        });
+    }
+    black_box(total_runs);
+
+    AllocationBudget::zero("pretext-ascii-visual-runs-500x")
+        .assert_contains(probe.sample("pretext-ascii-visual-runs-500x"));
+}
+
 #[test]
 fn allocation_contracts_run_serially() {
     // Allocation counters are process-wide, so these measurements must not
@@ -199,5 +231,6 @@ fn allocation_contracts_run_serially() {
     unkeyed_scoped_measurement_hits_are_allocation_free();
     charged_cache_memory_covers_allocator_requests();
     warmed_optimal_multichunk_walk_does_not_reallocate_lines();
+    warmed_ascii_visual_runs_are_allocation_free();
     bounded_cache_caps_adversarial_growth();
 }

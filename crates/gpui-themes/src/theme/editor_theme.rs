@@ -11,7 +11,7 @@ use super::types::MeterColors;
 use super::types::PluginColors;
 use super::types::SpectrumColors;
 use super::types::ThemeAppearance;
-pub use gpui_ui_kit::Color;
+pub use super::Color;
 use serde::{Deserialize, Serialize};
 use std::fmt::Write as _;
 
@@ -1402,6 +1402,7 @@ pub fn {}() -> EditorTheme {{
     }
 
     /// Create a GPUI-compatible button theme
+    #[cfg(feature = "ui")]
     pub fn to_button_theme(&self) -> gpui_ui_kit::ButtonTheme {
         let mut error_hover = self.error.to_rgba();
         error_hover.a = 0.8;
@@ -1428,6 +1429,7 @@ pub fn {}() -> EditorTheme {{
     }
 
     /// Create a GPUI-compatible icon button theme
+    #[cfg(feature = "ui")]
     pub fn to_icon_button_theme(&self) -> gpui_ui_kit::IconButtonTheme {
         gpui_ui_kit::IconButtonTheme {
             ghost_bg: gpui::Rgba {
@@ -1451,6 +1453,7 @@ pub fn {}() -> EditorTheme {{
     }
 
     /// Create a GPUI-compatible slider theme
+    #[cfg(feature = "ui")]
     pub fn to_slider_theme(&self) -> gpui_ui_kit::SliderTheme {
         let mut disabled_label = self.text_disabled.to_rgba();
         disabled_label.a = 0.5;
@@ -1469,6 +1472,7 @@ pub fn {}() -> EditorTheme {{
     }
 
     /// Create a GPUI-compatible accordion theme
+    #[cfg(feature = "ui")]
     pub fn to_accordion_theme(&self) -> gpui_ui_kit::AccordionTheme {
         gpui_ui_kit::AccordionTheme {
             header_bg: self.surface.to_rgba(),
@@ -1484,6 +1488,7 @@ pub fn {}() -> EditorTheme {{
     }
 
     /// Create a GPUI-compatible tabs theme
+    #[cfg(feature = "ui")]
     pub fn to_tabs_theme(&self) -> gpui_ui_kit::TabsTheme {
         gpui_ui_kit::TabsTheme {
             container_bg: self.surface.to_rgba(),

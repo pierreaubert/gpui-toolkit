@@ -2,11 +2,15 @@
 
 Schema version: 1
 Report type: `gpui-toolkit-figma-code-connect-mappings`
-Reviewed on: 2026-07-08
+Reviewed on: 2026-12-28
 
-This artifact records the stable Figma-to-GPUI mapping plan used by release QA.
-It is intentionally repository-local and does not claim that the external Figma
-Code Connect publishing step or a live plugin session has run.
+This artifact is the canonical repository-local Figma-to-GPUI mapping contract
+used by release QA (`gpui_design_tools::design_tooling_handoff_report()`).
+Per-node Figma file IDs (`c7bS9PCykhmP2pjpaT0zKu`) and Code Connect Rust
+builder snippets live in [`crates/figma/CODE_CONNECT_MAPPINGS.md`](../crates/figma/CODE_CONNECT_MAPPINGS.md),
+and translation/token rules live in [`crates/figma/DESIGN_SYSTEM_RULES.md`](../crates/figma/DESIGN_SYSTEM_RULES.md).
+It does not claim that the external Figma Code Connect publishing step or a
+live plugin session has run.
 
 | Figma component set | GPUI crate/API | Token source | Story or QA artifact | Notes |
 | --- | --- | --- | --- | --- |
@@ -22,8 +26,10 @@ Code Connect publishing step or a live plugin session has run.
 
 ## Release Use
 
-- Regenerate or review this file whenever a public component name, builder API,
-  token path, or visual-regression story id changes.
+- Regenerate or review this file together with
+  [`crates/figma/CODE_CONNECT_MAPPINGS.md`](../crates/figma/CODE_CONNECT_MAPPINGS.md)
+  whenever a public component name, builder API, token path, or
+  visual-regression story id changes.
 - Attach this artifact with `gpui_design_tools::design_tooling_handoff_report()`
   when release notes claim static Figma handoff coverage.
 - Keep live preview, data editing, and external Figma publication evidence as

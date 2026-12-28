@@ -340,6 +340,24 @@ pub enum MeshError {
         /// Field association.
         association: Association,
     },
+    /// Required field was not found on the dataset.
+    #[error("missing {association:?} field '{field}'")]
+    MissingField {
+        /// Missing field name.
+        field: String,
+        /// Expected field association.
+        association: Association,
+    },
+    /// Field exists but has an incompatible data kind.
+    #[error("field '{field}' has {actual} data, expected {expected}")]
+    InvalidFieldType {
+        /// Field name.
+        field: String,
+        /// Actual field data kind.
+        actual: &'static str,
+        /// Expected field data kind.
+        expected: &'static str,
+    },
     /// A field's declared association must match the array that stores it.
     #[error("field '{field}' declares {declared:?} association but is stored in {stored:?} data")]
     FieldAssociationMismatch {

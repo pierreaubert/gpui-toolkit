@@ -21,6 +21,7 @@ const GPUI_VERSION: &str = "0.2.3";
 const GPUI_PACKAGE: &str = "sotf-gpui-toolkit-gpui";
 const GPUI_GIT: &str = "https://github.com/pierreaubert/sotf-3rdparties";
 const GPUI_REV: &str = "e2bd32ed1594103ad31a77b79ae078ff0cf8f395";
+const BLOCK_PATCH_REV: &str = "5a4634af0916b5f53effa5ef6340efd90af32285";
 const SCAFFOLD_TEMPLATE_VERSION: &str = "4";
 /// Name of the native Rust scaffold template.
 pub const DEFAULT_TEMPLATE: &str = "default";
@@ -730,8 +731,8 @@ fn python_mobile_justfile(
         r#"toolkit := env_var_or_default("GPUI_TOOLKIT_ROOT", "{toolkit}")
 mobile := toolkit + "/crates/gpui-python-runtime/mobile"
 pythonpath := toolkit + "/crates/gpui-python-runtime/python"
-export ANDROID_HOME := env_var_or_default("ANDROID_HOME", "/opt/homebrew/share/android-commandlinetools")
-export JAVA_HOME := env_var_or_default("JAVA_HOME", "/Applications/Android Studio.app/Contents/jbr/Contents/Home")
+export ANDROID_HOME := env_var_or_default("ANDROID_HOME", env_var_or_default("ANDROID_SDK_ROOT", ""))
+export JAVA_HOME := env_var_or_default("JAVA_HOME", "")
 # App version comes from gpui-mobile.toml (single source for both stores).
 version := `python3 -c "import tomllib; print(tomllib.load(open('gpui-mobile.toml', 'rb'))['app']['version'])"`
 export GPUI_VERSION_NAME := version
@@ -761,7 +762,7 @@ ios-rust:
 
 # Generate the Xcode project used by the iOS recipes.
 ios-xcodegen:
-	cd ios && PATH="/opt/homebrew/bin:/usr/local/bin:$PATH" xcodegen generate
+	cd ios && XCODEGEN_BIN="$(command -v xcodegen || true)"; if [ -z "$XCODEGEN_BIN" ]; then echo "error: xcodegen not found on PATH" >&2; exit 1; fi; "$XCODEGEN_BIN" generate
 
 # Build the full iOS simulator app with Xcode.
 ios-sim: ios-rust-sim ios-xcodegen
@@ -1649,13 +1650,18 @@ log = "0.4"
     }
 
     // Patch every toolkit crate this app can reach to the same checkout as
-    // its direct path dependencies. Without this, Cargo resolves version-only
+    // its direct path dependencies, and emit the workspace `block` patch so
+    // `cocoa` never resolves the uninhabited Objective-C block static from
+    // crates.io. Without toolkit path patches, Cargo resolves version-only
     // transitive edges (e.g. gpui-design) from crates.io next to the path
-    // copies, and shared traits/types exist twice. The sotf-3rdparties GPUI
-    // fork still cannot be patched this way (renamed sotf-* packages), so
-    // block/font-kit continue to resolve from crates.io as before.
+    // copies, and shared traits/types exist twice.
     manifest.push_str(
         "\n# Keep every toolkit crate on this checkout; see gpui-scaffolder.\n[patch.crates-io]\n",
+    );
+    let _ = writeln!(
+        manifest,
+        "block = {{ git = \"{git}\", rev = \"{BLOCK_PATCH_REV}\" }}",
+        git = toml_string(GPUI_GIT),
     );
     let is_cur_dir = toolkit_relative == Path::new(".");
     let base_prefix = if is_cur_dir {
@@ -2357,12 +2363,12 @@ fn android_app_build_gradle(names: &AppNames) -> String {
 
 android {{
     namespace = "{application_id}"
-    compileSdk = 35
+    compileSdk = 36
 
     defaultConfig {{
         applicationId = "{application_id}"
         minSdk = 26
-        targetSdk = 35
+        targetSdk = 36
         versionCode = 1
         versionName = "0.1.0"
 
@@ -2644,12 +2650,21 @@ mod tests {
         let patches = parsed_manifest["patch"]["crates-io"]
             .as_table()
             .context("generated Cargo.toml must patch toolkit crates")?;
-        for package in ["gpui-design", "gpui-ui-kit-macros", "gpui-foreign-parent"] {
+        for package in [
+            "block",
+            "gpui-design",
+            "gpui-ui-kit-macros",
+            "gpui-foreign-parent",
+        ] {
             assert!(
                 patches.contains_key(package),
                 "missing [patch.crates-io] entry for {package}"
             );
         }
+        assert_eq!(
+            patches["block"].get("rev").and_then(toml::Value::as_str),
+            Some(BLOCK_PATCH_REV)
+        );
         assert!(!manifest.contains("zed-font-kit"));
         assert!(!manifest.contains("sotf-3rdparties/block"));
 
@@ -3107,6 +3122,14 @@ mod tests {
             .and_then(toml::Value::as_str)
             .context("workspace manifest must declare a rust-version")?;
         assert_eq!(workspace_rust_version, RUST_VERSION);
+        let workspace_block_rev = workspace_manifest
+            .get("patch")
+            .and_then(|patch| patch.get("crates-io"))
+            .and_then(|crates| crates.get("block"))
+            .and_then(|block| block.get("rev"))
+            .and_then(toml::Value::as_str)
+            .context("workspace manifest must declare [patch.crates-io].block.rev")?;
+        assert_eq!(workspace_block_rev, BLOCK_PATCH_REV);
         // And the rendered template line is exactly what the local
         // workspace rendering produces, so the smoke-test patch is the
         // identity for a git workspace.
@@ -3563,7 +3586,30 @@ mod tests {
         assert!(justfile.contains("preflight:"));
         assert!(justfile.contains("ios-sim:"));
         assert!(justfile.contains("android-apk:"));
+        assert!(justfile.contains("android-gradle-check:"));
         assert!(justfile.contains("crates/gpui-python-runtime/mobile"));
+        assert!(justfile.contains("env_var_or_default(\"ANDROID_HOME\""));
+        assert!(justfile.contains("env_var_or_default(\"JAVA_HOME\""));
+        assert!(justfile.contains("command -v xcodegen"));
+        assert!(!justfile.contains("/opt/homebrew"));
+        assert!(!justfile.contains("/Applications/Android Studio.app"));
+
+        let python_gradle =
+            fs::read_to_string(app_dir.join("android/gradle/app/build.gradle.kts"))?;
+        assert!(python_gradle.contains("compileSdk = 36"));
+        assert!(python_gradle.contains("targetSdk = 36"));
+
+        let native_dir = tempdir()?;
+        let native_app = scaffold_app(&ScaffoldOptions {
+            name: "sdk-parity".to_owned(),
+            output_dir: native_dir.path().to_path_buf(),
+            force: false,
+            dry_run: false,
+        })?;
+        let native_gradle =
+            fs::read_to_string(native_app.app_dir.join("android/gradle/app/build.gradle.kts"))?;
+        assert!(native_gradle.contains("compileSdk = 36"));
+        assert!(native_gradle.contains("targetSdk = 36"));
 
         let metadata = fs::read_to_string(app_dir.join("gpui-scaffold.toml"))?;
         assert!(metadata.contains("template = \"python-mobile\""));
