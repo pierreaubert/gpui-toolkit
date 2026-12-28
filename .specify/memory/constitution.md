@@ -2,22 +2,19 @@
 
 * **Author:** Pierre F. Aubert and contributors
 * **Date:** 2026-12-27
-* **Version:** 1.0.0
+* **Version:** 1.1.0
 * **Ratified:** 2026-12-27
 * **Last amended:** 2026-12-27
 
 <!--
 Sync Impact Report
-- Version change: template -> 1.0.0
-- Modified principles: initialized six project principles from repository architecture and governance
-- Added sections: Core principles, Architecture and dependency constraints, Development workflow and quality gates, Governance, Annex A, Annex B
+- Version change: 1.0.0 -> 1.1.0
+- Modified principles: clarified Principle 5 and CONST-09 (Track D.1) so the {apiVersion, type, data} + ERR_* + manifest --json envelope applies strictly to gpui-toolkit-cli while standalone sibling binaries document their own versioned schemas
+- Added sections: none
 - Removed sections: none
 - Templates updated:
-  - ✅ .specify/templates/overrides/spec-template.md
-  - ✅ .specify/templates/spec-template.md
   - ✅ .specify/templates/overrides/plan-template.md
   - ✅ .specify/templates/plan-template.md
-  - ✅ .specify/templates/tasks-template.md
 - Deferred items: none
 -->
 
@@ -43,7 +40,7 @@ Compile-time target checks never imply runtime, visual, accessibility, or perfor
 
 ### Machine-readable contracts, input bounds, and allocation budgets { #principle-5 }
 
-Developer CLIs emit deterministic JSON envelopes (`{apiVersion, type, data}`) with stable `ERR_*` error codes and zero prose-scraping requirements. Every parser, expression evaluator, theme loader, and scientific file reader enforces explicit byte, depth, node, and iteration caps on untrusted inputs before allocating workspace buffers. Interactive hot paths express steady-state memory limits through `gpui_profiler::AllocationBudget` and host-matched Criterion baselines.
+The unified agent-facing CLI (`gpui-toolkit-cli`) emits deterministic JSON envelopes (`{apiVersion, type, data}`) with stable `ERR_*` error codes verified against `manifest --json` and zero prose-scraping requirements, while standalone sibling binaries (`gpui-design-tools`, `gpui-scaffolder`, `gpui-component-lab`, `gpui-showcase`) document and version their own schemas independently. Every parser, expression evaluator, theme loader, and scientific file reader enforces explicit byte, depth, node, and iteration caps on untrusted inputs before allocating workspace buffers. Interactive hot paths express steady-state memory limits through `gpui_profiler::AllocationBudget` and host-matched Criterion baselines.
 
 ### Typed retained intermediate representation for language bindings { #principle-6 }
 
@@ -81,7 +78,7 @@ Constitutional amendments require a documented rationale, updates to synchronize
 | `CONST-06` | Native FFI entry points `MUST` validate null/invalid handles, use C-safe primitive types, prevent panic unwinding across ABI boundaries, and `MUST NOT` block host UI or audio threads. | `just qa-apple-host-contracts` and `cargo test -p gpui-foreign-parent` |
 | `CONST-07` | Platform support claims `MUST` separate declared capabilities from executed runtime, visual, accessibility, and performance evidence. | `cargo test -p gpui-release-gates` (`platform_capability_matrix`) |
 | `CONST-08` | WASM-reachable code paths `MUST NOT` invoke blocking `device.poll(Wait)`, `pollster`, or native-only OS clocks without `cfg(not(target_arch = "wasm32"))` guards. | `just wasm-check` and `just wasm-test` |
-| `CONST-09` | CLI commands `MUST` support `--json` with `{apiVersion, type, data}` envelopes and stable `ERR_*` codes verified against `manifest --json`. | `cargo test -p gpui-toolkit-cli` |
+| `CONST-09` | `gpui-toolkit-cli` leaf commands `MUST` support `--json` with `{apiVersion, type, data}` envelopes and stable `ERR_*` codes verified against `manifest --json`, while standalone sibling binaries `MUST` document their own versioned schemas. | `cargo test -p gpui-toolkit-cli` |
 | `CONST-10` | Parsers, scene IR decoders, and mesh/theme readers `MUST` enforce explicit size, recursion-depth, and allocation caps before materializing untrusted inputs. | `just qa-fuzz` and `just qa-prop` |
 | `CONST-11` | Steady-state UI and visualization hot paths `MUST` meet `gpui_profiler::AllocationBudget` limits and host-matched Criterion baselines. | `just qa-perf` |
 | `CONST-12` | Consumer-facing Rust capabilities `MUST` carry an explicit disposition in `python-surface.toml` and `MUST` validate retained IR payloads before host execution. | `just qa-api` and `cargo test -p gpui-python-runtime` |

@@ -2,7 +2,7 @@
 
 * **Author:** Pierre F. Aubert and contributors
 * **Date:** 2026-12-27
-* **Version:** 1.1.0
+* **Version:** 1.2.0
 * **Feature:** [specs/002-design-and-theming/spec.md](../spec.md)
 
 ## Content and SDK contract quality { #content-quality }
@@ -18,12 +18,12 @@
 - [x] All 16 functional requirements (`FR-001` through `FR-016`) are deterministic and testable
 - [x] All 6 success criteria (`SC-001` through `SC-006`) map to reproducible Cargo, Justfile, or Python verification commands
 - [x] Edge cases cover constructor finiteness qualifications versus public-field mutations, the `MacosDark`/`MacosLight` native accent contrast exception, atomic CLI writes versus non-atomic GUI saves, wraparound schedules, translucent contrast repair fallbacks, and dual leaf-and-group W3C Design Tokens Community Group ([W3C DTCG](#glossary-dtcg)) nodes
-- [x] Standing assumptions separate resolved December 2026 and Track B/C fixes (`CONST-05`, `CONST-10` byte/schema caps, `P002-F05`/`F06`/`F07`/`F08`/`F11`/`F12`/`F15`) from open audit gaps (`GAP-001`, `GAP-003`, `GAP-004`, remaining `GAP-005`, `GAP-006`, and Track D decision `GAP-007` on `CONST-09` sibling CLI envelopes)
+- [x] Standing assumptions separate resolved December 2026, Track B/C, and Track D.1 decisions (`CONST-05`, `CONST-09` sibling CLI schema boundary `GAP-007`, `CONST-10` byte/schema caps, `P002-F05`/`F06`/`F07`/`F08`/`F11`/`F12`/`F15`) from open audit gaps (`GAP-001`, `GAP-003`, `GAP-004`, remaining `GAP-005`, and `GAP-006`)
 
 ## Readiness for planning { #readiness }
 
 - [x] Scenarios P1 and P2 have independent test targets (`gpui-design`, `gpui-design-tools`, `gpui-themes`, and `just qa-gpui-conformance`)
-- [x] Ready for `$speckit-plan` when scheduling remaining remediation work (such as `GAP-001` `gpui-design` feature split, `GAP-003` Style Dictionary wire alignment between `gpui-themes` and `gpui-design-tools`, `GAP-004` decoupling `ThemeEditor` from core theme data, or Track D `GAP-007` `CONST-09` CLI envelope alignment)
+- [x] Ready for `$speckit-plan` when scheduling remaining remediation work (such as `GAP-001` `gpui-design` feature split, `GAP-003` Style Dictionary wire alignment between `gpui-themes` and `gpui-design-tools`, or `GAP-004` decoupling `ThemeEditor` from core theme data)
 
 ---
 

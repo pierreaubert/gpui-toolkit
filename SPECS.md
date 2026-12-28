@@ -2,7 +2,7 @@
 
 * **Author:** Pierre F. Aubert and contributors
 * **Date:** 2026-12-27
-* **Version:** 1.2.0
+* **Version:** 1.3.0
 * **Workspace version:** 0.12.0 (Rust edition 2024, MSRV 1.100)
 * **Constitution:** [.specify/memory/constitution.md](.specify/memory/constitution.md)
 
@@ -67,7 +67,7 @@ Ten numbered partitions cover 100 percent of the workspace packages under `crate
 | `009` | [specs/009-foreign-parent-embedding/spec.md](specs/009-foreign-parent-embedding/spec.md) | [c-abi-and-core.md](specs/009-foreign-parent-embedding/contracts/c-abi-and-core.md) | Guest-in-host editor lifecycle, throttle/debounce core, macOS Audio Unit v3 ([AUv3](#glossary-auv3)), Linux X11/Wayland, Windows `WS_CHILD`, browser canvas | 5 | 15.1k | Complete (baseline) |
 | `010` | [specs/010-cli-scaffolder-showcases/spec.md](specs/010-cli-scaffolder-showcases/spec.md) | [cli-and-lab-contracts.md](specs/010-cli-scaffolder-showcases/contracts/cli-and-lab-contracts.md) | Unified `gpui-toolkit` JSON CLI, `gpui-scaffolder` project templates, `gpui-component-lab` visual matrix, multi-platform showcases | 7 | 46.8k | Complete (baseline) |
 
-All 10 baseline partitions are complete and reconciled against `3a6f15ee` plus Track A/B/C hardening. Future cross-cutting changes should update the affected baseline partition specifications in topological order (`001` -> `002` and `003` -> `004`, `005`, and `006` -> `008` and `009` -> `007` and `010`) or allocate new incremental feature specifications starting at `specs/011-<short-name>/`.
+All 10 baseline partitions are complete and reconciled against `3a6f15ee` plus Track A/B/C/D hardening and architectural decisions. Future cross-cutting changes should update the affected baseline partition specifications in topological order (`001` -> `002` and `003` -> `004`, `005`, and `006` -> `008` and `009` -> `007` and `010`) or allocate new incremental feature specifications starting at `specs/011-<short-name>/`.
 
 ## Cross-cutting trust, runtime, and distribution boundaries { #cross-cutting-boundaries }
 
@@ -99,13 +99,12 @@ The repository uses GitHub Spec Kit (`specify` v0.8.11) configured for Antigravi
 
 ## Cross-workspace priority backlog { #priority-backlog }
 
-Following the 10-partition adversarial challenge at `3a6f15ee` and the Track A/B/C hardening sweep (which added `#![forbid(unsafe_code)]` across portable crates, closed `CONST-04`/`06`/`08`/`10` packaging, FFI unwind, WASM poll, and input-bound defects, and fixed high-severity solver, theme, ARIA, AU, Android/iOS, and Python IR bugs), five open engineering tracks remain for upcoming `spec-kit` feature cycles (`011+`):
+Following the 10-partition adversarial challenge at `3a6f15ee`, the Track A/B/C hardening sweep (which added `#![forbid(unsafe_code)]` across portable crates, closed `CONST-04`/`06`/`08`/`10` packaging, FFI unwind, WASM poll, and input-bound defects, and fixed high-severity solver, theme, ARIA, AU, Android/iOS, and Python IR bugs), and the Track D architectural decisions (scoping `CONST-09` JSON envelopes strictly to `gpui-toolkit-cli`, keeping `gpui-toolkit-cli` on the headless-no-app-shell boundary without data-crate splits, and keeping `gpui-scene3d::VolumeRenderer` native `std::thread::scope` parallelism enabled by default), four open engineering tracks remain for upcoming `spec-kit` feature cycles (`011+`):
 
 - **Governance and version synchronization (`001`, `002`, `005`, `010`):** Refresh `0.11.8` / `2026-12-10` evidence in `gpui-release-gates` and package version skew (`0.12.1` and `0.12.2` versus workspace `0.12.0`), reconcile the 11 library crates omitted from `gpui-toolkit`, unify `EditorTheme` Style Dictionary JSON with `gpui-design-tools`, and refresh stale `TUTORIAL.md` / `README.md` docs.
 - **Coordinated Swift/C ABI and browser foreign-canvas rendering (`008`, `009`):** Replace `extern "C"` Rust `bool` signatures in `gpui-au` and `gpui-ios` together with their Swift/ObjC bridging headers, decouple `gpui_au_parameter_set` observer locking from audio threads, add `WindowId` partitioning to `gpui-macos-platform-view`, and implement the contract §16 foreign-canvas `gpui_web` renderer provider for `gpui-web-foreign`.
 - **Retained widget state migration and accessibility lifecycle (`004`, `005`, `006`):** Migrate remaining capped `thread_local!` widget maps in `gpui-ui-kit` and `gpui-audio-kit` (and `UNKEYED_WINDOWS` in `gpui-scene3d`) to window-scoped keyed state, wire `AccessibilityTree` production lifecycle hooks, add `to_svg()` / `accessibility_summary()` to `gpui-px::acoustics`, and support `ColorScale::Custom(_)` on GPU shaders.
 - **Standalone Python host, incremental IR patching, and parity manifest (`007`, `006`, `008`, `009`):** Decouple desktop `gpui-python-host` from `PythonIrShowcase` chrome, replace per-event `asyncio.run()` and `os.execv` argument dropping in `App.serve()` and `App.run()`, eliminate full-IR clone and re-parse on single patches in `apply_patch_message`, and classify the 8 missing crates plus `gpui-px` rustdoc symbols in `python-surface.toml`.
-- **Open architectural decisions (Track D):** Decide (a) whether `CONST-09` JSON envelopes apply strictly to `gpui-toolkit-cli` or also to sibling CLIs, (b) whether to split truly GPUI-free data crates out of `gpui-component-lab`/`gpui-themes` or drop the GPUI-free CLI claim in Partition `010` `FR-001`, and (c) whether `gpui-scene3d::VolumeRenderer` native `std::thread::scope` stays default or moves behind a `parallel` Cargo feature.
 
 ---
 

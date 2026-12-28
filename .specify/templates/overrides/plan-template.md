@@ -34,7 +34,7 @@ Evaluate every gate from `.specify/memory/constitution.md` before Phase 0 resear
 | `CONST-06` | Total, panic-safe, non-blocking FFI boundaries | [PASS] | |
 | `CONST-07` | Capabilities separated from executed platform evidence | [PASS] | |
 | `CONST-08` | Zero blocking GPU polls or native clocks on `wasm32` | [PASS] | |
-| `CONST-09` | CLI `--json` envelope and `manifest --json` drift test | [PASS] | |
+| `CONST-09` | `gpui-toolkit-cli` `--json` envelope and `manifest --json` drift test (sibling CLIs document own schemas) | [PASS] | |
 | `CONST-10` | Input byte, depth, and allocation bounds on parsers/IO | [PASS] | |
 | `CONST-11` | `AllocationBudget` and Criterion baseline compliance | [PASS] | |
 | `CONST-12` | `python-surface.toml` disposition and IR validation | [PASS] | |
