@@ -172,7 +172,11 @@ impl PythonIrShowcase {
                         "width": bounds.size.width.as_f32(), "height": bounds.size.height.as_f32(),
                     }))
                 }).collect::<serde_json::Map<String, Value>>(),
-                "app": self.app_value,
+                "app": self.app_value.clone().or_else(|| {
+                    self.app
+                        .as_ref()
+                        .and_then(|app| serde_json::to_value(app).ok())
+                }),
                 "stderr": self.session.as_ref().map(super::super::python::PythonSession::stderr_diagnostics),
             })),
             Command::Select { section } => {
@@ -245,8 +249,8 @@ impl PythonIrShowcase {
     }
 
     fn dev_surface(&self, id: &str) -> Result<Scene2DState, String> {
-        if !self.app_value.as_ref().is_some_and(|app| {
-            scene2d_surface_ids_in_section(app, &self.current_section)
+        if !self.app.as_ref().is_some_and(|app| {
+            app.scene2d_surface_ids_in_section(&self.current_section)
                 .iter()
                 .any(|surface| surface == id)
         }) {

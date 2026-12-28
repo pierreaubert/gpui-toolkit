@@ -70,15 +70,16 @@ use gpui_python_runtime::session::{
 };
 use gpui_python_runtime::spec_cache::TypedSpecCache;
 use gpui_python_runtime::ui_ir::{
-    AccordionNode, AlertNode, AppShellNode, AspectRatioNode, AudioControlNode, AudioMeterNode,
-    AudioSpectrumNode, BadgeNode, BlockquoteNode, BooleanInputNode, BreadcrumbsNode, ButtonNode,
-    CalendarNode, CardNode, CarouselNode, CenterNode, ChatNode, CitationNode, ColorPickerNode,
-    ConfirmDialogNode, ContextMenuNode, CustomSlotNode, DateRangeInputNode, DateTimeInputNode,
-    DialogNode, EmptyStateNode, FieldNode, FieldStatusNode, FileInputNode, FormNode, GridNode,
-    HoverCardNode, LayerNode, LightboxNode, ListEditorNode, ListNode, MarkdownNode, MenuBarNode,
-    MenuItemNode, MenuNode, MeshPlotNode, MetadataListNode, MiniAppShellConfig, MobileNavNode,
-    NumberInputNode, PaginationNode, PathInputNode, PopoverNode, ProgressNode, PxChartV2Node,
-    PythonAppIr, ResizableNode, Scene2DWidgetNode, Scene3dNode, SectionHeaderNode, SelectNode,
+    AccordionNode, AlertNode, AppChromeMode, AppShellNode, AspectRatioNode, AudioControlNode,
+    AudioMeterNode, AudioSpectrumNode, BadgeNode, BlockquoteNode, BooleanInputNode,
+    BreadcrumbsNode, ButtonNode, CalendarNode, CardNode, CarouselNode, CenterNode, ChatNode,
+    CitationNode, ColorPickerNode, ConfirmDialogNode, ContextMenuNode, CustomSlotNode,
+    DateRangeInputNode, DateTimeInputNode, DialogNode, EmptyStateNode, FieldNode,
+    FieldStatusNode, FileInputNode, FormNode, GridNode, HoverCardNode, IncrementalPatchReport,
+    LayerNode, LightboxNode, ListEditorNode, ListNode, MarkdownNode, MenuBarNode, MenuItemNode,
+    MenuNode, MeshPlotNode, MetadataListNode, MiniAppShellConfig, MobileNavNode, NumberInputNode,
+    PaginationNode, PathInputNode, PopoverNode, ProgressNode, PxChartV2Node, PythonAppIr,
+    ResizableNode, Scene2DWidgetNode, Scene3dNode, SectionHeaderNode, SelectNode,
     SelectableCardNode, SimpleNode, SkeletonNode, SliderNode, SpinnerNode, StackNode, StepperNode,
     TableNode, TableV2Node, TabsNode, TextInputNode, TextNode, ThinkingOrbNode, TimeInputNode,
     TimestampNode, ToastNode, TokenizerNode, TooltipNode, TopNavNode, UiNode, VisuallyHiddenNode,
@@ -2430,90 +2431,33 @@ fn validate_mesh_plot_spec_resources(
     Ok(())
 }
 
-fn validate_mesh_plot_resources(
-    value: &Value,
+fn validate_touched_mesh_plot_resources_in_ir(
+    app: &PythonAppIr,
+    touched_ids: &[String],
     store: &MeshFrameStore,
     patch_id: Option<&str>,
 ) -> Result<(), MeshPlotResourceError> {
-    if value.get("kind").and_then(Value::as_str) == Some("mesh_plot") {
-        let spec_value = value.get("spec").cloned().unwrap_or(Value::Null);
-        let spec = MeshPlotSpec::from_value(spec_value).map_err(|message| {
-            MeshPlotResourceError::InvalidReference {
-                plot_id: value
-                    .get("id")
-                    .and_then(Value::as_str)
-                    .unwrap_or("<unknown>")
-                    .into(),
-                role: "mesh_plot".into(),
-                message,
-                patch_id: patch_id.map(str::to_owned),
-            }
-        })?;
-        validate_mesh_plot_spec_resources(&spec, store, patch_id)?;
+    if touched_ids.is_empty() {
+        return Ok(());
     }
-    if let Some(object) = value.as_object() {
-        for child in object.values() {
-            validate_mesh_plot_resources(child, store, patch_id)?;
+    let mut stack: Vec<&UiNode> = app.sections.iter().map(|s| &s.content).collect();
+    while let Some(node) = stack.pop() {
+        if let UiNode::MeshPlot(plot) = node
+            && touched_ids.iter().any(|id| id == &plot.id)
+        {
+            let spec = MeshPlotSpec::from_value(plot.spec.clone()).map_err(|message| {
+                MeshPlotResourceError::InvalidReference {
+                    plot_id: plot.id.clone(),
+                    role: "mesh_plot".into(),
+                    message,
+                    patch_id: patch_id.map(str::to_owned),
+                }
+            })?;
+            validate_mesh_plot_spec_resources(&spec, store, patch_id)?;
         }
-    } else if let Some(array) = value.as_array() {
-        for child in array {
-            validate_mesh_plot_resources(child, store, patch_id)?;
-        }
+        node.push_children(&mut stack);
     }
     Ok(())
-}
-
-fn mesh_plot_ids(value: &Value, ids: &mut HashSet<String>) {
-    if value.get("kind").and_then(Value::as_str) == Some("mesh_plot") {
-        if let Some(id) = value.get("id").and_then(Value::as_str) {
-            ids.insert(id.to_owned());
-        }
-        if let Some(spec_id) = value
-            .get("spec")
-            .and_then(|spec| spec.get("id"))
-            .and_then(Value::as_str)
-        {
-            // The UI node ID is the patch address, while the MeshPlot spec ID
-            // owns retained GPU/cache state. `ui.mesh_plot(..., id=...)`
-            // permits these IDs to differ, so both are live runtime aliases.
-            ids.insert(spec_id.to_owned());
-        }
-    }
-    if let Some(object) = value.as_object() {
-        for child in object.values() {
-            mesh_plot_ids(child, ids);
-        }
-    } else if let Some(array) = value.as_array() {
-        for child in array {
-            mesh_plot_ids(child, ids);
-        }
-    }
-}
-
-fn mesh_plot_spec_id_for_node(value: &Value, node_id: &str) -> Option<String> {
-    if value.get("kind").and_then(Value::as_str) == Some("mesh_plot")
-        && value.get("id").and_then(Value::as_str) == Some(node_id)
-    {
-        return value
-            .get("spec")
-            .and_then(|spec| spec.get("id"))
-            .and_then(Value::as_str)
-            .map(str::to_owned);
-    }
-    if let Some(object) = value.as_object() {
-        for child in object.values() {
-            if let Some(id) = mesh_plot_spec_id_for_node(child, node_id) {
-                return Some(id);
-            }
-        }
-    } else if let Some(array) = value.as_array() {
-        for child in array {
-            if let Some(id) = mesh_plot_spec_id_for_node(child, node_id) {
-                return Some(id);
-            }
-        }
-    }
-    None
 }
 
 fn mesh_plot_resource_handles(spec: &MeshPlotSpec) -> Result<Vec<(String, u64)>, String> {
@@ -2529,28 +2473,22 @@ fn mesh_plot_resource_handles(spec: &MeshPlotSpec) -> Result<Vec<(String, u64)>,
     Ok(handles)
 }
 
-fn collect_mesh_plot_resource_refs(
-    value: &Value,
+fn collect_mesh_plot_resource_refs_in_ir(
+    app: &PythonAppIr,
     refs: &mut HashMap<String, Vec<(String, u64)>>,
 ) -> Result<(), String> {
-    if value.get("kind").and_then(Value::as_str) == Some("mesh_plot") {
-        let spec_value = value.get("spec").cloned().unwrap_or(Value::Null);
-        let spec = MeshPlotSpec::from_value(spec_value)?;
-        if refs
-            .insert(spec.id.clone(), mesh_plot_resource_handles(&spec)?)
-            .is_some()
-        {
-            return Err(format!("duplicate mesh_plot id {:?}", spec.id));
+    let mut stack: Vec<&UiNode> = app.sections.iter().map(|s| &s.content).collect();
+    while let Some(node) = stack.pop() {
+        if let UiNode::MeshPlot(plot) = node {
+            let spec = MeshPlotSpec::from_value(plot.spec.clone())?;
+            if refs
+                .insert(spec.id.clone(), mesh_plot_resource_handles(&spec)?)
+                .is_some()
+            {
+                return Err(format!("duplicate mesh_plot id {:?}", spec.id));
+            }
         }
-    }
-    if let Some(object) = value.as_object() {
-        for child in object.values() {
-            collect_mesh_plot_resource_refs(child, refs)?;
-        }
-    } else if let Some(array) = value.as_array() {
-        for child in array {
-            collect_mesh_plot_resource_refs(child, refs)?;
-        }
+        node.push_children(&mut stack);
     }
     Ok(())
 }
@@ -7753,37 +7691,89 @@ fn scene_selection_object_id(node_id: &str, spec: &Value) -> String {
         .to_string()
 }
 
-/// Collect the stable IDs of resource-backed px charts in a committed app.
-///
-/// Chart interaction state (zoom/pan/brush) is host-owned just like mesh
-/// camera state.  Keeping this traversal separate from the mesh-resource
-/// traversal lets snapshots prune both kinds of retained state without
-/// coupling chart declarations to mesh resource ownership.
-fn px_chart_ids(value: &Value, live_ids: &mut HashSet<String>) {
-    match value {
-        Value::Object(object) => {
-            if object.get("kind").and_then(Value::as_str) == Some("px_chart_v2")
-                && let Some(id) = object.get("id").and_then(Value::as_str)
-                && !id.trim().is_empty()
-            {
-                live_ids.insert(id.to_owned());
-            }
-            for child in object.values() {
-                px_chart_ids(child, live_ids);
-            }
-        }
-        Value::Array(values) => {
-            for child in values {
-                px_chart_ids(child, live_ids);
-            }
-        }
-        _ => {}
-    }
-}
-
 // Match the desktop navigation width when estimating the Scene2D content budget.
 const PYTHON_SHOWCASE_SIDEBAR_WIDTH: f32 = 240.0;
 const MAX_TABLE_CELL_CACHE_ENTRIES: usize = 4_096;
+
+/// Host-level chrome mode separating showcase navigation/jobs from standalone
+/// desktop/mobile applications and inline embedded panels.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum HostChromeMode {
+    #[default]
+    Showcase,
+    StandaloneHost,
+    ChromelessEmbedded,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum TableCacheKey {
+    Id(String),
+    AnonPtr(usize),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) struct Scene2DLayoutReserves {
+    pub(super) show_navigation: bool,
+    pub(super) compact_navigation: bool,
+    pub(super) navigation_reserve: f32,
+    pub(super) section_heading_reserve: f32,
+    pub(super) desktop_sidebar_reserve: f32,
+}
+
+pub(super) fn shows_navigation_chrome(chrome_mode: HostChromeMode, app: &PythonAppIr) -> bool {
+    match chrome_mode {
+        HostChromeMode::ChromelessEmbedded => false,
+        HostChromeMode::Showcase => app.chrome != Some(AppChromeMode::None),
+        HostChromeMode::StandaloneHost => match app.chrome.unwrap_or_default() {
+            AppChromeMode::None => false,
+            AppChromeMode::Sidebar => true,
+            AppChromeMode::Auto => app.sections.len() > 1,
+        },
+    }
+}
+
+pub(super) fn compute_scene2d_layout_reserves(
+    chrome_mode: HostChromeMode,
+    app: &PythonAppIr,
+    viewport_width: f32,
+    ds: &DesignSystem,
+) -> Scene2DLayoutReserves {
+    let show_navigation = shows_navigation_chrome(chrome_mode, app);
+    if !show_navigation {
+        return Scene2DLayoutReserves {
+            show_navigation: false,
+            compact_navigation: false,
+            navigation_reserve: 0.0,
+            section_heading_reserve: 0.0,
+            desktop_sidebar_reserve: 0.0,
+        };
+    }
+    let compact_navigation = viewport_width < 700.0;
+    let navigation_reserve = if compact_navigation {
+        ds.spacing.card_padding * 2.0
+            + ds.typography.small_size * 3.0
+            + ds.spacing.control_padding_y * 4.0
+            + ds.spacing.grid_unit
+    } else {
+        0.0
+    };
+    let section_heading_reserve = ds.typography.large_size
+        + ds.typography.small_size
+        + ds.spacing.section_gap
+        + ds.spacing.grid_unit;
+    let desktop_sidebar_reserve = if compact_navigation {
+        0.0
+    } else {
+        PYTHON_SHOWCASE_SIDEBAR_WIDTH
+    };
+    Scene2DLayoutReserves {
+        show_navigation: true,
+        compact_navigation,
+        navigation_reserve,
+        section_heading_reserve,
+        desktop_sidebar_reserve,
+    }
+}
 
 /// Bounded FIFO cache mapping `(row_index, col_index)` to a `SharedString` so
 /// visible table row renders clone in O(1) without heap `String` allocation
@@ -7895,10 +7885,10 @@ pub struct PythonIrShowcase {
     activation_subscription: Option<Subscription>,
     last_mesh_patch_id: Option<String>,
     table_scrolls: HashMap<String, UniformListScrollHandle>,
-    // Node addresses are stable within a committed app. Every app replacement
-    // clears this cache before those addresses can be reused, and keying by
-    // (pointer, offset, count) ensures changed slice bounds never return stale rows.
-    table_rows: HashMap<(*const TableNode, usize, usize), Rc<TableRows>>,
+    // Named tables are keyed by their stable ID so unrelated patches preserve
+    // their cached `Rc<TableRows>`. Anonymous tables are keyed by address and
+    // invalidated when their enclosing container mutates or reallocates.
+    table_rows: HashMap<(TableCacheKey, usize, usize), Rc<TableRows>>,
     /// Dataset-backed tables retain a host-owned row window offset. Resource
     /// data stays in Arrow frames; moving this offset never patches Python IR.
     dataset_table_offsets: HashMap<String, usize>,
@@ -7938,7 +7928,8 @@ pub struct PythonIrShowcase {
     dev_api_task: Option<Task<()>>,
     dev_api_bounds: Rc<RefCell<HashMap<String, Bounds<Pixels>>>>,
     custom_slot_renderer: Option<CustomSlotRenderer>,
-    chromeless_embedded: bool,
+    chrome_mode: HostChromeMode,
+    serve_stdio: bool,
 }
 
 const MAX_SUPERSEDED_REQUESTS: usize = 1024;
@@ -8124,7 +8115,8 @@ impl PythonIrShowcase {
             dev_api_task: None,
             dev_api_bounds: Rc::new(RefCell::new(HashMap::new())),
             custom_slot_renderer: None,
-            chromeless_embedded: false,
+            chrome_mode: HostChromeMode::Showcase,
+            serve_stdio: false,
         }
     }
 
@@ -8139,13 +8131,27 @@ impl PythonIrShowcase {
         showcase
     }
 
+    /// Creates a standalone host [`PythonIrShowcase`] honoring `app.chrome`
+    /// and omitting showcase-only `"Simulation jobs"` chrome.
+    pub fn new_standalone(
+        cx: &mut Context<Self>,
+        presentation: PresentationStore,
+        app: PythonAppIr,
+        session: super::python::PythonSession,
+    ) -> Self {
+        let mut showcase = Self::new_empty(presentation);
+        showcase.chrome_mode = HostChromeMode::StandaloneHost;
+        showcase.install_loaded_session(app, session, cx);
+        showcase
+    }
+
     /// Creates an embedded in-process [`PythonIrShowcase`] ready for inline node rendering and resource ingestion.
     pub fn new_in_process_empty(
         cx: &mut Context<Self>,
         session: super::python::PythonSession,
     ) -> Self {
         let mut showcase = Self::new_empty(PresentationStore::in_memory());
-        showcase.chromeless_embedded = true;
+        showcase.chrome_mode = HostChromeMode::ChromelessEmbedded;
         showcase.scene2d_event_sink = Some(session.event_sink());
         showcase.session = Some(session);
         showcase.start_session_updates(cx);
@@ -8159,7 +8165,7 @@ impl PythonIrShowcase {
         session: super::python::PythonSession,
     ) -> Self {
         let mut showcase = Self::new_empty(PresentationStore::in_memory());
-        showcase.chromeless_embedded = true;
+        showcase.chrome_mode = HostChromeMode::ChromelessEmbedded;
         showcase.install_loaded_session(app, session, cx);
         showcase
     }
@@ -8171,7 +8177,22 @@ impl PythonIrShowcase {
 
     /// Controls whether outer showcase navigation/window chrome is omitted.
     pub fn set_chromeless_embedded(&mut self, chromeless: bool) {
-        self.chromeless_embedded = chromeless;
+        self.chrome_mode = if chromeless {
+            HostChromeMode::ChromelessEmbedded
+        } else {
+            HostChromeMode::Showcase
+        };
+    }
+
+    /// Returns the active [`HostChromeMode`].
+    #[must_use]
+    pub fn chrome_mode(&self) -> HostChromeMode {
+        self.chrome_mode
+    }
+
+    /// Sets the active [`HostChromeMode`].
+    pub fn set_chrome_mode(&mut self, mode: HostChromeMode) {
+        self.chrome_mode = mode;
     }
 
     /// Selects the active section ID for rendering.
@@ -8256,16 +8277,29 @@ impl PythonIrShowcase {
         offset: usize,
         count: usize,
     ) -> Rc<TableRows> {
-        let ptr = std::ptr::from_ref(node);
-        let key = (ptr, offset, count);
+        let table_key = match node.id.as_deref().filter(|id| !id.is_empty()) {
+            Some(id) => TableCacheKey::Id(id.to_owned()),
+            None => TableCacheKey::AnonPtr(std::ptr::from_ref(node) as usize),
+        };
+        let key = (table_key.clone(), offset, count);
         if let Some(cached) = self.table_rows.get(&key) {
             return Rc::clone(cached);
         }
         self.table_rows
-            .retain(|(existing_ptr, _, _), _| *existing_ptr != ptr);
+            .retain(|(existing_key, _, _), _| *existing_key != table_key);
         let rows = Rc::new(TableRows::new(node, offset, count));
         self.table_rows.insert(key, Rc::clone(&rows));
         rows
+    }
+
+    fn invalidate_table_rows(&mut self, report: &IncrementalPatchReport) {
+        if report.touched_table_ids.is_empty() && report.touched_table_ptrs.is_empty() {
+            return;
+        }
+        self.table_rows.retain(|(key, _, _), _| match key {
+            TableCacheKey::Id(id) => !report.touched_table_ids.iter().any(|touched| touched == id),
+            TableCacheKey::AnonPtr(ptr) => !report.touched_table_ptrs.contains(ptr),
+        });
     }
 
     fn install_loaded_session(
@@ -8283,8 +8317,12 @@ impl PythonIrShowcase {
             self.current_section.clone_from(&section.id);
             self.presentation.set_section(Some(section.id.clone()));
         }
+        #[cfg(test)]
         let app_value = serde_json::to_value(&app).ok();
+        #[cfg(not(test))]
+        let app_value = None;
         let tick_interval = app.tick_interval;
+        self.serve_stdio = session.is_serve_stdio();
         self.scene2d_event_sink = Some(session.event_sink());
         self.commit_app(app, app_value);
         self.session = Some(session);
@@ -8376,20 +8414,17 @@ impl PythonIrShowcase {
         self.last_mesh_patch_id = None;
     }
 
-    fn record_mesh_patch_error(
-        &mut self,
-        patch: &Patch,
-        app_value: Option<&Value>,
-        error: impl Into<String>,
-    ) {
+    fn record_mesh_patch_error(&mut self, patch: &Patch, error: impl Into<String>) {
         let error = error.into();
         let mut recorded = false;
         for operation in &patch.ops {
             if let Some(plot_id) = mesh_plot_operation_id(operation) {
                 self.mesh_plot_errors
                     .insert(plot_id.to_owned(), error.clone());
-                if let Some(spec_id) =
-                    app_value.and_then(|value| mesh_plot_spec_id_for_node(value, plot_id))
+                if let Some(spec_id) = self
+                    .app
+                    .as_ref()
+                    .and_then(|app| app.mesh_plot_spec_id_for_node(plot_id))
                 {
                     self.mesh_plot_errors.insert(spec_id, error.clone());
                 }
@@ -8401,12 +8436,14 @@ impl PythonIrShowcase {
         }
     }
 
-    fn clear_mesh_patch_errors(&mut self, patch: &Patch, app_value: Option<&Value>) {
+    fn clear_mesh_patch_errors(&mut self, patch: &Patch) {
         for operation in &patch.ops {
             if let Some(plot_id) = mesh_plot_operation_id(operation) {
                 self.mesh_plot_errors.remove(plot_id);
-                if let Some(spec_id) =
-                    app_value.and_then(|value| mesh_plot_spec_id_for_node(value, plot_id))
+                if let Some(spec_id) = self
+                    .app
+                    .as_ref()
+                    .and_then(|app| app.mesh_plot_spec_id_for_node(plot_id))
                 {
                     self.mesh_plot_errors.remove(&spec_id);
                 }
@@ -8414,12 +8451,7 @@ impl PythonIrShowcase {
         }
     }
 
-    fn record_patch_error(
-        &mut self,
-        patch: &Patch,
-        app_value: Option<&Value>,
-        error: impl Into<String>,
-    ) {
+    fn record_patch_error(&mut self, patch: &Patch, error: impl Into<String>) {
         let error = error.into();
         let mut recorded_scene = false;
         for operation in &patch.ops {
@@ -8435,14 +8467,14 @@ impl PythonIrShowcase {
             .iter()
             .any(|operation| mesh_plot_operation_id(operation).is_some());
         if recorded_mesh {
-            self.record_mesh_patch_error(patch, app_value, error);
+            self.record_mesh_patch_error(patch, error);
         } else if !recorded_scene {
             self.load_error = Some(error);
         }
     }
 
-    fn clear_patch_errors(&mut self, patch: &Patch, app_value: Option<&Value>) {
-        self.clear_mesh_patch_errors(patch, app_value);
+    fn clear_patch_errors(&mut self, patch: &Patch) {
+        self.clear_mesh_patch_errors(patch);
         for operation in &patch.ops {
             if let PatchOp::Scene2DReplace { id, .. } | PatchOp::Scene2DPatch { id, .. } = operation
             {
@@ -8475,18 +8507,9 @@ impl PythonIrShowcase {
         // interval there are no retained owners yet, but the declarative app
         // still identifies the plot that should receive a resource-local
         // diagnostic rather than a global error.
-        // Normal snapshot and patch commits retain this value, so resource
-        // errors do not serialize the complete app again. The lazy branch
-        // keeps direct host/test construction compatible.
-        if self.app_value.is_none() {
-            self.app_value = self
-                .app
-                .as_ref()
-                .and_then(|app| serde_json::to_value(app).ok());
-        }
-        if let Some(app_value) = self.app_value.as_ref() {
+        if let Some(app) = self.app.as_ref() {
             let mut declared_refs = HashMap::new();
-            if collect_mesh_plot_resource_refs(app_value, &mut declared_refs).is_ok() {
+            if collect_mesh_plot_resource_refs_in_ir(app, &mut declared_refs).is_ok() {
                 for (plot_id, handles) in declared_refs {
                     if handles.iter().any(|(id, retained_generation)| {
                         id == resource_id && *retained_generation == generation
@@ -8532,7 +8555,6 @@ impl PythonIrShowcase {
             return;
         }
 
-        let app_value = serde_json::to_value(&app_ir).unwrap_or(Value::Null);
         if !app_ir
             .sections
             .iter()
@@ -8548,10 +8570,10 @@ impl PythonIrShowcase {
         }
         let mut next_resource_refs = HashMap::new();
         let mut live_mesh_ids = HashSet::new();
-        mesh_plot_ids(&app_value, &mut live_mesh_ids);
+        app_ir.collect_mesh_plot_ids(&mut live_mesh_ids);
         let mut live_chart_ids = HashSet::new();
-        px_chart_ids(&app_value, &mut live_chart_ids);
-        if let Err(error) = collect_mesh_plot_resource_refs(&app_value, &mut next_resource_refs) {
+        app_ir.collect_px_chart_ids(&mut live_chart_ids);
+        if let Err(error) = collect_mesh_plot_resource_refs_in_ir(&app_ir, &mut next_resource_refs) {
             self.load_error = Some(error);
             return;
         }
@@ -8575,9 +8597,13 @@ impl PythonIrShowcase {
             self.release_mesh_plot_resource_refs();
         }
 
-        self.prune_scene2d_runtime_ids(&app_value);
+        self.prune_scene2d_runtime_ids(&app_ir);
         self.set_tick_interval(app_ir.tick_interval);
-        self.commit_app(app_ir, Some(app_value));
+        #[cfg(test)]
+        let app_value = serde_json::to_value(&app_ir).ok();
+        #[cfg(not(test))]
+        let app_value = None;
+        self.commit_app(app_ir, app_value);
         self.prune_mesh_plot_runtime_ids(&live_mesh_ids, &live_chart_ids);
         self.load_error = None;
         for live_id in live_mesh_ids {
@@ -8635,8 +8661,9 @@ impl PythonIrShowcase {
         self.app = None;
         self.app_value = None;
         self.session = None;
+        let standalone_host = self.chrome_mode == HostChromeMode::StandaloneHost;
         cx.spawn(async move |this: WeakEntity<Self>, cx| {
-            let result = super::python::load_python_session_async().await;
+            let result = super::python::load_python_session_async_for_mode(standalone_host).await;
             let _ = this.update(cx, |this, cx| {
                 match result {
                     Ok((app, session)) => {
@@ -8675,9 +8702,9 @@ impl PythonIrShowcase {
         reason: gpui_ui_kit::Scene2DLifecycleReason,
     ) {
         let ids = self
-            .app_value
+            .app
             .as_ref()
-            .map_or_default(|app| scene2d_surface_ids_in_section(app, section));
+            .map_or_default(|app| app.scene2d_surface_ids_in_section(section));
         for id in ids {
             if let Some(state) = self.scene2d_states.get(&id) {
                 state.set_suspended(true);
@@ -8690,9 +8717,9 @@ impl PythonIrShowcase {
 
     fn resume_scene2d_surfaces_in_section(&mut self, section: &str, cx: &mut Context<Self>) {
         let ids = self
-            .app_value
+            .app
             .as_ref()
-            .map_or_default(|app| scene2d_surface_ids_in_section(app, section));
+            .map_or_default(|app| app.scene2d_surface_ids_in_section(section));
         let sink = self.scene2d_sink();
         let mut resumed_animation = false;
         for id in ids {
@@ -8713,9 +8740,9 @@ impl PythonIrShowcase {
         }
     }
 
-    fn prune_scene2d_runtime_ids(&mut self, app_value: &Value) {
+    fn prune_scene2d_runtime_ids(&mut self, app: &PythonAppIr) {
         let mut live = HashSet::new();
-        collect_scene2d_ids(app_value, &mut live);
+        app.collect_scene2d_ids(&mut live);
         let removed = self
             .scene2d_states
             .keys()
@@ -8762,8 +8789,9 @@ impl PythonIrShowcase {
         let should_run = self.window_active
             && self.tick_interval.is_some()
             && self.session.is_some()
-            && self.app_value.as_ref().is_some_and(|app| {
-                !scene2d_surface_ids_in_section(app, &self.current_section).is_empty()
+            && self.app.as_ref().is_some_and(|app| {
+                !app.scene2d_surface_ids_in_section(&self.current_section)
+                    .is_empty()
             });
         if !should_run {
             self.tick_task.take();
@@ -8792,8 +8820,8 @@ impl PythonIrShowcase {
         if self.tick_in_flight.is_some() {
             return;
         }
-        let Some(surface_id) = self.app_value.as_ref().and_then(|app| {
-            scene2d_surface_ids_in_section(app, &self.current_section)
+        let Some(surface_id) = self.app.as_ref().and_then(|app| {
+            app.scene2d_surface_ids_in_section(&self.current_section)
                 .into_iter()
                 .next()
         }) else {
@@ -9211,7 +9239,11 @@ impl PythonIrShowcase {
         };
         self.app = Some(app);
 
-        let jobs = self.render_job_panel(theme, ds, cx);
+        let jobs = if self.chrome_mode == HostChromeMode::Showcase {
+            self.render_job_panel(theme, ds, cx)
+        } else {
+            None
+        };
         let scroll_handle = self.content_scroll.clone();
         let persisted_scroll = self.presentation.clone();
         let content = div()
@@ -19184,23 +19216,14 @@ impl PythonIrShowcase {
         elements
     }
 
-    /// Apply a revisioned UI patch after validating both the generic session
-    /// ordering and all `MeshPlot` resource references. Keeping this transaction
-    /// separate from the GPUI message-drain loop makes the ownership and
-    /// last-valid-frame contract testable without starting a native window.
+    /// Apply a revisioned UI patch incrementally in place after validating both
+    /// generic session ordering and all touched `MeshPlot` resource references.
+    /// Keeping this transaction separate from the GPUI message-drain loop makes
+    /// ownership and reverse-order rollback testable without a native window.
     fn apply_patch_message(&mut self, patch: Patch) {
         let mut next_state = self.session_state.clone();
         if let Err(error) = next_state.apply_patch_revision(&patch) {
-            let fallback_value = if self.app_value.is_none() {
-                self.app
-                    .as_ref()
-                    .map(|app| serde_json::to_value(app).unwrap_or(Value::Null))
-            } else {
-                None
-            };
-            let app_value_ref = self.app_value.as_ref().or(fallback_value.as_ref());
-            let app_value_owned = app_value_ref.cloned();
-            self.record_patch_error(&patch, app_value_owned.as_ref(), error.to_string());
+            self.record_patch_error(&patch, error.to_string());
             return;
         }
         if patch
@@ -19213,96 +19236,109 @@ impl PythonIrShowcase {
             self.session_state = next_state;
             return;
         }
-        let mut next_app_value = if let Some(cached) = self.app_value.as_ref() {
-            cached.clone()
-        } else if let Some(app) = self.app.as_ref() {
-            serde_json::to_value(app).unwrap_or(Value::Null)
-        } else {
+        let Some(mut app) = self.app.take() else {
             self.load_error = Some("patch before snapshot".into());
             return;
         };
-        if let Err(error) = PythonAppIr::apply_patch_ops_to_value(&mut next_app_value, &patch.ops) {
-            self.record_patch_error(&patch, Some(&next_app_value), error.to_string());
-        } else if let Err(error) = validate_mesh_plot_resources(
-            &next_app_value,
-            &self.mesh_frames,
-            patch.request_id.as_deref(),
-        ) {
+        let (report, undo) = match app.apply_patch_ops_with_undo(&patch.ops) {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                self.app = Some(app);
+                self.record_patch_error(&patch, error.to_string());
+                return;
+            }
+        };
+        if !report.touched_mesh_plots.is_empty()
+            && let Err(error) = validate_touched_mesh_plot_resources_in_ir(
+                &app,
+                &report.touched_mesh_plots,
+                &self.mesh_frames,
+                patch.request_id.as_deref(),
+            )
+        {
             // Resource-backed patches are committed only when every
-            // referenced generation is already retained; the previous
-            // valid frame remains visible while a sender recovers from a
-            // stale or evicted handle.
-            self.record_patch_error(&patch, Some(&next_app_value), error.to_string());
-        } else {
+            // referenced generation is already retained; roll back the IR so the
+            // previous valid frame remains visible.
+            undo.rollback(&mut app);
+            self.app = Some(app);
+            self.record_patch_error(&patch, error.to_string());
+            return;
+        }
+        if report.mesh_plots_changed || !report.touched_mesh_plots.is_empty() {
             let mut next_resource_refs = HashMap::new();
             if let Err(error) =
-                collect_mesh_plot_resource_refs(&next_app_value, &mut next_resource_refs)
+                collect_mesh_plot_resource_refs_in_ir(&app, &mut next_resource_refs)
             {
-                self.record_patch_error(&patch, Some(&next_app_value), error);
-            } else {
-                let next_app = match PythonAppIr::from_patched_value(&next_app_value) {
-                    Ok(app) => app,
-                    Err(error) => {
-                        self.record_patch_error(&patch, Some(&next_app_value), error.to_string());
-                        return;
-                    }
-                };
-                if let Err(error) = self.sync_mesh_plot_resource_refs(next_resource_refs) {
-                    self.record_patch_error(&patch, Some(&next_app_value), error);
-                    return;
-                }
-                self.last_mesh_patch_id.clone_from(&patch.request_id);
-                self.session_state = next_state;
-                self.clear_patch_errors(&patch, Some(&next_app_value));
-                for operation in &patch.ops {
-                    match operation {
-                        PatchOp::ClearMeshPlotSelection { plot_id, .. } => {
-                            let runtime_id = mesh_plot_spec_id_for_node(&next_app_value, plot_id)
-                                .unwrap_or_else(|| plot_id.clone());
-                            if let Some(state) = self.mesh_plot_states.get(&runtime_id) {
-                                state.borrow_mut().clear_selection();
-                            }
-                        }
-                        PatchOp::ResetMeshPlotViewport { plot_id, .. } => {
-                            let runtime_id = mesh_plot_spec_id_for_node(&next_app_value, plot_id)
-                                .unwrap_or_else(|| plot_id.clone());
-                            if let Some(state) = self.mesh_plot_states.get(&runtime_id) {
-                                state.borrow_mut().interaction.reset_zoom();
-                            }
-                        }
-                        #[cfg(feature = "gpu-3d")]
-                        PatchOp::ResetMeshPlotCamera { plot_id, .. } => {
-                            let runtime_id = mesh_plot_spec_id_for_node(&next_app_value, plot_id)
-                                .unwrap_or_else(|| plot_id.clone());
-                            if let Some(state) = self.mesh_plot_states.get(&runtime_id) {
-                                state.borrow_mut().orbit_reset();
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-                let mut live_mesh_ids = HashSet::new();
-                mesh_plot_ids(&next_app_value, &mut live_mesh_ids);
-                let mut live_chart_ids = HashSet::new();
-                px_chart_ids(&next_app_value, &mut live_chart_ids);
-                self.prune_mesh_plot_runtime_ids(&live_mesh_ids, &live_chart_ids);
-                self.prune_scene2d_runtime_ids(&next_app_value);
-                // Structural Insert/Replace ops may introduce nodes that omit
-                // serde-defaulted fields; normalize only in that case so later
-                // PatchOp::Set checks stay consistent, while hot property/scene
-                // patches move `next_app_value` directly without re-serializing.
-                let has_structural_insert = patch
-                    .ops
-                    .iter()
-                    .any(|op| matches!(op, PatchOp::Insert { .. } | PatchOp::Replace { .. }));
-                let committed_app_value = if has_structural_insert {
-                    serde_json::to_value(&next_app).ok()
-                } else {
-                    Some(next_app_value)
-                };
-                self.commit_app(next_app, committed_app_value);
+                undo.rollback(&mut app);
+                self.app = Some(app);
+                self.record_patch_error(&patch, error);
+                return;
+            }
+            if let Err(error) = self.sync_mesh_plot_resource_refs(next_resource_refs) {
+                undo.rollback(&mut app);
+                self.app = Some(app);
+                self.record_patch_error(&patch, error);
+                return;
             }
         }
+
+        self.last_mesh_patch_id.clone_from(&patch.request_id);
+        self.session_state = next_state;
+        for operation in &patch.ops {
+            match operation {
+                PatchOp::ClearMeshPlotSelection { plot_id, .. } => {
+                    let runtime_id = app
+                        .mesh_plot_spec_id_for_node(plot_id)
+                        .unwrap_or_else(|| plot_id.clone());
+                    if let Some(state) = self.mesh_plot_states.get(&runtime_id) {
+                        state.borrow_mut().clear_selection();
+                    }
+                }
+                PatchOp::ResetMeshPlotViewport { plot_id, .. } => {
+                    let runtime_id = app
+                        .mesh_plot_spec_id_for_node(plot_id)
+                        .unwrap_or_else(|| plot_id.clone());
+                    if let Some(state) = self.mesh_plot_states.get(&runtime_id) {
+                        state.borrow_mut().interaction.reset_zoom();
+                    }
+                }
+                #[cfg(feature = "gpu-3d")]
+                PatchOp::ResetMeshPlotCamera { plot_id, .. } => {
+                    let runtime_id = app
+                        .mesh_plot_spec_id_for_node(plot_id)
+                        .unwrap_or_else(|| plot_id.clone());
+                    if let Some(state) = self.mesh_plot_states.get(&runtime_id) {
+                        state.borrow_mut().orbit_reset();
+                    }
+                }
+                _ => {}
+            }
+        }
+        if report.mesh_plots_changed
+            || !report.touched_mesh_plots.is_empty()
+            || report.structural_mutation
+        {
+            let mut live_mesh_ids = HashSet::new();
+            app.collect_mesh_plot_ids(&mut live_mesh_ids);
+            let mut live_chart_ids = HashSet::new();
+            app.collect_px_chart_ids(&mut live_chart_ids);
+            self.prune_mesh_plot_runtime_ids(&live_mesh_ids, &live_chart_ids);
+        }
+        if report.scene2d_ids_changed || report.structural_mutation {
+            self.prune_scene2d_runtime_ids(&app);
+        }
+        self.invalidate_table_rows(&report);
+        if let Some(mut app_value) = self.app_value.take() {
+            if report.has_structural_insert {
+                self.app_value = serde_json::to_value(&app).ok();
+            } else if PythonAppIr::apply_patch_ops_to_value(&mut app_value, &patch.ops).is_ok() {
+                self.app_value = Some(app_value);
+            } else {
+                self.app_value = serde_json::to_value(&app).ok();
+            }
+        }
+        self.app = Some(app);
+        self.clear_patch_errors(&patch);
     }
 
     fn apply_mesh_frame_message(&mut self, frame: MeshFrame) -> Result<bool, String> {
@@ -19561,6 +19597,10 @@ impl PythonIrShowcase {
                             gpui_ui_kit::Scene2DLifecycleReason::Disconnected,
                         );
                         self.session = None;
+                        if self.serve_stdio {
+                            cx.quit();
+                            return;
+                        }
                     }
                     self.load_error = Some(match diagnostics {
                         Some(diagnostics) => {
@@ -19723,46 +19763,6 @@ fn scene2d_native_scene(
     gpui_python_runtime::scene2d::scene2d_to_ui_kit(scene)
 }
 
-fn collect_scene2d_ids(value: &Value, ids: &mut HashSet<String>) {
-    if value.get("kind").and_then(Value::as_str) == Some("scene2d")
-        && let Some(id) = value.get("id").and_then(Value::as_str)
-    {
-        ids.insert(id.to_owned());
-    }
-    match value {
-        Value::Object(object) => {
-            for child in object.values() {
-                collect_scene2d_ids(child, ids);
-            }
-        }
-        Value::Array(values) => {
-            for child in values {
-                collect_scene2d_ids(child, ids);
-            }
-        }
-        _ => {}
-    }
-}
-
-fn scene2d_surface_ids_in_section(app: &Value, section_id: &str) -> Vec<String> {
-    let Some(section) = app
-        .get("sections")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .find(|section| section.get("id").and_then(Value::as_str) == Some(section_id))
-    else {
-        return Vec::new();
-    };
-    let mut ids = HashSet::new();
-    if let Some(content) = section.get("content") {
-        collect_scene2d_ids(content, &mut ids);
-    }
-    let mut result = ids.into_iter().collect::<Vec<_>>();
-    result.sort();
-    result
-}
-
 fn clear_matching_tick_request(tick_in_flight: &mut Option<String>, request_id: &str) -> bool {
     if tick_in_flight.as_deref() == Some(request_id) {
         *tick_in_flight = None;
@@ -19791,7 +19791,7 @@ fn dispatch_scene2d_inputs(
 
 impl Render for PythonIrShowcase {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if self.chromeless_embedded {
+        if self.chrome_mode == HostChromeMode::ChromelessEmbedded {
             self.drain_session(cx);
             let theme = cx.theme();
             let ds = cx.design();
@@ -19844,6 +19844,39 @@ impl Render for PythonIrShowcase {
         let ds = cx.design();
 
         if let Some(error) = self.load_error.clone() {
+            let mut column = div()
+                .flex()
+                .flex_col()
+                .gap(px(ds.spacing.control_gap))
+                .child(self.render_error(&error, &theme, &ds));
+            if !self.serve_stdio {
+                column = column.child(
+                    apply_native_accessibility(
+                        div().id("python-session-restart"),
+                        "Restart Python application",
+                        &AriaProps::with_role(AriaRole::Button),
+                    )
+                    .focusable()
+                    .px(px(ds.spacing.control_padding_x))
+                    .py(px(ds.spacing.control_padding_y))
+                    .rounded(px(ds.corners.md))
+                    .bg(theme.accent)
+                    .text_color(theme.text_on_accent)
+                    .cursor_pointer()
+                    .child("Restart Python application")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.load_session(cx);
+                        cx.notify();
+                    }))
+                    .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                        if matches!(event.keystroke.key.as_str(), "enter" | "space") {
+                            this.load_session(cx);
+                            cx.stop_propagation();
+                            cx.notify();
+                        }
+                    })),
+                );
+            }
             return div()
                 .size_full()
                 .flex()
@@ -19851,41 +19884,7 @@ impl Render for PythonIrShowcase {
                 .justify_center()
                 .bg(theme.background)
                 .p(px(ds.spacing.card_padding))
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(ds.spacing.control_gap))
-                        .child(self.render_error(&error, &theme, &ds))
-                        .child(
-                            apply_native_accessibility(
-                                div().id("python-session-restart"),
-                                "Restart Python application",
-                                &AriaProps::with_role(AriaRole::Button),
-                            )
-                            .focusable()
-                            .px(px(ds.spacing.control_padding_x))
-                            .py(px(ds.spacing.control_padding_y))
-                            .rounded(px(ds.corners.md))
-                            .bg(theme.accent)
-                            .text_color(theme.text_on_accent)
-                            .cursor_pointer()
-                            .child("Restart Python application")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.load_session(cx);
-                                cx.notify();
-                            }))
-                            .on_key_down(cx.listener(
-                                |this, event: &KeyDownEvent, _, cx| {
-                                    if matches!(event.keystroke.key.as_str(), "enter" | "space") {
-                                        this.load_session(cx);
-                                        cx.stop_propagation();
-                                        cx.notify();
-                                    }
-                                },
-                            )),
-                        ),
-                );
+                .child(column);
         }
 
         if self.app.is_none() {
@@ -19923,23 +19922,15 @@ impl Render for PythonIrShowcase {
         // content column would size to its content and never scroll. Mirror
         // MiniAppShell and pin the root to the explicit drawable area.
         let viewport = window.viewport_size();
-        let compact_navigation = viewport.width < px(700.0);
-        // Reserve content padding, the compact navigation strip, and the
-        // section heading. The heading stays above the board in every game
-        // fixture, so omitting it would let landscape boards extend below the
-        // viewport even when the board itself honored its maximum height.
-        let navigation_reserve = if compact_navigation {
-            ds.spacing.card_padding * 2.0
-                + ds.typography.small_size * 3.0
-                + ds.spacing.control_padding_y * 4.0
-                + ds.spacing.grid_unit
-        } else {
-            0.0
+        let reserves = {
+            let app = self.app.as_ref().expect("checked app presence above");
+            compute_scene2d_layout_reserves(
+                self.chrome_mode,
+                app,
+                viewport.width.as_f32(),
+                &ds,
+            )
         };
-        let section_heading_reserve = ds.typography.large_size
-            + ds.typography.small_size
-            + ds.spacing.section_gap
-            + ds.spacing.grid_unit;
         // Game boards can be wrapped in a titled card. Reserve the card's
         // vertical padding, title line, and spacing so short landscape windows
         // fit the entire board below the shell and card headings.
@@ -19947,19 +19938,24 @@ impl Render for PythonIrShowcase {
             ds.spacing.card_padding * 2.0 + ds.typography.small_size + ds.spacing.grid_unit;
         self.scene2d_available_height = (viewport.height.as_f32()
             - ds.spacing.section_gap * 3.0
-            - navigation_reserve
-            - section_heading_reserve
+            - reserves.navigation_reserve
+            - reserves.section_heading_reserve
             - scene2d_card_chrome_reserve)
             .max(1.0);
-        let desktop_sidebar_reserve = if compact_navigation {
-            0.0
-        } else {
-            PYTHON_SHOWCASE_SIDEBAR_WIDTH
-        };
-        self.scene2d_available_width =
-            (viewport.width.as_f32() - desktop_sidebar_reserve - ds.spacing.section_gap * 3.0)
-                .max(1.0);
-        let body = if compact_navigation {
+        self.scene2d_available_width = (viewport.width.as_f32()
+            - reserves.desktop_sidebar_reserve
+            - ds.spacing.section_gap * 3.0)
+            .max(1.0);
+        let body = if !reserves.show_navigation {
+            div()
+                .flex()
+                .flex_row()
+                .flex_1()
+                .min_w_0()
+                .min_h_0()
+                .child(self.render_content(&theme, &ds, cx))
+                .into_any_element()
+        } else if reserves.compact_navigation {
             div()
                 .flex()
                 .flex_col()
@@ -20104,21 +20100,38 @@ mod scene2d_tick_ack_tests {
 
     #[::core::prelude::v1::test]
     fn live_surface_scan_reaches_sections_cards_and_nested_container_content() {
-        let app = serde_json::json!({"sections": [
-            {"id": "first", "content": {"kind": "card", "children": [
-                {"kind": "scene2d", "id": "board"},
-                {"kind": "tabs", "tabs": [{"content": {"kind": "scene2d", "id": "controls"}}]},
-            ]}},
-            {"id": "second", "content": {"kind": "scene2d", "id": "inactive-board"}},
-        ]});
+        let scene = |revision: u32| {
+            serde_json::json!({
+                "version": 1,
+                "revision": revision,
+                "view_box": {"x": 0.0, "y": 0.0, "width": 32.0, "height": 32.0},
+                "nodes": [],
+                "input": {"pointer": true, "continuous": false, "capture": true, "keyboard": true}
+            })
+        };
+        let app: PythonAppIr = serde_json::from_value(serde_json::json!({
+            "title": "Scene2D scan",
+            "sections": [
+                {"id": "first", "label": "First", "content": {"kind": "card", "children": [
+                    {"kind": "scene2d", "id": "board", "scene": scene(1)},
+                    {"kind": "dialog", "id": "dlg", "content": [
+                        {"kind": "scene2d", "id": "controls", "scene": scene(1)}
+                    ]},
+                ]}},
+                {"id": "second", "label": "Second", "content": {
+                    "kind": "scene2d", "id": "inactive-board", "scene": scene(1)
+                }},
+            ]
+        }))
+        .expect("valid typed Scene2D app");
         let mut ids = HashSet::new();
-        collect_scene2d_ids(&app, &mut ids);
+        app.collect_scene2d_ids(&mut ids);
         assert_eq!(
             ids,
             HashSet::from(["board".into(), "controls".into(), "inactive-board".into()])
         );
         assert_eq!(
-            scene2d_surface_ids_in_section(&app, "first"),
+            app.scene2d_surface_ids_in_section("first"),
             vec!["board", "controls"]
         );
     }

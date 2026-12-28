@@ -46,7 +46,7 @@ pub use host_state::{PresentationState, PresentationStore};
 pub use python::{
     InProcessHostHandle, PythonEventSink, PythonSession, PythonSessionWake, new_in_process_session,
 };
-pub use python_ir_showcase::{CustomSlotRenderer, PythonIrShowcase};
+pub use python_ir_showcase::{CustomSlotRenderer, HostChromeMode, PythonIrShowcase};
 
 #[cfg(feature = "showcase")]
 fn theme_variant(value: &str) -> ThemeVariant {
@@ -98,14 +98,20 @@ pub fn miniapp_config(app: &PythonAppIr, presentation: &PresentationStore) -> Mi
 
 #[cfg(feature = "showcase")]
 pub fn main() {
+    let is_serve = matches!(
+        python::parse_showcase_cli_args(env::args_os().skip(1)),
+        python::HostCliTarget::ServeStdio
+    );
     if env::var_os("GPUI_TOOLKIT_VALIDATE_ONLY").is_some() {
         match python::load_python_app_blocking() {
             Ok(app) => {
-                println!(
-                    "validated Python GPUI app {:?} with {} sections",
-                    app.title,
-                    app.sections.len()
-                );
+                if !is_serve {
+                    println!(
+                        "validated Python GPUI app {:?} with {} sections",
+                        app.title,
+                        app.sections.len()
+                    );
+                }
             }
             Err(error) => {
                 eprintln!("failed to validate Python GPUI app: {error}");
@@ -122,11 +128,64 @@ pub fn main() {
             std::process::exit(1);
         }
     };
+    let serve_cleanup = is_serve.then(|| session.serve_cleanup_handle());
     let presentation = PresentationStore::open();
     let config = miniapp_config(&app, &presentation);
     MiniApp::run(config, move |cx| {
         cx.new(|cx| PythonIrShowcase::new_ready(cx, presentation, app, session))
     });
+    if let Some(cleanup) = serve_cleanup {
+        cleanup.finish_sync();
+    }
+}
+
+/// Entry point for the standalone `gpui-python-host` binary.
+#[cfg(feature = "showcase")]
+pub fn main_host() {
+    let target = match python::parse_host_cli_args(env::args_os().skip(1)) {
+        Ok(target) => target,
+        Err(error) => {
+            eprintln!("{error}");
+            std::process::exit(1);
+        }
+    };
+    let is_serve = matches!(target, python::HostCliTarget::ServeStdio);
+    if env::var_os("GPUI_TOOLKIT_VALIDATE_ONLY").is_some() {
+        match python::load_host_app_blocking(target) {
+            Ok(app) => {
+                if !is_serve {
+                    println!(
+                        "validated Python GPUI app {:?} with {} sections",
+                        app.title,
+                        app.sections.len()
+                    );
+                }
+            }
+            Err(error) => {
+                eprintln!("failed to validate Python GPUI app: {error}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
+
+    let (app, session) = match python::load_host_session_blocking(target) {
+        Ok(value) => value,
+        Err(error) => {
+            eprintln!("failed to initialize Python GPUI app: {error}");
+            std::process::exit(1);
+        }
+    };
+    let serve_cleanup = is_serve.then(|| session.serve_cleanup_handle());
+    let presentation =
+        PresentationStore::open_standalone(app.miniapp.as_ref().map(|m| m.app_name.as_str()));
+    let config = miniapp_config(&app, &presentation);
+    MiniApp::run(config, move |cx| {
+        cx.new(|cx| PythonIrShowcase::new_standalone(cx, presentation, app, session))
+    });
+    if let Some(cleanup) = serve_cleanup {
+        cleanup.finish_sync();
+    }
 }
 
 /// Launches a Python app from an embedded-host app callback (mobile).
@@ -157,7 +216,7 @@ pub fn run_embedded_app(cx: &mut App, script: PathBuf, python_paths: Vec<PathBuf
             window_bounds: None,
             ..Default::default()
         },
-        |_, cx| cx.new(|cx| PythonIrShowcase::new_ready(cx, presentation, app, session)),
+        |_, cx| cx.new(|cx| PythonIrShowcase::new_standalone(cx, presentation, app, session)),
     );
     match open_result {
         Ok(_) => cx.activate(true),

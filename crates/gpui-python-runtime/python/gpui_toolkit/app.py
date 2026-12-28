@@ -19,7 +19,7 @@ from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field
 from pathlib import Path
 from collections.abc import Awaitable
-from typing import TYPE_CHECKING, Any, Callable, Mapping, Sequence
+from typing import TYPE_CHECKING, Any, Callable, Literal, Mapping, Sequence
 
 if TYPE_CHECKING:
     from typing import Self
@@ -51,18 +51,141 @@ PYTHON_SESSION_CAPABILITIES = frozenset({
 })
 
 
-async def _await_outcome(awaitable: Awaitable[Any]) -> Any:
+class _TransactionAwaitable:
+    """Step an awaitable with per-turn ``reducer_transaction`` without holding
+    ``_publication_lock`` across suspension points."""
+
+    def __init__(self, awaitable: Awaitable[Any], context: "SessionContext") -> None:
+        self._awaitable = awaitable
+        self._context = context
+
+    def __await__(self) -> Any:
+        iterator = self._awaitable.__await__()
+        try:
+            with self._context.reducer_transaction(enabled=True):
+                yielded = next(iterator)
+        except StopIteration as done:
+            return done.value
+        while True:
+            try:
+                sent = yield yielded
+            except GeneratorExit:
+                close = getattr(iterator, "close", None)
+                if close is not None:
+                    with self._context.reducer_transaction(enabled=True):
+                        close()
+                raise
+            except BaseException as exc:
+                try:
+                    with self._context.reducer_transaction(enabled=True):
+                        yielded = iterator.throw(exc)
+                except StopIteration as done:
+                    return done.value
+            else:
+                try:
+                    with self._context.reducer_transaction(enabled=True):
+                        yielded = iterator.send(sent)
+                except StopIteration as done:
+                    return done.value
+
+
+async def _await_outcome(
+    awaitable: Awaitable[Any],
+    *,
+    context: "SessionContext | None" = None,
+    serial_reducer: bool = False,
+) -> Any:
+    if context is not None and serial_reducer:
+        return await _TransactionAwaitable(awaitable, context)
     return await awaitable
 
 
-def _run_awaitable(awaitable: Awaitable[Any]) -> Any:
-    """Run an arbitrary awaitable to completion on a fresh event loop.
+def _run_awaitable(
+    awaitable: Awaitable[Any],
+    *,
+    loop: asyncio.AbstractEventLoop | None = None,
+    context: "SessionContext | None" = None,
+    serial_reducer: bool = False,
+) -> Any:
+    """Run an arbitrary awaitable to completion on the session or a fallback loop.
 
     `asyncio.run` only accepts coroutines, but app handlers may return
     any awaitable (that is all `inspect.isawaitable` promises), so wrap
     it in a coroutine first.
     """
-    return asyncio.run(_await_outcome(awaitable))
+    coro = _await_outcome(awaitable, context=context, serial_reducer=serial_reducer)
+    if loop is not None:
+        return asyncio.run_coroutine_threadsafe(coro, loop).result()
+    return asyncio.run(coro)
+
+
+def _start_session_event_loop() -> tuple[asyncio.AbstractEventLoop, Thread]:
+    loop = asyncio.new_event_loop()
+    ready = ThreadEvent()
+
+    def _run_loop() -> None:
+        asyncio.set_event_loop(loop)
+        loop.call_soon(ready.set)
+        loop.run_forever()
+
+    thread = Thread(target=_run_loop, name="gpui-asyncio-loop", daemon=True)
+    thread.start()
+    ready.wait()
+    return loop, thread
+
+
+async def _cancel_pending_loop_tasks() -> None:
+    current = asyncio.current_task()
+    tasks = [
+        task
+        for task in asyncio.all_tasks()
+        if task is not current and not task.done()
+    ]
+    if not tasks:
+        return
+    for task in tasks:
+        task.cancel()
+    done, _pending = await asyncio.wait(tasks, timeout=2.0)
+    for task in done:
+        if not task.cancelled():
+            task.exception()
+
+
+def _shutdown_session_event_loop(
+    loop: asyncio.AbstractEventLoop,
+    thread: Thread,
+) -> None:
+    if loop.is_running():
+        try:
+            asyncio.run_coroutine_threadsafe(
+                _cancel_pending_loop_tasks(), loop
+            ).result(timeout=5.0)
+        except Exception:
+            pass
+        try:
+            asyncio.run_coroutine_threadsafe(loop.shutdown_asyncgens(), loop).result(
+                timeout=2.0
+            )
+        except Exception:
+            pass
+        if hasattr(loop, "shutdown_default_executor"):
+            try:
+                asyncio.run_coroutine_threadsafe(
+                    loop.shutdown_default_executor(), loop
+                ).result(timeout=2.0)
+            except Exception:
+                pass
+        loop.call_soon_threadsafe(loop.stop)
+    thread.join(timeout=5.0)
+    if not loop.is_running() and not loop.is_closed():
+        loop.close()
+
+
+def _host_supports_serve(host: str) -> bool:
+    return Path(host).name.lower() not in {
+        "gpui-python-showcase",
+        "gpui-python-showcase.exe",
+    }
 
 
 def _negotiate_capabilities(
@@ -118,10 +241,16 @@ class App:
     miniapp: MiniAppConfig | None = None
     serial_reducer: bool = False
     tick_interval: float | None = None
+    root: Any = None
+    chrome: Literal["auto", "none", "sidebar"] | None = None
 
     def to_spec(self) -> dict[str, Any]:
-        if not self.sections:
-            raise ValueError("App requires at least one section")
+        if self.root is not None and self.sections:
+            raise ValueError("App accepts either root or sections, not both")
+        if self.root is None and not self.sections:
+            raise ValueError("App requires at least one section or root")
+        if self.chrome is not None and self.chrome not in ("auto", "none", "sidebar"):
+            raise ValueError("App chrome must be 'auto', 'none', 'sidebar', or None")
         miniapp_config = self.miniapp
         miniapp = None if miniapp_config is None else miniapp_config.to_spec()
         title = self.title if miniapp_config is None else miniapp_config.title
@@ -137,16 +266,23 @@ class App:
             or not 0.0 < float(tick_interval) <= 60.0
         ):
             raise ValueError("App tick_interval must be finite and in (0, 60] when specified")
-        spec = {
+        sections = (
+            [Section(id="main", label=title, content=self.root)]
+            if self.root is not None
+            else list(self.sections)
+        )
+        spec: dict[str, Any] = {
             "schema_version": PYTHON_APP_IR_SCHEMA_VERSION,
             "title": title,
             "sidebar_title": self.sidebar_title,
             "sidebar_subtitle": self.sidebar_subtitle,
-            "sections": [section.to_spec() for section in self.sections],
+            "sections": [section.to_spec() for section in sections],
             "miniapp": miniapp,
             "serial_reducer": bool(self.serial_reducer),
             "tick_interval": None if tick_interval is None else float(tick_interval),
         }
+        if self.chrome is not None:
+            spec["chrome"] = self.chrome
         if width is not None:
             spec["width"] = float(width)
         if height is not None:
@@ -173,7 +309,47 @@ class App:
                 "No GPUI native host was found. Install the application bundle or set "
                 "GPUI_TOOLKIT_HOST to its bundled host executable."
             )
-        os.execv(host, [host, str(Path(sys.argv[0]).resolve())])
+        if os.environ.get("GPUI_TOOLKIT_EXEC") == "1" or not _host_supports_serve(host):
+            script = str(Path(sys.argv[0]).resolve())
+            os.execv(host, [host, script, *sys.argv[1:]])
+            return
+
+        proc = subprocess.Popen(
+            [host, "--gpui-serve"],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+        )
+        serve_error: BaseException | None = None
+        try:
+            assert proc.stdout is not None and proc.stdin is not None
+            self.serve(input_stream=proc.stdout, output_stream=proc.stdin)
+        except BaseException as error:
+            serve_error = error
+            raise
+        finally:
+            for stream in (proc.stdin, proc.stdout):
+                if stream is not None:
+                    try:
+                        stream.close()
+                    except OSError:
+                        pass
+            wait_timeout = 1.0 if serve_error is not None else 5.0
+            try:
+                proc.wait(timeout=wait_timeout)
+            except subprocess.TimeoutExpired:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=2.0)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    try:
+                        proc.wait(timeout=2.0)
+                    except subprocess.TimeoutExpired:
+                        pass
+        if proc.returncode not in (0, None):
+            raise RuntimeError(
+                f"GPUI native host exited with status {proc.returncode}"
+            )
 
     def on_action(self, event: "Event", context: "SessionContext") -> Any:
         """Override to handle structured host events.
@@ -243,177 +419,218 @@ class App:
         negotiated_capabilities = _negotiate_capabilities(
             initialize.get("capabilities", []), self.required_capabilities,
         )
-        context = SessionContext(capabilities=negotiated_capabilities, output=output_stream)
+        context = SessionContext(
+            capabilities=negotiated_capabilities,
+            resource_directory=initialize.get("resource_directory"),
+            resource_token=initialize.get("resource_token"),
+            output=output_stream,
+        )
         context.send({
             "type": "ready",
             "session_version": PYTHON_APP_SESSION_VERSION,
             "capabilities": negotiated_capabilities,
         })
+        loop, loop_thread = _start_session_event_loop()
         try:
-            ready_result = self.on_session_ready(context)
-            if inspect.isawaitable(ready_result):
-                _run_awaitable(ready_result)
-        except Exception:
-            context.error(None, "session_ready_failed", "Python session initialization failed")
-        context.snapshot(self.to_spec())
+            try:
+                ready_result = self.on_session_ready(context)
+                if inspect.isawaitable(ready_result):
+                    _run_awaitable(
+                        ready_result,
+                        loop=loop,
+                        context=context,
+                        serial_reducer=self.serial_reducer,
+                    )
+            except Exception:
+                context.error(None, "session_ready_failed", "Python session initialization failed")
+            context.snapshot(self.to_spec())
 
-        # Action handlers run away from this control loop. This preserves input,
-        # cancellation, shutdown, and heartbeat responsiveness when Python
-        # begins long-running local or remote simulation work.
-        with ThreadPoolExecutor(
-            max_workers=1 if self.serial_reducer else 4,
-            thread_name_prefix="gpui-reducer" if self.serial_reducer else "gpui-action",
-        ) as executor:
-            pending_inputs = Semaphore(240) if self.serial_reducer else None
-            reserved_controls = Semaphore(16) if self.serial_reducer else None
+            # Action handlers run away from this control loop. This preserves input,
+            # cancellation, shutdown, and heartbeat responsiveness when Python
+            # begins long-running local or remote simulation work.
+            executor = ThreadPoolExecutor(
+                max_workers=1 if self.serial_reducer else 4,
+                thread_name_prefix="gpui-reducer" if self.serial_reducer else "gpui-action",
+            )
+            shutdown_ran = False
+            try:
+                pending_inputs = Semaphore(240) if self.serial_reducer else None
+                reserved_controls = Semaphore(16) if self.serial_reducer else None
 
-            def submit_handler(handler: Callable[..., Any], *args: Any,
-                               control: bool = False, block: bool = True) -> Any | None:
-                slot = None
-                if self.serial_reducer:
-                    slot = reserved_controls if control else pending_inputs
-                    assert slot is not None
-                    if not slot.acquire(blocking=block):
-                        return None
-                try:
-                    future = executor.submit(handler, *args)
-                except BaseException:
+                def submit_handler(handler: Callable[..., Any], *args: Any,
+                                   control: bool = False, block: bool = True) -> Any | None:
+                    slot = None
+                    if self.serial_reducer:
+                        slot = reserved_controls if control else pending_inputs
+                        assert slot is not None
+                        if not slot.acquire(blocking=block):
+                            return None
+                    try:
+                        future = executor.submit(handler, *args)
+                    except BaseException:
+                        if slot is not None:
+                            slot.release()
+                        raise
                     if slot is not None:
-                        slot.release()
-                    raise
-                if slot is not None:
-                    future.add_done_callback(lambda _future, held=slot: held.release())
-                return future
+                        future.add_done_callback(lambda _future, held=slot: held.release())
+                    return future
 
-            incoming = _messages(context) if input_stream is None else _messages(context, input_stream)
-            for message in incoming:
-                message_type = message.get("type")
-                if message_type == "shutdown":
+                def run_shutdown() -> None:
+                    nonlocal shutdown_ran
+                    if shutdown_ran:
+                        return
+                    shutdown_ran = True
                     if self.serial_reducer:
                         shutdown_future = submit_handler(
-                            self._handle_shutdown, context, control=True)
+                            self._handle_shutdown, context, loop, control=True)
                         if shutdown_future is None:
                             raise RuntimeError(
                                 "shutdown handler submission was unexpectedly dropped")
                         shutdown_future.result()
-                        executor.shutdown(wait=True, cancel_futures=True)
                     else:
-                        self._handle_shutdown(context)
-                        executor.shutdown(wait=False, cancel_futures=True)
-                    return
-                if message_type == "heartbeat":
-                    context.send({"type": "heartbeat", "id": message.get("id", "")})
-                    continue
-                if message_type == "initialize":
-                    # Host reattach: a GPUI host generation ended without
-                    # shutting this session down (Android activity
-                    # recreation rebuilds the host in the same process).
-                    # Answer like a fresh handshake — ready plus a full
-                    # snapshot of the preserved app state — but do not
-                    # re-run `on_session_ready` hooks.
-                    if message.get("session_version") != PYTHON_APP_SESSION_VERSION:
-                        context.error(
-                            message.get("id"),
-                            "unsupported_session_version",
-                            "reattach initialize has an unsupported session version",
-                        )
-                        continue
-                    try:
-                        renegotiated = _negotiate_capabilities(
-                            message.get("capabilities", []), self.required_capabilities,
-                        )
-                    except RuntimeError as error:
-                        context.error(
-                            message.get("id"),
-                            "capability_negotiation_failed",
-                            str(error),
-                        )
-                        continue
-                    context.send({
-                        "type": "ready",
-                        "session_version": PYTHON_APP_SESSION_VERSION,
-                        "capabilities": renegotiated,
-                    })
-                    context.snapshot(self.to_spec())
-                    continue
-                if message_type == "cancel":
-                    request_id = str(message.get("request_id", ""))
-                    context.cancel_job(request_id)
-                    submit_handler(
-                        self._handle_action,
-                        Event(request_id, 0, request_id, "cancel", "cancel", {}),
-                        context,
-                        control=True,
-                    )
-                    continue
-                if message_type == "effect_result":
-                    submit_handler(
-                        self._handle_effect_result,
-                        str(message.get("request_id", "")),
-                        message.get("result"),
-                        context,
-                        control=True,
-                    )
-                    continue
-                if message_type == "command_result":
-                    submit_handler(
-                        self._handle_command_result,
-                        str(message.get("request_id", "")),
-                        message.get("result"),
-                        context,
-                        control=True,
-                    )
-                    continue
-                if message_type == "resource_frame_result":
-                    try:
-                        context._acknowledge_resource_frame(message)
-                    except ValueError:
-                        context.error(
-                            str(message.get("resource_id", "")) or None,
-                            "resource_frame_ack_failed",
-                            "Native host sent an invalid resource frame acknowledgement",
-                        )
-                    continue
-                if message_type == "mesh_frame_result":
-                    try:
-                        context._acknowledge_mesh_frame(message)
-                    except ValueError:
-                        context.error(
-                            str(message.get("resource_id", "")) or None,
-                            "mesh_frame_ack_failed",
-                            "Native host sent an invalid mesh frame acknowledgement",
-                        )
-                    continue
-                if message_type == "profiler_sample":
-                    submit_handler(self._handle_profiler_sample, message, context, control=True)
-                    continue
-                if message_type != "event":
-                    context.error(message.get("id"), "unsupported_message", f"unsupported message: {message_type}")
-                    continue
-                event = specialize_event(message)
-                is_control = event.event == "scene2d.cancel_all" or (
-                    event.event == "scene2d.event"
-                    and isinstance(event.payload, dict)
-                    and isinstance(event.payload.get("event"), dict)
-                    and event.payload["event"].get("type") == "lifecycle"
-                )
-                future = submit_handler(self._handle_action, event, context,
-                                        control=is_control, block=is_control)
-                if future is None:
-                    # Never silently lose the release half of a captured
-                    # gesture. Reject this event, then clear held state on the
-                    # reserved lane before admitting later ordinary input.
-                    context.reject(event, "reducer_overflow",
-                                   "Python reducer input queue is full; held input was cancelled")
-                    cancellation = Event(
-                        f"overflow-cancel-{secrets.token_hex(8)}", event.sequence,
-                        event.node_id, "scene2d.cancel_all", None,
-                        {"reason": "reducer_overflow"},
-                    )
-                    submit_handler(self._handle_action, cancellation, context,
-                                   control=True)
+                        self._handle_shutdown(context, loop)
 
-    def _handle_action(self, event: "Event", context: "SessionContext") -> None:
+                incoming = _messages(context) if input_stream is None else _messages(context, input_stream)
+                for message in incoming:
+                    message_type = message.get("type")
+                    if message_type == "shutdown":
+                        run_shutdown()
+                        return
+                    if message_type == "heartbeat":
+                        context.send({"type": "heartbeat", "id": message.get("id", "")})
+                        continue
+                    if message_type == "initialize":
+                        # Host reattach: a GPUI host generation ended without
+                        # shutting this session down (Android activity
+                        # recreation rebuilds the host in the same process).
+                        # Answer like a fresh handshake — ready plus a full
+                        # snapshot of the preserved app state — but do not
+                        # re-run `on_session_ready` hooks.
+                        if message.get("session_version") != PYTHON_APP_SESSION_VERSION:
+                            context.error(
+                                message.get("id"),
+                                "unsupported_session_version",
+                                "reattach initialize has an unsupported session version",
+                            )
+                            continue
+                        try:
+                            renegotiated = _negotiate_capabilities(
+                                message.get("capabilities", []), self.required_capabilities,
+                            )
+                            if (
+                                message.get("resource_directory") is not None
+                                or message.get("resource_token") is not None
+                            ):
+                                context._configure_mmap_transport(
+                                    renegotiated,
+                                    resource_directory=message.get("resource_directory"),
+                                    resource_token=message.get("resource_token"),
+                                )
+                        except (RuntimeError, ValueError, OSError) as error:
+                            context.error(
+                                message.get("id"),
+                                "capability_negotiation_failed",
+                                str(error),
+                            )
+                            continue
+                        context.send({
+                            "type": "ready",
+                            "session_version": PYTHON_APP_SESSION_VERSION,
+                            "capabilities": renegotiated,
+                        })
+                        context.snapshot(self.to_spec())
+                        continue
+                    if message_type == "cancel":
+                        request_id = str(message.get("request_id", ""))
+                        context.cancel_job(request_id)
+                        submit_handler(
+                            self._handle_action,
+                            Event(request_id, 0, request_id, "cancel", "cancel", {}),
+                            context,
+                            loop,
+                            control=True,
+                        )
+                        continue
+                    if message_type == "effect_result":
+                        submit_handler(
+                            self._handle_effect_result,
+                            str(message.get("request_id", "")),
+                            message.get("result"),
+                            context,
+                            loop,
+                            control=True,
+                        )
+                        continue
+                    if message_type == "command_result":
+                        submit_handler(
+                            self._handle_command_result,
+                            str(message.get("request_id", "")),
+                            message.get("result"),
+                            context,
+                            loop,
+                            control=True,
+                        )
+                        continue
+                    if message_type == "resource_frame_result":
+                        try:
+                            context._acknowledge_resource_frame(message)
+                        except ValueError:
+                            context.error(
+                                str(message.get("resource_id", "")) or None,
+                                "resource_frame_ack_failed",
+                                "Native host sent an invalid resource frame acknowledgement",
+                            )
+                        continue
+                    if message_type == "mesh_frame_result":
+                        try:
+                            context._acknowledge_mesh_frame(message)
+                        except ValueError:
+                            context.error(
+                                str(message.get("resource_id", "")) or None,
+                                "mesh_frame_ack_failed",
+                                "Native host sent an invalid mesh frame acknowledgement",
+                            )
+                        continue
+                    if message_type == "profiler_sample":
+                        submit_handler(self._handle_profiler_sample, message, context, loop, control=True)
+                        continue
+                    if message_type != "event":
+                        context.error(message.get("id"), "unsupported_message", f"unsupported message: {message_type}")
+                        continue
+                    event = specialize_event(message)
+                    is_control = event.event == "scene2d.cancel_all" or (
+                        event.event == "scene2d.event"
+                        and isinstance(event.payload, dict)
+                        and isinstance(event.payload.get("event"), dict)
+                        and event.payload["event"].get("type") == "lifecycle"
+                    )
+                    future = submit_handler(self._handle_action, event, context, loop,
+                                            control=is_control, block=is_control)
+                    if future is None:
+                        # Never silently lose the release half of a captured
+                        # gesture. Reject this event, then clear held state on the
+                        # reserved lane before admitting later ordinary input.
+                        context.reject(event, "reducer_overflow",
+                                       "Python reducer input queue is full; held input was cancelled")
+                        cancellation = Event(
+                            f"overflow-cancel-{secrets.token_hex(8)}", event.sequence,
+                            event.node_id, "scene2d.cancel_all", None,
+                            {"reason": "reducer_overflow"},
+                        )
+                        submit_handler(self._handle_action, cancellation, context, loop,
+                                       control=True)
+                run_shutdown()
+            finally:
+                executor.shutdown(wait=True, cancel_futures=True)
+        finally:
+            _shutdown_session_event_loop(loop, loop_thread)
+
+    def _handle_action(
+        self,
+        event: "Event",
+        context: "SessionContext",
+        loop: asyncio.AbstractEventLoop | None = None,
+    ) -> None:
         is_tick = event.event == "scene2d.tick"
         try:
             with context.reducer_transaction(enabled=self.serial_reducer):
@@ -425,8 +642,13 @@ class App:
                     result = self.on_tick(Scene2DTick.from_event(event), context)
                 else:
                     result = self.on_action(event, context)
-                if inspect.isawaitable(result):
-                    _run_awaitable(result)
+            if inspect.isawaitable(result):
+                _run_awaitable(
+                    result,
+                    loop=loop,
+                    context=context,
+                    serial_reducer=self.serial_reducer,
+                )
         except Exception as error:
             description = "".join(traceback.format_exception_only(type(error), error)).strip()
             action = f" (action {event.action!r})" if event.action else ""
@@ -442,39 +664,83 @@ class App:
                 # finished, so the host cannot overlap state transitions.
                 context.acknowledge(event)
 
-    def _handle_shutdown(self, context: "SessionContext") -> None:
+    def _handle_shutdown(
+        self,
+        context: "SessionContext",
+        loop: asyncio.AbstractEventLoop | None = None,
+    ) -> None:
         try:
             result = self.on_session_shutdown(context)
             if inspect.isawaitable(result):
-                _run_awaitable(result)
+                _run_awaitable(
+                    result,
+                    loop=loop,
+                    context=context,
+                    serial_reducer=self.serial_reducer,
+                )
         except Exception:
-            context.error(None, "session_shutdown_failed", "Python session shutdown failed")
+            try:
+                context.error(None, "session_shutdown_failed", "Python session shutdown failed")
+            except BrokenPipeError:
+                pass
 
-    def _handle_effect_result(self, request_id: str, result: Any, context: "SessionContext") -> None:
+    def _handle_effect_result(
+        self,
+        request_id: str,
+        result: Any,
+        context: "SessionContext",
+        loop: asyncio.AbstractEventLoop | None = None,
+    ) -> None:
         try:
             with context.reducer_transaction(enabled=self.serial_reducer):
                 outcome = self.on_effect_result(request_id, EffectResult.from_wire(request_id, result), context)
-                if inspect.isawaitable(outcome):
-                    _run_awaitable(outcome)
+            if inspect.isawaitable(outcome):
+                _run_awaitable(
+                    outcome,
+                    loop=loop,
+                    context=context,
+                    serial_reducer=self.serial_reducer,
+                )
         except Exception:
             context.error(request_id, "effect_result_failed", "Python effect-result handler failed")
 
-    def _handle_command_result(self, request_id: str, result: Any, context: "SessionContext") -> None:
+    def _handle_command_result(
+        self,
+        request_id: str,
+        result: Any,
+        context: "SessionContext",
+        loop: asyncio.AbstractEventLoop | None = None,
+    ) -> None:
         try:
             with context.reducer_transaction(enabled=self.serial_reducer):
                 outcome = self.on_command_result(request_id, CommandResult.from_wire(request_id, result), context)
-                if inspect.isawaitable(outcome):
-                    _run_awaitable(outcome)
+            if inspect.isawaitable(outcome):
+                _run_awaitable(
+                    outcome,
+                    loop=loop,
+                    context=context,
+                    serial_reducer=self.serial_reducer,
+                )
         except Exception:
             context.error(request_id, "command_result_failed", "Python command-result handler failed")
 
-    def _handle_profiler_sample(self, wire: Mapping[str, Any], context: "SessionContext") -> None:
+    def _handle_profiler_sample(
+        self,
+        wire: Mapping[str, Any],
+        context: "SessionContext",
+        loop: asyncio.AbstractEventLoop | None = None,
+    ) -> None:
         try:
             from .profiler import sample_from_wire
             with context.reducer_transaction(enabled=self.serial_reducer):
                 outcome = self.on_profiler_sample(sample_from_wire(wire), context)
-                if inspect.isawaitable(outcome):
-                    _run_awaitable(outcome)
+            if inspect.isawaitable(outcome):
+                _run_awaitable(
+                    outcome,
+                    loop=loop,
+                    context=context,
+                    serial_reducer=self.serial_reducer,
+                )
         except Exception:
             context.error(None, "profiler_sample_failed", "Python profiler-sample handler failed")
 
@@ -572,6 +838,19 @@ class SessionContext:
         self._outstanding_resource_paths: dict[tuple[str, int, int], Path] = {}
         self._resource_frame_rejections: list[ResourceFrameAcknowledgement] = []
         self._mesh_frame_rejections: list[MeshFrameAcknowledgement] = []
+        self._configure_mmap_transport(
+            capabilities,
+            resource_directory=resource_directory,
+            resource_token=resource_token,
+        )
+
+    def _configure_mmap_transport(
+        self,
+        capabilities: Sequence[str],
+        *,
+        resource_directory: str | os.PathLike[str] | None = None,
+        resource_token: str | None = None,
+    ) -> None:
         negotiated = frozenset(str(capability) for capability in capabilities)
         directory_value = resource_directory
         token_value = resource_token
@@ -1452,7 +1731,7 @@ def _host_binary() -> str | None:
         if not os.access(bundled, os.X_OK):
             raise RuntimeError(f"bundled GPUI native host is not executable: {bundled}")
         return str(bundled)
-    bundled = Path(sys.executable).resolve().parent / "gpui-python-host"
+    bundled = Path(sys.executable).resolve().parent / executable_name
     if bundled.is_file():
         return str(bundled)
     return shutil.which("gpui-python-host") or shutil.which("gpui-python-showcase")

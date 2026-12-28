@@ -1,7 +1,8 @@
 """Declarative unstructured-mesh plot protocol helpers."""
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
+from enum import Enum
 import json
 from math import isfinite, isnan, tau
 from typing import Any, Sequence
@@ -25,7 +26,9 @@ def _resource_handle(value: Any, name: str) -> None:
         raise ValueError(f"{name} resource generation must be positive")
 
 
-def _normalize_axes(value: dict[str, Any] | None) -> dict[str, Any] | None:
+def _normalize_axes(value: dict[str, Any] | "Axes2d" | None) -> dict[str, Any] | None:
+    if isinstance(value, Axes2d):
+        value = value.to_spec()
     if value is None:
         return None
     if not isinstance(value, dict):
@@ -349,6 +352,542 @@ class MeshRevolve:
         }
 
 
+class FieldInterpolation(str, Enum):
+    """Scalar interpolation mode for filled unstructured mesh rendering."""
+
+    SMOOTH = "smooth"
+    FLAT = "flat"
+
+
+class MeshPlotView(str, Enum):
+    """Projection / view mode for ``gpui-px`` mesh plots."""
+
+    PLANAR = "planar"
+    AXISYMMETRIC_SECTION = "axisymmetric_section"
+    AXISYMMETRIC_REVOLVE = "axisymmetric_revolve"
+    SURFACE3D = "surface3d"
+
+
+class MeshRenderMode(str, Enum):
+    """Render mode for ``gpui-px`` mesh plots."""
+
+    MESH = "mesh"
+    SCALAR_FILL = "scalar_fill"
+    FILLED_CONTOURS = "filled_contours"
+    ISOLINES = "isolines"
+    FILL_AND_ISOLINES = "fill_and_isolines"
+
+
+class Wireframe(str, Enum):
+    """Wireframe overlay toggle for ``gpui-px`` mesh plots."""
+
+    OVERLAY = "overlay"
+    HIDDEN = "hidden"
+
+    @classmethod
+    def overlay(cls) -> "Wireframe":
+        return cls.OVERLAY
+
+    @classmethod
+    def hidden(cls) -> "Wireframe":
+        return cls.HIDDEN
+
+    def as_bool(self) -> bool:
+        return self is Wireframe.OVERLAY
+
+
+class _Axes2dEqualAspectDescriptor:
+    """Allows ``Axes2d.equal_aspect()`` as constructor and ``instance.equal_aspect`` as bool."""
+
+    def __get__(self, instance: Any, owner: type["Axes2d"]) -> Any:
+        if instance is None:
+            def equal_aspect() -> "Axes2d":
+                return owner(_equal_aspect=True)
+            return equal_aspect
+        return bool(instance._equal_aspect)
+
+
+@dataclass(frozen=True)
+class Axes2d:
+    """2D axis projection, aspect, label, range, and grid configuration for MeshPlot."""
+
+    _equal_aspect: bool = True
+    horizontal_label: str | None = None
+    vertical_label: str | None = None
+    unit_label: str | None = None
+    horizontal_range_values: tuple[float, float] | None = None
+    vertical_range_values: tuple[float, float] | None = None
+    show_grid: bool = True
+    equal_aspect = _Axes2dEqualAspectDescriptor()
+
+    def fill_aspect(self) -> "Axes2d":
+        return replace(self, _equal_aspect=False)
+
+    def labels(self, horizontal: str, vertical: str) -> "Axes2d":
+        return replace(
+            self,
+            horizontal_label=str(horizontal),
+            vertical_label=str(vertical),
+        )
+
+    def unit(self, unit: str) -> "Axes2d":
+        return replace(self, unit_label=str(unit))
+
+    def ranges(
+        self,
+        horizontal: tuple[float, float] | list[float],
+        vertical: tuple[float, float] | list[float],
+    ) -> "Axes2d":
+        if len(horizontal) != 2 or len(vertical) != 2:
+            raise ValueError("axes ranges must have two elements")
+        h0, h1 = float(horizontal[0]), float(horizontal[1])
+        v0, v1 = float(vertical[0]), float(vertical[1])
+        if not (isfinite(h0) and isfinite(h1) and h0 < h1):
+            raise ValueError("horizontal range must contain two increasing finite values")
+        if not (isfinite(v0) and isfinite(v1) and v0 < v1):
+            raise ValueError("vertical range must contain two increasing finite values")
+        return replace(
+            self,
+            horizontal_range_values=(h0, h1),
+            vertical_range_values=(v0, v1),
+        )
+
+    def horizontal_range(self, min: float, max: float) -> "Axes2d":
+        lo, hi = float(min), float(max)
+        if not (isfinite(lo) and isfinite(hi) and lo < hi):
+            raise ValueError("horizontal range must contain two increasing finite values")
+        return replace(self, horizontal_range_values=(lo, hi))
+
+    def vertical_range(self, min: float, max: float) -> "Axes2d":
+        lo, hi = float(min), float(max)
+        if not (isfinite(lo) and isfinite(hi) and lo < hi):
+            raise ValueError("vertical range must contain two increasing finite values")
+        return replace(self, vertical_range_values=(lo, hi))
+
+    def grid(self, show: bool) -> "Axes2d":
+        if not isinstance(show, bool):
+            raise TypeError("axes grid flag must be bool")
+        return replace(self, show_grid=show)
+
+    def to_spec(self) -> dict[str, Any]:
+        spec: dict[str, Any] = {"show_grid": self.show_grid}
+        if self.horizontal_label is not None:
+            spec["horizontal_label"] = self.horizontal_label
+        if self.vertical_label is not None:
+            spec["vertical_label"] = self.vertical_label
+        if self.unit_label is not None:
+            spec["unit"] = self.unit_label
+        if self.horizontal_range_values is not None:
+            spec["x_range"] = [self.horizontal_range_values[0], self.horizontal_range_values[1]]
+        if self.vertical_range_values is not None:
+            spec["y_range"] = [self.vertical_range_values[0], self.vertical_range_values[1]]
+        return spec
+
+
+@dataclass(frozen=True)
+class PlotInteractions:
+    """Allowed interactive gestures for a MeshPlot."""
+
+    _PAN = 1 << 0
+    _ZOOM = 1 << 1
+    _INSPECT = 1 << 2
+    _SELECT = 1 << 3
+    _RESET = 1 << 4
+    _FIT = 1 << 5
+    _ALL_FLAGS = _PAN | _ZOOM | _INSPECT | _SELECT | _RESET | _FIT
+
+    _flags: int | None = None
+
+    @classmethod
+    def inspect_and_navigate(cls) -> "PlotInteractions":
+        return cls(None)
+
+    @classmethod
+    def none(cls) -> "PlotInteractions":
+        return cls(0)
+
+    @classmethod
+    def from_names(cls, names: Sequence[str]) -> "PlotInteractions":
+        mapping = {
+            "pan": cls._PAN,
+            "zoom": cls._ZOOM,
+            "inspect": cls._INSPECT,
+            "select": cls._SELECT,
+            "reset": cls._RESET,
+            "fit": cls._FIT,
+        }
+        if not names:
+            return cls.none()
+        flags = 0
+        for raw_name in names:
+            name = str(raw_name)
+            if name not in mapping:
+                raise ValueError(f"unsupported mesh plot interaction {name!r}")
+            flag = mapping[name]
+            if flags & flag:
+                raise ValueError(f"duplicate mesh plot interaction {name!r}")
+            flags |= flag
+        return cls(flags)
+
+    def _has(self, flag: int) -> bool:
+        if self._flags is None:
+            return True
+        return bool(self._flags & flag)
+
+    def is_interactive(self) -> bool:
+        return self._flags is None or self._flags != 0
+
+    def allows_pan(self) -> bool:
+        return self._has(self._PAN)
+
+    def allows_zoom(self) -> bool:
+        return self._has(self._ZOOM)
+
+    def allows_inspect(self) -> bool:
+        return self._has(self._INSPECT)
+
+    def allows_select(self) -> bool:
+        return self._has(self._SELECT)
+
+    def allows_reset(self) -> bool:
+        return self._has(self._RESET)
+
+    def allows_fit(self) -> bool:
+        return self._has(self._FIT)
+
+    def to_names(self) -> tuple[str, ...]:
+        controls: list[str] = []
+        if self.allows_pan():
+            controls.append("pan")
+        if self.allows_zoom():
+            controls.append("zoom")
+        if self.allows_inspect():
+            controls.append("inspect")
+        if self.allows_select():
+            controls.append("select")
+        if self.allows_reset():
+            controls.append("reset")
+        if self.allows_fit():
+            controls.append("fit")
+        return tuple(controls)
+
+    def controls_summary(self) -> str:
+        controls: list[str] = []
+        if self.allows_inspect():
+            controls.append("inspect")
+        if self.allows_select():
+            controls.append("select")
+        if self.allows_pan():
+            controls.append("pan")
+        if self.allows_zoom():
+            controls.append("zoom")
+        if self.allows_fit():
+            controls.append("fit")
+        if self.allows_reset():
+            controls.append("reset")
+        if not controls:
+            return "Available controls: none."
+        if len(controls) == 1:
+            return f"Available controls: {controls[0]}."
+        if len(controls) == 2:
+            return f"Available controls: {controls[0]} and {controls[1]}."
+        last = controls.pop()
+        return f"Available controls: {', '.join(controls)}, and {last}."
+
+
+@dataclass(frozen=True)
+class MeshPlotTimingStats:
+    """CPU-side timing counters reported by host-retained MeshPlot instances."""
+
+    frame_preparation_count: int = 0
+    frame_preparation_ns: int = 0
+    contour_preparation_count: int = 0
+    contour_preparation_ns: int = 0
+    revolve_preparation_count: int = 0
+    revolve_preparation_ns: int = 0
+    pick_count: int = 0
+    pick_ns: int = 0
+
+
+@dataclass(frozen=True)
+class RetainedMesh3DStats:
+    """Read-only diagnostics for a host-retained 3D MeshPlot scene."""
+
+    geometry_revision: int = 0
+    scene_identity: int = 0
+    geometry_upload_count: int = 0
+    geometry_upload_bytes: int = 0
+    geometry_resident_bytes: int = 0
+    field_write_count: int = 0
+    field_write_bytes: int = 0
+    field_resident_bytes: int = 0
+    field_capacity_bytes: int = 0
+    gpu_geometry_upload_count: int = 0
+    gpu_geometry_upload_bytes: int = 0
+    gpu_field_write_count: int = 0
+    gpu_field_write_bytes: int = 0
+    gpu_field_capacity_bytes: int = 0
+    gpu_resident_bytes: int = 0
+    gpu_driver_allocated_bytes: int | None = None
+    gpu_peak_driver_allocated_bytes: int = 0
+    gpu_peak_resident_bytes: int = 0
+    gpu_peak_field_capacity_bytes: int = 0
+    gpu_memory_release_count: int = 0
+    lod_proxy_active: bool = False
+    lod_proxy_upload_count: int = 0
+    lod_full_restore_count: int = 0
+    lod_proxy_triangle_count: int = 0
+    lod_full_triangle_count: int = 0
+    lod_proxy_upload_time_ns: int = 0
+    lod_full_restore_time_ns: int = 0
+    gpu_geometry_upload_time_ns: int = 0
+    gpu_field_write_time_ns: int = 0
+    gpu_frame_time_ns: int = 0
+    gpu_frame_count: int = 0
+    gpu_frame_gpu_time_count: int = 0
+    gpu_frame_gpu_time_ns: int = 0
+
+
+@dataclass(frozen=True)
+class MeshPlotStateConfiguration:
+    """Snapshot of declarative MeshPlot interaction/style configuration."""
+
+    x_domain: tuple[float, float]
+    y_domain: tuple[float, float]
+    selection: dict[str, Any] | None = None
+    wireframe: Wireframe = Wireframe.OVERLAY
+    render_mode: MeshRenderMode = MeshRenderMode.MESH
+    color_range: str | tuple[float, float] | dict[str, Any] = "auto"
+
+
+class MeshPlotState:
+    """Host-owned retained MeshPlot state mirror and configuration helper."""
+
+    def __init__(self, x_min: float, x_max: float, y_min: float, y_max: float) -> None:
+        lo_x, hi_x = float(x_min), float(x_max)
+        lo_y, hi_y = float(y_min), float(y_max)
+        if not (isfinite(lo_x) and isfinite(hi_x) and lo_x < hi_x):
+            raise ValueError("x bounds must be finite and increasing")
+        if not (isfinite(lo_y) and isfinite(hi_y) and lo_y < hi_y):
+            raise ValueError("y bounds must be finite and increasing")
+        self._x_domain = (lo_x, hi_x)
+        self._y_domain = (lo_y, hi_y)
+        self.interaction: tuple[tuple[float, float], tuple[float, float]] = (
+            self._x_domain,
+            self._y_domain,
+        )
+        self.hover: Any = None
+        self.selection: Any = None
+        self.geometry_revision: int = 0
+        self.field_revision: int = 0
+        self._field_values: list[float] = []
+        self.wireframe: Wireframe = Wireframe.OVERLAY
+        self.render_mode: MeshRenderMode = MeshRenderMode.MESH
+        self.color_range: Any = "auto"
+        self._timing = MeshPlotTimingStats()
+        self.camera: Any = None
+        self.orbit: Any = None
+        self.camera_fitted: bool = False
+
+    @classmethod
+    def new(cls, x_min: float, x_max: float, y_min: float, y_max: float) -> "MeshPlotState":
+        return cls(x_min, x_max, y_min, y_max)
+
+    def clear_selection(self) -> None:
+        self.selection = None
+
+    def set_selection(self, pick: Any) -> None:
+        self.selection = pick
+
+    def set_hover(self, pick: Any) -> None:
+        self.hover = pick
+
+    def set_style(self, mode: MeshRenderMode | str, wireframe: Wireframe | bool, color_range: Any) -> None:
+        self.render_mode = MeshRenderMode(mode)
+        self.wireframe = (
+            wireframe
+            if isinstance(wireframe, Wireframe)
+            else (Wireframe.OVERLAY if wireframe else Wireframe.HIDDEN)
+        )
+        self.color_range = color_range
+
+    def toggle_wireframe(self) -> None:
+        self.wireframe = Wireframe.HIDDEN if self.wireframe is Wireframe.OVERLAY else Wireframe.OVERLAY
+
+    def reset_color_range(self) -> None:
+        self.color_range = "auto"
+
+    def set_viewport_without_history(self, x_min: float, x_max: float, y_min: float, y_max: float) -> None:
+        self._x_domain = (float(x_min), float(x_max))
+        self._y_domain = (float(y_min), float(y_max))
+        self.interaction = (self._x_domain, self._y_domain)
+
+    def mark_resources_changed(self, geometry_changed: bool, field_changed: bool) -> None:
+        if geometry_changed:
+            self.geometry_revision += 1
+        if field_changed:
+            self.field_revision += 1
+
+    def replace_field_values(self, revision: int, values: Sequence[float]) -> None:
+        self.field_revision = int(revision)
+        self._field_values = [float(value) for value in values]
+
+    def reserve_field_capacity(self, capacity: int) -> None:
+        del capacity
+
+    def field_values(self) -> list[float]:
+        return list(self._field_values)
+
+    def configuration_snapshot(self) -> MeshPlotStateConfiguration:
+        return MeshPlotStateConfiguration(
+            x_domain=self._x_domain,
+            y_domain=self._y_domain,
+            selection=self.selection,
+            wireframe=self.wireframe,
+            render_mode=self.render_mode,
+            color_range=self.color_range,
+        )
+
+    def restore_configuration(self, snapshot: MeshPlotStateConfiguration) -> None:
+        self._x_domain = snapshot.x_domain
+        self._y_domain = snapshot.y_domain
+        self.interaction = (self._x_domain, self._y_domain)
+        self.selection = snapshot.selection
+        self.wireframe = snapshot.wireframe
+        self.render_mode = snapshot.render_mode
+        self.color_range = snapshot.color_range
+
+    def timing_stats(self) -> MeshPlotTimingStats:
+        return self._timing
+
+    def retained_3d_stats(self) -> RetainedMesh3DStats | None:
+        raise RuntimeError("retained 3D MeshPlot GPU stats are owned by the GPUI host")
+
+    def hover_tooltip(self) -> str | None:
+        return None if self.hover is None else str(self.hover)
+
+    def hover_tooltip_with_field(self, field: Any) -> str | None:
+        del field
+        return self.hover_tooltip()
+
+    def fit_camera_to_bounds(self, bounds: Any, viewport_aspect: float) -> None:
+        del bounds, viewport_aspect
+        raise RuntimeError("MeshPlot 3D camera state is owned by the GPUI host")
+
+    def handle_key(self, key: str) -> bool:
+        del key
+        raise RuntimeError("MeshPlot live key handling is owned by the GPUI host")
+
+    def handle_key_with_permissions(
+        self, key: str, allow_pan: bool, allow_zoom: bool, allow_reset: bool, allow_fit: bool
+    ) -> bool:
+        del key, allow_pan, allow_zoom, allow_reset, allow_fit
+        raise RuntimeError("MeshPlot live key handling is owned by the GPUI host")
+
+    def handle_3d_key(self, key: str) -> bool:
+        del key
+        raise RuntimeError("MeshPlot 3D camera key handling is owned by the GPUI host")
+
+    def handle_3d_key_with_permissions(
+        self, key: str, allow_pan: bool, allow_zoom: bool, allow_reset: bool, allow_fit: bool
+    ) -> bool:
+        del key, allow_pan, allow_zoom, allow_reset, allow_fit
+        raise RuntimeError("MeshPlot 3D camera key handling is owned by the GPUI host")
+
+    def orbit_pan(self, delta_x: float, delta_y: float) -> None:
+        del delta_x, delta_y
+        raise RuntimeError("MeshPlot 3D orbit controls are owned by the GPUI host")
+
+    def orbit_reset(self) -> None:
+        raise RuntimeError("MeshPlot 3D orbit controls are owned by the GPUI host")
+
+    def orbit_rotate(self, delta_x: float, delta_y: float) -> None:
+        del delta_x, delta_y
+        raise RuntimeError("MeshPlot 3D orbit controls are owned by the GPUI host")
+
+    def orbit_standard_view(self, view: Any) -> None:
+        del view
+        raise RuntimeError("MeshPlot 3D orbit controls are owned by the GPUI host")
+
+    def orbit_zoom(self, delta: float) -> None:
+        del delta
+        raise RuntimeError("MeshPlot 3D orbit controls are owned by the GPUI host")
+
+    def set_camera_aspect(self, width: float, height: float) -> None:
+        del width, height
+        raise RuntimeError("MeshPlot 3D camera state is owned by the GPUI host")
+
+    def toggle_projection(self) -> None:
+        raise RuntimeError("MeshPlot 3D camera state is owned by the GPUI host")
+
+    def pick_at(
+        self,
+        mesh: Any,
+        field: Any,
+        index: Any,
+        horizontal: Any,
+        vertical: Any,
+        point_2d: Any,
+        plot_id: str,
+        select: bool,
+    ) -> Any:
+        del mesh, field, index, horizontal, vertical, point_2d, plot_id, select
+        raise RuntimeError("MeshPlot live picking is owned by the GPUI host")
+
+
+def pick_3d(
+    mesh: Any,
+    field: Any,
+    camera: Any,
+    screen: Sequence[float],
+    viewport: Sequence[float],
+    plot_id: str,
+) -> Any:
+    del mesh, field, camera, screen, viewport, plot_id
+    raise RuntimeError("3D mesh picking is owned by the GPUI host")
+
+
+def pick_3d_with_bvh(
+    mesh: Any,
+    field: Any,
+    bvh: Any,
+    camera: Any,
+    screen: Sequence[float],
+    viewport: Sequence[float],
+    plot_id: str,
+) -> Any:
+    del mesh, field, bvh, camera, screen, viewport, plot_id
+    raise RuntimeError("3D mesh picking with retained BVH is owned by the GPUI host")
+
+
+def pick_revolved_3d(
+    source_mesh: Any,
+    revolved: Any,
+    field: Any,
+    camera: Any,
+    screen: Sequence[float],
+    viewport: Sequence[float],
+    plot_id: str,
+) -> Any:
+    del source_mesh, revolved, field, camera, screen, viewport, plot_id
+    raise RuntimeError("revolved 3D mesh picking is owned by the GPUI host")
+
+
+def pick_revolved_3d_with_bvh(
+    source_mesh: Any,
+    revolved: Any,
+    derived_field: Any,
+    bvh: Any,
+    field_id: str | None,
+    camera: Any,
+    screen: Sequence[float],
+    viewport: Sequence[float],
+    plot_id: str,
+) -> Any:
+    del source_mesh, revolved, derived_field, bvh, field_id, camera, screen, viewport, plot_id
+    raise RuntimeError("revolved 3D mesh picking with retained BVH is owned by the GPUI host")
+
+
 @dataclass(frozen=True)
 class MeshPlotSpec:
     geometry: MeshGeometry
@@ -364,7 +903,7 @@ class MeshPlotSpec:
     # ``mask_nan`` converts NaN field samples into explicit invalid-mask
     # entries; ``reject`` preserves the strict default validation.
     missing_value_policy: str = "reject"
-    wireframe: bool = True
+    wireframe: bool | Wireframe = True
     title: str | None = None
     width: float | None = None
     height: float | None = None
@@ -377,8 +916,8 @@ class MeshPlotSpec:
     viewport: dict[str, Any] | None = None
     contour_levels: dict[str, Any] | None = None
     equal_aspect: bool = True
-    axes: dict[str, Any] | None = None
-    interactions: Sequence[str] = _DEFAULT_INTERACTIONS
+    axes: dict[str, Any] | Axes2d | None = None
+    interactions: Sequence[str] | PlotInteractions = _DEFAULT_INTERACTIONS
     toolbar: bool = True
     hidden_toolbar_actions: Sequence[str] = ()
     colorbar: dict[str, Any] | None = None
@@ -386,16 +925,23 @@ class MeshPlotSpec:
     revolve: MeshRevolve | None = None
 
     def to_spec(self) -> dict[str, Any]:
+        view = self.view.value if isinstance(self.view, MeshPlotView) else self.view
+        mode = self.mode.value if isinstance(self.mode, MeshRenderMode) else self.mode
+        wireframe = (
+            self.wireframe.as_bool()
+            if isinstance(self.wireframe, Wireframe)
+            else self.wireframe
+        )
         if not self.id.strip():
             raise ValueError("mesh plot id must not be empty")
-        if self.view not in {"planar", "axisymmetric_section", "axisymmetric_revolve", "surface3d"}:
-            raise ValueError(f"unsupported mesh plot view: {self.view!r}")
-        if self.mode not in {"mesh", "scalar_fill", "filled_contours", "isolines", "fill_and_isolines"}:
-            raise ValueError(f"unsupported mesh plot mode: {self.mode!r}")
+        if view not in {"planar", "axisymmetric_section", "axisymmetric_revolve", "surface3d"}:
+            raise ValueError(f"unsupported mesh plot view: {view!r}")
+        if mode not in {"mesh", "scalar_fill", "filled_contours", "isolines", "fill_and_isolines"}:
+            raise ValueError(f"unsupported mesh plot mode: {mode!r}")
         if self.color_scale not in {"viridis", "plasma", "inferno", "magma", "cividis", "turbo", "coolwarm", "cool_warm"}:
             raise ValueError(f"unsupported mesh plot color scale: {self.color_scale!r}")
-        if self.mode != "mesh" and self.field is None:
-            raise ValueError(f"mesh plot mode {self.mode!r} requires a scalar field")
+        if mode != "mesh" and self.field is None:
+            raise ValueError(f"mesh plot mode {mode!r} requires a scalar field")
         if self.missing_value_policy not in {"reject", "mask_nan"}:
             raise ValueError("missing_value_policy must be 'reject' or 'mask_nan'")
         geometry = self.geometry.to_spec()
@@ -404,7 +950,7 @@ class MeshPlotSpec:
             expected = len(geometry["positions"]) if field.get("association", "vertex") == "vertex" else len(geometry["triangles"])
             if len(field["values"]) != expected:
                 raise ValueError(f"mesh {field.get('association', 'vertex')} field must contain {expected} values")
-            if self.mode in {"filled_contours", "isolines", "fill_and_isolines"} and field.get("association", "vertex") != "vertex":
+            if mode in {"filled_contours", "isolines", "fill_and_isolines"} and field.get("association", "vertex") != "vertex":
                 raise ValueError("mesh plot contours require a vertex field")
         if self.color_range != "auto":
             if isinstance(self.color_range, tuple):
@@ -438,7 +984,7 @@ class MeshPlotSpec:
             raise TypeError("mesh plot fill must be bool")
         if self.fill and self.width is not None:
             raise ValueError("mesh plot fill and fixed size are mutually exclusive")
-        if self.revolve is not None and self.view != "axisymmetric_revolve":
+        if self.revolve is not None and view != "axisymmetric_revolve":
             raise ValueError("revolve settings require view='axisymmetric_revolve'")
         if self.contour_levels is not None:
             if not isinstance(self.contour_levels, dict):
@@ -451,8 +997,13 @@ class MeshPlotSpec:
                 raise ValueError("contour_levels.values must be increasing finite values")
             if count is None and values is None:
                 raise ValueError("contour_levels requires count or values")
+        raw_interactions = (
+            self.interactions.to_names()
+            if isinstance(self.interactions, PlotInteractions)
+            else self.interactions
+        )
         allowed_interactions = {"pan", "zoom", "inspect", "select", "reset", "fit"}
-        if any(interaction not in allowed_interactions for interaction in self.interactions) or len(set(self.interactions)) != len(self.interactions):
+        if any(interaction not in allowed_interactions for interaction in raw_interactions) or len(set(raw_interactions)) != len(raw_interactions):
             raise ValueError("mesh plot interactions contain an unsupported or duplicate value")
         if not isinstance(self.toolbar, bool):
             raise TypeError("mesh plot toolbar must be bool")
@@ -469,10 +1020,10 @@ class MeshPlotSpec:
             set(hidden_toolbar_actions)
         ) != len(hidden_toolbar_actions):
             raise ValueError("mesh plot hidden toolbar actions are unsupported or duplicated")
-        interactions = list(self.interactions)
+        interactions = list(raw_interactions)
         axes = _normalize_axes(self.axes)
         colorbar = _normalize_colorbar(self.colorbar)
-        spec = {"kind": "mesh_plot", "schema_version": MESHPLOT_SCHEMA_VERSION, "id": self.id, "revision": self.revision, "geometry": geometry, "field": field, "view": self.view, "mode": self.mode, "color_scale": self.color_scale, "color_range": list(self.color_range) if isinstance(self.color_range, tuple) else self.color_range, "missing_value_policy": self.missing_value_policy, "wireframe": self.wireframe, "title": self.title, "width": self.width, "height": self.height, "selection": self.selection, "camera": self.camera, "viewport": self.viewport, "contour_levels": self.contour_levels, "equal_aspect": self.equal_aspect, "axes": axes, "interactions": interactions}
+        spec = {"kind": "mesh_plot", "schema_version": MESHPLOT_SCHEMA_VERSION, "id": self.id, "revision": self.revision, "geometry": geometry, "field": field, "view": view, "mode": mode, "color_scale": self.color_scale, "color_range": list(self.color_range) if isinstance(self.color_range, tuple) else self.color_range, "missing_value_policy": self.missing_value_policy, "wireframe": wireframe, "title": self.title, "width": self.width, "height": self.height, "selection": self.selection, "camera": self.camera, "viewport": self.viewport, "contour_levels": self.contour_levels, "equal_aspect": self.equal_aspect, "axes": axes, "interactions": interactions}
         spec["toolbar"] = self.toolbar
         spec["hidden_toolbar_actions"] = hidden_toolbar_actions
         spec["renderer_backend"] = self.renderer_backend
@@ -481,7 +1032,7 @@ class MeshPlotSpec:
         spec["min_width"] = self.min_width
         spec["min_height"] = self.min_height
         spec["aspect_ratio"] = self.aspect_ratio
-        if self.view == "axisymmetric_revolve":
+        if view == "axisymmetric_revolve":
             spec["revolve"] = (self.revolve or MeshRevolve()).to_spec()
         if "positions" in geometry and len(json.dumps(spec, separators=(",", ":")).encode("utf-8")) > MAX_INLINE_MESH_BYTES:
             raise ValueError(

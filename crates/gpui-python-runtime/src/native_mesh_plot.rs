@@ -1104,29 +1104,19 @@ pub fn build_prepared(
         apply_camera(&mut state.borrow_mut(), camera);
     }
     if is_scene3d {
-        let built = {
+        let (scene_element, _camera) = {
             let state_ref = state.borrow();
             build_scene3d_inner(spec, prepared, Some(&state_ref), &options)
         };
-        match built {
-            Ok((scene_element, _camera)) => {
-                let mut container = div();
-                if spec.fill {
-                    container = container.size_full();
-                } else if let (Some(width), Some(height)) = (spec.width, spec.height) {
-                    container = container.w(gpui::px(width)).h(gpui::px(height));
-                } else {
-                    container = container.size_full();
-                }
-                return Ok((container.child(scene_element).into_any_element(), state));
-            }
-            Err(error) => {
-                state
-                    .borrow_mut()
-                    .restore_configuration(configuration_snapshot);
-                return Err(error);
-            }
+        let mut container = div();
+        if spec.fill {
+            container = container.size_full();
+        } else if let (Some(width), Some(height)) = (spec.width, spec.height) {
+            container = container.w(gpui::px(width)).h(gpui::px(height));
+        } else {
+            container = container.size_full();
         }
+        return Ok((container.child(scene_element).into_any_element(), state));
     }
     plot = plot
         .renderer_backend(renderer_backend(&spec.renderer_backend)?)
@@ -1205,7 +1195,7 @@ pub fn build_scene3d(
         .and_then(Value::as_str)
         .unwrap_or("mesh");
     let mesh_options = options(spec, mesh_id)?;
-    build_scene3d_inner(spec, prepared, None, &mesh_options)
+    Ok(build_scene3d_inner(spec, prepared, None, &mesh_options))
 }
 
 fn build_scene3d_inner(
@@ -1213,13 +1203,10 @@ fn build_scene3d_inner(
     prepared: &PreparedMeshPlot,
     state: Option<&MeshPlotState>,
     mesh_options: &NativeMeshPlotOptions,
-) -> Result<
-    (
-        gpui_scene3d::element::SceneElement,
-        gpui_scene3d::element::SceneCamera,
-    ),
-    String,
-> {
+) -> (
+    gpui_scene3d::element::SceneElement,
+    gpui_scene3d::element::SceneCamera,
+) {
     let mut dataset = gpui_mesh::DataSet::surface(
         prepared.mesh.id.clone(),
         prepared.mesh.positions.clone(),
@@ -1236,7 +1223,7 @@ fn build_scene3d_inner(
         if let Some(unit) = &field.unit {
             gpui_field.unit = Some(unit.clone());
         }
-        gpui_field.valid = field.valid.clone();
+        gpui_field.valid.clone_from(&field.valid);
         dataset = dataset.with_field(gpui_field);
 
         let (lo, hi) = match mesh_options.color_range {
@@ -1318,7 +1305,7 @@ fn build_scene3d_inner(
     };
     let element = gpui_scene3d::element::SceneElement::new(scene, camera.clone())
         .id(format!("scene3d-{}", spec.id));
-    Ok((element, camera))
+    (element, camera)
 }
 
 /// Export an already decoded resource-backed mesh through gpui-px's native

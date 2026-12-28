@@ -66,7 +66,27 @@ impl PresentationStore {
     }
 
     pub fn open() -> Self {
-        let path = state_path();
+        Self::open_at(state_path_for(None))
+    }
+
+    /// Opens a presentation store for standalone host sessions: defaults to
+    /// [`PresentationStore::in_memory`] unless `GPUI_TOOLKIT_DATA_DIR` or
+    /// `GPUI_TOOLKIT_APP_ID` opts into disk persistence, scoped by
+    /// `GPUI_TOOLKIT_APP_ID` or `app_name` (`miniapp.app_name`).
+    #[must_use]
+    pub fn open_standalone(app_name: Option<&str>) -> Self {
+        let data_dir_set = env::var_os("GPUI_TOOLKIT_DATA_DIR")
+            .is_some_and(|value| !value.is_empty());
+        let app_id_set =
+            env::var("GPUI_TOOLKIT_APP_ID").is_ok_and(|value| !value.trim().is_empty());
+        if data_dir_set || app_id_set {
+            Self::open_at(state_path_for(app_name))
+        } else {
+            Self::in_memory()
+        }
+    }
+
+    fn open_at(path: PathBuf) -> Self {
         let state = fs::read(&path)
             .ok()
             .and_then(|contents| serde_json::from_slice::<PresentationState>(&contents).ok())
@@ -125,8 +145,14 @@ impl PresentationStore {
     }
 }
 
-fn state_path() -> PathBuf {
-    let app_id = env::var("GPUI_TOOLKIT_APP_ID").unwrap_or_else(|_| "gpui-python-runtime".into());
+fn state_path_for(fallback_app_name: Option<&str>) -> PathBuf {
+    let env_app_id = env::var("GPUI_TOOLKIT_APP_ID")
+        .ok()
+        .filter(|value| !value.trim().is_empty());
+    let app_id = env_app_id
+        .as_deref()
+        .or_else(|| fallback_app_name.filter(|value| !value.trim().is_empty()))
+        .unwrap_or("gpui-python-runtime");
     let safe_app_id: String = app_id
         .chars()
         .filter(|character| {
@@ -140,6 +166,7 @@ fn state_path() -> PathBuf {
         &safe_app_id
     };
     let root = env::var_os("GPUI_TOOLKIT_DATA_DIR")
+        .filter(|value| !value.is_empty())
         .map(PathBuf::from)
         .or_else(|| env::var_os("APPDATA").map(PathBuf::from))
         .or_else(|| {

@@ -3,8 +3,11 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field, replace
 from enum import Enum
+from html import escape as _escape_xml
+import math
 from math import isfinite
-from typing import TYPE_CHECKING, Any, Callable
+import time
+from typing import TYPE_CHECKING, Any, Callable, Sequence
 
 try:
     from ._native import (
@@ -27,9 +30,29 @@ except ImportError:  # Source-only declarations remain importable without a buil
     _px_color_scale_map = None
     _px_treemap_layout = None
 
+from .accessibility import AriaProps, AriaRole
 from .data import UNSET, ArrayData, DataBinding, Dataset, DatasetView
 from .d3 import Renderer2D, VelloBackend
-from .meshplot import MeshGeometry, MeshPlotSpec, MeshRevolve, MeshScalarField
+from .meshplot import (
+    Axes2d,
+    FieldInterpolation,
+    MeshGeometry,
+    MeshPlotSpec,
+    MeshPlotState,
+    MeshPlotStateConfiguration,
+    MeshPlotTimingStats,
+    MeshPlotView,
+    MeshRenderMode,
+    MeshRevolve,
+    MeshScalarField,
+    PlotInteractions,
+    RetainedMesh3DStats,
+    Wireframe,
+    pick_3d,
+    pick_3d_with_bvh,
+    pick_revolved_3d,
+    pick_revolved_3d_with_bvh,
+)
 from .meshplot import resource_field as _resource_mesh_field
 from .meshplot import resource_geometry_from_resources as _resource_mesh_geometry
 from .resources import Resource, StaleResourceError
@@ -187,11 +210,446 @@ class ChartKeyboardAction(str, Enum):
     RESET_ZOOM = "reset_zoom"
 
 
+CHART_CAPABILITY_SCHEMA_VERSION = 1
+CHART_CAPABILITY_REPORT_TYPE = "gpui-px-chart-capabilities"
+PUBLIC_CHART_STORY_IDS = (
+    "px.line",
+    "px.bar",
+    "px.scatter",
+    "px.area",
+    "px.heatmap",
+    "px.contour",
+    "px.isoline",
+    "px.pie",
+    "px.donut",
+    "px.boxplot",
+    "px.treemap",
+    "px.surface3d",
+    "px.mesh_plot",
+)
+
+DECIMATION_THRESHOLD = 10_000
+DECIMATION_BUDGET = 4_000
+
+
+class ScaleType(str, Enum):
+    """Axis scale type for gpui-px charts."""
+
+    LINEAR = "linear"
+    LOG = "log"
+
+    def requires_positive(self) -> bool:
+        return self is ScaleType.LOG
+
+
+class ChartError(ValueError):
+    """Typed chart validation and export error matching ``gpui_px::ChartError``."""
+
+    def __init__(
+        self,
+        kind: str,
+        message: str,
+        *,
+        field: str | None = None,
+        reason: str | None = None,
+        x_field: str | None = None,
+        y_field: str | None = None,
+        x_len: int | None = None,
+        y_len: int | None = None,
+        value: float | None = None,
+        z_len: int | None = None,
+        width: int | None = None,
+        height: int | None = None,
+        expected: int | None = None,
+        view: str | None = None,
+    ) -> None:
+        self.kind = kind
+        self.field = field
+        self.reason = reason
+        self.x_field = x_field
+        self.y_field = y_field
+        self.x_len = x_len
+        self.y_len = y_len
+        self.value = value
+        self.z_len = z_len
+        self.width = width
+        self.height = height
+        self.expected = expected
+        self.view = view
+        super().__init__(message)
+
+    @classmethod
+    def mesh_validation(cls, reason: str) -> "ChartError":
+        return cls("mesh_validation", f"mesh validation failed: {reason}", reason=reason)
+
+    @classmethod
+    def data_length_mismatch(
+        cls, x_field: str, y_field: str, x_len: int, y_len: int
+    ) -> "ChartError":
+        return cls(
+            "data_length_mismatch",
+            f"{x_field} has {x_len} elements but {y_field} has {y_len} elements",
+            x_field=x_field,
+            y_field=y_field,
+            x_len=x_len,
+            y_len=y_len,
+        )
+
+    @classmethod
+    def empty_data(cls, field: str) -> "ChartError":
+        return cls("empty_data", f"empty data: {field} array is empty", field=field)
+
+    @classmethod
+    def invalid_data(cls, field: str, reason: str) -> "ChartError":
+        return cls(
+            "invalid_data",
+            f"invalid data in {field}: {reason}",
+            field=field,
+            reason=reason,
+        )
+
+    @classmethod
+    def invalid_dimension(cls, field: str, value: float) -> "ChartError":
+        return cls(
+            "invalid_dimension",
+            f"invalid dimension: {field} must be positive, got {value}",
+            field=field,
+            value=float(value),
+        )
+
+    @classmethod
+    def image_export(cls, reason: str) -> "ChartError":
+        return cls("image_export", f"image export failed: {reason}", reason=reason)
+
+    @classmethod
+    def grid_dimension_mismatch(
+        cls, z_len: int, width: int, height: int, expected: int
+    ) -> "ChartError":
+        return cls(
+            "grid_dimension_mismatch",
+            f"grid dimension mismatch: z has {z_len} values but expected {width} x {height} = {expected}",
+            z_len=z_len,
+            width=width,
+            height=height,
+            expected=expected,
+        )
+
+    @classmethod
+    def invalid_color_range(cls, reason: str) -> "ChartError":
+        return cls("invalid_color_range", f"invalid color range: {reason}", reason=reason)
+
+    @classmethod
+    def unsupported_view(cls, view: str, reason: str) -> "ChartError":
+        return cls(
+            "unsupported_view",
+            f"unsupported mesh plot view {view}: {reason}",
+            view=view,
+            reason=reason,
+        )
+
+
+@dataclass(frozen=True)
+class ChartSize:
+    """Public sizing policy for GPUI chart builders."""
+
+    kind: str = "fill"
+    min_width: float = 600.0
+    min_height: float = 400.0
+    aspect_ratio_value: float | None = None
+    width: float | None = None
+    height: float | None = None
+
+    @classmethod
+    def fill(cls) -> "ChartSize":
+        return cls(kind="fill", min_width=600.0, min_height=400.0)
+
+    @classmethod
+    def fixed(cls, width: float, height: float) -> "ChartSize":
+        return cls(kind="fixed", width=float(width), height=float(height))
+
+    def min_size(self, min_width: float, min_height: float) -> "ChartSize":
+        return ChartSize(
+            kind="fill",
+            min_width=float(min_width),
+            min_height=float(min_height),
+            aspect_ratio_value=self.aspect_ratio_value if self.kind == "fill" else None,
+        )
+
+    def aspect_ratio(self, aspect_ratio: float) -> "ChartSize":
+        if self.kind == "fixed":
+            return ChartSize(
+                kind="fill",
+                min_width=float(self.width if self.width is not None else 600.0),
+                min_height=float(self.height if self.height is not None else 400.0),
+                aspect_ratio_value=float(aspect_ratio),
+            )
+        return ChartSize(
+            kind="fill",
+            min_width=self.min_width,
+            min_height=self.min_height,
+            aspect_ratio_value=float(aspect_ratio),
+        )
+
+    def layout_dimensions(self) -> tuple[float, float]:
+        if self.kind == "fixed":
+            return (
+                float(self.width if self.width is not None else 0.0),
+                float(self.height if self.height is not None else 0.0),
+            )
+        width, height = self.min_width, self.min_height
+        ratio = self.aspect_ratio_value
+        if (
+            ratio is not None
+            and isfinite(ratio)
+            and ratio > 0.0
+            and isfinite(width)
+            and isfinite(height)
+            and width > 0.0
+            and height > 0.0
+        ):
+            current = width / height
+            if current < ratio:
+                width = height * ratio
+            else:
+                height = width / ratio
+        return width, height
+
+
+def _uniform_stride_indices(count: int, budget: int) -> list[int]:
+    if count == 0 or budget == 0:
+        return []
+    if budget >= count:
+        return list(range(count))
+    if budget == 1:
+        return [0]
+    step = (count - 1) / (budget - 1)
+    return [min(int(round(slot * step)), count - 1) for slot in range(budget)]
+
+
+def lttb_indices(
+    x: Sequence[float], y: Sequence[float], budget: int
+) -> list[int]:
+    """Largest-Triangle-Three-Buckets downsampling returning sorted indices."""
+    count = min(len(x), len(y))
+    if count == 0 or len(x) != len(y):
+        return []
+    if budget >= count:
+        return list(range(count))
+    if budget < 3:
+        return _uniform_stride_indices(count, budget)
+
+    bucket_width = (count - 2) / (budget - 2)
+    selected = [0]
+    prev = 0
+
+    for bucket in range(budget - 2):
+        range_start = 1 + int(math.floor(bucket * bucket_width))
+        range_end = min(
+            max(1 + int(math.floor((bucket + 1) * bucket_width)), range_start + 1),
+            count,
+        )
+        next_start = 1 + int(math.floor((bucket + 1) * bucket_width))
+        next_end = min(
+            max(1 + int(math.floor((bucket + 2) * bucket_width)), next_start + 1),
+            count,
+        )
+        avg_n = next_end - next_start
+        if avg_n > 0:
+            avg_x = sum(float(x[i]) for i in range(next_start, next_end)) / avg_n
+            avg_y = sum(float(y[i]) for i in range(next_start, next_end)) / avg_n
+        else:
+            avg_x = float(x[count - 1])
+            avg_y = float(y[count - 1])
+
+        prev_x = float(x[prev])
+        prev_y = float(y[prev])
+        best = range_start
+        best_area = -1.0
+        for index in range(range_start, range_end):
+            area = abs(
+                (prev_x - avg_x) * (float(y[index]) - prev_y)
+                - (prev_x - float(x[index])) * (avg_y - prev_y)
+            ) * 0.5
+            if not isfinite(area):
+                area = 0.0
+            if area > best_area:
+                best_area = area
+                best = index
+        selected.append(best)
+        prev = best
+
+    selected.append(count - 1)
+    return selected
+
+
+def min_max_indices(y: Sequence[float], budget: int) -> list[int]:
+    """Per-bucket min/max envelope downsampling returning sorted unique indices."""
+    count = len(y)
+    if count == 0 or budget <= 0:
+        return []
+    if budget >= count:
+        return list(range(count))
+    if budget < 2:
+        return _uniform_stride_indices(count, budget)
+
+    buckets = budget // 2
+    bucket_width = count / buckets
+    selected: list[int] = []
+    for bucket in range(buckets):
+        start = int(math.floor(bucket * bucket_width))
+        end = min(max(int(math.floor((bucket + 1) * bucket_width)), start + 1), count)
+        min_index = start
+        max_index = start
+        for index in range(start, end):
+            value = float(y[index])
+            if isfinite(value):
+                if not isfinite(float(y[min_index])) or value < float(y[min_index]):
+                    min_index = index
+                if not isfinite(float(y[max_index])) or value > float(y[max_index]):
+                    max_index = index
+        selected.append(min_index)
+        if max_index != min_index:
+            selected.append(max_index)
+
+    deduped = sorted(set(selected))
+    return deduped[:budget]
+
+
+def decimate_line_points(
+    points: Sequence[tuple[float, float]]
+) -> list[tuple[float, float]]:
+    """Decimate line points to ``DECIMATION_BUDGET`` when above ``DECIMATION_THRESHOLD``."""
+    pts = [(float(p[0]), float(p[1])) for p in points]
+    if len(pts) <= DECIMATION_THRESHOLD:
+        return pts
+    indices = lttb_indices([p[0] for p in pts], [p[1] for p in pts], DECIMATION_BUDGET)
+    return [pts[i] for i in indices]
+
+
+def decimate_scatter_points(
+    points: Sequence[tuple[float, float]]
+) -> list[tuple[float, float]]:
+    """Decimate scatter points to ``DECIMATION_BUDGET`` using 2D sub-pixel grid bins."""
+    pts = [(float(p[0]), float(p[1])) for p in points]
+    if len(pts) <= DECIMATION_THRESHOLD:
+        return pts
+    finite_pts = [(px, py) for px, py in pts if isfinite(px) and isfinite(py)]
+    if not finite_pts:
+        return []
+    if len(finite_pts) <= DECIMATION_BUDGET:
+        return finite_pts
+    x_min = min(px for px, _ in finite_pts)
+    x_max = max(px for px, _ in finite_pts)
+    y_min = min(py for _, py in finite_pts)
+    y_max = max(py for _, py in finite_pts)
+    x_span = x_max - x_min
+    y_span = y_max - y_min
+    eps = 2.220446049250313e-16
+    if x_span <= eps and y_span <= eps:
+        cols, rows = 1, 1
+    elif x_span <= eps:
+        cols, rows = 1, DECIMATION_BUDGET
+    elif y_span <= eps:
+        cols, rows = DECIMATION_BUDGET, 1
+    else:
+        cols = max(1, int(math.floor(math.sqrt(DECIMATION_BUDGET))))
+        rows = max(1, DECIMATION_BUDGET // cols)
+    occupied = bytearray(cols * rows)
+    selected: list[tuple[float, float]] = []
+    for px, py in finite_pts:
+        col = 0 if cols <= 1 or x_span <= eps else min(cols - 1, max(0, int(math.floor(((px - x_min) / x_span) * cols))))
+        row = 0 if rows <= 1 or y_span <= eps else min(rows - 1, max(0, int(math.floor(((py - y_min) / y_span) * rows))))
+        cell = row * cols + col
+        if not occupied[cell]:
+            occupied[cell] = 1
+            selected.append((px, py))
+    return selected
+
+
+@dataclass(frozen=True)
+class BarTheme:
+    """Theme colors for bar chart styling."""
+
+    plot_background: str = "#f8f8f8"
+    title_color: str = "#333333"
+    legend_text_color: str = "#00000099"
+    axis_line_color: str = "#808080"
+    axis_label_color: str = "#4d4d4d"
+
+
+@dataclass(frozen=True)
+class ChartTheme:
+    """Theme colors for line chart styling."""
+
+    plot_background: str = "#f8f8f8"
+    grid_color: str = "#0000001a"
+    axis_line_color: str = "#00000033"
+    axis_label_color: str = "#00000099"
+    title_color: str = "#000000cc"
+    legend_text_color: str = "#00000099"
+
+
+@dataclass(frozen=True)
+class ScatterTheme:
+    """Theme colors for scatter chart styling."""
+
+    plot_background: str = "#f8f8f8"
+    title_color: str = "#333333"
+    legend_text_color: str = "#00000099"
+    axis_line_color: str = "#808080"
+    axis_label_color: str = "#4d4d4d"
+
+
+@dataclass(frozen=True)
+class Surface3DCamera:
+    """Serializable camera snapshot for 3D surface charts."""
+
+    distance: float = 3.5
+    azimuth: float = 0.7853981633974483
+    elevation: float = 0.5235987755982988
+    target: tuple[float, float, float] = (0.0, 0.0, 0.0)
+
+
+@dataclass(frozen=True)
+class WheelConfig:
+    """Configuration for chart mouse wheel behavior."""
+
+    zoom_factor: float = 1.1
+    horizontal_pan: bool = True
+    invert: bool = False
+
+
+@dataclass
+class MouseState:
+    """Mouse event state for tracking chart interactions."""
+
+    position: tuple[float, float] | None = None
+    left_down: bool = False
+    right_down: bool = False
+    last_click_time: float | None = None
+    last_click_pos: tuple[float, float] | None = None
+
+    def is_double_click(self, x: float, y: float) -> bool:
+        if self.last_click_time is None or self.last_click_pos is None:
+            return False
+        elapsed_ms = (time.monotonic() - self.last_click_time) * 1000.0
+        lx, ly = self.last_click_pos
+        distance = math.hypot(float(x) - lx, float(y) - ly)
+        return elapsed_ms < 300.0 and distance < 5.0
+
+    def record_click(self, x: float, y: float) -> None:
+        self.last_click_time = time.monotonic()
+        self.last_click_pos = (float(x), float(y))
+
+
 class ChartCapabilityStatus(str, Enum):
     IMPLEMENTED = "implemented"
     PARTIAL = "partial"
     MISSING = "missing"
     APP_BRIDGE_REQUIRED = "app-bridge-required"
+
+    def as_str(self) -> str:
+        return self.value
 
     def is_release_ready(self) -> bool:
         return self is ChartCapabilityStatus.IMPLEMENTED
@@ -269,6 +727,11 @@ def chart_capability_report() -> ChartCapabilityReport:
     return report
 
 
+def chart_capability_entries() -> tuple[ChartCapabilityEntry, ...]:
+    """Return the native gpui-px chart capability entries."""
+    return chart_capability_report().entries
+
+
 def keyboard_action_for_key(key: str) -> ChartKeyboardAction | None:
     if _px_chart_keyboard_action is None:
         raise RuntimeError("native extension not installed")
@@ -286,6 +749,14 @@ class InteractionSelection:
     @classmethod
     def _from_native(cls, value: tuple[float, float, float, float]) -> "InteractionSelection":
         return cls(*(float(component) for component in value))
+
+
+BrushEndCallback = Callable[[InteractionSelection], None]
+ClickCallback = Callable[[tuple[float, float]], None]
+HoverCallback = Callable[[tuple[float, float] | None], None]
+ZoomChangeCallback = Callable[[tuple[float, float], tuple[float, float]], None]
+OnZoomChange = ZoomChangeCallback
+LegendClickCallback = Callable[[int], None]
 
 
 class ChartInteraction:
@@ -315,6 +786,46 @@ class ChartInteraction:
 
     def with_mode(self, mode: InteractionMode) -> "ChartInteraction":
         return self._from_native(self._native.with_mode(InteractionMode(mode).value))
+
+    def with_brush_config(self, config: Any) -> "ChartInteraction":
+        del config
+        raise RuntimeError("native d3rs BrushConfig objects are owned by the GPUI host")
+
+    def with_zoom_config(self, config: Any) -> "ChartInteraction":
+        del config
+        raise RuntimeError("native d3rs ZoomConfig objects are owned by the GPUI host")
+
+    @property
+    def brush(self) -> InteractionSelection | None:
+        return self.current_brush_selection()
+
+    @property
+    def brush_config(self) -> Any:
+        raise RuntimeError("native d3rs BrushConfig objects are owned by the GPUI host")
+
+    @property
+    def zoom(self) -> tuple[tuple[float, float], tuple[float, float]]:
+        return self.x_domain(), self.y_domain()
+
+    @property
+    def zoom_config(self) -> Any:
+        raise RuntimeError("native d3rs ZoomConfig objects are owned by the GPUI host")
+
+    @property
+    def mode(self) -> InteractionMode:
+        raise RuntimeError("native ChartInteraction.mode field is retained inside the GPUI host")
+
+    @property
+    def plot_size(self) -> tuple[float, float]:
+        raise RuntimeError("native ChartInteraction.plot_size field is retained inside the GPUI host")
+
+    @property
+    def x_is_log(self) -> bool:
+        raise RuntimeError("native ChartInteraction.x_is_log field is retained inside the GPUI host")
+
+    @property
+    def y_is_log(self) -> bool:
+        raise RuntimeError("native ChartInteraction.y_is_log field is retained inside the GPUI host")
 
     def start_brush(self, x: float, y: float) -> None:
         self._native.start_brush(float(x), float(y))
@@ -386,6 +897,243 @@ class ChartInteraction:
 
     def zoom_around_domain(self, x: float, y: float, factor: float) -> None:
         self._native.zoom_around_domain(float(x), float(y), float(factor))
+
+    def pixel_to_domain(self, selection: InteractionSelection) -> InteractionSelection:
+        x0, y0 = self.point_to_domain(selection.x0, selection.y0)
+        x1, y1 = self.point_to_domain(selection.x1, selection.y1)
+        return InteractionSelection(min(x0, x1), min(y0, y1), max(x0, x1), max(y0, y1))
+
+    def apply_keyboard_action(
+        self,
+        action: ChartKeyboardAction,
+        pan_step_px: float = 40.0,
+        zoom_factor: float = 1.1,
+    ) -> None:
+        pan_step = float(pan_step_px) if isfinite(float(pan_step_px)) and float(pan_step_px) > 0.0 else 40.0
+        factor = float(zoom_factor) if isfinite(float(zoom_factor)) and float(zoom_factor) > 1.0 else 1.1
+        resolved = ChartKeyboardAction(action)
+        if resolved is ChartKeyboardAction.ZOOM_IN:
+            x0, x1 = self.x_domain()
+            y0, y1 = self.y_domain()
+            self.zoom_around_domain(0.5 * (x0 + x1), 0.5 * (y0 + y1), 1.0 / factor)
+        elif resolved is ChartKeyboardAction.ZOOM_OUT:
+            x0, x1 = self.x_domain()
+            y0, y1 = self.y_domain()
+            self.zoom_around_domain(0.5 * (x0 + x1), 0.5 * (y0 + y1), factor)
+        elif resolved is ChartKeyboardAction.PAN_LEFT:
+            self.pan_by_pixels(pan_step, 0.0)
+        elif resolved is ChartKeyboardAction.PAN_RIGHT:
+            self.pan_by_pixels(-pan_step, 0.0)
+        elif resolved is ChartKeyboardAction.PAN_UP:
+            self.pan_by_pixels(0.0, pan_step)
+        elif resolved is ChartKeyboardAction.PAN_DOWN:
+            self.pan_by_pixels(0.0, -pan_step)
+        elif resolved is ChartKeyboardAction.RESET_ZOOM:
+            self.reset_zoom()
+
+
+def apply_wheel_zoom(
+    interaction: ChartInteraction,
+    delta_y: float,
+    mouse_x: float,
+    mouse_y: float,
+    config: WheelConfig,
+) -> None:
+    """Apply mouse wheel zoom to ``ChartInteraction``."""
+    delta = -float(delta_y) if config.invert else float(delta_y)
+    factor = config.zoom_factor if delta > 0.0 else (1.0 / config.zoom_factor)
+    interaction.zoom_around_pixel(float(mouse_x), float(mouse_y), factor)
+
+
+def nearest_point_index(
+    points: Sequence[tuple[float, float]],
+    click: tuple[float, float],
+    x_domain: tuple[float, float],
+    y_domain: tuple[float, float],
+    plot_size: tuple[float, float],
+    max_distance: float,
+) -> int | None:
+    """Return the closest point index within ``max_distance`` pixels."""
+    if not points:
+        return None
+    cx, cy = float(click[0]), float(click[1])
+    x0, x1 = float(x_domain[0]), float(x_domain[1])
+    y0, y1 = float(y_domain[0]), float(y_domain[1])
+    w, h = float(plot_size[0]), float(plot_size[1])
+    md = float(max_distance)
+    x_span = abs(x1 - x0)
+    y_span = abs(y1 - y0)
+    eps = 2.220446049250313e-16
+    if (
+        not isfinite(cx)
+        or not isfinite(cy)
+        or not isfinite(w)
+        or not isfinite(h)
+        or w <= 0.0
+        or h <= 0.0
+        or not isfinite(x_span)
+        or not isfinite(y_span)
+        or x_span <= eps
+        or y_span <= eps
+        or not isfinite(md)
+        or md < 0.0
+    ):
+        return None
+    px_per_x = w / x_span
+    px_per_y = h / y_span
+    max_sq = md * md
+    best_index: int | None = None
+    best_sq = float("inf")
+    for idx, pt in enumerate(points):
+        px, py = float(pt[0]), float(pt[1])
+        if not isfinite(px) or not isfinite(py):
+            continue
+        dx = (px - cx) * px_per_x
+        dy = (py - cy) * px_per_y
+        dist_sq = dx * dx + dy * dy
+        if dist_sq <= max_sq and dist_sq < best_sq:
+            best_sq = dist_sq
+            best_index = idx
+    return best_index
+
+
+@dataclass(frozen=True)
+class InteractiveChartConfig:
+    """Configuration for interactive GPUI chart wrappers."""
+
+    enable_pan: bool = True
+    enable_wheel_zoom: bool = True
+    enable_double_click_reset: bool = True
+    show_zoom_indicator: bool = True
+    wheel_config: WheelConfig = field(default_factory=WheelConfig)
+    left_margin: float = 50.0
+    top_margin: float = 30.0
+
+    @classmethod
+    def new(cls) -> "InteractiveChartConfig":
+        return cls()
+
+    def with_pan(self, enable: bool) -> "InteractiveChartConfig":
+        return replace(self, enable_pan=bool(enable))
+
+    def with_wheel_zoom(self, enable: bool) -> "InteractiveChartConfig":
+        return replace(self, enable_wheel_zoom=bool(enable))
+
+    def with_double_click_reset(self, enable: bool) -> "InteractiveChartConfig":
+        return replace(self, enable_double_click_reset=bool(enable))
+
+    def with_left_margin(self, margin: float) -> "InteractiveChartConfig":
+        return replace(self, left_margin=float(margin))
+
+    def with_top_margin(self, margin: float) -> "InteractiveChartConfig":
+        return replace(self, top_margin=float(margin))
+
+
+class InteractiveChartState:
+    """Host-owned interactive chart state wrapper."""
+
+    def __init__(self, x_min: float, x_max: float, y_min: float, y_max: float) -> None:
+        self.interaction = (float(x_min), float(x_max), float(y_min), float(y_max))
+        self.config = InteractiveChartConfig()
+        self._x_domain = (float(x_min), float(x_max))
+        self._y_domain = (float(y_min), float(y_max))
+        self._base_x = self._x_domain
+        self._base_y = self._y_domain
+        self._plot_size = (600.0, 400.0)
+        self._zoom_level = 0
+        self._x_log = False
+        self._y_log = False
+        self._on_zoom_change: ZoomChangeCallback | None = None
+        self._on_plot_click: ClickCallback | None = None
+        self._on_interaction_change: Callable[[Any], None] | None = None
+
+    @classmethod
+    def new(cls, x_min: float, x_max: float, y_min: float, y_max: float) -> "InteractiveChartState":
+        return cls(x_min, x_max, y_min, y_max)
+
+    def with_config(self, config: InteractiveChartConfig) -> "InteractiveChartState":
+        self.config = config
+        return self
+
+    def with_log_x(self, is_log: bool) -> "InteractiveChartState":
+        self._x_log = bool(is_log)
+        return self
+
+    def with_log_y(self, is_log: bool) -> "InteractiveChartState":
+        self._y_log = bool(is_log)
+        return self
+
+    def with_size(self, width: float, height: float) -> "InteractiveChartState":
+        self._plot_size = (float(width), float(height))
+        return self
+
+    def on_zoom_change(self, callback: ZoomChangeCallback) -> "InteractiveChartState":
+        self._on_zoom_change = callback
+        return self
+
+    def on_plot_click(self, callback: ClickCallback) -> "InteractiveChartState":
+        self._on_plot_click = callback
+        return self
+
+    def on_interaction_change(
+        self, callback: Callable[[Any], None]
+    ) -> "InteractiveChartState":
+        self._on_interaction_change = callback
+        return self
+
+    def apply_pan(self, dx: float, dy: float) -> None:
+        w, h = self._plot_size
+        if w <= 0.0 or h <= 0.0:
+            return
+        x0, x1 = self._x_domain
+        y0, y1 = self._y_domain
+        dx_dom = -(float(dx) / w) * (x1 - x0)
+        dy_dom = (float(dy) / h) * (y1 - y0)
+        self._x_domain = (x0 + dx_dom, x1 + dx_dom)
+        self._y_domain = (y0 + dy_dom, y1 + dy_dom)
+        self._zoom_level += 1
+
+    def current_brush_selection(self) -> InteractionSelection | None:
+        return None
+
+    def is_zoomed(self) -> bool:
+        return self._zoom_level > 0
+
+    def reset_zoom(self) -> None:
+        self._x_domain = self._base_x
+        self._y_domain = self._base_y
+        self._zoom_level = 0
+
+    def x_domain(self) -> tuple[float, float]:
+        return self._x_domain
+
+    def y_domain(self) -> tuple[float, float]:
+        return self._y_domain
+
+    def zoom_level(self) -> int:
+        return self._zoom_level
+
+
+class InteractiveChart:
+    """Host-owned GPUI interactive chart container."""
+
+    def __init__(self, id: str, child: Any, state: InteractiveChartState) -> None:
+        self.id = id
+        self.child = child
+        self.state = state
+
+    @classmethod
+    def new(cls, id: str, child: Any, state: InteractiveChartState) -> "InteractiveChart":
+        return cls(id, child, state)
+
+    def build(self) -> Any:
+        raise RuntimeError("GPUI InteractiveChart element building is owned by the GPUI host")
+
+
+def interactive(
+    id: str, child: Any, state: InteractiveChartState
+) -> InteractiveChart:
+    return InteractiveChart(id, child, state)
 
 
 @dataclass(frozen=True)
@@ -717,6 +1465,32 @@ def _mesh_color_range_spec(value: ColorRange) -> str | list[float] | dict[str, A
     return spec
 
 
+_FALLBACK_STOPS: dict[str, tuple[tuple[int, int, int], ...]] = {
+    "viridis": ((68, 1, 84), (59, 82, 139), (33, 145, 140), (94, 201, 98), (253, 231, 37)),
+    "plasma": ((13, 8, 135), (126, 3, 168), (204, 71, 120), (248, 149, 64), (240, 249, 33)),
+    "inferno": ((0, 0, 4), (87, 16, 110), (188, 55, 84), (249, 142, 9), (252, 255, 164)),
+    "magma": ((0, 0, 4), (81, 18, 124), (183, 55, 121), (252, 137, 97), (252, 253, 191)),
+    "heat": ((10, 0, 0), (140, 20, 0), (230, 100, 0), (255, 200, 40), (255, 255, 220)),
+    "coolwarm": ((59, 76, 192), (141, 176, 254), (221, 221, 221), (244, 154, 123), (180, 4, 38)),
+    "greys": ((255, 255, 255), (192, 192, 192), (128, 128, 128), (64, 64, 64), (0, 0, 0)),
+}
+
+
+def _fallback_scale_hex(scale: ColorScale, t: float) -> str:
+    if _px_color_scale_map is not None:
+        return scale.map(t)
+    stops = _FALLBACK_STOPS.get(scale.value, _FALLBACK_STOPS["viridis"])
+    clamped = min(1.0, max(0.0, float(t)))
+    pos = clamped * (len(stops) - 1)
+    idx = min(len(stops) - 2, int(math.floor(pos)))
+    frac = pos - idx
+    c0, c1 = stops[idx], stops[idx + 1]
+    r = round(c0[0] + (c1[0] - c0[0]) * frac)
+    g = round(c0[1] + (c1[1] - c0[1]) * frac)
+    b = round(c0[2] + (c1[2] - c0[2]) * frac)
+    return f"#{r:02x}{g:02x}{b:02x}"
+
+
 @dataclass(frozen=True)
 class MeshColorbar:
     label: str
@@ -730,6 +1504,10 @@ class MeshColorbar:
         if not isinstance(self.label, str) or not self.label.strip():
             raise ValueError("colorbar label must be a non-empty string")
 
+    @classmethod
+    def new(cls, label: str) -> "MeshColorbar":
+        return cls(label)
+
     def unit(self, value: str | None) -> "MeshColorbar":
         if value is not None and not isinstance(value, str):
             raise TypeError("colorbar unit must be str or None")
@@ -737,6 +1515,9 @@ class MeshColorbar:
 
     def scale(self, value: ColorScale | str) -> "MeshColorbar":
         return replace(self, _scale=ColorScale(value))
+
+    def color_scale(self, value: ColorScale | str) -> "MeshColorbar":
+        return self.scale(value)
 
     def range(self, value: ColorRange) -> "MeshColorbar":
         if not isinstance(value, ColorRange):
@@ -746,10 +1527,112 @@ class MeshColorbar:
     def ticks(self, values: tuple[float, ...] | list[float] | None) -> "MeshColorbar":
         if values is None:
             return replace(self, _ticks=None)
-        return replace(self, _ticks=_finite_levels("colorbar ticks", values))
+        resolved = tuple(float(value) for value in values)
+        if not resolved or any(not isfinite(value) for value in resolved):
+            raise ValueError("colorbar ticks must contain finite values")
+        return replace(self, _ticks=resolved)
 
     def orientation(self, value: ColorbarOrientation | str) -> "MeshColorbar":
         return replace(self, _orientation=ColorbarOrientation(value))
+
+    def render(self, design: Any, height: float) -> None:
+        del design, height
+        raise RuntimeError("colorbar live GPUI rendering is owned by the GPUI host")
+
+    def _display_range(self) -> tuple[float, float]:
+        if self._range.kind == "fixed" and self._range.lower is not None and self._range.upper is not None:
+            return self._range.lower, self._range.upper
+        if self._range.kind == "symmetric" and self._range.center is not None:
+            center = self._range.center
+            if self._range.extent is not None and self._range.extent.value is not None:
+                ext = self._range.extent.value
+            else:
+                ext = max(abs(0.0 - center), abs(1.0 - center))
+            if isfinite(center - ext) and isfinite(center + ext) and center - ext < center + ext:
+                return center - ext, center + ext
+            return 0.0, 1.0
+        return 0.0, 1.0
+
+    def to_svg(self, x: float, y: float, height: float) -> str:
+        length = max(0.0, float(height))
+        lo, hi = self._display_range()
+        ticks = list(self._ticks) if self._ticks is not None else [hi, 0.5 * (lo + hi), lo]
+        if hi not in ticks:
+            ticks.insert(0, hi)
+        if lo not in ticks:
+            ticks.append(lo)
+        ticks = [t for t in ticks if isfinite(t)]
+        lines = [
+            f'<g class="gpui-px-colorbar" data-orientation="{self._orientation.value.title()}" '
+            f'data-lower="{lo:.6f}" data-upper="{hi:.6f}">'
+        ]
+        span = hi - lo
+        if self._orientation is ColorbarOrientation.VERTICAL:
+            bar_w = 16.0
+            for step in range(12):
+                pos_t = step / 12.0
+                sample_t = step / 11.0
+                rect_y = float(y) + length * pos_t
+                rect_h = math.ceil(length / 12.0)
+                fill = _fallback_scale_hex(self._scale, 1.0 - sample_t)
+                lines.append(
+                    f'<rect class="gpui-px-colorbar-stop" x="{float(x):.2f}" y="{rect_y:.2f}" '
+                    f'width="{bar_w:.2f}" height="{rect_h:.2f}" fill="{fill}"/>'
+                )
+            lines.append(
+                f'<rect class="gpui-px-colorbar-border" x="{float(x):.2f}" y="{float(y):.2f}" '
+                f'width="{bar_w:.2f}" height="{length:.2f}" fill="none" stroke="#555" stroke-width="0.75"/>'
+            )
+            text_x = float(x) + bar_w + 8.0
+            lines.append(
+                f'<text class="gpui-px-colorbar-label" x="{text_x:.2f}" y="{float(y) + 8.0:.2f}">{_escape_xml(self.label)}</text>'
+            )
+            if self._unit is not None:
+                lines.append(
+                    f'<text class="gpui-px-colorbar-unit" x="{text_x:.2f}" y="{float(y) + 20.0:.2f}">{_escape_xml(self._unit)}</text>'
+                )
+            for tick in ticks:
+                frac = 0.0 if span == 0.0 else min(1.0, max(0.0, (hi - tick) / span))
+                tick_y = float(y) + length * frac
+                tick_text = "0" if tick == 0.0 else f"{tick:.3f}"
+                lines.append(
+                    f'<text class="gpui-px-colorbar-tick" x="{text_x:.2f}" y="{tick_y:.2f}">{tick_text}</text>'
+                )
+        else:
+            bar_h = 16.0
+            for step in range(12):
+                pos_t = step / 12.0
+                sample_t = step / 11.0
+                rect_x = float(x) + length * pos_t
+                rect_w = math.ceil(length / 12.0)
+                fill = _fallback_scale_hex(self._scale, sample_t)
+                lines.append(
+                    f'<rect class="gpui-px-colorbar-stop" x="{rect_x:.2f}" y="{float(y):.2f}" '
+                    f'width="{rect_w:.2f}" height="{bar_h:.2f}" fill="{fill}"/>'
+                )
+            lines.append(
+                f'<rect class="gpui-px-colorbar-border" x="{float(x):.2f}" y="{float(y):.2f}" '
+                f'width="{length:.2f}" height="{bar_h:.2f}" fill="none" stroke="#555" stroke-width="0.75"/>'
+            )
+            header_y = float(y) - 6.0
+            lines.append(
+                f'<text class="gpui-px-colorbar-label" x="{float(x):.2f}" y="{header_y:.2f}">{_escape_xml(self.label)}</text>'
+            )
+            if self._unit is not None:
+                lines.append(
+                    f'<text class="gpui-px-colorbar-unit" x="{float(x) + length:.2f}" y="{header_y:.2f}" text-anchor="end">{_escape_xml(self._unit)}</text>'
+                )
+            tick_y = float(y) + bar_h + 14.0
+            for tick in ticks:
+                frac = 0.0 if span == 0.0 else min(1.0, max(0.0, (tick - lo) / span))
+                tick_x = float(x) + length * frac
+                anchor = "start" if frac <= 0.05 else ("end" if frac >= 0.95 else "middle")
+                tick_text = "0" if tick == 0.0 else f"{tick:.3f}"
+                lines.append(
+                    f'<text class="gpui-px-colorbar-tick" x="{tick_x:.2f}" y="{tick_y:.2f}" text-anchor="{anchor}">{tick_text}</text>'
+                )
+        lines.append("</g>")
+        return "\n".join(lines) + "\n"
 
     def to_spec(self) -> dict[str, Any]:
         return {
@@ -760,6 +1643,9 @@ class MeshColorbar:
             "ticks": None if self._ticks is None else list(self._ticks),
             "orientation": self._orientation.value,
         }
+
+
+Colorbar = MeshColorbar
 
 
 def _normalize_hex_color(value: str) -> str:
@@ -960,6 +1846,27 @@ class ChartAccessibilitySummary:
             accessible_value_text=text_fields[2],
         )
 
+    def to_accessibility_tree(self, element_id: str) -> dict[str, Any]:
+        """Build a platform-neutral UI-kit accessibility tree representation."""
+        props = AriaProps(
+            role=AriaRole.IMG,
+            description=self.description,
+            value_text=self.accessible_value_text,
+        )
+        return {
+            "nodes": [
+                {
+                    "element_id": str(element_id),
+                    "label": self.accessible_label,
+                    "props": props.to_spec(),
+                }
+            ]
+        }
+
+    def to_bridge_snapshot(self, element_id: str) -> dict[str, Any]:
+        """Build an accessibility bridge snapshot for this chart summary."""
+        return self.to_accessibility_tree(element_id)
+
 
 def _summary_range(value: Any, name: str) -> tuple[float, float] | None:
     if value is None:
@@ -977,6 +1884,17 @@ def _summary_range(value: Any, name: str) -> tuple[float, float] | None:
     ):
         raise RuntimeError(f"native chart summary returned an invalid {name}")
     return float(value[0]), float(value[1])
+
+
+class ChartLegendMarker(str, Enum):
+    """Marker shape used by a chart legend entry."""
+
+    LINE = "line"
+    CIRCLE = "circle"
+    SQUARE = "square"
+
+    def as_str(self) -> str:
+        return self.value
 
 
 @dataclass(frozen=True)
@@ -997,6 +1915,9 @@ class ChartLegendSummary:
     position_explicit: bool
     items: tuple[ChartLegendItem, ...]
     description: str
+
+    def item_count(self) -> int:
+        return len(self.items)
 
     @classmethod
     def _from_payload(cls, value: Any) -> "ChartLegendSummary":
@@ -1071,6 +1992,9 @@ class ChartAnnotationSummary:
     chart_type: str
     annotations: tuple[ChartAnnotationItem, ...]
     description: str
+
+    def annotation_count(self) -> int:
+        return len(self.annotations)
 
     @classmethod
     def _from_payload(cls, value: Any) -> "ChartAnnotationSummary":
@@ -2246,11 +3170,13 @@ class MeshPlotBuilder:
     def revision(self, value: int) -> "MeshPlotBuilder":
         return replace(self, _revision=value)
 
-    def view(self, value: str) -> "MeshPlotBuilder":
-        return replace(self, _view=value)
+    def view(self, value: MeshPlotView | str) -> "MeshPlotBuilder":
+        resolved = value.value if isinstance(value, MeshPlotView) else str(value)
+        return replace(self, _view=resolved)
 
-    def mode(self, value: str) -> "MeshPlotBuilder":
-        return replace(self, _mode=value)
+    def mode(self, value: MeshRenderMode | str) -> "MeshPlotBuilder":
+        resolved = value.value if isinstance(value, MeshRenderMode) else str(value)
+        return replace(self, _mode=resolved)
 
     def color_scale(self, value: ColorScale | str) -> "MeshPlotBuilder":
         return replace(self, _color_scale=ColorScale(value).value)
@@ -2266,9 +3192,11 @@ class MeshPlotBuilder:
     def missing_value_policy(self, value: str) -> "MeshPlotBuilder":
         return replace(self, _missing_value_policy=value)
 
-    def wireframe(self, value: bool) -> "MeshPlotBuilder":
+    def wireframe(self, value: bool | Wireframe) -> "MeshPlotBuilder":
+        if isinstance(value, Wireframe):
+            return replace(self, _wireframe=value.as_bool())
         if not isinstance(value, bool):
-            raise TypeError("mesh wireframe must be bool")
+            raise TypeError("mesh wireframe must be bool or Wireframe")
         return replace(self, _wireframe=value)
 
     def title(self, value: str | None) -> "MeshPlotBuilder":
@@ -2316,10 +3244,20 @@ class MeshPlotBuilder:
             raise TypeError("mesh equal_aspect must be bool")
         return replace(self, _equal_aspect=value)
 
-    def axes(self, value: dict[str, Any] | None) -> "MeshPlotBuilder":
+    def axes(self, value: Axes2d | dict[str, Any] | None) -> "MeshPlotBuilder":
+        if isinstance(value, Axes2d):
+            return replace(
+                self,
+                _axes=value.to_spec(),
+                _equal_aspect=value.equal_aspect,
+            )
         return replace(self, _axes=value)
 
-    def interactions(self, values: tuple[str, ...] | list[str]) -> "MeshPlotBuilder":
+    def interactions(
+        self, values: PlotInteractions | tuple[str, ...] | list[str]
+    ) -> "MeshPlotBuilder":
+        if isinstance(values, PlotInteractions):
+            return replace(self, _interactions=values.to_names())
         return replace(self, _interactions=tuple(values))
 
     def toolbar(self, enabled: bool) -> "MeshPlotBuilder":

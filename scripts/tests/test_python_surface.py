@@ -18,6 +18,40 @@ class PythonSurfaceRegistryTests(unittest.TestCase):
         self.assertEqual(surface.validate(data), [])
         inventory = {entry["id"] for entry in data["inventory"]["crate"]}
         self.assertEqual(inventory, surface.first_party_crates())
+        self.assertEqual(surface.inventory_without_disposition(data), set())
+
+    def test_v2_surface_has_zero_open_gpui_px_symbols(self):
+        result = subprocess.run(
+            [sys.executable, str(ROOT / "scripts/check_python_v2_surface.py")],
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        import json
+
+        sys.path.insert(0, str(ROOT / "scripts"))
+        import check_python_v2_surface as v2
+
+        manifest = surface.load_manifest()
+        inventory = json.loads((ROOT / manifest["surface"]["rustdoc_inventory"]).read_text())
+        px_only = {
+            "crates": [c for c in inventory["crates"] if c["package"] == "gpui-px"]
+        }
+        px_manifest = {
+            "rustdoc_classification": [
+                e for e in manifest.get("rustdoc_classification", []) if e["package"] == "gpui-px"
+            ],
+            "rustdoc_classification_rule": [
+                r for r in manifest.get("rustdoc_classification_rule", []) if r["package"] == "gpui-px"
+            ],
+            "rustdoc_completion_scope": [
+                s for s in manifest.get("rustdoc_completion_scope", []) if s["package"] == "gpui-px"
+            ],
+        }
+        errors, classified, open_count = v2.rustdoc_classification_audit(px_manifest, px_only)
+        self.assertEqual(errors, [])
+        self.assertEqual(open_count, 0)
+        self.assertGreater(classified, 0)
 
     def test_strict_registry_check_blocks_before_full_v2_parity(self):
         self.assertEqual(surface.main([]), 0)

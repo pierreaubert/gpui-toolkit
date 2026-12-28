@@ -19,16 +19,45 @@ if TYPE_CHECKING:
 
 
 Annotation = px.Annotation
+BarTheme = px.BarTheme
 Chart = px.ChartBuilder
+ChartAccessibilitySummary = px.ChartAccessibilitySummary
+ChartAnnotationSummary = px.ChartAnnotationSummary
+ChartAnnotationTarget = px.ChartAnnotationTarget
 ChartBuilder = px.ChartBuilder
+ChartError = px.ChartError
+ChartInteraction = px.ChartInteraction
+ChartKeyboardAction = px.ChartKeyboardAction
+ChartLegendItem = px.ChartLegendItem
+ChartLegendMarker = px.ChartLegendMarker
+ChartLegendSummary = px.ChartLegendSummary
+ChartSize = px.ChartSize
+ChartTheme = px.ChartTheme
+ColorRange = px.ColorRange
 ColorScale = px.ColorScale
+Colorbar = px.Colorbar
+ColorbarOrientation = px.ColorbarOrientation
 CurveType = px.CurveType
+DECIMATION_BUDGET = px.DECIMATION_BUDGET
+DECIMATION_THRESHOLD = px.DECIMATION_THRESHOLD
+InteractionMode = px.InteractionMode
 LegendPosition = px.LegendPosition
 Lod = px.Lod
+MouseState = px.MouseState
+ScaleType = px.ScaleType
+ScatterTheme = px.ScatterTheme
 StaticSvgOptions = px.StaticSvgOptions
+Surface3DCamera = px.Surface3DCamera
 TilingMethod = px.TilingMethod
 TreemapNode = px.TreemapNode
 TreemapRect = px.TreemapRect
+WheelConfig = px.WheelConfig
+apply_wheel_zoom = px.apply_wheel_zoom
+decimate_line_points = px.decimate_line_points
+decimate_scatter_points = px.decimate_scatter_points
+lttb_indices = px.lttb_indices
+min_max_indices = px.min_max_indices
+nearest_point_index = px.nearest_point_index
 
 
 def scatter(id: str = "scatter") -> ChartBuilder:
@@ -184,29 +213,58 @@ def reports_from_command(result: CommandResult) -> ChartReports:
 
 __all__ = [
     "Annotation",
+    "BarTheme",
     "Chart",
+    "ChartAccessibilitySummary",
+    "ChartAnnotationSummary",
+    "ChartAnnotationTarget",
     "ChartBuilder",
     "ChartCapabilityEntry",
     "ChartCapabilityReport",
+    "ChartError",
+    "ChartInteraction",
+    "ChartKeyboardAction",
+    "ChartLegendItem",
+    "ChartLegendMarker",
+    "ChartLegendSummary",
     "ChartReports",
+    "ChartSize",
+    "ChartTheme",
     "ChartVisualRegressionReport",
+    "ColorRange",
     "ColorScale",
+    "Colorbar",
+    "ColorbarOrientation",
     "CurveType",
+    "DECIMATION_BUDGET",
+    "DECIMATION_THRESHOLD",
+    "InteractionMode",
     "LegendPosition",
     "Lod",
+    "MouseState",
+    "ScaleType",
+    "ScatterTheme",
     "StaticSvgOptions",
+    "Surface3DCamera",
     "TilingMethod",
     "TreemapNode",
     "TreemapRect",
+    "WheelConfig",
+    "apply_wheel_zoom",
     "area",
     "bar",
     "boxplot",
     "contour",
+    "decimate_line_points",
+    "decimate_scatter_points",
     "donut",
     "heatmap",
     "isoline",
     "line",
+    "lttb_indices",
     "mesh",
+    "min_max_indices",
+    "nearest_point_index",
     "pie",
     "reports_from_command",
     "request_reports",

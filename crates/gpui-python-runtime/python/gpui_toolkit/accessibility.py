@@ -6,7 +6,7 @@ import math
 from typing import Any
 
 class AriaRole(str, Enum):
-    BUTTON="button"; CHECKBOX="checkbox"; DIALOG="dialog"; HEADING="heading"; MENU="menu"; MENU_ITEM="menuitem"; PROGRESS_BAR="progressbar"; SLIDER="slider"; TAB="tab"; TAB_LIST="tablist"; TEXTBOX="textbox"
+    BUTTON="button"; CHECKBOX="checkbox"; DIALOG="dialog"; HEADING="heading"; IMG="img"; MENU="menu"; MENU_ITEM="menuitem"; PROGRESS_BAR="progressbar"; SLIDER="slider"; TAB="tab"; TAB_LIST="tablist"; TEXTBOX="textbox"
 class AriaLive(str, Enum):
     OFF="off"; POLITE="polite"; ASSERTIVE="assertive"
 class FocusDirection(str, Enum):

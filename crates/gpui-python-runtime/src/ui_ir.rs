@@ -114,6 +114,16 @@ impl MiniAppShellConfig {
     }
 }
 
+/// Host chrome mode requested by a Python application IR.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AppChromeMode {
+    #[default]
+    Auto,
+    None,
+    Sidebar,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PythonAppIr {
     #[serde(default = "default_python_app_ir_schema_version")]
@@ -127,6 +137,9 @@ pub struct PythonAppIr {
     pub sidebar_title: String,
     #[serde(default)]
     pub sidebar_subtitle: String,
+    /// Optional host chrome mode (`auto`, `none`, `sidebar`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chrome: Option<AppChromeMode>,
     /// Optional native mini-app shell configuration. The host applies this to
     /// its existing window; Python never receives a raw window handle.
     #[serde(default)]
@@ -218,22 +231,133 @@ impl PythonAppIr {
         Ok(())
     }
 
-    /// Apply a transaction of session patch operations. Validation happens on a
-    /// cloned JSON tree, so a bad operation never leaves a partially-mutated
-    /// application snapshot behind.
+    /// Apply a transaction of session patch operations directly on the typed IR
+    /// using per-op undo records, so a bad operation never leaves a
+    /// partially-mutated application snapshot behind.
     pub fn apply_patch_ops(&mut self, ops: &[crate::session::PatchOp]) -> Result<(), UiIrError> {
-        let mut tree = serde_json::to_value(&*self).map_err(|error| UiIrError::InvalidPatch {
-            message: error.to_string(),
-        })?;
-        for op in ops {
-            apply_patch_op(&mut tree, op)?;
+        self.apply_patch_ops_incremental(ops).map(|_| ())
+    }
+
+    /// Apply a transaction of session patch operations incrementally in place,
+    /// returning touched-table/plot/scene metadata and rolling back in reverse
+    /// order on validation or structural errors.
+    pub fn apply_patch_ops_incremental(
+        &mut self,
+        ops: &[crate::session::PatchOp],
+    ) -> Result<IncrementalPatchReport, UiIrError> {
+        self.apply_patch_ops_with_undo(ops)
+            .map(|(report, _undo)| report)
+    }
+
+    /// Apply a transaction of session patch operations incrementally in place
+    /// and return both the change report and a reverse-order [`PatchUndoLog`]
+    /// so external validators (such as host resource checks) can roll back.
+    pub fn apply_patch_ops_with_undo(
+        &mut self,
+        ops: &[crate::session::PatchOp],
+    ) -> Result<(IncrementalPatchReport, PatchUndoLog), UiIrError> {
+        apply_patch_ops_incremental_impl(self, ops)
+    }
+
+    /// Visit every [`UiNode`] across all sections in depth-first order.
+    pub fn visit_nodes(&self, mut visitor: impl FnMut(&UiNode)) {
+        let mut stack: Vec<&UiNode> = Vec::new();
+        for section in self.sections.iter().rev() {
+            stack.push(&section.content);
         }
-        let next: Self = serde_json::from_value(tree).map_err(|error| UiIrError::InvalidPatch {
-            message: error.to_string(),
-        })?;
-        next.validate()?;
-        *self = next;
-        Ok(())
+        while let Some(node) = stack.pop() {
+            visitor(node);
+            let start = stack.len();
+            node.push_children(&mut stack);
+            stack[start..].reverse();
+        }
+    }
+
+    /// Locate the first [`UiNode`] matching `id` in pre-order traversal.
+    #[must_use]
+    pub fn find_node(&self, id: &str) -> Option<&UiNode> {
+        fn find_in_node<'a>(node: &'a UiNode, id: &str) -> Option<&'a UiNode> {
+            if node.node_id() == Some(id) {
+                return Some(node);
+            }
+            let mut children = Vec::new();
+            node.push_children(&mut children);
+            for child in children {
+                if let Some(found) = find_in_node(child, id) {
+                    return Some(found);
+                }
+            }
+            None
+        }
+        for section in &self.sections {
+            if let Some(found) = find_in_node(&section.content, id) {
+                return Some(found);
+            }
+        }
+        None
+    }
+
+    /// Collect all `Scene2D` surface IDs across the entire IR.
+    pub fn collect_scene2d_ids(&self, ids: &mut std::collections::HashSet<String>) {
+        self.visit_nodes(|node| {
+            if let UiNode::Scene2D(widget) = node {
+                ids.insert(widget.id.clone());
+            }
+        });
+    }
+
+    /// Collect sorted `Scene2D` surface IDs within a single section.
+    #[must_use]
+    pub fn scene2d_surface_ids_in_section(&self, section_id: &str) -> Vec<String> {
+        let Some(section) = self.sections.iter().find(|section| section.id == section_id) else {
+            return Vec::new();
+        };
+        let mut ids = std::collections::HashSet::new();
+        let mut stack = vec![&section.content];
+        while let Some(node) = stack.pop() {
+            if let UiNode::Scene2D(widget) = node {
+                ids.insert(widget.id.clone());
+            }
+            node.push_children(&mut stack);
+        }
+        let mut result = ids.into_iter().collect::<Vec<_>>();
+        result.sort();
+        result
+    }
+
+    /// Collect all `MeshPlot` node IDs and inner spec IDs across the IR.
+    pub fn collect_mesh_plot_ids(&self, ids: &mut std::collections::HashSet<String>) {
+        self.visit_nodes(|node| {
+            if let UiNode::MeshPlot(plot) = node {
+                ids.insert(plot.id.clone());
+                if let Some(spec_id) = plot.spec.get("id").and_then(Value::as_str) {
+                    ids.insert(spec_id.to_owned());
+                }
+            }
+        });
+    }
+
+    /// Collect all non-empty `PxChartV2` node IDs across the IR.
+    pub fn collect_px_chart_ids(&self, live_ids: &mut std::collections::HashSet<String>) {
+        self.visit_nodes(|node| {
+            if let UiNode::PxChartV2(chart) = node
+                && !chart.id.trim().is_empty()
+            {
+                live_ids.insert(chart.id.clone());
+            }
+        });
+    }
+
+    /// Return the inner `spec.id` for a `MeshPlot` node identified by `node_id`.
+    #[must_use]
+    pub fn mesh_plot_spec_id_for_node(&self, node_id: &str) -> Option<String> {
+        let Some(UiNode::MeshPlot(plot)) = self.find_node(node_id) else {
+            return None;
+        };
+        plot.spec
+            .get("id")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
     }
 
     /// Apply operations to the canonical JSON transaction tree. Hosts that
@@ -638,6 +762,1761 @@ fn remove_child(value: &mut Value, id: &str) -> bool {
     children.iter_mut().any(|child| remove_child(child, id))
 }
 
+/// Summary of mutations performed by [`PythonAppIr::apply_patch_ops_incremental`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct IncrementalPatchReport {
+    /// IDs of named `Table` nodes affected (mutated, replaced, removed, or renamed).
+    pub touched_table_ids: Vec<String>,
+    /// Pointer addresses (`*const TableNode as usize`) of anonymous `Table` nodes
+    /// removed, replaced, or living directly inside a mutated `Vec<UiNode>`.
+    pub touched_table_ptrs: Vec<usize>,
+    /// Component IDs removed or replaced during the transaction.
+    pub removed_ids: Vec<String>,
+    /// Whether any structural or ID mutation occurred.
+    pub structural_mutation: bool,
+    /// `MeshPlot` node IDs modified, inserted, or replaced.
+    pub touched_mesh_plots: Vec<String>,
+    /// Whether any `MeshPlot` node was added, removed, replaced, or had its ID/spec changed.
+    pub mesh_plots_changed: bool,
+    /// Whether any `Scene2D` node was added, removed, replaced, or had its ID changed.
+    pub scene2d_ids_changed: bool,
+    /// Whether an `Insert`, `Replace`, or child-bearing `Set` occurred.
+    pub has_structural_insert: bool,
+}
+
+#[derive(Debug, Clone)]
+enum ChildSlot {
+    Children(usize),
+    DialogContent(usize),
+    DialogFooter(usize),
+    PopoverContent(usize),
+    AccordionItemChild { item_idx: usize, child_idx: usize },
+    TooltipChild,
+    EmptyStateAction,
+    AppShellHeader,
+    AppShellSidebar,
+    AppShellContent,
+    AppShellFooter,
+    PopoverTrigger,
+    FieldChild,
+}
+
+#[derive(Debug, Clone)]
+struct NodePath {
+    section_idx: usize,
+    steps: Vec<ChildSlot>,
+}
+
+enum PatchUndo {
+    RestoreNode {
+        path: NodePath,
+        prev_node: UiNode,
+    },
+    RestoreShallowNode {
+        path: NodePath,
+        prev_shallow: UiNode,
+    },
+    RemoveInserted {
+        parent_path: NodePath,
+        index: usize,
+    },
+    RestoreRemoved {
+        parent_path: NodePath,
+        index: usize,
+        node: UiNode,
+    },
+    RestoreOrder {
+        parent_path: NodePath,
+        prev_indices: Vec<usize>,
+    },
+    RestoreScene2D {
+        path: NodePath,
+        prev_scene: Scene2DScene,
+    },
+    RestoreMeshPlotSpec {
+        path: NodePath,
+        prev_spec: Value,
+    },
+}
+
+/// Reverse-order undo log produced by [`PythonAppIr::apply_patch_ops_with_undo`].
+#[derive(Default)]
+pub struct PatchUndoLog {
+    entries: Vec<PatchUndo>,
+}
+
+impl PatchUndoLog {
+    /// Revert every recorded mutation on `app` in reverse application order.
+    pub fn rollback(self, app: &mut PythonAppIr) {
+        for entry in self.entries.into_iter().rev() {
+            match entry {
+                PatchUndo::RestoreNode { path, prev_node } => {
+                    if let Some(slot) = node_mut_at(app, &path) {
+                        *slot = prev_node;
+                    }
+                }
+                PatchUndo::RestoreShallowNode { path, prev_shallow } => {
+                    if let Some(slot) = node_mut_at(app, &path) {
+                        let children = take_children_shallow(slot);
+                        *slot = prev_shallow;
+                        restore_children_shallow(slot, children);
+                    }
+                }
+                PatchUndo::RemoveInserted { parent_path, index } => {
+                    if let Some(parent) = node_mut_at(app, &parent_path)
+                        && let Some(children) = children_vec_mut(parent)
+                        && index < children.len()
+                    {
+                        children.remove(index);
+                    }
+                }
+                PatchUndo::RestoreRemoved {
+                    parent_path,
+                    index,
+                    node,
+                } => {
+                    if let Some(parent) = node_mut_at(app, &parent_path)
+                        && let Some(children) = children_vec_mut(parent)
+                        && index <= children.len()
+                    {
+                        children.insert(index, node);
+                    }
+                }
+                PatchUndo::RestoreOrder {
+                    parent_path,
+                    prev_indices,
+                } => {
+                    if let Some(parent) = node_mut_at(app, &parent_path)
+                        && let Some(children) = children_vec_mut(parent)
+                        && children.len() == prev_indices.len()
+                    {
+                        let mut ordered: Vec<Option<UiNode>> =
+                            children.drain(..).map(Some).collect();
+                        for &src_idx in &prev_indices {
+                            if let Some(item) = ordered.get_mut(src_idx).and_then(Option::take) {
+                                children.push(item);
+                            }
+                        }
+                    }
+                }
+                PatchUndo::RestoreScene2D { path, prev_scene } => {
+                    if let Some(UiNode::Scene2D(widget)) = node_mut_at(app, &path) {
+                        widget.scene = prev_scene;
+                    }
+                }
+                PatchUndo::RestoreMeshPlotSpec { path, prev_spec } => {
+                    if let Some(UiNode::MeshPlot(plot)) = node_mut_at(app, &path) {
+                        plot.spec = prev_spec;
+                    }
+                }
+            }
+        }
+    }
+}
+
+enum SavedChildSlots {
+    None,
+    Children(Vec<UiNode>),
+    Tooltip(Box<UiNode>),
+    EmptyState(Option<Box<UiNode>>),
+    Dialog(Vec<UiNode>, Vec<UiNode>),
+    AppShell(
+        Option<Box<UiNode>>,
+        Option<Box<UiNode>>,
+        Option<Box<UiNode>>,
+        Option<Box<UiNode>>,
+    ),
+    Popover(Box<UiNode>, Vec<UiNode>),
+    Accordion(Vec<Vec<UiNode>>),
+    Field(Option<Box<UiNode>>),
+}
+
+fn take_children_shallow(node: &mut UiNode) -> SavedChildSlots {
+    match node {
+        UiNode::Vstack(n) | UiNode::Hstack(n) | UiNode::Wrap(n) => {
+            SavedChildSlots::Children(std::mem::take(&mut n.children))
+        }
+        UiNode::Card(n) => SavedChildSlots::Children(std::mem::take(&mut n.children)),
+        UiNode::Form(n) => SavedChildSlots::Children(std::mem::take(&mut n.children)),
+        UiNode::Grid(n) => SavedChildSlots::Children(std::mem::take(&mut n.children)),
+        UiNode::Center(n) => SavedChildSlots::Children(std::mem::take(&mut n.children)),
+        UiNode::AspectRatio(n) => SavedChildSlots::Children(std::mem::take(&mut n.children)),
+        UiNode::Resizable(n) => SavedChildSlots::Children(std::mem::take(&mut n.children)),
+        UiNode::VisuallyHidden(n) => SavedChildSlots::Children(std::mem::take(&mut n.children)),
+        UiNode::Layer(n) => SavedChildSlots::Children(std::mem::take(&mut n.children)),
+        UiNode::Tooltip(n) => SavedChildSlots::Tooltip(std::mem::replace(
+            &mut n.child,
+            Box::new(UiNode::Divider(SimpleNode::default())),
+        )),
+        UiNode::EmptyState(n) => SavedChildSlots::EmptyState(n.action.take()),
+        UiNode::Dialog(n) => SavedChildSlots::Dialog(
+            std::mem::take(&mut n.content),
+            std::mem::take(&mut n.footer),
+        ),
+        UiNode::AppShell(n) => SavedChildSlots::AppShell(
+            n.header.take(),
+            n.sidebar.take(),
+            n.content.take(),
+            n.footer.take(),
+        ),
+        UiNode::Popover(n) => SavedChildSlots::Popover(
+            std::mem::replace(
+                &mut n.trigger,
+                Box::new(UiNode::Divider(SimpleNode::default())),
+            ),
+            std::mem::take(&mut n.content),
+        ),
+        UiNode::Accordion(n) => SavedChildSlots::Accordion(
+            n.items
+                .iter_mut()
+                .map(|item| std::mem::take(&mut item.children))
+                .collect(),
+        ),
+        UiNode::Field(n) => SavedChildSlots::Field(n.child.take()),
+        _ => SavedChildSlots::None,
+    }
+}
+
+fn restore_children_shallow(node: &mut UiNode, saved: SavedChildSlots) {
+    match (node, saved) {
+        (UiNode::Vstack(n) | UiNode::Hstack(n) | UiNode::Wrap(n), SavedChildSlots::Children(c)) => {
+            n.children = c;
+        }
+        (UiNode::Card(n), SavedChildSlots::Children(c)) => n.children = c,
+        (UiNode::Form(n), SavedChildSlots::Children(c)) => n.children = c,
+        (UiNode::Grid(n), SavedChildSlots::Children(c)) => n.children = c,
+        (UiNode::Center(n), SavedChildSlots::Children(c)) => n.children = c,
+        (UiNode::AspectRatio(n), SavedChildSlots::Children(c)) => n.children = c,
+        (UiNode::Resizable(n), SavedChildSlots::Children(c)) => n.children = c,
+        (UiNode::VisuallyHidden(n), SavedChildSlots::Children(c)) => n.children = c,
+        (UiNode::Layer(n), SavedChildSlots::Children(c)) => n.children = c,
+        (UiNode::Tooltip(n), SavedChildSlots::Tooltip(child)) => n.child = child,
+        (UiNode::EmptyState(n), SavedChildSlots::EmptyState(action)) => n.action = action,
+        (UiNode::Dialog(n), SavedChildSlots::Dialog(content, footer)) => {
+            n.content = content;
+            n.footer = footer;
+        }
+        (UiNode::AppShell(n), SavedChildSlots::AppShell(header, sidebar, content, footer)) => {
+            n.header = header;
+            n.sidebar = sidebar;
+            n.content = content;
+            n.footer = footer;
+        }
+        (UiNode::Popover(n), SavedChildSlots::Popover(trigger, content)) => {
+            n.trigger = trigger;
+            n.content = content;
+        }
+        (UiNode::Accordion(n), SavedChildSlots::Accordion(items_children)) => {
+            for (item, children) in n.items.iter_mut().zip(items_children) {
+                item.children = children;
+            }
+        }
+        (UiNode::Field(n), SavedChildSlots::Field(child)) => n.child = child,
+        (_, SavedChildSlots::None) => {}
+        _ => {}
+    }
+}
+
+fn children_vec(node: &UiNode) -> Option<&Vec<UiNode>> {
+    match node {
+        UiNode::Vstack(n) | UiNode::Hstack(n) | UiNode::Wrap(n) => Some(&n.children),
+        UiNode::Card(n) => Some(&n.children),
+        UiNode::Form(n) => Some(&n.children),
+        UiNode::Grid(n) => Some(&n.children),
+        UiNode::Center(n) => Some(&n.children),
+        UiNode::AspectRatio(n) => Some(&n.children),
+        UiNode::Resizable(n) => Some(&n.children),
+        UiNode::VisuallyHidden(n) => Some(&n.children),
+        UiNode::Layer(n) => Some(&n.children),
+        _ => None,
+    }
+}
+
+fn children_vec_mut(node: &mut UiNode) -> Option<&mut Vec<UiNode>> {
+    match node {
+        UiNode::Vstack(n) | UiNode::Hstack(n) | UiNode::Wrap(n) => Some(&mut n.children),
+        UiNode::Card(n) => Some(&mut n.children),
+        UiNode::Form(n) => Some(&mut n.children),
+        UiNode::Grid(n) => Some(&mut n.children),
+        UiNode::Center(n) => Some(&mut n.children),
+        UiNode::AspectRatio(n) => Some(&mut n.children),
+        UiNode::Resizable(n) => Some(&mut n.children),
+        UiNode::VisuallyHidden(n) => Some(&mut n.children),
+        UiNode::Layer(n) => Some(&mut n.children),
+        _ => None,
+    }
+}
+
+fn is_child_bearing_property(node: &UiNode, property: &str) -> bool {
+    match node {
+        UiNode::Vstack(_)
+        | UiNode::Hstack(_)
+        | UiNode::Wrap(_)
+        | UiNode::Card(_)
+        | UiNode::Form(_)
+        | UiNode::Grid(_)
+        | UiNode::Center(_)
+        | UiNode::AspectRatio(_)
+        | UiNode::Resizable(_)
+        | UiNode::VisuallyHidden(_)
+        | UiNode::Layer(_) => property == "children",
+        UiNode::Tooltip(_) => property == "child",
+        UiNode::EmptyState(_) => property == "action",
+        UiNode::Dialog(_) => matches!(property, "content" | "footer"),
+        UiNode::AppShell(_) => matches!(property, "header" | "sidebar" | "content" | "footer"),
+        UiNode::Popover(_) => matches!(property, "trigger" | "content"),
+        UiNode::Accordion(_) => property == "items",
+        UiNode::Field(_) => property == "child",
+        _ => false,
+    }
+}
+
+fn child_at_slot_mut<'a>(node: &'a mut UiNode, slot: &ChildSlot) -> Option<&'a mut UiNode> {
+    match (node, slot) {
+        (
+            UiNode::Vstack(n) | UiNode::Hstack(n) | UiNode::Wrap(n),
+            ChildSlot::Children(index),
+        ) => n.children.get_mut(*index),
+        (UiNode::Card(n), ChildSlot::Children(index)) => n.children.get_mut(*index),
+        (UiNode::Form(n), ChildSlot::Children(index)) => n.children.get_mut(*index),
+        (UiNode::Grid(n), ChildSlot::Children(index)) => n.children.get_mut(*index),
+        (UiNode::Center(n), ChildSlot::Children(index)) => n.children.get_mut(*index),
+        (UiNode::AspectRatio(n), ChildSlot::Children(index)) => n.children.get_mut(*index),
+        (UiNode::Resizable(n), ChildSlot::Children(index)) => n.children.get_mut(*index),
+        (UiNode::VisuallyHidden(n), ChildSlot::Children(index)) => n.children.get_mut(*index),
+        (UiNode::Layer(n), ChildSlot::Children(index)) => n.children.get_mut(*index),
+        (UiNode::Dialog(n), ChildSlot::DialogContent(index)) => n.content.get_mut(*index),
+        (UiNode::Dialog(n), ChildSlot::DialogFooter(index)) => n.footer.get_mut(*index),
+        (UiNode::Popover(n), ChildSlot::PopoverContent(index)) => n.content.get_mut(*index),
+        (UiNode::Popover(n), ChildSlot::PopoverTrigger) => Some(&mut n.trigger),
+        (
+            UiNode::Accordion(n),
+            ChildSlot::AccordionItemChild {
+                item_idx,
+                child_idx,
+            },
+        ) => n
+            .items
+            .get_mut(*item_idx)
+            .and_then(|item| item.children.get_mut(*child_idx)),
+        (UiNode::Tooltip(n), ChildSlot::TooltipChild) => Some(&mut n.child),
+        (UiNode::EmptyState(n), ChildSlot::EmptyStateAction) => n.action.as_deref_mut(),
+        (UiNode::AppShell(n), ChildSlot::AppShellHeader) => n.header.as_deref_mut(),
+        (UiNode::AppShell(n), ChildSlot::AppShellSidebar) => n.sidebar.as_deref_mut(),
+        (UiNode::AppShell(n), ChildSlot::AppShellContent) => n.content.as_deref_mut(),
+        (UiNode::AppShell(n), ChildSlot::AppShellFooter) => n.footer.as_deref_mut(),
+        (UiNode::Field(n), ChildSlot::FieldChild) => n.child.as_deref_mut(),
+        _ => None,
+    }
+}
+
+fn node_mut_at<'a>(app: &'a mut PythonAppIr, path: &NodePath) -> Option<&'a mut UiNode> {
+    let mut current = &mut app.sections.get_mut(path.section_idx)?.content;
+    for step in &path.steps {
+        current = child_at_slot_mut(current, step)?;
+    }
+    Some(current)
+}
+
+fn find_node_path(app: &PythonAppIr, id: &str) -> Option<(NodePath, usize)> {
+    fn search_node(
+        node: &UiNode,
+        id: &str,
+        steps: &mut Vec<ChildSlot>,
+        depth: usize,
+    ) -> Option<usize> {
+        if node.node_id() == Some(id) {
+            return Some(depth);
+        }
+        match node {
+            UiNode::Vstack(n) | UiNode::Hstack(n) | UiNode::Wrap(n) => {
+                for (index, child) in n.children.iter().enumerate() {
+                    steps.push(ChildSlot::Children(index));
+                    if let Some(found_depth) = search_node(child, id, steps, depth + 1) {
+                        return Some(found_depth);
+                    }
+                    steps.pop();
+                }
+            }
+            UiNode::Card(n) => {
+                for (index, child) in n.children.iter().enumerate() {
+                    steps.push(ChildSlot::Children(index));
+                    if let Some(found_depth) = search_node(child, id, steps, depth + 1) {
+                        return Some(found_depth);
+                    }
+                    steps.pop();
+                }
+            }
+            UiNode::Form(n) => {
+                for (index, child) in n.children.iter().enumerate() {
+                    steps.push(ChildSlot::Children(index));
+                    if let Some(found_depth) = search_node(child, id, steps, depth + 1) {
+                        return Some(found_depth);
+                    }
+                    steps.pop();
+                }
+            }
+            UiNode::Grid(n) => {
+                for (index, child) in n.children.iter().enumerate() {
+                    steps.push(ChildSlot::Children(index));
+                    if let Some(found_depth) = search_node(child, id, steps, depth + 1) {
+                        return Some(found_depth);
+                    }
+                    steps.pop();
+                }
+            }
+            UiNode::Center(n) => {
+                for (index, child) in n.children.iter().enumerate() {
+                    steps.push(ChildSlot::Children(index));
+                    if let Some(found_depth) = search_node(child, id, steps, depth + 1) {
+                        return Some(found_depth);
+                    }
+                    steps.pop();
+                }
+            }
+            UiNode::AspectRatio(n) => {
+                for (index, child) in n.children.iter().enumerate() {
+                    steps.push(ChildSlot::Children(index));
+                    if let Some(found_depth) = search_node(child, id, steps, depth + 1) {
+                        return Some(found_depth);
+                    }
+                    steps.pop();
+                }
+            }
+            UiNode::Resizable(n) => {
+                for (index, child) in n.children.iter().enumerate() {
+                    steps.push(ChildSlot::Children(index));
+                    if let Some(found_depth) = search_node(child, id, steps, depth + 1) {
+                        return Some(found_depth);
+                    }
+                    steps.pop();
+                }
+            }
+            UiNode::VisuallyHidden(n) => {
+                for (index, child) in n.children.iter().enumerate() {
+                    steps.push(ChildSlot::Children(index));
+                    if let Some(found_depth) = search_node(child, id, steps, depth + 1) {
+                        return Some(found_depth);
+                    }
+                    steps.pop();
+                }
+            }
+            UiNode::Layer(n) => {
+                for (index, child) in n.children.iter().enumerate() {
+                    steps.push(ChildSlot::Children(index));
+                    if let Some(found_depth) = search_node(child, id, steps, depth + 1) {
+                        return Some(found_depth);
+                    }
+                    steps.pop();
+                }
+            }
+            UiNode::Tooltip(n) => {
+                steps.push(ChildSlot::TooltipChild);
+                if let Some(found_depth) = search_node(&n.child, id, steps, depth + 1) {
+                    return Some(found_depth);
+                }
+                steps.pop();
+            }
+            UiNode::EmptyState(n) => {
+                if let Some(action) = &n.action {
+                    steps.push(ChildSlot::EmptyStateAction);
+                    if let Some(found_depth) = search_node(action, id, steps, depth + 1) {
+                        return Some(found_depth);
+                    }
+                    steps.pop();
+                }
+            }
+            UiNode::Dialog(n) => {
+                for (index, child) in n.content.iter().enumerate() {
+                    steps.push(ChildSlot::DialogContent(index));
+                    if let Some(found_depth) = search_node(child, id, steps, depth + 1) {
+                        return Some(found_depth);
+                    }
+                    steps.pop();
+                }
+                for (index, child) in n.footer.iter().enumerate() {
+                    steps.push(ChildSlot::DialogFooter(index));
+                    if let Some(found_depth) = search_node(child, id, steps, depth + 1) {
+                        return Some(found_depth);
+                    }
+                    steps.pop();
+                }
+            }
+            UiNode::AppShell(n) => {
+                for (slot, child) in [
+                    (ChildSlot::AppShellHeader, &n.header),
+                    (ChildSlot::AppShellSidebar, &n.sidebar),
+                    (ChildSlot::AppShellContent, &n.content),
+                    (ChildSlot::AppShellFooter, &n.footer),
+                ] {
+                    if let Some(child) = child {
+                        steps.push(slot);
+                        if let Some(found_depth) = search_node(child, id, steps, depth + 1) {
+                            return Some(found_depth);
+                        }
+                        steps.pop();
+                    }
+                }
+            }
+            UiNode::Popover(n) => {
+                steps.push(ChildSlot::PopoverTrigger);
+                if let Some(found_depth) = search_node(&n.trigger, id, steps, depth + 1) {
+                    return Some(found_depth);
+                }
+                steps.pop();
+                for (index, child) in n.content.iter().enumerate() {
+                    steps.push(ChildSlot::PopoverContent(index));
+                    if let Some(found_depth) = search_node(child, id, steps, depth + 1) {
+                        return Some(found_depth);
+                    }
+                    steps.pop();
+                }
+            }
+            UiNode::Accordion(n) => {
+                for (item_idx, item) in n.items.iter().enumerate() {
+                    for (child_idx, child) in item.children.iter().enumerate() {
+                        steps.push(ChildSlot::AccordionItemChild {
+                            item_idx,
+                            child_idx,
+                        });
+                        if let Some(found_depth) = search_node(child, id, steps, depth + 1) {
+                            return Some(found_depth);
+                        }
+                        steps.pop();
+                    }
+                }
+            }
+            UiNode::Field(n) => {
+                if let Some(child) = &n.child {
+                    steps.push(ChildSlot::FieldChild);
+                    if let Some(found_depth) = search_node(child, id, steps, depth + 1) {
+                        return Some(found_depth);
+                    }
+                    steps.pop();
+                }
+            }
+            _ => {}
+        }
+        None
+    }
+
+    for (section_idx, section) in app.sections.iter().enumerate() {
+        let mut steps = Vec::new();
+        if let Some(depth) = search_node(&section.content, id, &mut steps, 1) {
+            return Some((NodePath { section_idx, steps }, depth));
+        }
+    }
+    None
+}
+
+fn find_remove_target_path(app: &PythonAppIr, id: &str) -> Option<(NodePath, usize)> {
+    let (mut path, _depth) = find_node_path(app, id)?;
+    let Some(ChildSlot::Children(index)) = path.steps.pop() else {
+        return None;
+    };
+    Some((path, index))
+}
+
+#[derive(Default)]
+struct TxIndex {
+    initialized: bool,
+    live_ids: std::collections::HashSet<String>,
+    node_count: usize,
+}
+
+impl TxIndex {
+    fn ensure(&mut self, app: &PythonAppIr) {
+        if self.initialized {
+            return;
+        }
+        self.live_ids.clear();
+        self.node_count = 0;
+        app.visit_nodes(|node| {
+            self.node_count += 1;
+            if let Some(id) = node.node_id() {
+                self.live_ids.insert(id.to_owned());
+            }
+        });
+        self.initialized = true;
+    }
+}
+
+#[derive(Default)]
+struct SubtreeStats {
+    count: usize,
+    ids: Vec<String>,
+    table_ids: Vec<String>,
+    table_ptrs: Vec<usize>,
+    mesh_plot_ids: Vec<String>,
+    has_scene2d: bool,
+}
+
+impl SubtreeStats {
+    fn collect_node(&mut self, root: &UiNode) {
+        let mut stack = vec![root];
+        while let Some(node) = stack.pop() {
+            self.count += 1;
+            if let Some(id) = node.node_id() {
+                self.ids.push(id.to_owned());
+            }
+            if let UiNode::Table(table) = node {
+                if let Some(id) = table.id.as_deref().filter(|s| !s.is_empty()) {
+                    self.table_ids.push(id.to_owned());
+                } else {
+                    self.table_ptrs.push(std::ptr::from_ref(table) as usize);
+                }
+            }
+            if let UiNode::MeshPlot(plot) = node {
+                self.mesh_plot_ids.push(plot.id.clone());
+            }
+            if matches!(node, UiNode::Scene2D(_)) {
+                self.has_scene2d = true;
+            }
+            node.push_children(&mut stack);
+        }
+    }
+
+    fn collect_slot(&mut self, node: &UiNode, property: &str) {
+        match (node, property) {
+            (
+                UiNode::Vstack(n)
+                | UiNode::Hstack(n)
+                | UiNode::Wrap(n),
+                "children",
+            ) => {
+                for child in &n.children {
+                    self.collect_node(child);
+                }
+            }
+            (UiNode::Card(n), "children") => {
+                for child in &n.children {
+                    self.collect_node(child);
+                }
+            }
+            (UiNode::Form(n), "children") => {
+                for child in &n.children {
+                    self.collect_node(child);
+                }
+            }
+            (UiNode::Grid(n), "children") => {
+                for child in &n.children {
+                    self.collect_node(child);
+                }
+            }
+            (UiNode::Center(n), "children") => {
+                for child in &n.children {
+                    self.collect_node(child);
+                }
+            }
+            (UiNode::AspectRatio(n), "children") => {
+                for child in &n.children {
+                    self.collect_node(child);
+                }
+            }
+            (UiNode::Resizable(n), "children") => {
+                for child in &n.children {
+                    self.collect_node(child);
+                }
+            }
+            (UiNode::VisuallyHidden(n), "children") => {
+                for child in &n.children {
+                    self.collect_node(child);
+                }
+            }
+            (UiNode::Layer(n), "children") => {
+                for child in &n.children {
+                    self.collect_node(child);
+                }
+            }
+            (UiNode::Tooltip(n), "child") => self.collect_node(&n.child),
+            (UiNode::EmptyState(n), "action") => {
+                if let Some(action) = &n.action {
+                    self.collect_node(action);
+                }
+            }
+            (UiNode::Dialog(n), "content") => {
+                for child in &n.content {
+                    self.collect_node(child);
+                }
+            }
+            (UiNode::Dialog(n), "footer") => {
+                for child in &n.footer {
+                    self.collect_node(child);
+                }
+            }
+            (UiNode::AppShell(n), "header") => {
+                if let Some(header) = &n.header {
+                    self.collect_node(header);
+                }
+            }
+            (UiNode::AppShell(n), "sidebar") => {
+                if let Some(sidebar) = &n.sidebar {
+                    self.collect_node(sidebar);
+                }
+            }
+            (UiNode::AppShell(n), "content") => {
+                if let Some(content) = &n.content {
+                    self.collect_node(content);
+                }
+            }
+            (UiNode::AppShell(n), "footer") => {
+                if let Some(footer) = &n.footer {
+                    self.collect_node(footer);
+                }
+            }
+            (UiNode::Popover(n), "trigger") => self.collect_node(&n.trigger),
+            (UiNode::Popover(n), "content") => {
+                for child in &n.content {
+                    self.collect_node(child);
+                }
+            }
+            (UiNode::Accordion(n), "items") => {
+                for item in &n.items {
+                    for child in &item.children {
+                        self.collect_node(child);
+                    }
+                }
+            }
+            (UiNode::Field(n), "child") => {
+                if let Some(child) = &n.child {
+                    self.collect_node(child);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn collect_direct_anon_table_ptrs(nodes: &[UiNode], out: &mut Vec<usize>) {
+    for node in nodes {
+        if let UiNode::Table(table) = node
+            && table.id.as_deref().is_none_or(str::is_empty)
+        {
+            out.push(std::ptr::from_ref(table) as usize);
+        }
+    }
+}
+
+fn collect_slot_direct_anon_ptrs(node: &UiNode, property: &str, out: &mut Vec<usize>) {
+    match (node, property) {
+        (UiNode::Dialog(n), "content") => collect_direct_anon_table_ptrs(&n.content, out),
+        (UiNode::Dialog(n), "footer") => collect_direct_anon_table_ptrs(&n.footer, out),
+        (UiNode::Popover(n), "content") => collect_direct_anon_table_ptrs(&n.content, out),
+        (UiNode::Accordion(n), "items") => {
+            for item in &n.items {
+                collect_direct_anon_table_ptrs(&item.children, out);
+            }
+        }
+        (_, "children") => {
+            if let Some(children) = children_vec(node) {
+                collect_direct_anon_table_ptrs(children, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn validate_slot_children_at_depth(
+    node: &UiNode,
+    property: &str,
+    parent_depth: usize,
+    base_count: usize,
+) -> Result<(), UiIrError> {
+    let _scope = SubtreeValidateScope::enter(parent_depth, base_count);
+    match (node, property) {
+        (
+            UiNode::Vstack(n) | UiNode::Hstack(n) | UiNode::Wrap(n),
+            "children",
+        ) => {
+            for child in &n.children {
+                child.validate()?;
+            }
+        }
+        (UiNode::Card(n), "children") => {
+            for child in &n.children {
+                child.validate()?;
+            }
+        }
+        (UiNode::Form(n), "children") => {
+            for child in &n.children {
+                child.validate()?;
+            }
+        }
+        (UiNode::Grid(n), "children") => {
+            for child in &n.children {
+                child.validate()?;
+            }
+        }
+        (UiNode::Center(n), "children") => {
+            for child in &n.children {
+                child.validate()?;
+            }
+        }
+        (UiNode::AspectRatio(n), "children") => {
+            for child in &n.children {
+                child.validate()?;
+            }
+        }
+        (UiNode::Resizable(n), "children") => {
+            for child in &n.children {
+                child.validate()?;
+            }
+        }
+        (UiNode::VisuallyHidden(n), "children") => {
+            for child in &n.children {
+                child.validate()?;
+            }
+        }
+        (UiNode::Layer(n), "children") => {
+            for child in &n.children {
+                child.validate()?;
+            }
+        }
+        (UiNode::Tooltip(n), "child") => n.child.validate()?,
+        (UiNode::EmptyState(n), "action") => {
+            if let Some(action) = &n.action {
+                action.validate()?;
+            }
+        }
+        (UiNode::Dialog(n), "content") => {
+            for child in &n.content {
+                child.validate()?;
+            }
+        }
+        (UiNode::Dialog(n), "footer") => {
+            for child in &n.footer {
+                child.validate()?;
+            }
+        }
+        (UiNode::AppShell(n), "header") => {
+            if let Some(header) = &n.header {
+                header.validate()?;
+            }
+        }
+        (UiNode::AppShell(n), "sidebar") => {
+            if let Some(sidebar) = &n.sidebar {
+                sidebar.validate()?;
+            }
+        }
+        (UiNode::AppShell(n), "content") => {
+            if let Some(content) = &n.content {
+                content.validate()?;
+            }
+        }
+        (UiNode::AppShell(n), "footer") => {
+            if let Some(footer) = &n.footer {
+                footer.validate()?;
+            }
+        }
+        (UiNode::Popover(n), "trigger") => n.trigger.validate()?,
+        (UiNode::Popover(n), "content") => {
+            for child in &n.content {
+                child.validate()?;
+            }
+        }
+        (UiNode::Accordion(n), "items") => {
+            for item in &n.items {
+                for child in &item.children {
+                    child.validate()?;
+                }
+            }
+        }
+        (UiNode::Field(n), "child") => {
+            if let Some(child) = &n.child {
+                child.validate()?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+impl UiNode {
+    fn validate_shallow(&self, depth: usize) -> Result<(), UiIrError> {
+        if depth > MAX_UI_NODE_DEPTH {
+            return Err(UiIrError::InvalidPatch {
+                message: format!(
+                    "UI tree exceeds maximum of {MAX_UI_NODE_DEPTH} nesting levels / {MAX_UI_NODES} nodes"
+                ),
+            });
+        }
+        match self {
+            Self::Vstack(_)
+            | Self::Hstack(_)
+            | Self::Wrap(_)
+            | Self::Card(_)
+            | Self::Center(_)
+            | Self::VisuallyHidden(_)
+            | Self::Layer(_) => Ok(()),
+            Self::Grid(node) => node.validate_self(),
+            Self::AspectRatio(node) => node.validate_self(),
+            Self::Resizable(node) => node.validate_self(),
+            Self::Form(node) => node.validate_self(),
+            Self::Tooltip(node) => node.validate_self(),
+            Self::EmptyState(node) => node.validate_self(),
+            Self::Dialog(node) => node.validate_self(),
+            Self::AppShell(node) => node.validate_self(),
+            Self::Popover(node) => node.validate_self(),
+            Self::Accordion(node) => node.validate_self(),
+            Self::Field(_) => Ok(()),
+            _ => self.validate_inner(),
+        }
+    }
+}
+
+fn validate_ancestor_forms(app: &PythonAppIr, path: &NodePath) -> Result<(), UiIrError> {
+    let Some(section) = app.sections.get(path.section_idx) else {
+        return Ok(());
+    };
+    let mut current = &section.content;
+    if let UiNode::Form(form) = current {
+        form.validate_self()?;
+    }
+    for step in &path.steps {
+        current = match (current, step) {
+            (
+                UiNode::Vstack(n) | UiNode::Hstack(n) | UiNode::Wrap(n),
+                ChildSlot::Children(i),
+            ) => match n.children.get(*i) {
+                Some(child) => child,
+                None => return Ok(()),
+            },
+            (UiNode::Card(n), ChildSlot::Children(i)) => match n.children.get(*i) {
+                Some(child) => child,
+                None => return Ok(()),
+            },
+            (UiNode::Form(n), ChildSlot::Children(i)) => match n.children.get(*i) {
+                Some(child) => child,
+                None => return Ok(()),
+            },
+            (UiNode::Grid(n), ChildSlot::Children(i)) => match n.children.get(*i) {
+                Some(child) => child,
+                None => return Ok(()),
+            },
+            (UiNode::Center(n), ChildSlot::Children(i)) => match n.children.get(*i) {
+                Some(child) => child,
+                None => return Ok(()),
+            },
+            (UiNode::AspectRatio(n), ChildSlot::Children(i)) => match n.children.get(*i) {
+                Some(child) => child,
+                None => return Ok(()),
+            },
+            (UiNode::Resizable(n), ChildSlot::Children(i)) => match n.children.get(*i) {
+                Some(child) => child,
+                None => return Ok(()),
+            },
+            (UiNode::VisuallyHidden(n), ChildSlot::Children(i)) => match n.children.get(*i) {
+                Some(child) => child,
+                None => return Ok(()),
+            },
+            (UiNode::Layer(n), ChildSlot::Children(i)) => match n.children.get(*i) {
+                Some(child) => child,
+                None => return Ok(()),
+            },
+            (UiNode::Dialog(n), ChildSlot::DialogContent(i)) => match n.content.get(*i) {
+                Some(child) => child,
+                None => return Ok(()),
+            },
+            (UiNode::Dialog(n), ChildSlot::DialogFooter(i)) => match n.footer.get(*i) {
+                Some(child) => child,
+                None => return Ok(()),
+            },
+            (UiNode::Popover(n), ChildSlot::PopoverContent(i)) => match n.content.get(*i) {
+                Some(child) => child,
+                None => return Ok(()),
+            },
+            (UiNode::Popover(n), ChildSlot::PopoverTrigger) => &n.trigger,
+            (
+                UiNode::Accordion(n),
+                ChildSlot::AccordionItemChild {
+                    item_idx,
+                    child_idx,
+                },
+            ) => match n
+                .items
+                .get(*item_idx)
+                .and_then(|item| item.children.get(*child_idx))
+            {
+                Some(child) => child,
+                None => return Ok(()),
+            },
+            (UiNode::Tooltip(n), ChildSlot::TooltipChild) => &n.child,
+            (UiNode::EmptyState(n), ChildSlot::EmptyStateAction) => match n.action.as_deref() {
+                Some(child) => child,
+                None => return Ok(()),
+            },
+            (UiNode::AppShell(n), ChildSlot::AppShellHeader) => match n.header.as_deref() {
+                Some(child) => child,
+                None => return Ok(()),
+            },
+            (UiNode::AppShell(n), ChildSlot::AppShellSidebar) => match n.sidebar.as_deref() {
+                Some(child) => child,
+                None => return Ok(()),
+            },
+            (UiNode::AppShell(n), ChildSlot::AppShellContent) => match n.content.as_deref() {
+                Some(child) => child,
+                None => return Ok(()),
+            },
+            (UiNode::AppShell(n), ChildSlot::AppShellFooter) => match n.footer.as_deref() {
+                Some(child) => child,
+                None => return Ok(()),
+            },
+            (UiNode::Field(n), ChildSlot::FieldChild) => match n.child.as_deref() {
+                Some(child) => child,
+                None => return Ok(()),
+            },
+            _ => return Ok(()),
+        };
+        if let UiNode::Form(form) = current {
+            form.validate_self()?;
+        }
+    }
+    Ok(())
+}
+
+fn check_new_ids_unique(
+    live_ids: &std::collections::HashSet<String>,
+    removed_ids: &[String],
+    added_ids: &[String],
+) -> Result<(), UiIrError> {
+    let mut seen_added = std::collections::HashSet::with_capacity(added_ids.len());
+    for id in added_ids {
+        if !seen_added.insert(id.as_str()) {
+            return Err(UiIrError::InvalidPatch {
+                message: format!("duplicate id '{id}' in UI tree"),
+            });
+        }
+        if live_ids.contains(id.as_str()) && !removed_ids.iter().any(|removed| removed == id) {
+            return Err(UiIrError::InvalidPatch {
+                message: format!("duplicate id '{id}' in UI tree"),
+            });
+        }
+    }
+    Ok(())
+}
+
+fn apply_single_incremental_op(
+    app: &mut PythonAppIr,
+    op: &crate::session::PatchOp,
+    tx: &mut TxIndex,
+    undo: &mut PatchUndoLog,
+    report: &mut IncrementalPatchReport,
+) -> Result<(), UiIrError> {
+    use crate::session::PatchOp;
+    match op {
+        PatchOp::Set {
+            id,
+            property,
+            value,
+        } => {
+            let Some((path, depth)) = find_node_path(app, id) else {
+                return Err(UiIrError::UnknownNodeId { id: id.clone() });
+            };
+            let target_is_child_bearing_or_kind = {
+                let target = node_mut_at(app, &path)
+                    .ok_or_else(|| UiIrError::UnknownNodeId { id: id.clone() })?;
+                property == "kind" || is_child_bearing_property(target, property)
+            };
+            if property == "id" || target_is_child_bearing_or_kind {
+                tx.ensure(app);
+            }
+            if target_is_child_bearing_or_kind {
+                let (old_stats, prev_node, next_node) = {
+                    let target = node_mut_at(app, &path)
+                        .ok_or_else(|| UiIrError::UnknownNodeId { id: id.clone() })?;
+                    let mut old_stats = SubtreeStats::default();
+                    if property == "kind" {
+                        old_stats.collect_node(target);
+                        if let Some(children) = children_vec(target) {
+                            collect_direct_anon_table_ptrs(children, &mut report.touched_table_ptrs);
+                        }
+                    } else {
+                        old_stats.collect_slot(target, property);
+                        collect_slot_direct_anon_ptrs(target, property, &mut report.touched_table_ptrs);
+                    }
+                    let mut serialized =
+                        serde_json::to_value(&*target).map_err(|error| UiIrError::InvalidPatch {
+                            message: error.to_string(),
+                        })?;
+                    let object =
+                        serialized
+                            .as_object_mut()
+                            .ok_or_else(|| UiIrError::InvalidPatch {
+                                message: "node is not an object".into(),
+                            })?;
+                    if !object.contains_key(property) {
+                        return Err(UiIrError::InvalidPatch {
+                            message: format!("unknown property {property:?} for node {id:?}"),
+                        });
+                    }
+                    object.insert(property.clone(), value.clone());
+                    let next_node: UiNode =
+                        serde_json::from_value(serialized).map_err(|error| {
+                            UiIrError::InvalidPatch {
+                                message: error.to_string(),
+                            }
+                        })?;
+                    let prev_node = target.clone();
+                    (old_stats, prev_node, next_node)
+                };
+
+                let mut new_stats = SubtreeStats::default();
+                if property == "kind" {
+                    new_stats.collect_node(&next_node);
+                    let base_count = tx.node_count.saturating_sub(old_stats.count);
+                    let _scope = SubtreeValidateScope::enter(depth.saturating_sub(1), base_count);
+                    next_node.validate()?;
+                } else {
+                    new_stats.collect_slot(&next_node, property);
+                    let base_count = tx.node_count.saturating_sub(old_stats.count);
+                    validate_slot_children_at_depth(&next_node, property, depth, base_count)?;
+                    next_node.validate_shallow(depth)?;
+                }
+
+                let next_count = tx
+                    .node_count
+                    .saturating_sub(old_stats.count)
+                    .saturating_add(new_stats.count);
+                if next_count > MAX_UI_NODES {
+                    return Err(UiIrError::InvalidPatch {
+                        message: format!(
+                            "UI tree exceeds maximum of {MAX_UI_NODE_DEPTH} nesting levels / {MAX_UI_NODES} nodes"
+                        ),
+                    });
+                }
+                check_new_ids_unique(&tx.live_ids, &old_stats.ids, &new_stats.ids)?;
+
+                if let Some(target) = node_mut_at(app, &path) {
+                    *target = next_node;
+                }
+                if let Err(error) = validate_ancestor_forms(app, &path) {
+                    if let Some(target) = node_mut_at(app, &path) {
+                        *target = prev_node;
+                    }
+                    return Err(error);
+                }
+
+                for removed_id in &old_stats.ids {
+                    tx.live_ids.remove(removed_id);
+                }
+                for added_id in &new_stats.ids {
+                    tx.live_ids.insert(added_id.clone());
+                }
+                tx.node_count = next_count;
+                report.removed_ids.extend(old_stats.ids);
+                report.touched_table_ids.extend(old_stats.table_ids);
+                report.touched_table_ids.extend(new_stats.table_ids);
+                report.touched_table_ptrs.extend(old_stats.table_ptrs);
+                if !old_stats.mesh_plot_ids.is_empty() || !new_stats.mesh_plot_ids.is_empty() {
+                    report.mesh_plots_changed = true;
+                }
+                report.touched_mesh_plots.extend(new_stats.mesh_plot_ids);
+                if old_stats.has_scene2d || new_stats.has_scene2d {
+                    report.scene2d_ids_changed = true;
+                }
+                report.structural_mutation = true;
+                report.has_structural_insert = true;
+                undo.entries.push(PatchUndo::RestoreNode { path, prev_node });
+                Ok(())
+            } else {
+                let target = node_mut_at(app, &path)
+                    .ok_or_else(|| UiIrError::UnknownNodeId { id: id.clone() })?;
+                let saved_children = take_children_shallow(target);
+                let prev_shallow = target.clone();
+                let serialized_res = serde_json::to_value(&*target);
+                let serialized = match serialized_res {
+                    Ok(value) => value,
+                    Err(error) => {
+                        restore_children_shallow(target, saved_children);
+                        return Err(UiIrError::InvalidPatch {
+                            message: error.to_string(),
+                        });
+                    }
+                };
+                let Value::Object(mut obj) = serialized else {
+                    restore_children_shallow(target, saved_children);
+                    return Err(UiIrError::InvalidPatch {
+                        message: "node is not an object".into(),
+                    });
+                };
+                if !obj.contains_key(property) {
+                    restore_children_shallow(target, saved_children);
+                    return Err(UiIrError::InvalidPatch {
+                        message: format!("unknown property {property:?} for node {id:?}"),
+                    });
+                }
+                obj.insert(property.clone(), value.clone());
+                let mut next_node: UiNode = match serde_json::from_value(Value::Object(obj)) {
+                    Ok(node) => node,
+                    Err(error) => {
+                        restore_children_shallow(target, saved_children);
+                        return Err(UiIrError::InvalidPatch {
+                            message: error.to_string(),
+                        });
+                    }
+                };
+                let old_id = prev_shallow.node_id().map(str::to_owned);
+                let new_id = next_node.node_id().map(str::to_owned);
+                if property == "id"
+                    && new_id != old_id
+                    && let Some(ref candidate) = new_id
+                    && tx.live_ids.contains(candidate.as_str())
+                {
+                    restore_children_shallow(target, saved_children);
+                    return Err(UiIrError::InvalidPatch {
+                        message: format!("duplicate id '{candidate}' in UI tree"),
+                    });
+                }
+                restore_children_shallow(&mut next_node, saved_children);
+                if let Err(error) = next_node.validate_shallow(depth) {
+                    let saved = take_children_shallow(&mut next_node);
+                    restore_children_shallow(target, saved);
+                    return Err(error);
+                }
+                *target = next_node;
+                if property == "id"
+                    && old_id != new_id
+                    && let Err(error) = validate_ancestor_forms(app, &path)
+                {
+                    if let Some(target) = node_mut_at(app, &path) {
+                        let saved = take_children_shallow(target);
+                        *target = prev_shallow;
+                        restore_children_shallow(target, saved);
+                    }
+                    return Err(error);
+                }
+
+                if property == "id" && old_id != new_id {
+                    if let Some(old) = old_id.as_ref() {
+                        tx.live_ids.remove(old.as_str());
+                        report.removed_ids.push(old.clone());
+                    }
+                    if let Some(new) = new_id.as_ref() {
+                        tx.live_ids.insert(new.clone());
+                    }
+                    report.structural_mutation = true;
+                }
+                if let Some(target) = node_mut_at(app, &path) {
+                    match target {
+                        UiNode::Table(table) => {
+                            if let Some(tid) = table.id.as_deref().filter(|s| !s.is_empty()) {
+                                report.touched_table_ids.push(tid.to_owned());
+                            } else {
+                                report
+                                    .touched_table_ptrs
+                                    .push(std::ptr::from_ref(table) as usize);
+                            }
+                            if property == "id"
+                                && let UiNode::Table(old_table) = &prev_shallow
+                            {
+                                if let Some(old_tid) =
+                                    old_table.id.as_deref().filter(|s| !s.is_empty())
+                                {
+                                    report.touched_table_ids.push(old_tid.to_owned());
+                                } else {
+                                    report
+                                        .touched_table_ptrs
+                                        .push(std::ptr::from_ref(table) as usize);
+                                }
+                            }
+                        }
+                        UiNode::MeshPlot(plot) => {
+                            report.touched_mesh_plots.push(plot.id.clone());
+                            if property == "id" || property == "spec" {
+                                report.mesh_plots_changed = true;
+                            }
+                        }
+                        UiNode::Scene2D(_) if property == "id" => {
+                            report.scene2d_ids_changed = true;
+                        }
+                        _ => {}
+                    }
+                }
+                undo.entries.push(PatchUndo::RestoreShallowNode {
+                    path,
+                    prev_shallow,
+                });
+                Ok(())
+            }
+        }
+        PatchOp::Replace { id, node } => {
+            tx.ensure(app);
+            let Some((path, depth)) = find_node_path(app, id) else {
+                return Err(UiIrError::UnknownNodeId { id: id.clone() });
+            };
+            if node.get("kind").is_none() {
+                return Err(UiIrError::InvalidPatch {
+                    message: "replacement node needs a kind".into(),
+                });
+            }
+            let replacement: UiNode =
+                serde_json::from_value(node.clone()).map_err(|error| UiIrError::InvalidPatch {
+                    message: error.to_string(),
+                })?;
+            let old_stats = {
+                let target = node_mut_at(app, &path)
+                    .ok_or_else(|| UiIrError::UnknownNodeId { id: id.clone() })?;
+                let mut stats = SubtreeStats::default();
+                stats.collect_node(target);
+                stats
+            };
+            let base_count = tx.node_count.saturating_sub(old_stats.count);
+            let validated = {
+                let _scope = SubtreeValidateScope::enter(depth.saturating_sub(1), base_count);
+                replacement.validate()
+            };
+            validated?;
+            let mut new_stats = SubtreeStats::default();
+            new_stats.collect_node(&replacement);
+            let next_count = base_count.saturating_add(new_stats.count);
+            if next_count > MAX_UI_NODES {
+                return Err(UiIrError::InvalidPatch {
+                    message: format!(
+                        "UI tree exceeds maximum of {MAX_UI_NODE_DEPTH} nesting levels / {MAX_UI_NODES} nodes"
+                    ),
+                });
+            }
+            check_new_ids_unique(&tx.live_ids, &old_stats.ids, &new_stats.ids)?;
+
+            let prev_node = {
+                let target = node_mut_at(app, &path)
+                    .ok_or_else(|| UiIrError::UnknownNodeId { id: id.clone() })?;
+                std::mem::replace(target, replacement)
+            };
+            if let Err(error) = validate_ancestor_forms(app, &path) {
+                if let Some(target) = node_mut_at(app, &path) {
+                    *target = prev_node;
+                }
+                return Err(error);
+            }
+
+            for removed_id in &old_stats.ids {
+                tx.live_ids.remove(removed_id);
+            }
+            for added_id in &new_stats.ids {
+                tx.live_ids.insert(added_id.clone());
+            }
+            tx.node_count = next_count;
+            report.removed_ids.extend(old_stats.ids);
+            report.touched_table_ids.extend(old_stats.table_ids);
+            report.touched_table_ids.extend(new_stats.table_ids);
+            report.touched_table_ptrs.extend(old_stats.table_ptrs);
+            if !old_stats.mesh_plot_ids.is_empty() || !new_stats.mesh_plot_ids.is_empty() {
+                report.mesh_plots_changed = true;
+            }
+            report.touched_mesh_plots.extend(new_stats.mesh_plot_ids);
+            if old_stats.has_scene2d || new_stats.has_scene2d {
+                report.scene2d_ids_changed = true;
+            }
+            report.structural_mutation = true;
+            report.has_structural_insert = true;
+            undo.entries.push(PatchUndo::RestoreNode { path, prev_node });
+            Ok(())
+        }
+        PatchOp::Insert {
+            parent_id,
+            index,
+            node,
+        } => {
+            tx.ensure(app);
+            let Some((parent_path, parent_depth)) = find_node_path(app, parent_id) else {
+                return Err(UiIrError::UnknownNodeId {
+                    id: parent_id.clone(),
+                });
+            };
+            if node.get("kind").is_none() {
+                return Err(UiIrError::InvalidPatch {
+                    message: "inserted node needs a kind".into(),
+                });
+            }
+            {
+                let parent = node_mut_at(app, &parent_path).ok_or_else(|| {
+                    UiIrError::UnknownNodeId {
+                        id: parent_id.clone(),
+                    }
+                })?;
+                let children = children_vec(parent).ok_or_else(|| UiIrError::InvalidPatch {
+                    message: format!("node {parent_id:?} cannot contain children"),
+                })?;
+                if *index > children.len() {
+                    return Err(UiIrError::InvalidPatch {
+                        message: "insert index is out of bounds".into(),
+                    });
+                }
+            }
+            let inserted: UiNode =
+                serde_json::from_value(node.clone()).map_err(|error| UiIrError::InvalidPatch {
+                    message: error.to_string(),
+                })?;
+            let validated = {
+                let _scope = SubtreeValidateScope::enter(parent_depth, tx.node_count);
+                inserted.validate()
+            };
+            validated?;
+            let mut new_stats = SubtreeStats::default();
+            new_stats.collect_node(&inserted);
+            let next_count = tx.node_count.saturating_add(new_stats.count);
+            if next_count > MAX_UI_NODES {
+                return Err(UiIrError::InvalidPatch {
+                    message: format!(
+                        "UI tree exceeds maximum of {MAX_UI_NODE_DEPTH} nesting levels / {MAX_UI_NODES} nodes"
+                    ),
+                });
+            }
+            check_new_ids_unique(&tx.live_ids, &[], &new_stats.ids)?;
+
+            let parent = node_mut_at(app, &parent_path).ok_or_else(|| {
+                UiIrError::UnknownNodeId {
+                    id: parent_id.clone(),
+                }
+            })?;
+            let children = children_vec_mut(parent).ok_or_else(|| UiIrError::InvalidPatch {
+                message: format!("node {parent_id:?} cannot contain children"),
+            })?;
+            collect_direct_anon_table_ptrs(children, &mut report.touched_table_ptrs);
+            children.insert(*index, inserted);
+
+            for added_id in &new_stats.ids {
+                tx.live_ids.insert(added_id.clone());
+            }
+            tx.node_count = next_count;
+            report.touched_table_ids.extend(new_stats.table_ids);
+            if !new_stats.mesh_plot_ids.is_empty() {
+                report.mesh_plots_changed = true;
+            }
+            report.touched_mesh_plots.extend(new_stats.mesh_plot_ids);
+            if new_stats.has_scene2d {
+                report.scene2d_ids_changed = true;
+            }
+            report.structural_mutation = true;
+            report.has_structural_insert = true;
+            undo.entries.push(PatchUndo::RemoveInserted {
+                parent_path,
+                index: *index,
+            });
+            Ok(())
+        }
+        PatchOp::Remove { id } => {
+            tx.ensure(app);
+            let Some((parent_path, index)) = find_remove_target_path(app, id) else {
+                return Err(UiIrError::UnknownNodeId { id: id.clone() });
+            };
+            let removed = {
+                let parent = node_mut_at(app, &parent_path)
+                    .ok_or_else(|| UiIrError::UnknownNodeId { id: id.clone() })?;
+                let children = children_vec_mut(parent)
+                    .ok_or_else(|| UiIrError::UnknownNodeId { id: id.clone() })?;
+                collect_direct_anon_table_ptrs(children, &mut report.touched_table_ptrs);
+                children.remove(index)
+            };
+            if let Err(error) = validate_ancestor_forms(app, &parent_path) {
+                if let Some(parent) = node_mut_at(app, &parent_path)
+                    && let Some(children) = children_vec_mut(parent)
+                {
+                    children.insert(index, removed);
+                }
+                return Err(error);
+            }
+            let mut old_stats = SubtreeStats::default();
+            old_stats.collect_node(&removed);
+            for removed_id in &old_stats.ids {
+                tx.live_ids.remove(removed_id);
+            }
+            tx.node_count = tx.node_count.saturating_sub(old_stats.count);
+            report.removed_ids.extend(old_stats.ids);
+            report.touched_table_ids.extend(old_stats.table_ids);
+            report.touched_table_ptrs.extend(old_stats.table_ptrs);
+            if !old_stats.mesh_plot_ids.is_empty() {
+                report.mesh_plots_changed = true;
+            }
+            if old_stats.has_scene2d {
+                report.scene2d_ids_changed = true;
+            }
+            report.structural_mutation = true;
+            undo.entries.push(PatchUndo::RestoreRemoved {
+                parent_path,
+                index,
+                node: removed,
+            });
+            Ok(())
+        }
+        PatchOp::Reorder {
+            parent_id,
+            child_ids,
+        } => {
+            let Some((parent_path, _depth)) = find_node_path(app, parent_id) else {
+                return Err(UiIrError::UnknownNodeId {
+                    id: parent_id.clone(),
+                });
+            };
+            let parent = node_mut_at(app, &parent_path).ok_or_else(|| {
+                UiIrError::UnknownNodeId {
+                    id: parent_id.clone(),
+                }
+            })?;
+            let children = children_vec_mut(parent).ok_or_else(|| UiIrError::InvalidPatch {
+                message: format!("node {parent_id:?} cannot contain children"),
+            })?;
+            if children.len() != child_ids.len() {
+                return Err(UiIrError::InvalidPatch {
+                    message: "reorder must name every child exactly once".into(),
+                });
+            }
+            let mut used = vec![false; children.len()];
+            let mut permutation = Vec::with_capacity(children.len());
+            for id in child_ids {
+                let Some(index) = children
+                    .iter()
+                    .enumerate()
+                    .position(|(idx, child)| !used[idx] && child.node_id() == Some(id.as_str()))
+                else {
+                    return Err(UiIrError::UnknownNodeId { id: id.clone() });
+                };
+                used[index] = true;
+                permutation.push(index);
+            }
+            collect_direct_anon_table_ptrs(children, &mut report.touched_table_ptrs);
+            let mut prev_indices = vec![0_usize; children.len()];
+            for (new_idx, &old_idx) in permutation.iter().enumerate() {
+                prev_indices[old_idx] = new_idx;
+            }
+            let mut staged: Vec<Option<UiNode>> = children.drain(..).map(Some).collect();
+            for &src_idx in &permutation {
+                if let Some(child) = staged[src_idx].take() {
+                    children.push(child);
+                }
+            }
+            report.structural_mutation = true;
+            undo.entries.push(PatchUndo::RestoreOrder {
+                parent_path,
+                prev_indices,
+            });
+            Ok(())
+        }
+        PatchOp::Scene2DReplace { id, scene } => {
+            let Some((path, _depth)) = find_node_path(app, id) else {
+                return Err(UiIrError::UnknownNodeId { id: id.clone() });
+            };
+            let target = node_mut_at(app, &path)
+                .ok_or_else(|| UiIrError::UnknownNodeId { id: id.clone() })?;
+            let UiNode::Scene2D(widget) = target else {
+                return Err(UiIrError::InvalidPatch {
+                    message: format!("node {id:?} is not a scene2d surface"),
+                });
+            };
+            widget
+                .scene
+                .validate()
+                .and_then(|()| scene.validate())
+                .map_err(|error| UiIrError::InvalidPatch {
+                    message: error.to_string(),
+                })?;
+            if scene.revision <= widget.scene.revision {
+                return Err(UiIrError::InvalidPatch {
+                    message: crate::scene2d::Scene2DError::StaleRevision {
+                        received: scene.revision,
+                        current: widget.scene.revision,
+                    }
+                    .to_string(),
+                });
+            }
+            let prev_scene = std::mem::replace(&mut widget.scene, scene.clone());
+            undo.entries
+                .push(PatchUndo::RestoreScene2D { path, prev_scene });
+            Ok(())
+        }
+        PatchOp::Scene2DPatch { id, patch } => {
+            let Some((path, _depth)) = find_node_path(app, id) else {
+                return Err(UiIrError::UnknownNodeId { id: id.clone() });
+            };
+            let target = node_mut_at(app, &path)
+                .ok_or_else(|| UiIrError::UnknownNodeId { id: id.clone() })?;
+            let UiNode::Scene2D(widget) = target else {
+                return Err(UiIrError::InvalidPatch {
+                    message: format!("node {id:?} is not a scene2d surface"),
+                });
+            };
+            let prev_scene = widget.scene.clone();
+            let mut cache = Scene2DCache::default();
+            cache
+                .replace(std::mem::replace(
+                    &mut widget.scene,
+                    Scene2DScene {
+                        version: prev_scene.version,
+                        revision: prev_scene.revision,
+                        semantic: prev_scene.semantic.clone(),
+                        background: prev_scene.background,
+                        view_box: prev_scene.view_box,
+                        grid: prev_scene.grid.clone(),
+                        nodes: Vec::new(),
+                        input: prev_scene.input,
+                    },
+                ))
+                .map_err(|error| UiIrError::InvalidPatch {
+                    message: error.to_string(),
+                })?;
+            if let Err(error) = cache.apply_patch(patch) {
+                widget.scene = prev_scene;
+                return Err(UiIrError::InvalidPatch {
+                    message: error.to_string(),
+                });
+            }
+            let next_scene = cache
+                .scene()
+                .cloned()
+                .ok_or_else(|| UiIrError::InvalidPatch {
+                    message: "scene2d cache lost its committed snapshot".into(),
+                })?;
+            widget.scene = next_scene;
+            undo.entries
+                .push(PatchUndo::RestoreScene2D { path, prev_scene });
+            Ok(())
+        }
+        PatchOp::ReplaceMeshGeometry {
+            plot_id, geometry, ..
+        } => mutate_mesh_plot_spec(app, plot_id, undo, report, |spec| {
+            spec.insert("geometry".into(), geometry.clone());
+            Ok(())
+        }),
+        PatchOp::ReplaceMeshField { plot_id, field, .. } => {
+            mutate_mesh_plot_spec(app, plot_id, undo, report, |spec| {
+                spec.insert("field".into(), field.clone());
+                Ok(())
+            })
+        }
+        PatchOp::SetMeshPlotProp {
+            plot_id,
+            property,
+            value,
+            ..
+        } => mutate_mesh_plot_spec(app, plot_id, undo, report, |spec| {
+            if !matches!(
+                property.as_str(),
+                "view"
+                    | "mode"
+                    | "color_scale"
+                    | "color_range"
+                    | "wireframe"
+                    | "title"
+                    | "width"
+                    | "height"
+                    | "selection"
+                    | "camera"
+                    | "viewport"
+                    | "contour_levels"
+                    | "equal_aspect"
+                    | "axes"
+                    | "missing_value_policy"
+                    | "revolve"
+                    | "interactions"
+            ) {
+                return Err(UiIrError::InvalidPatch {
+                    message: format!("unknown mesh_plot property {property:?}"),
+                });
+            }
+            spec.insert(property.clone(), value.clone());
+            Ok(())
+        }),
+        PatchOp::SetMeshPlotSelection {
+            plot_id, selection, ..
+        } => mutate_mesh_plot_spec(app, plot_id, undo, report, |spec| {
+            spec.insert("selection".into(), selection.clone());
+            Ok(())
+        }),
+        PatchOp::ClearMeshPlotSelection { plot_id, .. } => {
+            mutate_mesh_plot_spec(app, plot_id, undo, report, |spec| {
+                spec.remove("selection");
+                Ok(())
+            })
+        }
+        PatchOp::SetMeshPlotCamera {
+            plot_id, camera, ..
+        } => mutate_mesh_plot_spec(app, plot_id, undo, report, |spec| {
+            spec.insert("camera".into(), camera.clone());
+            Ok(())
+        }),
+        PatchOp::ResetMeshPlotCamera { plot_id, .. } => {
+            mutate_mesh_plot_spec(app, plot_id, undo, report, |spec| {
+                spec.remove("camera");
+                Ok(())
+            })
+        }
+        PatchOp::SetMeshPlotViewport {
+            plot_id, viewport, ..
+        } => mutate_mesh_plot_spec(app, plot_id, undo, report, |spec| {
+            spec.insert("viewport".into(), viewport.clone());
+            Ok(())
+        }),
+        PatchOp::ResetMeshPlotViewport { plot_id, .. } => {
+            mutate_mesh_plot_spec(app, plot_id, undo, report, |spec| {
+                spec.remove("viewport");
+                Ok(())
+            })
+        }
+    }
+}
+
+fn mutate_mesh_plot_spec(
+    app: &mut PythonAppIr,
+    plot_id: &str,
+    undo: &mut PatchUndoLog,
+    report: &mut IncrementalPatchReport,
+    mutate: impl FnOnce(&mut serde_json::Map<String, Value>) -> Result<(), UiIrError>,
+) -> Result<(), UiIrError> {
+    let Some((path, _depth)) = find_node_path(app, plot_id) else {
+        return Err(UiIrError::UnknownNodeId {
+            id: plot_id.to_owned(),
+        });
+    };
+    let target = node_mut_at(app, &path).ok_or_else(|| UiIrError::UnknownNodeId {
+        id: plot_id.to_owned(),
+    })?;
+    let UiNode::MeshPlot(plot) = target else {
+        return Err(UiIrError::InvalidPatch {
+            message: format!("node {plot_id:?} is not a mesh_plot"),
+        });
+    };
+    let prev_spec = plot.spec.clone();
+    let Some(spec_obj) = plot.spec.as_object_mut() else {
+        return Err(UiIrError::InvalidPatch {
+            message: "mesh_plot spec is not an object".into(),
+        });
+    };
+    if let Err(error) = mutate(spec_obj) {
+        plot.spec = prev_spec;
+        return Err(error);
+    }
+    if let Err(error) = plot.validate() {
+        plot.spec = prev_spec;
+        return Err(error);
+    }
+    report.touched_mesh_plots.push(plot.id.clone());
+    undo.entries.push(PatchUndo::RestoreMeshPlotSpec {
+        path,
+        prev_spec,
+    });
+    Ok(())
+}
+
+fn apply_patch_ops_incremental_impl(
+    app: &mut PythonAppIr,
+    ops: &[crate::session::PatchOp],
+) -> Result<(IncrementalPatchReport, PatchUndoLog), UiIrError> {
+    let mut report = IncrementalPatchReport::default();
+    let mut undo = PatchUndoLog::default();
+    if ops.is_empty() {
+        return Ok((report, undo));
+    }
+    let mut tx = TxIndex::default();
+    for op in ops {
+        if let Err(error) = apply_single_incremental_op(app, op, &mut tx, &mut undo, &mut report) {
+            undo.rollback(app);
+            return Err(error);
+        }
+    }
+    Ok((report, undo))
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct UiSection {
     pub id: String,
@@ -820,6 +2699,48 @@ impl Drop for ValidateScope {
     }
 }
 
+/// Incremental subtree validation scope starting at `(base_depth, base_count)`.
+/// Restores thread-local validation counters on drop so nested or failed
+/// incremental checks never corrupt caller state.
+struct SubtreeValidateScope {
+    depth: usize,
+    count: usize,
+    doc_depth: usize,
+}
+
+impl SubtreeValidateScope {
+    fn enter(base_depth: usize, base_count: usize) -> Self {
+        let depth = VALIDATE_DEPTH.with(|d| {
+            let prev = d.get();
+            d.set(base_depth);
+            prev
+        });
+        let count = VALIDATE_COUNT.with(|c| {
+            let prev = c.get();
+            c.set(base_count);
+            prev
+        });
+        let doc_depth = VALIDATE_DOC_DEPTH.with(|dd| {
+            let prev = dd.get();
+            dd.set(1);
+            prev
+        });
+        Self {
+            depth,
+            count,
+            doc_depth,
+        }
+    }
+}
+
+impl Drop for SubtreeValidateScope {
+    fn drop(&mut self) {
+        VALIDATE_DEPTH.with(|d| d.set(self.depth));
+        VALIDATE_COUNT.with(|c| c.set(self.count));
+        VALIDATE_DOC_DEPTH.with(|dd| dd.set(self.doc_depth));
+    }
+}
+
 impl UiNode {
     /// Returns this component node's patch-addressable `id`, if present.
     ///
@@ -912,7 +2833,7 @@ impl UiNode {
     ///
     /// Exhaustively matched (no wildcard) so any new container variant must
     /// enumerate its child `UiNode` slots here.
-    fn push_children<'a>(&'a self, stack: &mut Vec<&'a Self>) {
+    pub fn push_children<'a>(&'a self, stack: &mut Vec<&'a Self>) {
         match self {
             Self::Vstack(node) | Self::Hstack(node) | Self::Wrap(node) => {
                 stack.extend(&node.children);
@@ -1222,7 +3143,7 @@ pub struct GridNode {
 }
 
 impl GridNode {
-    fn validate(&self) -> Result<(), UiIrError> {
+    fn validate_self(&self) -> Result<(), UiIrError> {
         if self.columns == 0 {
             return Err(UiIrError::InvalidPatch {
                 message: "grid columns must be at least 1".into(),
@@ -1233,6 +3154,11 @@ impl GridNode {
                 message: "grid rows must be at least 1".into(),
             });
         }
+        Ok(())
+    }
+
+    fn validate(&self) -> Result<(), UiIrError> {
+        self.validate_self()?;
         for child in &self.children {
             child.validate()?;
         }
@@ -1277,12 +3203,17 @@ pub struct AspectRatioNode {
 }
 
 impl AspectRatioNode {
-    fn validate(&self) -> Result<(), UiIrError> {
+    fn validate_self(&self) -> Result<(), UiIrError> {
         if !self.ratio.is_finite() || self.ratio <= 0.0 {
             return Err(UiIrError::InvalidPatch {
                 message: "aspect ratio must be a positive finite number".into(),
             });
         }
+        Ok(())
+    }
+
+    fn validate(&self) -> Result<(), UiIrError> {
+        self.validate_self()?;
         for child in &self.children {
             child.validate()?;
         }
@@ -1312,12 +3243,17 @@ pub struct ResizableNode {
 }
 
 impl ResizableNode {
-    fn validate(&self) -> Result<(), UiIrError> {
+    fn validate_self(&self) -> Result<(), UiIrError> {
         if !matches!(self.handle.as_str(), "right" | "bottom" | "corner") {
             return Err(UiIrError::InvalidPatch {
                 message: "resizable handle must be right, bottom, or corner".into(),
             });
         }
+        Ok(())
+    }
+
+    fn validate(&self) -> Result<(), UiIrError> {
+        self.validate_self()?;
         for child in &self.children {
             child.validate()?;
         }
@@ -1401,14 +3337,11 @@ fn default_validation_severity() -> String {
 }
 
 impl FormNode {
-    fn validate(&self) -> Result<(), UiIrError> {
+    fn validate_self(&self) -> Result<(), UiIrError> {
         if self.id.trim().is_empty() {
             return Err(UiIrError::InvalidPatch {
                 message: "form id is empty".into(),
             });
-        }
-        for child in &self.children {
-            child.validate()?;
         }
         if self.errors.iter().any(|error| {
             error.control_id.trim().is_empty()
@@ -1423,6 +3356,18 @@ impl FormNode {
             });
         }
         Ok(())
+    }
+
+    fn validate(&self) -> Result<(), UiIrError> {
+        if self.id.trim().is_empty() {
+            return Err(UiIrError::InvalidPatch {
+                message: "form id is empty".into(),
+            });
+        }
+        for child in &self.children {
+            child.validate()?;
+        }
+        self.validate_self()
     }
 }
 
@@ -1864,7 +3809,7 @@ fn default_tooltip_delay() -> u32 {
 }
 
 impl TooltipNode {
-    fn validate(&self) -> Result<(), UiIrError> {
+    fn validate_self(&self) -> Result<(), UiIrError> {
         if self.id.trim().is_empty() || self.content.trim().is_empty() {
             return Err(UiIrError::InvalidPatch {
                 message: "tooltip requires a stable id and non-empty content".into(),
@@ -1875,6 +3820,11 @@ impl TooltipNode {
                 message: "tooltip has an unsupported placement".into(),
             });
         }
+        Ok(())
+    }
+
+    fn validate(&self) -> Result<(), UiIrError> {
+        self.validate_self()?;
         self.child.validate()
     }
 }
@@ -1895,12 +3845,17 @@ pub struct EmptyStateNode {
 }
 
 impl EmptyStateNode {
-    fn validate(&self) -> Result<(), UiIrError> {
+    fn validate_self(&self) -> Result<(), UiIrError> {
         if self.title.trim().is_empty() {
             return Err(UiIrError::InvalidPatch {
                 message: "empty state title is empty".into(),
             });
         }
+        Ok(())
+    }
+
+    fn validate(&self) -> Result<(), UiIrError> {
+        self.validate_self()?;
         if let Some(action) = &self.action {
             action.validate()?;
         }
@@ -1934,7 +3889,7 @@ fn default_dialog_size() -> String {
 }
 
 impl DialogNode {
-    fn validate(&self) -> Result<(), UiIrError> {
+    fn validate_self(&self) -> Result<(), UiIrError> {
         if self.id.trim().is_empty() {
             return Err(UiIrError::InvalidPatch {
                 message: "dialog id is empty".into(),
@@ -1945,6 +3900,11 @@ impl DialogNode {
                 message: "dialog has an unsupported size".into(),
             });
         }
+        Ok(())
+    }
+
+    fn validate(&self) -> Result<(), UiIrError> {
+        self.validate_self()?;
         for child in self.content.iter().chain(self.footer.iter()) {
             child.validate()?;
         }
@@ -2120,12 +4080,17 @@ pub struct AppShellNode {
 }
 
 impl AppShellNode {
-    fn validate(&self) -> Result<(), UiIrError> {
+    fn validate_self(&self) -> Result<(), UiIrError> {
         if self.id.trim().is_empty() {
             return Err(UiIrError::InvalidPatch {
                 message: "app shell requires a stable ID".into(),
             });
         }
+        Ok(())
+    }
+
+    fn validate(&self) -> Result<(), UiIrError> {
+        self.validate_self()?;
         for child in [&self.header, &self.sidebar, &self.content, &self.footer]
             .into_iter()
             .flatten()
@@ -3091,7 +5056,7 @@ fn default_popover_placement() -> String {
 }
 
 impl PopoverNode {
-    fn validate(&self) -> Result<(), UiIrError> {
+    fn validate_self(&self) -> Result<(), UiIrError> {
         if self.id.trim().is_empty()
             || !matches!(
                 self.placement.as_str(),
@@ -3113,6 +5078,11 @@ impl PopoverNode {
                     .into(),
             });
         }
+        Ok(())
+    }
+
+    fn validate(&self) -> Result<(), UiIrError> {
+        self.validate_self()?;
         self.trigger.validate()?;
         for child in &self.content {
             child.validate()?;
@@ -3208,7 +5178,7 @@ pub struct AccordionNode {
 }
 
 impl AccordionNode {
-    fn validate(&self) -> Result<(), UiIrError> {
+    fn validate_self(&self) -> Result<(), UiIrError> {
         if self.id.trim().is_empty() {
             return Err(UiIrError::InvalidPatch {
                 message: "accordion id is empty".into(),
@@ -3221,9 +5191,6 @@ impl AccordionNode {
                     message: "accordion item IDs and titles must be unique and non-empty".into(),
                 });
             }
-            for child in &item.children {
-                child.validate()?;
-            }
         }
         if !self.multiple && self.expanded.len() > 1 {
             return Err(UiIrError::InvalidPatch {
@@ -3234,6 +5201,16 @@ impl AccordionNode {
             return Err(UiIrError::InvalidPatch {
                 message: "accordion expanded item does not exist".into(),
             });
+        }
+        Ok(())
+    }
+
+    fn validate(&self) -> Result<(), UiIrError> {
+        self.validate_self()?;
+        for item in &self.items {
+            for child in &item.children {
+                child.validate()?;
+            }
         }
         Ok(())
     }
@@ -5517,6 +7494,7 @@ mod tests {
             height: None,
             sidebar_title: "Sections".into(),
             sidebar_subtitle: String::new(),
+            chrome: None,
             miniapp: None,
             serial_reducer: false,
             tick_interval: None,
@@ -7984,6 +9962,373 @@ mod tests {
         assert_eq!(
             slot.props.get("buffer").and_then(Value::as_str),
             Some("*scratch*")
+        );
+    }
+
+    #[test]
+    fn app_chrome_mode_serializes_and_defaults_backward_compatibly() {
+        let legacy: PythonAppIr = serde_json::from_value(serde_json::json!({
+            "title": "Legacy",
+            "sections": [{
+                "id": "main",
+                "label": "Main",
+                "content": {"kind": "text", "text": "hello"}
+            }]
+        }))
+        .expect("legacy schema_version=1 without chrome must deserialize");
+        assert_eq!(legacy.chrome, None);
+        legacy.validate().expect("legacy app validates");
+        let encoded = serde_json::to_value(&legacy).unwrap();
+        assert!(
+            encoded.get("chrome").is_none(),
+            "chrome=None must be omitted during serialization"
+        );
+
+        for (raw, expected) in [
+            ("auto", AppChromeMode::Auto),
+            ("none", AppChromeMode::None),
+            ("sidebar", AppChromeMode::Sidebar),
+        ] {
+            let app: PythonAppIr = serde_json::from_value(serde_json::json!({
+                "title": "Chrome",
+                "chrome": raw,
+                "sections": [{
+                    "id": "main",
+                    "label": "Main",
+                    "content": {"kind": "text", "text": "hello"}
+                }]
+            }))
+            .unwrap();
+            assert_eq!(app.chrome, Some(expected));
+            app.validate().unwrap();
+            let roundtrip: PythonAppIr =
+                serde_json::from_value(serde_json::to_value(&app).unwrap()).unwrap();
+            assert_eq!(roundtrip.chrome, Some(expected));
+        }
+    }
+
+    #[test]
+    fn incremental_patch_supports_remove_then_insert_and_rejects_duplicate_insert() {
+        use crate::session::PatchOp;
+
+        let mut app = app_with_content(serde_json::json!({
+            "kind": "vstack",
+            "id": "root",
+            "children": [
+                {"kind": "text", "id": "x", "text": "old"},
+                {"kind": "table", "id": "t1", "rows": [["a"]]}
+            ]
+        }));
+        app.validate().unwrap();
+
+        let report = app
+            .apply_patch_ops_incremental(&[
+                PatchOp::Remove { id: "x".into() },
+                PatchOp::Insert {
+                    parent_id: "root".into(),
+                    index: 0,
+                    node: serde_json::json!({"kind": "text", "id": "x", "text": "new"}),
+                },
+            ])
+            .expect("Remove(x) + Insert(x) in same transaction must succeed");
+        assert!(report.structural_mutation);
+        assert!(report.has_structural_insert);
+        assert_eq!(report.removed_ids, vec!["x"]);
+        assert!(matches!(
+            app.find_node("x"),
+            Some(UiNode::Text(node)) if node.text == "new"
+        ));
+
+        let committed = app.clone();
+        let err = app
+            .apply_patch_ops_incremental(&[
+                PatchOp::Insert {
+                    parent_id: "root".into(),
+                    index: 0,
+                    node: serde_json::json!({"kind": "text", "id": "y", "text": "first"}),
+                },
+                PatchOp::Insert {
+                    parent_id: "root".into(),
+                    index: 1,
+                    node: serde_json::json!({"kind": "text", "id": "y", "text": "second"}),
+                },
+            ])
+            .unwrap_err();
+        assert!(matches!(err, UiIrError::InvalidPatch { .. }));
+        assert_eq!(
+            app, committed,
+            "failed Insert(y) + Insert(y) must roll back first Insert(y)"
+        );
+    }
+
+    #[test]
+    fn incremental_set_validates_id_uniqueness_and_child_bearing_keys() {
+        use crate::session::PatchOp;
+
+        let mut app = app_with_content(serde_json::json!({
+            "kind": "vstack",
+            "id": "root",
+            "children": [
+                {"kind": "text", "id": "a", "text": "A"},
+                {"kind": "text", "id": "b", "text": "B"},
+                {
+                    "kind": "tooltip",
+                    "id": "tip",
+                    "content": "Hover me",
+                    "child": {"kind": "text", "id": "tip-child", "text": "C"}
+                },
+                {
+                    "kind": "dialog",
+                    "id": "dlg",
+                    "content": [{"kind": "table", "id": "nested-table", "rows": [["1"]]}],
+                    "footer": [{"kind": "button", "id": "ok-btn", "label": "OK"}]
+                }
+            ]
+        }));
+        app.validate().unwrap();
+
+        // Scalar "content" on TooltipNode is NOT child-bearing.
+        app.apply_patch_ops_incremental(&[PatchOp::Set {
+            id: "tip".into(),
+            property: "content".into(),
+            value: serde_json::json!("Updated tooltip"),
+        }])
+        .expect("TooltipNode scalar content Set succeeds");
+        assert!(matches!(
+            app.find_node("tip"),
+            Some(UiNode::Tooltip(node)) if node.content == "Updated tooltip"
+        ));
+
+        // Renaming "a" -> "b" collides with existing "b" and rolls back.
+        let before_dup_id = app.clone();
+        assert!(
+            app.apply_patch_ops_incremental(&[PatchOp::Set {
+                id: "a".into(),
+                property: "id".into(),
+                value: serde_json::json!("b"),
+            }])
+            .is_err()
+        );
+        assert_eq!(app, before_dup_id);
+
+        // Chained swap: "a" -> "c", then "b" -> "a" succeeds!
+        app.apply_patch_ops_incremental(&[
+            PatchOp::Set {
+                id: "a".into(),
+                property: "id".into(),
+                value: serde_json::json!("c"),
+            },
+            PatchOp::Set {
+                id: "b".into(),
+                property: "id".into(),
+                value: serde_json::json!("a"),
+            },
+        ])
+        .expect("chained ID rename must succeed");
+        assert!(app.find_node("c").is_some());
+        assert!(app.find_node("a").is_some());
+        assert!(app.find_node("b").is_none());
+
+        // Child-bearing Set on Dialog.content colliding with Dialog.footer fails & rolls back.
+        let before_dlg = app.clone();
+        assert!(
+            app.apply_patch_ops_incremental(&[PatchOp::Set {
+                id: "dlg".into(),
+                property: "content".into(),
+                value: serde_json::json!([{"kind": "text", "id": "ok-btn", "text": "dup"}]),
+            }])
+            .is_err()
+        );
+        assert_eq!(app, before_dlg);
+
+        // Valid child-bearing Set on Dialog.content collects removed descendant Table ID.
+        let report = app
+            .apply_patch_ops_incremental(&[PatchOp::Set {
+                id: "dlg".into(),
+                property: "content".into(),
+                value: serde_json::json!([{"kind": "text", "id": "dlg-msg", "text": "hello"}]),
+            }])
+            .expect("valid Dialog.content Set succeeds");
+        assert!(
+            report
+                .touched_table_ids
+                .iter()
+                .any(|id| id == "nested-table"),
+            "removed descendant Table ID must be reported"
+        );
+        assert!(report.removed_ids.iter().any(|id| id == "nested-table"));
+        assert!(app.find_node("nested-table").is_none());
+        assert!(app.find_node("dlg-msg").is_some());
+    }
+
+    #[test]
+    fn incremental_patch_reverse_rollback_and_depth_node_caps() {
+        use crate::session::PatchOp;
+
+        let scene = |revision: u32| {
+            serde_json::json!({
+                "version": 1,
+                "revision": revision,
+                "view_box": {"x": 0.0, "y": 0.0, "width": 32.0, "height": 32.0},
+                "nodes": [],
+                "input": {"pointer": true, "continuous": false, "capture": true, "keyboard": true}
+            })
+        };
+        let mut app = app_with_content(serde_json::json!({
+            "kind": "vstack",
+            "id": "root",
+            "children": [
+                {"kind": "text", "id": "t1", "text": "one"},
+                {"kind": "text", "id": "t2", "text": "two"},
+                {"kind": "scene2d", "id": "board", "scene": scene(1)},
+                {"kind": "mesh_plot", "id": "plot", "spec": {
+                    "schema_version": 1, "id": "plot",
+                    "geometry": {
+                        "id": "mesh",
+                        "positions": [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
+                        "triangles": [[0, 1, 2]]
+                    },
+                    "mode": "mesh"
+                }}
+            ]
+        }));
+        app.validate().unwrap();
+        let baseline = app.clone();
+
+        let delta: Scene2DPatch = serde_json::from_value(serde_json::json!({
+            "base_revision": 1,
+            "revision": 2,
+            "upsert": []
+        }))
+        .unwrap();
+        let err = app
+            .apply_patch_ops_incremental(&[
+                PatchOp::Set {
+                    id: "t1".into(),
+                    property: "text".into(),
+                    value: serde_json::json!("changed"),
+                },
+                PatchOp::Insert {
+                    parent_id: "root".into(),
+                    index: 0,
+                    node: serde_json::json!({"kind": "text", "id": "inserted", "text": "ins"}),
+                },
+                PatchOp::Reorder {
+                    parent_id: "root".into(),
+                    child_ids: vec![
+                        "plot".into(),
+                        "board".into(),
+                        "t2".into(),
+                        "t1".into(),
+                        "inserted".into(),
+                    ],
+                },
+                PatchOp::Remove { id: "t2".into() },
+                PatchOp::Scene2DPatch {
+                    id: "board".into(),
+                    patch: delta,
+                },
+                PatchOp::SetMeshPlotProp {
+                    plot_id: "plot".into(),
+                    generation: 1,
+                    property: "wireframe".into(),
+                    value: serde_json::json!(true),
+                },
+                // Final invalid op triggers full reverse-order rollback:
+                PatchOp::Set {
+                    id: "t1".into(),
+                    property: "nonexistent".into(),
+                    value: serde_json::json!(true),
+                },
+            ])
+            .unwrap_err();
+        assert!(matches!(err, UiIrError::InvalidPatch { .. }));
+        assert_eq!(
+            app, baseline,
+            "reverse-order rollback must restore exact pre-patch IR"
+        );
+
+        // Depth cap check relative to target parent depth:
+        let mut deep_container = serde_json::json!({"kind": "text", "id": "leaf", "text": "d"});
+        for i in (1..=(MAX_UI_NODE_DEPTH - 2)).rev() {
+            deep_container = serde_json::json!({
+                "kind": "vstack",
+                "id": format!("d-{i}"),
+                "children": [deep_container]
+            });
+        }
+        let mut deep_app = app_with_content(deep_container);
+        deep_app.validate().unwrap();
+        let before_deep = deep_app.clone();
+        // Inserting a 3-deep subtree under `d-(MAX-2)` pushes leaf to depth MAX+1 > 64.
+        let deep_insert = serde_json::json!({
+            "kind": "vstack",
+            "children": [{
+                "kind": "vstack",
+                "children": [{"kind": "text", "text": "too-deep"}]
+            }]
+        });
+        assert!(
+            deep_app
+                .apply_patch_ops_incremental(&[PatchOp::Insert {
+                    parent_id: format!("d-{}", MAX_UI_NODE_DEPTH - 2),
+                    index: 0,
+                    node: deep_insert,
+                }])
+                .is_err()
+        );
+        assert_eq!(deep_app, before_deep);
+
+        // Node cap check across incremental Insert:
+        let mut near_cap = app_with_content(serde_json::json!({
+            "kind": "vstack",
+            "id": "cap-root",
+            "children": vec![serde_json::json!({"kind": "divider"}); MAX_UI_NODES - 2]
+        }));
+        near_cap.validate().unwrap();
+        let before_cap = near_cap.clone();
+        assert!(
+            near_cap
+                .apply_patch_ops_incremental(&[PatchOp::Insert {
+                    parent_id: "cap-root".into(),
+                    index: 0,
+                    node: serde_json::json!({
+                        "kind": "vstack",
+                        "children": [{"kind": "divider"}]
+                    }),
+                }])
+                .is_err()
+        );
+        assert_eq!(near_cap, before_cap);
+    }
+
+    #[test]
+    fn incremental_set_on_empty_string_table_id_reports_touched_table_ptr() {
+        use crate::session::PatchOp;
+
+        let mut app = app_with_content(serde_json::json!({
+            "kind": "table",
+            "id": "",
+            "rows": [["initial"]]
+        }));
+        app.validate().unwrap();
+
+        let table_ptr = match &app.sections[0].content {
+            UiNode::Table(table) => std::ptr::from_ref(table) as usize,
+            _ => panic!("expected table"),
+        };
+
+        let report = app
+            .apply_patch_ops_incremental(&[PatchOp::Set {
+                id: "".into(),
+                property: "rows".into(),
+                value: serde_json::json!([["updated"]]),
+            }])
+            .unwrap();
+
+        assert!(
+            report.touched_table_ptrs.contains(&table_ptr),
+            "empty-string table IDs are cached by AnonPtr in PythonIrShowcase and must report touched_table_ptrs on row Set"
         );
     }
 }
