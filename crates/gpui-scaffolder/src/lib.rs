@@ -17,10 +17,10 @@ use std::path::{Component, Path, PathBuf};
 /// Mirrors the workspace `rust-version`; kept in lockstep by the same
 /// test that pins the `gpui` constants.
 const RUST_VERSION: &str = "1.100";
-const GPUI_VERSION: &str = "0.2.3";
+const GPUI_VERSION: &str = "0.2";
 const GPUI_PACKAGE: &str = "sotf-gpui-toolkit-gpui";
 const GPUI_GIT: &str = "https://github.com/pierreaubert/sotf-3rdparties";
-const GPUI_REV: &str = "e2bd32ed1594103ad31a77b79ae078ff0cf8f395";
+const GPUI_REV: &str = "fa9217f322702beb9e9ebe4a296a062abfea287f";
 const BLOCK_PATCH_REV: &str = "5a4634af0916b5f53effa5ef6340efd90af32285";
 const SCAFFOLD_TEMPLATE_VERSION: &str = "4";
 /// Name of the native Rust scaffold template.
