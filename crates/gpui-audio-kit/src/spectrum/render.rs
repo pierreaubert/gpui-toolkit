@@ -31,13 +31,23 @@ pub fn render_spectrum_frequency_axis(
                 .bg(tick_color)
         }))
         .children(freq_labels.iter().map(move |label| {
-            div()
+            let is_first = label.position <= 0.02;
+            let is_last = label.position >= 0.98;
+            let node = div()
                 .absolute()
-                .left(relative(label.position))
-                .top_0()
+                .top(px(7.0))
                 .text_size(text_size)
                 .text_color(text_color)
-                .child(div().ml(px(label_offset_x)).child(label.label.clone()))
+                .whitespace_nowrap();
+            let node = if is_last {
+                node.right_0()
+            } else if is_first {
+                node.left(relative(label.position))
+            } else {
+                node.left(relative(label.position))
+                    .ml(px(label_offset_x))
+            };
+            node.child(label.label.clone())
         }))
 }
 

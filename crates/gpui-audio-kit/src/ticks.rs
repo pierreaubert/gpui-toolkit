@@ -367,11 +367,25 @@ impl TickConfig {
     /// Gain reduction scale (0 to `max_db`, linear)
     /// For displaying compressor/limiter gain reduction
     pub fn gain_reduction(max_db: f64) -> Self {
+        let max_abs = max_db.abs().max(1.0);
+        let candidates: &[f64] = if max_abs <= 12.0 {
+            &[0.0, 3.0, 6.0, 9.0]
+        } else if max_abs <= 20.0 {
+            &[0.0, 5.0, 10.0, 15.0]
+        } else {
+            &[0.0, 10.0, 20.0]
+        };
+        let mut major_values: Vec<f64> = candidates
+            .iter()
+            .copied()
+            .filter(|v| *v < max_abs - 0.5)
+            .collect();
+        major_values.push(max_abs);
         Self {
             scale: ScaleType::Linear,
             min: 0.0,
-            max: max_db.abs(),
-            major_values: vec![0.0, 10.0, 20.0, max_db.abs()],
+            max: max_abs,
+            major_values,
             minor_count: 4,
             ..Default::default()
         }
@@ -521,6 +535,22 @@ mod tests {
     fn render_tick_row_is_constructible() {
         let config = TickConfig::lufs();
         let _row = render_tick_row(&config, 32.0, 50.0);
+    }
+
+    #[test]
+    fn gain_reduction_ticks_are_strictly_increasing_and_unique() {
+        for max_db in [-12.0, -20.0, -30.0] {
+            let config = TickConfig::gain_reduction(max_db);
+            assert_eq!(config.major_values.first().copied(), Some(0.0));
+            assert_eq!(config.major_values.last().copied(), Some(max_db.abs()));
+            for pair in config.major_values.windows(2) {
+                assert!(
+                    pair[0] < pair[1],
+                    "non-increasing GR ticks for {max_db}: {:?}",
+                    config.major_values
+                );
+            }
+        }
     }
 
     #[test]
