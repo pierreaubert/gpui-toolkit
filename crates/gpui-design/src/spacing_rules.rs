@@ -1,6 +1,18 @@
 use super::types::DensityTier;
 use serde::{Deserialize, Serialize};
 
+fn default_list_row_padding_x() -> f32 {
+    8.0
+}
+
+fn default_list_row_padding_y() -> f32 {
+    4.0
+}
+
+fn default_chrome_bar_padding_y() -> f32 {
+    4.0
+}
+
 /// Spacing and density rules.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct SpacingRules {
@@ -16,6 +28,15 @@ pub struct SpacingRules {
     pub section_gap: f32,
     /// Padding inside a card/panel: px.
     pub card_padding: f32,
+    /// Inline (horizontal) padding for dense list/table/tree rows: px.
+    #[serde(default = "default_list_row_padding_x")]
+    pub list_row_padding_x: f32,
+    /// Block (vertical) padding for dense list/table/tree rows: px.
+    #[serde(default = "default_list_row_padding_y")]
+    pub list_row_padding_y: f32,
+    /// Total extra vertical breathing room for single-row chrome bars (mode line, status bar, minibuffer): px.
+    #[serde(default = "default_chrome_bar_padding_y")]
+    pub chrome_bar_padding_y: f32,
     /// Density tier (M3 compact/medium/expanded parity).
     pub density: DensityTier,
     /// Whether horizontal spacing flips in RTL layouts.
@@ -47,6 +68,9 @@ impl SpacingRules {
             control_gap,
             section_gap,
             card_padding,
+            list_row_padding_x: default_list_row_padding_x(),
+            list_row_padding_y: default_list_row_padding_y(),
+            chrome_bar_padding_y: default_chrome_bar_padding_y(),
             density: DensityTier::Medium,
             flip_in_rtl: true,
         }
@@ -80,5 +104,20 @@ impl SpacingRules {
     /// Padding inside cards/panels scaled by the active density tier.
     pub fn scaled_card_padding(&self) -> f32 {
         self.card_padding * self.density_scale()
+    }
+
+    /// Horizontal row padding for lists, tables, and trees scaled by the active density tier.
+    pub fn scaled_list_row_padding_x(&self) -> f32 {
+        self.list_row_padding_x * self.density_scale()
+    }
+
+    /// Vertical row padding for lists, tables, and trees scaled by the active density tier.
+    pub fn scaled_list_row_padding_y(&self) -> f32 {
+        self.list_row_padding_y * self.density_scale()
+    }
+
+    /// Total height (in logical px) for single-row chrome bars given a line height.
+    pub fn chrome_row_height(&self, line_height_px: f32) -> f32 {
+        line_height_px + self.chrome_bar_padding_y.round().max(0.0)
     }
 }

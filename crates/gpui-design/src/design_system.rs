@@ -27,7 +27,7 @@ use std::sync::{Arc, OnceLock};
 
 /// Every public design rule currently represented in the Style Dictionary export.
 /// Keep this exact count so an accidental omission becomes a CI-visible finding.
-const STYLE_DICTIONARY_TOKEN_COUNT: usize = 74;
+const STYLE_DICTIONARY_TOKEN_COUNT: usize = 78;
 
 /// Complete design system — all shape, spacing, and interaction rules
 /// needed to render platform-appropriate UIs.
@@ -90,6 +90,9 @@ impl DesignSystem {
                 control_gap: 8.0,
                 section_gap: 16.0,
                 card_padding: 12.0,
+                list_row_padding_x: 8.0,
+                list_row_padding_y: 4.0,
+                chrome_bar_padding_y: 4.0,
                 density: DensityTier::Medium,
                 flip_in_rtl: true,
             },
@@ -98,6 +101,7 @@ impl DesignSystem {
                 border_width: 1.0,
                 hairline_width: 1.0,
                 accent_bar_width: 4.0,
+                divider_hit_target: 4.0,
                 focus_ring_width: 2.0,
                 focus_ring_offset: 2.0,
                 state_hover_opacity: 0.08,
@@ -181,6 +185,9 @@ impl DesignSystem {
                 control_gap: 8.0,
                 section_gap: 16.0,
                 card_padding: 12.0,
+                list_row_padding_x: 8.0,
+                list_row_padding_y: 4.0,
+                chrome_bar_padding_y: 4.0,
                 density: DensityTier::Medium,
                 flip_in_rtl: true,
             },
@@ -189,6 +196,7 @@ impl DesignSystem {
                 border_width: 1.0,
                 hairline_width: 0.5,
                 accent_bar_width: 3.0,
+                divider_hit_target: 4.0,
                 focus_ring_width: 3.0,
                 focus_ring_offset: 2.0,
                 state_hover_opacity: 0.08,
@@ -279,6 +287,9 @@ impl DesignSystem {
                 control_gap: 8.0,
                 section_gap: 20.0,
                 card_padding: 16.0,
+                list_row_padding_x: 16.0,
+                list_row_padding_y: 8.0,
+                chrome_bar_padding_y: 6.0,
                 density: DensityTier::Medium,
                 flip_in_rtl: true,
             },
@@ -287,6 +298,7 @@ impl DesignSystem {
                 border_width: 0.5,
                 hairline_width: 0.5,
                 accent_bar_width: 3.0,
+                divider_hit_target: 8.0,
                 focus_ring_width: 3.0,
                 focus_ring_offset: 3.0,
                 state_hover_opacity: 0.08,
@@ -377,6 +389,9 @@ impl DesignSystem {
                 control_gap: 8.0,
                 section_gap: 16.0,
                 card_padding: 16.0,
+                list_row_padding_x: 16.0,
+                list_row_padding_y: 8.0,
+                chrome_bar_padding_y: 6.0,
                 density: DensityTier::Medium,
                 flip_in_rtl: true,
             },
@@ -385,6 +400,7 @@ impl DesignSystem {
                 border_width: 1.0,
                 hairline_width: 1.0,
                 accent_bar_width: 4.0,
+                divider_hit_target: 8.0,
                 focus_ring_width: 2.0,
                 focus_ring_offset: 2.0,
                 state_hover_opacity: 0.08,
@@ -475,6 +491,9 @@ impl DesignSystem {
                 control_gap: 8.0,
                 section_gap: 16.0,
                 card_padding: 12.0,
+                list_row_padding_x: 8.0,
+                list_row_padding_y: 4.0,
+                chrome_bar_padding_y: 4.0,
                 density: DensityTier::Compact,
                 flip_in_rtl: true,
             },
@@ -483,6 +502,7 @@ impl DesignSystem {
                 border_width: 1.0,
                 hairline_width: 1.0,
                 accent_bar_width: 3.0,
+                divider_hit_target: 4.0,
                 focus_ring_width: 2.0,
                 focus_ring_offset: 1.0,
                 state_hover_opacity: 0.08,
@@ -573,6 +593,9 @@ impl DesignSystem {
                 control_gap: 6.0,
                 section_gap: 18.0,
                 card_padding: 18.0,
+                list_row_padding_x: 12.0,
+                list_row_padding_y: 6.0,
+                chrome_bar_padding_y: 6.0,
                 density: DensityTier::Medium,
                 flip_in_rtl: true,
             },
@@ -581,6 +604,7 @@ impl DesignSystem {
                 border_width: 1.0,
                 hairline_width: 1.0,
                 accent_bar_width: 4.0,
+                divider_hit_target: 6.0,
                 focus_ring_width: 2.0,
                 focus_ring_offset: 2.0,
                 state_hover_opacity: 0.08,
@@ -671,6 +695,9 @@ impl DesignSystem {
                 control_gap: 8.0,
                 section_gap: 12.0,
                 card_padding: 12.0,
+                list_row_padding_x: 8.0,
+                list_row_padding_y: 4.0,
+                chrome_bar_padding_y: 4.0,
                 density: DensityTier::Compact,
                 flip_in_rtl: true,
             },
@@ -679,6 +706,7 @@ impl DesignSystem {
                 border_width: 1.0,
                 hairline_width: 1.0,
                 accent_bar_width: 3.0,
+                divider_hit_target: 4.0,
                 focus_ring_width: 2.0,
                 focus_ring_offset: 1.0,
                 state_hover_opacity: 0.08,
@@ -763,6 +791,9 @@ impl DesignSystem {
                 control_gap: 8.0,
                 section_gap: 16.0,
                 card_padding: 16.0,
+                list_row_padding_x: 8.0,
+                list_row_padding_y: 4.0,
+                chrome_bar_padding_y: 4.0,
                 density: DensityTier::Compact,
                 flip_in_rtl: true,
             },
@@ -771,6 +802,7 @@ impl DesignSystem {
                 border_width: 1.0,
                 hairline_width: 1.0,
                 accent_bar_width: 4.0,
+                divider_hit_target: 4.0,
                 focus_ring_width: 2.0,
                 focus_ring_offset: 0.0,
                 state_hover_opacity: 0.08,
@@ -976,6 +1008,21 @@ impl DesignSystem {
             &self.spacing.card_padding,
             "dimension",
         );
+        emit(
+            "spacing.list_row_padding_x",
+            &self.spacing.list_row_padding_x,
+            "dimension",
+        );
+        emit(
+            "spacing.list_row_padding_y",
+            &self.spacing.list_row_padding_y,
+            "dimension",
+        );
+        emit(
+            "spacing.chrome_bar_padding_y",
+            &self.spacing.chrome_bar_padding_y,
+            "dimension",
+        );
         emit("spacing.density", &self.spacing.density.as_str(), "string");
         emit("spacing.flip_in_rtl", &self.spacing.flip_in_rtl, "boolean");
         emit(
@@ -996,6 +1043,11 @@ impl DesignSystem {
         emit(
             "interaction.accent_bar_width",
             &self.interaction.accent_bar_width,
+            "dimension",
+        );
+        emit(
+            "interaction.divider_hit_target",
+            &self.interaction.divider_hit_target,
             "dimension",
         );
         emit(
@@ -1106,7 +1158,11 @@ impl DesignSystem {
             &self.typography.fluid_max_size,
             "dimension",
         );
-        emit("motion.duration_ms", &self.animation.duration_ms, "duration");
+        emit(
+            "motion.duration_ms",
+            &self.animation.duration_ms,
+            "duration",
+        );
         emit("motion.fast_ms", &self.animation.fast_ms, "duration");
         emit("motion.slow_ms", &self.animation.slow_ms, "duration");
         emit(
@@ -1322,6 +1378,24 @@ impl DesignSystem {
             self.spacing.card_padding,
             "card padding must be finite and non-negative",
         );
+        finite_non_negative(
+            &mut findings,
+            "spacing.list_row_padding_x",
+            self.spacing.list_row_padding_x,
+            "list row horizontal padding must be finite and non-negative",
+        );
+        finite_non_negative(
+            &mut findings,
+            "spacing.list_row_padding_y",
+            self.spacing.list_row_padding_y,
+            "list row vertical padding must be finite and non-negative",
+        );
+        finite_non_negative(
+            &mut findings,
+            "spacing.chrome_bar_padding_y",
+            self.spacing.chrome_bar_padding_y,
+            "chrome bar vertical padding must be finite and non-negative",
+        );
 
         for (id, value) in [
             ("radius.sm", self.corners.sm),
@@ -1383,6 +1457,12 @@ impl DesignSystem {
         );
         finite_non_negative(
             &mut findings,
+            "interaction.divider_hit_target",
+            self.interaction.divider_hit_target,
+            "divider hit target must be finite and non-negative",
+        );
+        finite_non_negative(
+            &mut findings,
             "interaction.focus_ring_width",
             self.interaction.focus_ring_width,
             "focus ring width must be finite and non-negative",
@@ -1399,8 +1479,7 @@ impl DesignSystem {
             self.icons.stroke_width,
             "icon stroke width must be finite and positive",
         );
-        if !self.icons.glass_opacity.is_finite()
-            || !(0.0..=1.0).contains(&self.icons.glass_opacity)
+        if !self.icons.glass_opacity.is_finite() || !(0.0..=1.0).contains(&self.icons.glass_opacity)
         {
             findings.push(ConformanceFinding {
                 id: "icon.glass_opacity",

@@ -8,6 +8,10 @@ fn default_accent_bar_width() -> f32 {
     4.0
 }
 
+fn default_divider_hit_target() -> f32 {
+    4.0
+}
+
 /// Touch target and interaction sizing.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct InteractionRules {
@@ -21,6 +25,9 @@ pub struct InteractionRules {
     /// Leading accent-bar width for banners and blockquotes: px.
     #[serde(default = "default_accent_bar_width")]
     pub accent_bar_width: f32,
+    /// Draggable split-pane divider hit target thickness in px.
+    #[serde(default = "default_divider_hit_target")]
+    pub divider_hit_target: f32,
     /// Focus ring width: px.
     pub focus_ring_width: f32,
     /// Focus ring offset from element edge: px.
@@ -51,6 +58,7 @@ impl InteractionRules {
             border_width,
             hairline_width: border_width,
             accent_bar_width: default_accent_bar_width(),
+            divider_hit_target: default_divider_hit_target(),
             focus_ring_width,
             focus_ring_offset,
             state_hover_opacity: 0.08,

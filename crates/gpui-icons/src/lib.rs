@@ -75,6 +75,11 @@ pub enum IconName {
     Speaker,
     Volume2,
     AudioWaveform,
+    Lock,
+    Shield,
+    Terminal,
+    Link,
+    GitBranch,
 }
 
 type SvgCacheKey = (IconName, u16, IconLineCap, bool);
@@ -85,9 +90,7 @@ fn svg_cache() -> &'static RwLock<HashMap<SvgCacheKey, Arc<[u8]>>> {
 }
 
 fn extract_svg_body(raw_svg: &str) -> &str {
-    let after_open = raw_svg
-        .find('>')
-        .map_or(raw_svg, |idx| &raw_svg[idx + 1..]);
+    let after_open = raw_svg.find('>').map_or(raw_svg, |idx| &raw_svg[idx + 1..]);
     after_open
         .rfind("</svg>")
         .map_or(after_open, |idx| &after_open[..idx])
@@ -141,6 +144,11 @@ impl IconName {
             Self::Speaker,
             Self::Volume2,
             Self::AudioWaveform,
+            Self::Lock,
+            Self::Shield,
+            Self::Terminal,
+            Self::Link,
+            Self::GitBranch,
         ]
     }
 
@@ -183,12 +191,20 @@ impl IconName {
             Self::Speaker => "speaker",
             Self::Volume2 => "volume-2",
             Self::AudioWaveform => "audio-waveform",
+            Self::Lock => "lock",
+            Self::Shield => "shield",
+            Self::Terminal => "terminal",
+            Self::Link => "link",
+            Self::GitBranch => "git-branch",
         }
     }
 
     /// Whether this icon carries horizontal direction and should mirror in RTL layouts.
     pub const fn is_directional(self) -> bool {
-        matches!(self, Self::ChevronLeft | Self::ChevronRight | Self::ExternalLink)
+        matches!(
+            self,
+            Self::ChevronLeft | Self::ChevronRight | Self::ExternalLink
+        )
     }
 
     /// Resolve a kebab-case Lucide identifier or common alias.
@@ -230,6 +246,11 @@ impl IconName {
             "speaker" => Some(Self::Speaker),
             "volume-2" => Some(Self::Volume2),
             "audio-waveform" => Some(Self::AudioWaveform),
+            "lock" | "read-only" => Some(Self::Lock),
+            "shield" | "privacy" => Some(Self::Shield),
+            "terminal" | "pty" => Some(Self::Terminal),
+            "link" => Some(Self::Link),
+            "git-branch" | "branch" => Some(Self::GitBranch),
             _ => None,
         }
     }
@@ -244,7 +265,9 @@ impl IconName {
             Self::Home => Some(
                 r#"<path d="M15 21v-8a1 1 0 0 0-1-1h-4a1 1 0 0 0-1 1v8" /><path d="M3 10a2 2 0 0 1 .709-1.528l7-5.999a2 2 0 0 1 2.582 0l7 5.999A2 2 0 0 1 21 10v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z" />"#,
             ),
-            Self::Disc => Some(r#"<circle cx="12" cy="12" r="10" /><circle cx="12" cy="12" r="2" fill="none" />"#),
+            Self::Disc => Some(
+                r#"<circle cx="12" cy="12" r="10" /><circle cx="12" cy="12" r="2" fill="none" />"#,
+            ),
             Self::Info | Self::Error | Self::Help => Some(r#"<circle cx="12" cy="12" r="10" />"#),
             Self::Warning => Some(
                 r#"<path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3" />"#,
@@ -305,6 +328,11 @@ impl IconName {
             Self::Speaker => include_bytes!("../assets/speaker.svg"),
             Self::Volume2 => include_bytes!("../assets/volume-2.svg"),
             Self::AudioWaveform => include_bytes!("../assets/audio-waveform.svg"),
+            Self::Lock => include_bytes!("../assets/lock.svg"),
+            Self::Shield => include_bytes!("../assets/shield.svg"),
+            Self::Terminal => include_bytes!("../assets/terminal.svg"),
+            Self::Link => include_bytes!("../assets/link.svg"),
+            Self::GitBranch => include_bytes!("../assets/git-branch.svg"),
         }
     }
 
@@ -427,9 +455,9 @@ mod element {
             {
                 svg().data(self.name.svg_bytes())
             } else {
-                let bytes = self
-                    .name
-                    .render_svg_bytes(self.stroke_width, self.line_cap, self.filled);
+                let bytes =
+                    self.name
+                        .render_svg_bytes(self.stroke_width, self.line_cap, self.filled);
                 svg().data(&bytes)
             }
             .w(self.size)
@@ -459,12 +487,22 @@ mod tests {
         assert!(IconName::all().len() >= 30);
         for &icon in IconName::all() {
             let id = icon.as_str();
-            assert_eq!(IconName::from_id(id), Some(icon), "round-trip failed for {id}");
+            assert_eq!(
+                IconName::from_id(id),
+                Some(icon),
+                "round-trip failed for {id}"
+            );
             let bytes = icon.svg_bytes();
             let text = std::str::from_utf8(bytes).expect("svg must be UTF-8");
             assert!(text.contains("<svg"), "{id} missing <svg");
-            assert!(text.contains("viewBox=\"0 0 24 24\""), "{id} missing 24x24 viewBox");
-            assert!(text.contains("stroke=\"currentColor\""), "{id} missing currentColor stroke");
+            assert!(
+                text.contains("viewBox=\"0 0 24 24\""),
+                "{id} missing 24x24 viewBox"
+            );
+            assert!(
+                text.contains("stroke=\"currentColor\""),
+                "{id} missing currentColor stroke"
+            );
             assert!(text.contains("</svg>"), "{id} missing </svg>");
         }
     }

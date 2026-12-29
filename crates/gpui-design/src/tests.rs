@@ -483,7 +483,7 @@ fn style_dictionary_export_is_serializable_and_complete() {
         export
             .presets
             .iter()
-            .all(|preset| preset.tokens.len() == 74)
+            .all(|preset| preset.tokens.len() == 78)
     );
 }
 
@@ -779,7 +779,7 @@ fn token_export_json_round_trips_all_presets() {
     let presets = value["presets"].as_array().unwrap();
     assert_eq!(presets.len(), all_design_presets().len());
     for preset in presets {
-        assert_eq!(preset["tokens"].as_array().unwrap().len(), 74);
+        assert_eq!(preset["tokens"].as_array().unwrap().len(), 78);
     }
 }
 

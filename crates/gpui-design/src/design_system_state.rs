@@ -44,9 +44,9 @@ impl Default for DesignSystemState {
 #[cfg(feature = "gpui")]
 impl DesignExt for gpui::App {
     fn design(&self) -> std::sync::Arc<DesignSystem> {
-        self.try_global::<DesignSystemState>().map_or_else(
-            DesignSystem::shared_platform_default,
-            |s| std::sync::Arc::clone(&s.system),
-        )
+        self.try_global::<DesignSystemState>()
+            .map_or_else(DesignSystem::shared_platform_default, |s| {
+                std::sync::Arc::clone(&s.system)
+            })
     }
 }
