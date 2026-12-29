@@ -224,31 +224,23 @@ impl ButtonSet {
         cx: &mut App,
     ) -> Stateful<Div> {
         let min_height = crate::ComponentSize::from(self.size).control_height_rems(design);
+        let px_base = design.spacing.scaled_control_padding_x();
+        let py_base = design.spacing.scaled_control_padding_y();
         let (px_val, py_val) = match self.size {
-            ButtonSetSize::Xs => (
-                rems(design.spacing.control_padding_x * 0.5 / 16.0),
-                rems(design.spacing.control_padding_y * 0.25 / 16.0),
-            ),
-            ButtonSetSize::Sm => (
-                rems(design.spacing.control_padding_x * 0.7 / 16.0),
-                rems(design.spacing.control_padding_y * 0.35 / 16.0),
-            ),
-            ButtonSetSize::Md => (
-                rems(design.spacing.control_padding_x / 16.0),
-                rems(design.spacing.control_padding_y * 0.5 / 16.0),
-            ),
-            ButtonSetSize::Lg => (
-                rems(design.spacing.control_padding_x * 1.5 / 16.0),
-                rems(design.spacing.control_padding_y * 0.75 / 16.0),
-            ),
+            ButtonSetSize::Xs => (rems(px_base * 0.5 / 16.0), rems(py_base * 0.25 / 16.0)),
+            ButtonSetSize::Sm => (rems(px_base * 0.7 / 16.0), rems(py_base * 0.35 / 16.0)),
+            ButtonSetSize::Md => (rems(px_base / 16.0), rems(py_base * 0.5 / 16.0)),
+            ButtonSetSize::Lg => (rems(px_base * 1.5 / 16.0), rems(py_base * 0.75 / 16.0)),
         };
 
-        let border_radius = match self.size {
-            ButtonSetSize::Xs => px(design.corners.sm),
-            ButtonSetSize::Sm => px(design.corners.sm),
-            ButtonSetSize::Md => px(design.corners.sm * 1.5),
-            ButtonSetSize::Lg => px(design.corners.md),
+        let outer_radius_px = match self.size {
+            ButtonSetSize::Xs | ButtonSetSize::Sm => design.corners.sm,
+            ButtonSetSize::Md | ButtonSetSize::Lg => design.corners.md,
         };
+        let border_radius = px(outer_radius_px);
+        let border_w = crate::design::border_width(design);
+        let focus_w = crate::design::focus_ring_width(design);
+        let focus_color = cx.theme().focus_ring;
 
         let on_change_rc = self.on_change.map(std::rc::Rc::new);
         let num_options = self.options.len();
@@ -260,7 +252,7 @@ impl ButtonSet {
             .flex_row()
             .items_stretch()
             .min_h(min_height)
-            .border_1()
+            .border(border_w)
             .border_color(theme.border)
             .rounded(border_radius);
 
@@ -296,7 +288,6 @@ impl ButtonSet {
                     .state(AriaState::Checked(is_selected))
                     .maybe_state(is_disabled, AriaState::Disabled),
             });
-            let focus_color = theme.border_selected;
             let mut button = div()
                 .id(option_id)
                 .key_context("ToolkitButton")
@@ -311,7 +302,7 @@ impl ButtonSet {
                         cx.stop_propagation();
                     }
                 })
-                .focus_visible(move |style| style.border_2().border_color(focus_color))
+                .focus_visible(move |style| style.border(focus_w).border_color(focus_color))
                 .flex_1() // Equal width for all buttons
                 .flex()
                 .items_center()
@@ -324,13 +315,20 @@ impl ButtonSet {
                 .cursor_pointer();
 
             button = match self.size {
-                ButtonSetSize::Xs | ButtonSetSize::Sm => button.text_xs(),
-                ButtonSetSize::Md => button.text_sm(),
-                ButtonSetSize::Lg => button.text_base(),
+                ButtonSetSize::Xs | ButtonSetSize::Sm => {
+                    button.text_size(crate::text::TextSize::Xs.to_rems_for_design(design))
+                }
+                ButtonSetSize::Md => {
+                    button.text_size(crate::text::TextSize::Sm.to_rems_for_design(design))
+                }
+                ButtonSetSize::Lg => {
+                    button.text_size(crate::text::TextSize::Md.to_rems_for_design(design))
+                }
             };
 
             // Apply border radius only to first and last buttons
-            let inner_radius = (border_radius - px(1.0)).max(px(0.0));
+            let inner_radius =
+                crate::design::nested_radius(outer_radius_px, design.interaction.border_width);
             if is_first && is_last {
                 // Single button - round all corners (but slightly less due to container)
                 button = button.rounded(inner_radius);
@@ -347,7 +345,7 @@ impl ButtonSet {
 
             // Add border between buttons (not on last)
             if !is_last {
-                button = button.border_r_1().border_color(theme.border);
+                button = button.border_r(border_w).border_color(theme.border);
             }
 
             // Handle disabled state

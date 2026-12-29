@@ -10145,14 +10145,12 @@ mod tests {
 
         // Renaming "a" -> "b" collides with existing "b" and rolls back.
         let before_dup_id = app.clone();
-        assert!(
-            app.apply_patch_ops_incremental(&[PatchOp::Set {
-                id: "a".into(),
-                property: "id".into(),
-                value: serde_json::json!("b"),
-            }])
-            .is_err()
-        );
+        app.apply_patch_ops_incremental(&[PatchOp::Set {
+            id: "a".into(),
+            property: "id".into(),
+            value: serde_json::json!("b"),
+        }])
+        .unwrap_err();
         assert_eq!(app, before_dup_id);
 
         // Chained swap: "a" -> "c", then "b" -> "a" succeeds!
@@ -10175,14 +10173,12 @@ mod tests {
 
         // Child-bearing Set on Dialog.content colliding with Dialog.footer fails & rolls back.
         let before_dlg = app.clone();
-        assert!(
-            app.apply_patch_ops_incremental(&[PatchOp::Set {
-                id: "dlg".into(),
-                property: "content".into(),
-                value: serde_json::json!([{"kind": "text", "id": "ok-btn", "text": "dup"}]),
-            }])
-            .is_err()
-        );
+        app.apply_patch_ops_incremental(&[PatchOp::Set {
+            id: "dlg".into(),
+            property: "content".into(),
+            value: serde_json::json!([{"kind": "text", "id": "ok-btn", "text": "dup"}]),
+        }])
+        .unwrap_err();
         assert_eq!(app, before_dlg);
 
         // Valid child-bearing Set on Dialog.content collects removed descendant Table ID.
@@ -10312,15 +10308,13 @@ mod tests {
                 "children": [{"kind": "text", "text": "too-deep"}]
             }]
         });
-        assert!(
-            deep_app
-                .apply_patch_ops_incremental(&[PatchOp::Insert {
-                    parent_id: format!("d-{}", MAX_UI_NODE_DEPTH - 2),
-                    index: 0,
-                    node: deep_insert,
-                }])
-                .is_err()
-        );
+        deep_app
+            .apply_patch_ops_incremental(&[PatchOp::Insert {
+                parent_id: format!("d-{}", MAX_UI_NODE_DEPTH - 2),
+                index: 0,
+                node: deep_insert,
+            }])
+            .unwrap_err();
         assert_eq!(deep_app, before_deep);
 
         // Node cap check across incremental Insert:
@@ -10331,18 +10325,16 @@ mod tests {
         }));
         near_cap.validate().unwrap();
         let before_cap = near_cap.clone();
-        assert!(
-            near_cap
-                .apply_patch_ops_incremental(&[PatchOp::Insert {
-                    parent_id: "cap-root".into(),
-                    index: 0,
-                    node: serde_json::json!({
-                        "kind": "vstack",
-                        "children": [{"kind": "divider"}]
-                    }),
-                }])
-                .is_err()
-        );
+        near_cap
+            .apply_patch_ops_incremental(&[PatchOp::Insert {
+                parent_id: "cap-root".into(),
+                index: 0,
+                node: serde_json::json!({
+                    "kind": "vstack",
+                    "children": [{"kind": "divider"}]
+                }),
+            }])
+            .unwrap_err();
         assert_eq!(near_cap, before_cap);
     }
 
@@ -10364,7 +10356,7 @@ mod tests {
 
         let report = app
             .apply_patch_ops_incremental(&[PatchOp::Set {
-                id: "".into(),
+                id: String::new(),
                 property: "rows".into(),
                 value: serde_json::json!([["updated"]]),
             }])

@@ -17,6 +17,8 @@ use crate::ComponentTheme;
 use crate::theme::ThemeExt;
 use gpui::prelude::{InteractiveElement, IntoElement, ParentElement, RenderOnce, Styled};
 use gpui::{AnyElement, App, Div, ElementId, Pixels, Rgba, Stateful, Window, div, px};
+use gpui_design::DesignSystem;
+use std::sync::Arc;
 
 /// Position of the status bar
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -54,6 +56,7 @@ pub struct StatusBar {
     center: Option<AnyElement>,
     right: Option<AnyElement>,
     height: Pixels,
+    design: Option<Arc<DesignSystem>>,
 }
 
 impl StatusBar {
@@ -66,7 +69,14 @@ impl StatusBar {
             center: None,
             right: None,
             height: px(32.0),
+            design: None,
         }
+    }
+
+    /// Set the design system (falls back to the app-global design when unset)
+    pub fn design(mut self, design: impl Into<Arc<DesignSystem>>) -> Self {
+        self.design = Some(design.into());
+        self
     }
 
     /// Set the position
@@ -99,8 +109,22 @@ impl StatusBar {
         self
     }
 
-    /// Build the status bar with theme
+    /// Build the status bar with theme (uses neutral design fallback)
     pub fn build_with_theme(self, theme: &StatusBarTheme) -> Stateful<Div> {
+        let design = self
+            .design
+            .clone()
+            .unwrap_or_else(crate::design::neutral_design);
+        self.build_with_theme_and_design(theme, &design)
+    }
+
+    /// Build the status bar with explicit theme and design system
+    pub fn build_with_theme_and_design(
+        self,
+        theme: &StatusBarTheme,
+        design: &DesignSystem,
+    ) -> Stateful<Div> {
+        let border_w = crate::design::border_width(design);
         let mut bar = div()
             .id(self.id)
             .w_full()
@@ -108,15 +132,15 @@ impl StatusBar {
             .flex_shrink_0()
             .flex()
             .items_center()
-            .px_3()
+            .px(crate::design::control_padding_x_rems(design))
             .bg(theme.background)
-            .text_xs()
+            .text_size(crate::text::TextSize::Xs.to_rems_for_design(design))
             .text_color(theme.text);
 
         // Border on the appropriate edge
         bar = match self.position {
-            StatusBarPosition::Top => bar.border_b_1().border_color(theme.border),
-            StatusBarPosition::Bottom => bar.border_t_1().border_color(theme.border),
+            StatusBarPosition::Top => bar.border_b(border_w).border_color(theme.border),
+            StatusBarPosition::Bottom => bar.border_t(border_w).border_color(theme.border),
         };
 
         // Left section
@@ -148,8 +172,9 @@ impl StatusBar {
 
 impl RenderOnce for StatusBar {
     fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let design = crate::design::resolve_design(self.design.clone(), cx);
         let global_theme = cx.theme();
         let theme = StatusBarTheme::from(global_theme);
-        self.build_with_theme(&theme)
+        self.build_with_theme_and_design(&theme, &design)
     }
 }

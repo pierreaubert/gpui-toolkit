@@ -550,12 +550,31 @@ fn mesh_gpu_custom_lut_colormaps_match_cpu_palettes() {
                 .expect("native QA requires an adapter and a valid mesh shader");
             let pixel = image.get_pixel(32, 32).0;
             assert_eq!(pixel[3], 255, "LUT probe must hit the opaque mesh");
+            let pos = f64::from(value) * 255.0;
+            let lo = pos.floor() as usize;
+            let hi = (lo + 1).min(255);
+            let frac = (pos - lo as f64) as f32;
+            let expected_lut = [
+                lut[lo][0] * (1.0 - frac) + lut[hi][0] * frac,
+                lut[lo][1] * (1.0 - frac) + lut[hi][1] * frac,
+                lut[lo][2] * (1.0 - frac) + lut[hi][2] * frac,
+            ];
+            for (channel, reference) in expected_lut.into_iter().enumerate() {
+                let error = (f32::from(pixel[channel]) - reference * 255.0).abs();
+                assert!(
+                    error <= 1.5,
+                    "LUT palette {scale:?} at {value}, channel {channel}: pixel {pixel:?}, expected LUT {expected_lut:?}",
+                );
+            }
+            // Also verify the LUT matches the continuous CPU ramp within the
+            // 256-stop midpoint quantization tolerance (sharp diverging cusps
+            // such as Spectral at t = 0.5 straddle stops 127 and 128).
             let expected = scale.map(f64::from(value));
             for (channel, reference) in [expected.r, expected.g, expected.b].into_iter().enumerate()
             {
                 let error = (f32::from(pixel[channel]) - reference * 255.0).abs();
                 assert!(
-                    error <= 2.0,
+                    error <= 3.0,
                     "LUT palette {scale:?} at {value}, channel {channel}: pixel {pixel:?}, expected {expected:?}",
                 );
             }

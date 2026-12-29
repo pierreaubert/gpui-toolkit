@@ -13,7 +13,9 @@ use gpui::{
     AnyElement, App, Div, ElementId, FocusHandle, FontWeight, Hsla, MouseButton, SharedString,
     Stateful, TransformationMatrix, Window, canvas, div, px,
 };
+use gpui_design::DesignSystem;
 use rustc_hash::FxHashMap;
+use std::sync::Arc;
 
 mod accordion_item;
 mod misc;
@@ -44,6 +46,7 @@ pub struct Accordion {
     /// stay mouse-only as before.
     header_focus: FxHashMap<SharedString, FocusHandle>,
     header_wrapper: Option<Box<dyn Fn(&SharedString, Stateful<Div>) -> AnyElement>>,
+    design: Option<Arc<DesignSystem>>,
 }
 
 impl Accordion {
@@ -63,7 +66,19 @@ impl Accordion {
             content_padding: true,
             header_focus: FxHashMap::default(),
             header_wrapper: None,
+            design: None,
         }
+    }
+
+    /// Set the design system (falls back to the app-global design when unset)
+    pub fn design(mut self, design: impl Into<Arc<DesignSystem>>) -> Self {
+        self.design = Some(design.into());
+        self
+    }
+
+    /// Create a new accordion with a required accessible name.
+    pub fn new_named(aria_label: impl Into<SharedString>) -> Self {
+        Self::new().aria_label(aria_label)
     }
 
     /// Set items
@@ -175,8 +190,21 @@ impl Accordion {
         self
     }
 
-    /// Build into element with theme
+    /// Build into element with theme (uses neutral design fallback)
     pub fn build_with_theme(self, theme: &AccordionTheme) -> Div {
+        let design = self
+            .design
+            .clone()
+            .unwrap_or_else(crate::design::neutral_design);
+        self.build_with_theme_and_design(theme, &design)
+    }
+
+    /// Build into element with explicit theme and design system
+    pub fn build_with_theme_and_design(
+        self,
+        theme: &AccordionTheme,
+        design: &DesignSystem,
+    ) -> Div {
         // Use self.theme if provided, otherwise clone the passed theme
         let theme = self.theme.unwrap_or_else(|| theme.clone());
 
@@ -231,12 +259,13 @@ impl Accordion {
         let header_focus = self.header_focus;
         let header_wrapper = self.header_wrapper;
         let on_change = self.on_change.map(|h| std::rc::Rc::new(h));
+        let border_w = crate::design::border_width(design);
         let mut container = div().flex().flex_col().w_full().min_w_0();
         if self.bordered {
-            container = container.border_1().border_color(theme.border);
+            container = container.border(border_w).border_color(theme.border);
         }
         if self.rounded {
-            container = container.rounded_lg();
+            container = container.rounded(crate::design::container_radius(design));
         }
 
         for (idx, item) in self.items.into_iter().enumerate() {
@@ -268,14 +297,16 @@ impl Accordion {
                 let mut content_div =
                     div()
                         .bg(theme.content_bg)
-                        .border_t_1()
+                        .border_t(border_w)
                         .border_color(if is_expanded {
                             theme.accent_tint
                         } else {
                             theme.border
                         });
                 if self.content_padding {
-                    content_div = content_div.px_4().py_3();
+                    content_div = content_div
+                        .px(crate::design::card_padding_rems(design))
+                        .py(crate::design::chrome_padding_y_rems(design));
                 }
 
                 item_wrapper = item_wrapper.child(content_div.child(content));
@@ -480,23 +511,26 @@ impl Accordion {
         }
 
         let indicator = if is_vertical {
-            if is_expanded { "▼" } else { "▶" }
+            if is_expanded {
+                crate::IconName::ChevronDown
+            } else {
+                crate::IconName::ChevronRight
+            }
         } else if is_expanded {
-            "▼"
+            crate::IconName::ChevronDown
         } else {
-            "▲"
+            crate::IconName::ChevronUp
+        };
+        let indicator_color = if is_expanded {
+            theme.accent
+        } else {
+            theme.indicator_color
         };
         let header = header.child(
-            div()
-                .text_xs()
-                .line_height(px(20.0))
-                .flex_shrink_0()
-                .text_color(if is_expanded {
-                    theme.accent
-                } else {
-                    theme.indicator_color
-                })
-                .child(indicator),
+            crate::ThemedIcon::new(indicator)
+                .size(px(14.0))
+                .color(indicator_color)
+                .glass(false),
         );
         let header_props = AriaProps::with_role(AriaRole::Button)
             .state(AriaState::Expanded(is_expanded))
@@ -759,8 +793,9 @@ impl RenderOnce for Accordion {
             }
         });
 
+        let design = crate::design::resolve_design(this.design.clone(), cx);
         let global_theme = cx.theme();
         let accordion_theme = AccordionTheme::from(global_theme);
-        this.build_with_theme(&accordion_theme)
+        this.build_with_theme_and_design(&accordion_theme, &design)
     }
 }

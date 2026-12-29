@@ -1707,7 +1707,7 @@ mod tests {
         assert_eq!(flat.find("dup").unwrap().width(), 30.0);
 
         let cache = crate::TextMeasureCache::new();
-        let stats: crate::TextMeasureCacheStats = cache.stats();
+        let stats = cache.stats();
         assert_eq!(stats.retained_bytes, 0);
     }
 }

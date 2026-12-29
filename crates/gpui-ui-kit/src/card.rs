@@ -29,7 +29,7 @@ use crate::theme::{Theme, ThemeExt};
 use gpui::prelude::{
     InteractiveElement, IntoElement, ParentElement, RenderOnce, StatefulInteractiveElement, Styled,
 };
-use gpui::{AnyElement, App, Div, ElementId, Rgba, Window, div, px, rems};
+use gpui::{AnyElement, App, Div, ElementId, Rgba, Window, div};
 use gpui_design::DesignSystem;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -225,17 +225,18 @@ impl Card {
         let border_color = self.border_color.unwrap_or(theme.border);
         let header_bg = self.header_background.unwrap_or(theme.muted);
 
-        let card_pad = rems(design.spacing.scaled_card_padding() / 16.0);
-        let chrome_py = rems((design.spacing.scaled_control_padding_y() * 1.15).max(6.0) / 16.0);
+        let card_pad = crate::design::card_padding_rems(design);
+        let chrome_py = crate::design::chrome_padding_y_rems(design);
+        let border_w = crate::design::border_width(design);
 
         let mut card = div()
             .flex()
             .flex_col()
             .bg(bg_color)
             .text_color(theme.text_primary)
-            .border_1()
+            .border(border_w)
             .border_color(border_color)
-            .rounded(px(design.corners.md))
+            .rounded(crate::design::container_radius(design))
             .overflow_hidden();
 
         if design.elevation.level_1_blur > 0.0 {
@@ -256,7 +257,7 @@ impl Card {
                     .py(chrome_py)
                     .bg(header_bg)
                     .text_color(theme.text_primary)
-                    .border_b_1()
+                    .border_b(border_w)
                     .border_color(border_color)
                     .child(header),
             );
@@ -298,7 +299,7 @@ impl Card {
                     .py(chrome_py)
                     .bg(header_bg)
                     .text_color(theme.text_muted)
-                    .border_t_1()
+                    .border_t(border_w)
                     .border_color(border_color)
                     .child(footer),
             );

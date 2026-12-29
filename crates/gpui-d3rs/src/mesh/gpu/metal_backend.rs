@@ -687,7 +687,7 @@ impl MetalResources {
                 buffer.contents().cast::<f32>(),
                 256 * 4,
             );
-        }
+        };
         self.lut_slot = next_slot;
         self.last_lut = Some(Arc::clone(lut));
     }

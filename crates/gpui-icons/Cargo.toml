@@ -1,0 +1,29 @@
+[package]
+name = "gpui-icons"
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+keywords.workspace = true
+categories.workspace = true
+description = "Lucide-backed SVG icon catalog and GPUI element for gpui-toolkit"
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[features]
+default = []
+gpui = ["dep:gpui"]
+autoeq = []
+gpu-2d = []
+gpu-3d = []
+reqwest = []
+spinorama = []
+tokio = []
+urlencoding = []
+
+[dependencies]
+gpui = { workspace = true, optional = true }

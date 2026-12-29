@@ -16,7 +16,7 @@ use gpui::prelude::{
     InteractiveElement, IntoElement, ParentElement, RenderOnce, StatefulInteractiveElement, Styled,
 };
 use gpui::{
-    App, Div, ElementId, FocusHandle, FontWeight, MouseButton, Pixels, Rgba, SharedString,
+    App, Div, ElementId, FocusHandle, MouseButton, Pixels, Rgba, SharedString,
     Stateful, Window, div, px,
 };
 use gpui_design::DesignSystem;
@@ -269,11 +269,11 @@ impl Checkbox {
             );
         } else if checked {
             checkbox = checkbox.child(
-                div()
-                    .text_color(theme.check_color)
-                    .text_xs()
-                    .font_weight(FontWeight::BOLD)
-                    .child("✓"),
+                crate::ThemedIcon::new(crate::IconName::Check)
+                    .size(size - px(4.0))
+                    .color(theme.check_color)
+                    .glass(false)
+                    .build_with_design(design, false),
             );
         }
 

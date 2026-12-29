@@ -20,6 +20,8 @@ use gpui::prelude::{
 use gpui::{
     App, Div, ElementId, FontWeight, MouseButton, Rgba, SharedString, Stateful, Window, div, px,
 };
+use gpui_design::DesignSystem;
+use std::sync::Arc;
 
 mod toggle_size;
 mod types;
@@ -40,6 +42,7 @@ pub struct Toggle {
     on_change: Option<Box<dyn Fn(bool, &mut Window, &mut App) + 'static>>,
     aria_label: Option<SharedString>,
     aria_role: Option<AriaRole>,
+    design: Option<Arc<DesignSystem>>,
 }
 
 impl Toggle {
@@ -57,7 +60,14 @@ impl Toggle {
             on_change: None,
             aria_label: None,
             aria_role: None,
+            design: None,
         }
+    }
+
+    /// Set the design system (falls back to the app-global design when unset)
+    pub fn design(mut self, design: impl Into<Arc<DesignSystem>>) -> Self {
+        self.design = Some(design.into());
+        self
     }
 
     /// Set checked state
@@ -120,8 +130,21 @@ impl Toggle {
         self
     }
 
-    /// Build into element with theme
+    /// Build into element with theme (uses neutral design fallback)
     pub fn build_with_theme(self, global_theme: &ToggleTheme) -> Stateful<Div> {
+        let design = self
+            .design
+            .clone()
+            .unwrap_or_else(crate::design::neutral_design);
+        self.build_with_theme_and_design(global_theme, &design)
+    }
+
+    /// Build into element with explicit theme and design system
+    pub fn build_with_theme_and_design(
+        self,
+        global_theme: &ToggleTheme,
+        design: &DesignSystem,
+    ) -> Stateful<Div> {
         let effective_label = self
             .aria_label
             .clone()
@@ -135,41 +158,45 @@ impl Toggle {
 
         let element = match this.theme.take() {
             Some(ref theme) => match style {
-                ToggleStyle::Sliding => this.build_sliding(theme),
-                ToggleStyle::ThumbOnTrack => this.build_thumb_on_track(theme),
-                ToggleStyle::Segmented => this.build_segmented(theme),
-                ToggleStyle::Pill => this.build_pill(theme),
+                ToggleStyle::Sliding => this.build_track(theme, design, ToggleStyle::Sliding),
+                ToggleStyle::ThumbOnTrack => {
+                    this.build_track(theme, design, ToggleStyle::ThumbOnTrack)
+                }
+                ToggleStyle::Segmented => this.build_segmented(theme, design),
+                ToggleStyle::Pill => this.build_track(theme, design, ToggleStyle::Pill),
             },
             None => match style {
-                ToggleStyle::Sliding => this.build_sliding(global_theme),
-                ToggleStyle::ThumbOnTrack => this.build_thumb_on_track(global_theme),
-                ToggleStyle::Segmented => this.build_segmented(global_theme),
-                ToggleStyle::Pill => this.build_pill(global_theme),
+                ToggleStyle::Sliding => this.build_track(global_theme, design, ToggleStyle::Sliding),
+                ToggleStyle::ThumbOnTrack => {
+                    this.build_track(global_theme, design, ToggleStyle::ThumbOnTrack)
+                }
+                ToggleStyle::Segmented => this.build_segmented(global_theme, design),
+                ToggleStyle::Pill => this.build_track(global_theme, design, ToggleStyle::Pill),
             },
         };
 
         apply_native_accessibility(element, effective_label, &native_props)
     }
 
-    fn build_sliding(self, theme: &ToggleTheme) -> Stateful<Div> {
-        self.build_track(theme, ToggleStyle::Sliding)
-    }
-
-    fn build_thumb_on_track(self, theme: &ToggleTheme) -> Stateful<Div> {
-        self.build_track(theme, ToggleStyle::ThumbOnTrack)
-    }
-
-    fn build_pill(self, theme: &ToggleTheme) -> Stateful<Div> {
-        self.build_track(theme, ToggleStyle::Pill)
-    }
-
-    fn build_track(self, theme: &ToggleTheme, style: ToggleStyle) -> Stateful<Div> {
+    fn build_track(
+        self,
+        theme: &ToggleTheme,
+        design: &DesignSystem,
+        style: ToggleStyle,
+    ) -> Stateful<Div> {
         let track_width = self.size.track_width();
         let track_height = self.size.track_height();
         let knob_size = self.size.knob_size();
         let knob_offset = self.size.knob_offset();
         let checked = self.checked;
         let selected = self.selected;
+        let border_w = crate::design::border_width(design);
+        let transparent = Rgba {
+            r: 0.0,
+            g: 0.0,
+            b: 0.0,
+            a: 0.0,
+        };
 
         let track_bg = if checked {
             theme.checked_bg
@@ -184,24 +211,27 @@ impl Toggle {
         };
 
         let debug_id = self.id.clone();
+        // Reserve selection padding and border so toggling selection never shifts layout.
         let mut container = div()
             .id(self.id)
             .debug_selector(move || debug_id.to_string())
             .flex()
             .items_center()
-            .gap_2()
+            .gap(px(design.spacing.scaled_control_gap()))
+            .px(px(design.spacing.scaled_control_gap()))
+            .py(px(design.spacing.grid_unit))
+            .rounded(crate::design::control_radius(design))
+            .border(border_w)
             .cursor_pointer();
 
-        // Apply selection styling
-        if selected {
-            container = container
-                .px_3()
-                .py_2()
-                .rounded_lg()
+        // Apply selection styling without shifting box geometry.
+        container = if selected {
+            container
                 .bg(theme.accent_muted)
-                .border_l_4()
-                .border_color(theme.accent);
-        }
+                .border_color(theme.accent)
+        } else {
+            container.border_color(transparent)
+        };
 
         if self.disabled {
             container = container.opacity(0.5).cursor_not_allowed();
@@ -209,7 +239,11 @@ impl Toggle {
 
         // Track - with border for visibility on dark backgrounds
         let mut track = if style == ToggleStyle::ThumbOnTrack {
-            div().relative().w(track_width).h(track_height).rounded_md()
+            div()
+                .relative()
+                .w(track_width)
+                .h(track_height)
+                .rounded(crate::design::control_radius(design))
         } else {
             div()
                 .relative()
@@ -218,7 +252,7 @@ impl Toggle {
                 .rounded_full()
         }
         .bg(track_bg)
-        .border_1()
+        .border(border_w)
         .border_color(theme.track_border);
 
         // Material and Fluent styles use a contrast thumb when checked;
@@ -240,40 +274,41 @@ impl Toggle {
             .rounded_full()
             .bg(knob_color)
             .shadow_md()
-            .border_1()
+            .border(border_w)
             .border_color(theme.track_border);
 
         track = track.child(knob);
 
-        // Label first if selected (for row layout)
-        if let Some(label) = &self.label
-            && selected
-        {
+        container = container.child(track);
+
+        // Keep label position stable across selected/unselected states so selection
+        // never flips spatial mapping or jumps the track horizontally.
+        if let Some(label) = &self.label {
             let label_el = match self.size {
-                ToggleSize::Sm => div().text_xs(),
-                ToggleSize::Md => div().text_sm(),
-                ToggleSize::Lg => div(),
+                ToggleSize::Sm => {
+                    div().text_size(crate::text::TextSize::Xs.to_rems_for_design(design))
+                }
+                ToggleSize::Md => {
+                    div().text_size(crate::text::TextSize::Sm.to_rems_for_design(design))
+                }
+                ToggleSize::Lg => {
+                    div().text_size(crate::text::TextSize::Md.to_rems_for_design(design))
+                }
             };
             container = container.child(
                 label_el
-                    .text_color(theme.label)
-                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(if selected {
+                        theme.text_primary
+                    } else {
+                        theme.label
+                    })
+                    .font_weight(if selected {
+                        FontWeight::MEDIUM
+                    } else {
+                        FontWeight::NORMAL
+                    })
                     .child(label.clone()),
             );
-        }
-
-        container = container.child(track);
-
-        // Label after track if not selected
-        if let Some(label) = &self.label
-            && !selected
-        {
-            let label_el = match self.size {
-                ToggleSize::Sm => div().text_xs(),
-                ToggleSize::Md => div().text_sm(),
-                ToggleSize::Lg => div(),
-            };
-            container = container.child(label_el.text_color(theme.label).child(label.clone()));
         }
 
         // Click and keyboard handlers
@@ -311,9 +346,10 @@ impl Toggle {
         container
     }
 
-    fn build_segmented(self, theme: &ToggleTheme) -> Stateful<Div> {
+    fn build_segmented(self, theme: &ToggleTheme, design: &DesignSystem) -> Stateful<Div> {
         let checked = self.checked;
         let selected = self.selected;
+        let border_w = crate::design::border_width(design);
         let transparent = Rgba {
             r: 0.0,
             g: 0.0,
@@ -322,25 +358,25 @@ impl Toggle {
         };
 
         let debug_id = self.id.clone();
+        // Reserve selection border so selecting never shifts the switch horizontally.
         let mut container = div()
             .id(self.id)
             .debug_selector(move || debug_id.to_string())
             .flex()
             .items_center()
+            .px(px(design.spacing.scaled_control_padding_x()))
+            .py(px(design.spacing.grid_unit))
+            .rounded(crate::design::control_radius(design))
+            .border(border_w)
             .cursor_pointer();
 
-        // Apply selection styling
-        if selected {
-            container = container
-                .px_3()
-                .py_2()
-                .rounded_lg()
+        container = if selected {
+            container
                 .bg(theme.accent_muted)
-                .border_l_4()
-                .border_color(theme.accent);
+                .border_color(theme.accent)
         } else {
-            container = container.px_3().py_2().rounded_lg();
-        }
+            container.border_color(transparent)
+        };
 
         if self.disabled {
             container = container.opacity(0.5).cursor_not_allowed();
@@ -349,54 +385,42 @@ impl Toggle {
         // Segmented switch: [OFF | ON]
         let switch = div()
             .flex()
-            .rounded_md()
-            .border_1()
+            .rounded(crate::design::control_radius(design))
+            .border(border_w)
             .border_color(theme.border)
             .overflow_hidden()
-            // OFF button
+            // OFF button: neutral fill when selected so "OFF" never looks accent-active.
             .child(
                 div()
-                    .px_2()
-                    .py_1()
-                    .text_xs()
+                    .px(px(design.spacing.scaled_control_gap()))
+                    .py(px(design.spacing.grid_unit))
+                    .text_size(crate::text::TextSize::Xs.to_rems_for_design(design))
                     .font_weight(FontWeight::BOLD)
                     .text_center()
                     .min_w(px(36.0))
-                    .border_2()
-                    .border_color(if checked {
-                        transparent
-                    } else {
-                        theme.text_on_accent
-                    })
                     .bg(if checked {
                         theme.background
                     } else {
-                        theme.accent
+                        theme.surface_hover
                     })
                     .text_color(if checked {
                         theme.text_muted
                     } else {
-                        theme.text_on_accent
+                        theme.text_primary
                     })
                     .child("OFF"),
             )
             // Separator
-            .child(div().w(px(1.0)).h_full().bg(theme.border))
+            .child(div().w(border_w).h_full().bg(theme.border))
             // ON button
             .child(
                 div()
-                    .px_2()
-                    .py_1()
-                    .text_xs()
+                    .px(px(design.spacing.scaled_control_gap()))
+                    .py(px(design.spacing.grid_unit))
+                    .text_size(crate::text::TextSize::Xs.to_rems_for_design(design))
                     .font_weight(FontWeight::BOLD)
                     .text_center()
                     .min_w(px(36.0))
-                    .border_2()
-                    .border_color(if checked {
-                        theme.text_on_accent
-                    } else {
-                        transparent
-                    })
                     .bg(if checked {
                         theme.accent
                     } else {
@@ -422,10 +446,10 @@ impl Toggle {
                 FontWeight::NORMAL
             };
             container = container
-                .gap_2()
+                .gap(px(design.spacing.scaled_control_gap()))
                 .child(
                     div()
-                        .text_sm()
+                        .text_size(crate::text::TextSize::Sm.to_rems_for_design(design))
                         .text_color(label_color)
                         .font_weight(label_weight)
                         .child(label),
@@ -487,8 +511,9 @@ impl RenderOnce for Toggle {
                 .maybe_state(self.disabled, AriaState::Disabled),
         });
 
+        let design = crate::design::resolve_design(self.design.clone(), cx);
         let global_theme = cx.theme();
         let toggle_theme = ToggleTheme::from(global_theme);
-        self.build_with_theme(&toggle_theme)
+        self.build_with_theme_and_design(&toggle_theme, &design)
     }
 }

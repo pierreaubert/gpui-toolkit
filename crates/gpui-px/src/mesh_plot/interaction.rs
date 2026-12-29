@@ -416,6 +416,10 @@ pub struct MeshPlotState {
     /// revision, retain the source buffer identities and projection axes:
     /// native callers can otherwise rebuild with a new mesh without first
     /// going through the revisioned Python cache.
+    #[allow(
+        clippy::type_complexity,
+        reason = "cache key groups revision, projection axes, source buffer keys, and index"
+    )]
     retained_planar_index: Option<(
         u64,
         CoordinateAxis,

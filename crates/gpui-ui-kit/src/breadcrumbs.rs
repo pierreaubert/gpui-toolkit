@@ -5,7 +5,9 @@
 use crate::accessibility::{AccessibilityExt, AccessibilityNode, AriaProps, AriaRole};
 use crate::theme::{Theme, ThemeExt};
 use gpui::prelude::{InteractiveElement, IntoElement, ParentElement, RenderOnce, Styled};
-use gpui::{App, Div, ElementId, FontWeight, MouseButton, SharedString, Window, div};
+use gpui::{App, Div, ElementId, FontWeight, MouseButton, SharedString, Window, div, px};
+use gpui_design::DesignSystem;
+use std::sync::Arc;
 
 /// A single breadcrumb item
 #[derive(Clone)]
@@ -75,6 +77,7 @@ pub struct Breadcrumbs {
     on_click: Option<Box<dyn Fn(&SharedString, &mut Window, &mut App) + 'static>>,
     aria_label: Option<SharedString>,
     aria_role: Option<AriaRole>,
+    design: Option<Arc<DesignSystem>>,
 }
 
 impl Breadcrumbs {
@@ -86,7 +89,14 @@ impl Breadcrumbs {
             on_click: None,
             aria_label: None,
             aria_role: None,
+            design: None,
         }
+    }
+
+    /// Set the design system (falls back to the app-global design when unset)
+    pub fn design(mut self, design: impl Into<Arc<DesignSystem>>) -> Self {
+        self.design = Some(design.into());
+        self
     }
 
     /// Set items
@@ -122,9 +132,22 @@ impl Breadcrumbs {
         self
     }
 
-    /// Build into element with theme
+    /// Build into element with theme (uses neutral design fallback)
     pub fn build_with_theme(self, theme: &Theme) -> Div {
-        let mut container = div().flex().items_center().gap_2().text_sm();
+        let design = self
+            .design
+            .clone()
+            .unwrap_or_else(crate::design::neutral_design);
+        self.build_with_theme_and_design(theme, &design)
+    }
+
+    /// Build into element with explicit theme and design system
+    pub fn build_with_theme_and_design(self, theme: &Theme, design: &DesignSystem) -> Div {
+        let mut container = div()
+            .flex()
+            .items_center()
+            .gap(px(design.spacing.scaled_control_gap()))
+            .text_size(crate::text::TextSize::Sm.to_rems_for_design(design));
 
         let last_idx = self.items.len().saturating_sub(1);
         let on_click_rc = self.on_click.map(std::rc::Rc::new);
@@ -135,11 +158,21 @@ impl Breadcrumbs {
 
             // Separator (except for first item)
             if idx > 0 {
-                container = container.child(
-                    div()
-                        .text_color(theme.text_muted)
-                        .child(self.separator.char()),
-                );
+                if self.separator == BreadcrumbSeparator::Chevron {
+                    container = container.child(
+                        crate::ThemedIcon::new(crate::IconName::ChevronRight)
+                            .size(px(design.typography.sm_size()))
+                            .color(theme.text_muted)
+                            .glass(false)
+                            .build_with_theme_and_design(theme, design, false),
+                    );
+                } else {
+                    container = container.child(
+                        div()
+                            .text_color(theme.text_muted)
+                            .child(self.separator.char()),
+                    );
+                }
             }
 
             // Breadcrumb item
@@ -149,7 +182,7 @@ impl Breadcrumbs {
                 .debug_selector(move || format!("breadcrumb-{crumb_debug_id}"))
                 .flex()
                 .items_center()
-                .gap_1();
+                .gap(px(design.spacing.grid_unit));
 
             if is_last {
                 // Current page - not clickable
@@ -204,7 +237,8 @@ impl RenderOnce for Breadcrumbs {
             props: AriaProps::with_role(self.aria_role.unwrap_or(AriaRole::Navigation)),
         });
 
+        let design = crate::design::resolve_design(self.design.clone(), cx);
         let theme = cx.theme();
-        self.build_with_theme(&theme)
+        self.build_with_theme_and_design(&theme, &design)
     }
 }

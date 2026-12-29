@@ -19,6 +19,7 @@ workspace = true
 gpui = { workspace = true }
 gpui-builder = { workspace = true }
 gpui-design = { workspace = true, features = ["gpui"] }
+gpui-icons = { workspace = true, features = ["gpui"] }
 gpui-d3rs = { workspace = true, default-features = false, features = ["gpui"] }
 gpui-pretext = { workspace = true }
 regex = { workspace = true }

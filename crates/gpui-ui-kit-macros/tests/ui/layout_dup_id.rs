@@ -1,3 +1,3 @@
 // derive: layout
 // expect-error: duplicate '#id'
-B#x"a"#y
+B #x "a" #y

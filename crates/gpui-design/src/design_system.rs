@@ -9,6 +9,7 @@ use super::design_token::{DesignToken, token, write_css_token, write_tailwind_to
 use super::elevation_rules::ElevationRules;
 use super::finite::finite_non_negative;
 use super::finite::finite_positive;
+use super::icon_rules::{IconActiveStyle, IconLineCap, IconRules, IconSurfaceTreatment};
 use super::interaction_rules::InteractionRules;
 use super::layout_thresholds::LayoutThresholds;
 use super::spacing_rules::SpacingRules;
@@ -26,7 +27,7 @@ use std::sync::{Arc, OnceLock};
 
 /// Every public design rule currently represented in the Style Dictionary export.
 /// Keep this exact count so an accidental omission becomes a CI-visible finding.
-const STYLE_DICTIONARY_TOKEN_COUNT: usize = 65;
+const STYLE_DICTIONARY_TOKEN_COUNT: usize = 74;
 
 /// Complete design system — all shape, spacing, and interaction rules
 /// needed to render platform-appropriate UIs.
@@ -43,6 +44,9 @@ pub struct DesignSystem {
     pub spacing: SpacingRules,
     /// Touch targets and interaction sizing.
     pub interaction: InteractionRules,
+    /// Platform-adaptive vector icon rules.
+    #[serde(default)]
+    pub icons: IconRules,
     /// Single-line interactive control height tiers (`xs`/`sm`/`md`/`lg`/`xl`).
     #[serde(default)]
     pub control_heights: ControlHeights,
@@ -72,6 +76,7 @@ impl DesignSystem {
             language: DesignLanguage::Neutral,
             corners: CornerRadii {
                 sm: 4.0,
+                badge: 4.0,
                 md: 8.0,
                 lg: 12.0,
                 xl: 16.0,
@@ -91,6 +96,8 @@ impl DesignSystem {
             interaction: InteractionRules {
                 min_touch_target: 32.0,
                 border_width: 1.0,
+                hairline_width: 1.0,
+                accent_bar_width: 4.0,
                 focus_ring_width: 2.0,
                 focus_ring_offset: 2.0,
                 state_hover_opacity: 0.08,
@@ -98,6 +105,7 @@ impl DesignSystem {
                 state_pressed_opacity: 0.12,
                 state_dragged_opacity: 0.16,
             },
+            icons: IconRules::default(),
             control_heights: ControlHeights::default(),
             elevation: ElevationRules {
                 level_0_blur: 0.0,
@@ -119,9 +127,10 @@ impl DesignSystem {
                 dynamic_sizing: false,
                 base_size: 14.0,
                 small_size: 11.0,
-                large_size: 18.0,
+                large_size: 24.0,
+                line_height: 1.45,
                 fluid_min_size: 11.0,
-                fluid_max_size: 18.0,
+                fluid_max_size: 24.0,
             },
             layout: LayoutThresholds {
                 vertical_threshold: 400.0,
@@ -158,6 +167,7 @@ impl DesignSystem {
             language: DesignLanguage::Macos,
             corners: CornerRadii {
                 sm: 6.0,
+                badge: 4.0,
                 md: 8.0,
                 lg: 12.0,
                 xl: 18.0,
@@ -167,9 +177,9 @@ impl DesignSystem {
             spacing: SpacingRules {
                 grid_unit: 4.0,
                 control_padding_x: 12.0,
-                control_padding_y: 5.0,
+                control_padding_y: 4.0,
                 control_gap: 8.0,
-                section_gap: 14.0,
+                section_gap: 16.0,
                 card_padding: 12.0,
                 density: DensityTier::Medium,
                 flip_in_rtl: true,
@@ -177,6 +187,8 @@ impl DesignSystem {
             interaction: InteractionRules {
                 min_touch_target: 28.0,
                 border_width: 1.0,
+                hairline_width: 0.5,
+                accent_bar_width: 3.0,
                 focus_ring_width: 3.0,
                 focus_ring_offset: 2.0,
                 state_hover_opacity: 0.08,
@@ -184,6 +196,13 @@ impl DesignSystem {
                 state_pressed_opacity: 0.12,
                 state_dragged_opacity: 0.16,
             },
+            icons: IconRules::new(
+                1.5,
+                IconLineCap::Round,
+                IconActiveStyle::Glass,
+                IconSurfaceTreatment::Glass,
+                0.14,
+            ),
             control_heights: ControlHeights {
                 xs: 24.0,
                 sm: 26.0,
@@ -211,7 +230,8 @@ impl DesignSystem {
                 dynamic_sizing: false,
                 base_size: 13.0,
                 small_size: 11.0,
-                large_size: 22.0,
+                large_size: 24.0,
+                line_height: 1.4,
                 fluid_min_size: 11.0,
                 fluid_max_size: 26.0,
             },
@@ -245,6 +265,7 @@ impl DesignSystem {
             language: DesignLanguage::AppleHig,
             corners: CornerRadii {
                 sm: 10.0,
+                badge: 6.0,
                 md: 16.0,
                 lg: 22.0,
                 xl: 30.0,
@@ -254,8 +275,8 @@ impl DesignSystem {
             spacing: SpacingRules {
                 grid_unit: 4.0,
                 control_padding_x: 16.0,
-                control_padding_y: 10.0,
-                control_gap: 10.0,
+                control_padding_y: 12.0,
+                control_gap: 8.0,
                 section_gap: 20.0,
                 card_padding: 16.0,
                 density: DensityTier::Medium,
@@ -264,6 +285,8 @@ impl DesignSystem {
             interaction: InteractionRules {
                 min_touch_target: 44.0,
                 border_width: 0.5,
+                hairline_width: 0.5,
+                accent_bar_width: 3.0,
                 focus_ring_width: 3.0,
                 focus_ring_offset: 3.0,
                 state_hover_opacity: 0.08,
@@ -271,6 +294,13 @@ impl DesignSystem {
                 state_pressed_opacity: 0.12,
                 state_dragged_opacity: 0.16,
             },
+            icons: IconRules::new(
+                1.75,
+                IconLineCap::Round,
+                IconActiveStyle::Filled,
+                IconSurfaceTreatment::Glass,
+                0.16,
+            ),
             control_heights: ControlHeights {
                 xs: 28.0,
                 sm: 34.0,
@@ -298,9 +328,10 @@ impl DesignSystem {
                 dynamic_sizing: true,
                 base_size: 15.0,
                 small_size: 12.0,
-                large_size: 22.0,
+                large_size: 24.0,
+                line_height: 1.45,
                 fluid_min_size: 12.0,
-                fluid_max_size: 22.0,
+                fluid_max_size: 24.0,
             },
             layout: LayoutThresholds {
                 vertical_threshold: 400.0,
@@ -332,6 +363,7 @@ impl DesignSystem {
             language: DesignLanguage::Material3,
             corners: CornerRadii {
                 sm: 8.0,
+                badge: 6.0,
                 md: 12.0,
                 lg: 16.0,
                 xl: 28.0,
@@ -351,6 +383,8 @@ impl DesignSystem {
             interaction: InteractionRules {
                 min_touch_target: 48.0,
                 border_width: 1.0,
+                hairline_width: 1.0,
+                accent_bar_width: 4.0,
                 focus_ring_width: 2.0,
                 focus_ring_offset: 2.0,
                 state_hover_opacity: 0.08,
@@ -358,6 +392,13 @@ impl DesignSystem {
                 state_pressed_opacity: 0.12,
                 state_dragged_opacity: 0.16,
             },
+            icons: IconRules::new(
+                1.75,
+                IconLineCap::Round,
+                IconActiveStyle::Filled,
+                IconSurfaceTreatment::TonalPill,
+                0.12,
+            ),
             control_heights: ControlHeights {
                 xs: 28.0,
                 sm: 36.0,
@@ -385,9 +426,10 @@ impl DesignSystem {
                 dynamic_sizing: false,
                 base_size: 14.0,
                 small_size: 12.0,
-                large_size: 22.0,
+                large_size: 24.0,
+                line_height: 1.5,
                 fluid_min_size: 12.0,
-                fluid_max_size: 22.0,
+                fluid_max_size: 24.0,
             },
             layout: LayoutThresholds {
                 vertical_threshold: 360.0,
@@ -419,6 +461,7 @@ impl DesignSystem {
             language: DesignLanguage::Fluent,
             corners: CornerRadii {
                 sm: 4.0,
+                badge: 4.0,
                 md: 4.0,
                 lg: 8.0,
                 xl: 8.0,
@@ -428,7 +471,7 @@ impl DesignSystem {
             spacing: SpacingRules {
                 grid_unit: 4.0,
                 control_padding_x: 12.0,
-                control_padding_y: 6.0,
+                control_padding_y: 8.0,
                 control_gap: 8.0,
                 section_gap: 16.0,
                 card_padding: 12.0,
@@ -438,6 +481,8 @@ impl DesignSystem {
             interaction: InteractionRules {
                 min_touch_target: 32.0,
                 border_width: 1.0,
+                hairline_width: 1.0,
+                accent_bar_width: 3.0,
                 focus_ring_width: 2.0,
                 focus_ring_offset: 1.0,
                 state_hover_opacity: 0.08,
@@ -445,6 +490,13 @@ impl DesignSystem {
                 state_pressed_opacity: 0.12,
                 state_dragged_opacity: 0.16,
             },
+            icons: IconRules::new(
+                1.5,
+                IconLineCap::Round,
+                IconActiveStyle::Outline,
+                IconSurfaceTreatment::Flat,
+                0.0,
+            ),
             control_heights: ControlHeights {
                 xs: 24.0,
                 sm: 28.0,
@@ -472,9 +524,10 @@ impl DesignSystem {
                 dynamic_sizing: false,
                 base_size: 14.0,
                 small_size: 12.0,
-                large_size: 18.0,
+                large_size: 24.0,
+                line_height: 1.4,
                 fluid_min_size: 12.0,
-                fluid_max_size: 18.0,
+                fluid_max_size: 24.0,
             },
             layout: LayoutThresholds {
                 vertical_threshold: 400.0,
@@ -506,6 +559,7 @@ impl DesignSystem {
             language: DesignLanguage::Adwaita,
             corners: CornerRadii {
                 sm: 8.0,
+                badge: 6.0,
                 md: 12.0,
                 lg: 16.0,
                 xl: 18.0,
@@ -515,7 +569,7 @@ impl DesignSystem {
             spacing: SpacingRules {
                 grid_unit: 6.0,
                 control_padding_x: 12.0,
-                control_padding_y: 9.0,
+                control_padding_y: 6.0,
                 control_gap: 6.0,
                 section_gap: 18.0,
                 card_padding: 18.0,
@@ -525,6 +579,8 @@ impl DesignSystem {
             interaction: InteractionRules {
                 min_touch_target: 40.0,
                 border_width: 1.0,
+                hairline_width: 1.0,
+                accent_bar_width: 4.0,
                 focus_ring_width: 2.0,
                 focus_ring_offset: 2.0,
                 state_hover_opacity: 0.08,
@@ -532,6 +588,13 @@ impl DesignSystem {
                 state_pressed_opacity: 0.12,
                 state_dragged_opacity: 0.16,
             },
+            icons: IconRules::new(
+                2.0,
+                IconLineCap::Round,
+                IconActiveStyle::Outline,
+                IconSurfaceTreatment::Flat,
+                0.0,
+            ),
             control_heights: ControlHeights {
                 xs: 24.0,
                 sm: 30.0,
@@ -559,9 +622,10 @@ impl DesignSystem {
                 dynamic_sizing: false,
                 base_size: 14.0,
                 small_size: 12.0,
-                large_size: 20.0,
+                large_size: 24.0,
+                line_height: 1.45,
                 fluid_min_size: 12.0,
-                fluid_max_size: 20.0,
+                fluid_max_size: 24.0,
             },
             layout: LayoutThresholds {
                 vertical_threshold: 400.0,
@@ -593,6 +657,7 @@ impl DesignSystem {
             language: DesignLanguage::Breeze,
             corners: CornerRadii {
                 sm: 4.0,
+                badge: 4.0,
                 md: 6.0,
                 lg: 8.0,
                 xl: 10.0,
@@ -602,8 +667,8 @@ impl DesignSystem {
             spacing: SpacingRules {
                 grid_unit: 4.0,
                 control_padding_x: 12.0,
-                control_padding_y: 7.0,
-                control_gap: 6.0,
+                control_padding_y: 8.0,
+                control_gap: 8.0,
                 section_gap: 12.0,
                 card_padding: 12.0,
                 density: DensityTier::Compact,
@@ -612,6 +677,8 @@ impl DesignSystem {
             interaction: InteractionRules {
                 min_touch_target: 32.0,
                 border_width: 1.0,
+                hairline_width: 1.0,
+                accent_bar_width: 3.0,
                 focus_ring_width: 2.0,
                 focus_ring_offset: 1.0,
                 state_hover_opacity: 0.08,
@@ -619,6 +686,13 @@ impl DesignSystem {
                 state_pressed_opacity: 0.12,
                 state_dragged_opacity: 0.16,
             },
+            icons: IconRules::new(
+                1.5,
+                IconLineCap::Round,
+                IconActiveStyle::Outline,
+                IconSurfaceTreatment::Flat,
+                0.0,
+            ),
             control_heights: ControlHeights::default(),
             elevation: ElevationRules {
                 level_0_blur: 0.0,
@@ -640,9 +714,10 @@ impl DesignSystem {
                 dynamic_sizing: false,
                 base_size: 14.0,
                 small_size: 12.0,
-                large_size: 20.0,
+                large_size: 24.0,
+                line_height: 1.4,
                 fluid_min_size: 12.0,
-                fluid_max_size: 20.0,
+                fluid_max_size: 24.0,
             },
             layout: LayoutThresholds {
                 vertical_threshold: 400.0,
@@ -674,6 +749,7 @@ impl DesignSystem {
             language: DesignLanguage::Carbon,
             corners: CornerRadii {
                 sm: 0.0,
+                badge: 0.0,
                 md: 0.0,
                 lg: 0.0,
                 xl: 0.0,
@@ -693,6 +769,8 @@ impl DesignSystem {
             interaction: InteractionRules {
                 min_touch_target: 32.0,
                 border_width: 1.0,
+                hairline_width: 1.0,
+                accent_bar_width: 4.0,
                 focus_ring_width: 2.0,
                 focus_ring_offset: 0.0,
                 state_hover_opacity: 0.08,
@@ -700,6 +778,13 @@ impl DesignSystem {
                 state_pressed_opacity: 0.12,
                 state_dragged_opacity: 0.16,
             },
+            icons: IconRules::new(
+                1.5,
+                IconLineCap::Square,
+                IconActiveStyle::Outline,
+                IconSurfaceTreatment::Flat,
+                0.0,
+            ),
             control_heights: ControlHeights {
                 xs: 24.0,
                 sm: 32.0,
@@ -727,9 +812,10 @@ impl DesignSystem {
                 dynamic_sizing: false,
                 base_size: 14.0,
                 small_size: 12.0,
-                large_size: 20.0,
+                large_size: 24.0,
+                line_height: 1.45,
                 fluid_min_size: 12.0,
-                fluid_max_size: 20.0,
+                fluid_max_size: 24.0,
             },
             layout: LayoutThresholds {
                 vertical_threshold: 400.0,
@@ -854,6 +940,7 @@ impl DesignSystem {
     ) {
         emit("design.language", &self.language.as_str(), "string");
         emit("radius.sm", &self.corners.sm, "dimension");
+        emit("radius.badge", &self.corners.badge, "dimension");
         emit("radius.md", &self.corners.md, "dimension");
         emit("radius.lg", &self.corners.lg, "dimension");
         emit("radius.xl", &self.corners.xl, "dimension");
@@ -902,6 +989,16 @@ impl DesignSystem {
             "dimension",
         );
         emit(
+            "interaction.hairline_width",
+            &self.interaction.hairline_width,
+            "dimension",
+        );
+        emit(
+            "interaction.accent_bar_width",
+            &self.interaction.accent_bar_width,
+            "dimension",
+        );
+        emit(
             "interaction.focus_ring_width",
             &self.interaction.focus_ring_width,
             "dimension",
@@ -931,6 +1028,14 @@ impl DesignSystem {
             &self.interaction.state_dragged_opacity,
             "number",
         );
+        emit("icon.stroke_width", &self.icons.stroke_width, "number");
+        let icon_line_cap = self.icons.line_cap.as_str();
+        emit("icon.line_cap", &icon_line_cap, "string");
+        let icon_active_style = self.icons.active_style.as_str();
+        emit("icon.active_style", &icon_active_style, "string");
+        let icon_surface = self.icons.surface_treatment.as_str();
+        emit("icon.surface_treatment", &icon_surface, "string");
+        emit("icon.flip_in_rtl", &self.icons.flip_in_rtl, "boolean");
         emit("control.height.xs", &self.control_heights.xs, "dimension");
         emit("control.height.sm", &self.control_heights.sm, "dimension");
         emit("control.height.md", &self.control_heights.md, "dimension");
@@ -980,6 +1085,11 @@ impl DesignSystem {
             "typography.large_size",
             &self.typography.large_size,
             "dimension",
+        );
+        emit(
+            "typography.line_height",
+            &self.typography.line_height,
+            "number",
         );
         emit(
             "typography.dynamic_sizing",
@@ -1215,6 +1325,7 @@ impl DesignSystem {
 
         for (id, value) in [
             ("radius.sm", self.corners.sm),
+            ("radius.badge", self.corners.badge),
             ("radius.md", self.corners.md),
             ("radius.lg", self.corners.lg),
             ("radius.xl", self.corners.xl),
@@ -1260,6 +1371,18 @@ impl DesignSystem {
         );
         finite_non_negative(
             &mut findings,
+            "interaction.hairline_width",
+            self.interaction.hairline_width,
+            "hairline width must be finite and non-negative",
+        );
+        finite_non_negative(
+            &mut findings,
+            "interaction.accent_bar_width",
+            self.interaction.accent_bar_width,
+            "accent bar width must be finite and non-negative",
+        );
+        finite_non_negative(
+            &mut findings,
             "interaction.focus_ring_width",
             self.interaction.focus_ring_width,
             "focus ring width must be finite and non-negative",
@@ -1270,6 +1393,20 @@ impl DesignSystem {
             self.interaction.focus_ring_offset,
             "focus ring offset must be finite and non-negative",
         );
+        finite_positive(
+            &mut findings,
+            "icon.stroke_width",
+            self.icons.stroke_width,
+            "icon stroke width must be finite and positive",
+        );
+        if !self.icons.glass_opacity.is_finite()
+            || !(0.0..=1.0).contains(&self.icons.glass_opacity)
+        {
+            findings.push(ConformanceFinding {
+                id: "icon.glass_opacity",
+                message: Cow::Borrowed("icon glass opacity must be finite and in [0, 1]"),
+            });
+        }
 
         if self.language == DesignLanguage::AppleHig && self.interaction.min_touch_target < 44.0 {
             findings.push(ConformanceFinding {
@@ -1325,6 +1462,12 @@ impl DesignSystem {
                 ),
             });
         }
+        finite_positive(
+            &mut findings,
+            "typography.line_height",
+            self.typography.line_height,
+            "line height ratio must be finite and positive",
+        );
         if !(self.typography.fluid_min_size.is_finite()
             && self.typography.fluid_max_size.is_finite()
             && self.typography.fluid_min_size > 0.0

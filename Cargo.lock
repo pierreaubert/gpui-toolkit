@@ -2575,7 +2575,7 @@ dependencies = [
 
 [[package]]
 name = "gpui-android"
-version = "0.12.0"
+version = "0.12.2"
 dependencies = [
  "accesskit",
  "android-activity",
@@ -2602,7 +2602,7 @@ dependencies = [
 
 [[package]]
 name = "gpui-au"
-version = "0.12.0"
+version = "0.12.2"
 dependencies = [
  "anyhow",
  "core-foundation 0.10.1",
@@ -2626,7 +2626,7 @@ dependencies = [
 
 [[package]]
 name = "gpui-audio-kit"
-version = "0.12.0"
+version = "0.12.2"
 dependencies = [
  "criterion",
  "gpui-d3rs",
@@ -2640,7 +2640,7 @@ dependencies = [
 
 [[package]]
 name = "gpui-builder"
-version = "0.12.0"
+version = "0.12.2"
 dependencies = [
  "criterion",
  "gpui-design",
@@ -2658,7 +2658,7 @@ dependencies = [
 
 [[package]]
 name = "gpui-component-lab"
-version = "0.12.0"
+version = "0.12.2"
 dependencies = [
  "anyhow",
  "clap",
@@ -2682,7 +2682,7 @@ dependencies = [
 
 [[package]]
 name = "gpui-d3rs"
-version = "0.12.0"
+version = "0.12.2"
 dependencies = [
  "approx",
  "bytemuck",
@@ -2728,7 +2728,7 @@ dependencies = [
 
 [[package]]
 name = "gpui-dataset-transformation"
-version = "0.12.0"
+version = "0.12.2"
 dependencies = [
  "bytemuck",
  "criterion",
@@ -2744,7 +2744,7 @@ dependencies = [
 
 [[package]]
 name = "gpui-design"
-version = "0.12.0"
+version = "0.12.2"
 dependencies = [
  "gpui-profiler",
  "serde",
@@ -2754,7 +2754,7 @@ dependencies = [
 
 [[package]]
 name = "gpui-design-tools"
-version = "0.12.0"
+version = "0.12.2"
 dependencies = [
  "anyhow",
  "clap",
@@ -2766,7 +2766,7 @@ dependencies = [
 
 [[package]]
 name = "gpui-foreign-parent"
-version = "0.12.0"
+version = "0.12.2"
 dependencies = [
  "log",
  "web-time",
@@ -2774,7 +2774,7 @@ dependencies = [
 
 [[package]]
 name = "gpui-hello-web"
-version = "0.12.0"
+version = "0.12.2"
 dependencies = [
  "gpui-design",
  "gpui-miniapp",
@@ -2787,8 +2787,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "gpui-icons"
+version = "0.12.2"
+dependencies = [
+ "sotf-gpui-toolkit-gpui",
+]
+
+[[package]]
 name = "gpui-ios"
-version = "0.12.0"
+version = "0.12.2"
 dependencies = [
  "accesskit",
  "anyhow",
@@ -2818,7 +2825,7 @@ dependencies = [
 
 [[package]]
 name = "gpui-keybinding"
-version = "0.12.0"
+version = "0.12.2"
 dependencies = [
  "criterion",
  "gpui-profiler",
@@ -2829,11 +2836,11 @@ dependencies = [
 
 [[package]]
 name = "gpui-layout-expr"
-version = "0.12.0"
+version = "0.12.2"
 
 [[package]]
 name = "gpui-linux-foreign"
-version = "0.12.0"
+version = "0.12.2"
 dependencies = [
  "gpui-foreign-parent",
  "log",
@@ -2847,7 +2854,7 @@ dependencies = [
 
 [[package]]
 name = "gpui-macos-platform-view"
-version = "0.12.0"
+version = "0.12.2"
 dependencies = [
  "objc2 0.6.5",
  "objc2-app-kit 0.3.2",
@@ -2862,7 +2869,7 @@ dependencies = [
 
 [[package]]
 name = "gpui-mesh"
-version = "0.12.0"
+version = "0.12.2"
 dependencies = [
  "gpui-profiler",
  "thiserror 2.0.27",
@@ -2870,7 +2877,7 @@ dependencies = [
 
 [[package]]
 name = "gpui-miniapp"
-version = "0.12.0"
+version = "0.12.2"
 dependencies = [
  "console_error_panic_hook",
  "gpui-android",
@@ -2890,7 +2897,7 @@ dependencies = [
 
 [[package]]
 name = "gpui-pretext"
-version = "0.12.0"
+version = "0.12.2"
 dependencies = [
  "criterion",
  "gpui-profiler",
@@ -2904,14 +2911,14 @@ dependencies = [
 
 [[package]]
 name = "gpui-profiler"
-version = "0.12.0"
+version = "0.12.2"
 dependencies = [
  "stats_alloc",
 ]
 
 [[package]]
 name = "gpui-px"
-version = "0.12.0"
+version = "0.12.2"
 dependencies = [
  "criterion",
  "glam",
@@ -2936,7 +2943,7 @@ dependencies = [
 
 [[package]]
 name = "gpui-python-mobile-android"
-version = "0.12.0"
+version = "0.12.2"
 dependencies = [
  "android-activity",
  "android_logger",
@@ -2977,7 +2984,7 @@ dependencies = [
 
 [[package]]
 name = "gpui-python-mobile-ios"
-version = "0.12.0"
+version = "0.12.2"
 dependencies = [
  "anyhow",
  "arrow-array",
@@ -3016,7 +3023,7 @@ dependencies = [
 
 [[package]]
 name = "gpui-python-runtime"
-version = "0.12.0"
+version = "0.12.2"
 dependencies = [
  "arrow-array",
  "arrow-cast",
@@ -3053,11 +3060,11 @@ dependencies = [
 
 [[package]]
 name = "gpui-release-gates"
-version = "0.12.0"
+version = "0.12.2"
 
 [[package]]
 name = "gpui-scaffolder"
-version = "0.12.0"
+version = "0.12.2"
 dependencies = [
  "anyhow",
  "clap",
@@ -3067,7 +3074,7 @@ dependencies = [
 
 [[package]]
 name = "gpui-scene3d"
-version = "0.12.0"
+version = "0.12.2"
 dependencies = [
  "bytemuck",
  "criterion",
@@ -3089,7 +3096,7 @@ dependencies = [
 
 [[package]]
 name = "gpui-showcase"
-version = "0.12.0"
+version = "0.12.2"
 dependencies = [
  "anyhow",
  "criterion",
@@ -3114,7 +3121,7 @@ dependencies = [
 
 [[package]]
 name = "gpui-showcase-android"
-version = "0.12.0"
+version = "0.12.2"
 dependencies = [
  "android-activity",
  "android_logger",
@@ -3127,7 +3134,7 @@ dependencies = [
 
 [[package]]
 name = "gpui-showcase-ios"
-version = "0.12.0"
+version = "0.12.2"
 dependencies = [
  "gpui-ios",
  "gpui-showcase",
@@ -3139,7 +3146,7 @@ dependencies = [
 
 [[package]]
 name = "gpui-showcase-tvos"
-version = "0.12.0"
+version = "0.12.2"
 dependencies = [
  "gpui-ios",
  "gpui-showcase",
@@ -3151,7 +3158,7 @@ dependencies = [
 
 [[package]]
 name = "gpui-themes"
-version = "0.12.0"
+version = "0.12.2"
 dependencies = [
  "gpui-design",
  "gpui-design-tools",
@@ -3166,7 +3173,7 @@ dependencies = [
 
 [[package]]
 name = "gpui-toolkit"
-version = "0.12.0"
+version = "0.12.2"
 dependencies = [
  "gpui-android",
  "gpui-au",
@@ -3202,7 +3209,7 @@ dependencies = [
 
 [[package]]
 name = "gpui-toolkit-cli"
-version = "0.12.0"
+version = "0.12.2"
 dependencies = [
  "clap",
  "gpui-component-lab",
@@ -3218,13 +3225,14 @@ dependencies = [
 
 [[package]]
 name = "gpui-ui-kit"
-version = "0.12.0"
+version = "0.12.2"
 dependencies = [
  "block2 0.6.2",
  "criterion",
  "gpui-builder",
  "gpui-d3rs",
  "gpui-design",
+ "gpui-icons",
  "gpui-miniapp",
  "gpui-pretext",
  "gpui-profiler",
@@ -3251,7 +3259,7 @@ dependencies = [
 
 [[package]]
 name = "gpui-ui-kit-macros"
-version = "0.12.0"
+version = "0.12.2"
 dependencies = [
  "gpui-layout-expr",
  "gpui-ui-kit",
@@ -3264,7 +3272,7 @@ dependencies = [
 
 [[package]]
 name = "gpui-web-foreign"
-version = "0.12.0"
+version = "0.12.2"
 dependencies = [
  "anyhow",
  "futures",
@@ -3282,7 +3290,7 @@ dependencies = [
 
 [[package]]
 name = "gpui-win-foreign"
-version = "0.12.0"
+version = "0.12.2"
 dependencies = [
  "env_logger",
  "gpui-foreign-parent",

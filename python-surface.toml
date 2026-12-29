@@ -18106,6 +18106,9 @@ path = "crates/gpui-design-tools"
 id = "gpui-hello-web"
 path = "crates/gpui-hello-web"
 [[inventory.crate]]
+id = "gpui-icons"
+path = "crates/gpui-icons"
+[[inventory.crate]]
 id = "gpui-ios"
 path = "crates/gpui-ios"
 [[inventory.crate]]
@@ -22028,6 +22031,13 @@ rust_path = "gpui_hello_web"
 python_path = "gpui_toolkit.platform"
 disposition = "non-consumer"
 tests = ["crates/gpui-python-runtime/python/tests/test_platform.py"]
+
+[[capability]]
+id = "gpui-icons.svg-catalog"
+rust_path = "gpui_icons::{Icon,IconLineCap,IconName}"
+python_path = "gpui_toolkit.platform"
+disposition = "non-consumer"
+tests = ["crates/gpui-icons/src/lib.rs"]
 
 [[capability]]
 id = "gpui-px.color-scale-computation"

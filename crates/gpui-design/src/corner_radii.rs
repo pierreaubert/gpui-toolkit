@@ -1,11 +1,18 @@
 use super::types::CornerRadiusStyle;
 use serde::{Deserialize, Serialize};
 
+fn default_badge_radius() -> f32 {
+    4.0
+}
+
 /// Corner radius values for different element sizes.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct CornerRadii {
     /// Small elements (badges, chips): px.
     pub sm: f32,
+    /// Dedicated badge/chip radius: px.
+    #[serde(default = "default_badge_radius")]
+    pub badge: f32,
     /// Medium elements (buttons, inputs, controls): px.
     pub md: f32,
     /// Large elements (cards, panels): px.
@@ -26,6 +33,7 @@ impl CornerRadii {
         assert!(xl >= 0.0, "xl must be >= 0");
         Self {
             sm,
+            badge: sm,
             md,
             lg,
             xl,

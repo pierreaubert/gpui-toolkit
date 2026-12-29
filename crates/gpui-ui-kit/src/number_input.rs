@@ -709,7 +709,7 @@ impl Render for NumberInputEntity {
         let value_debug_id = value_id.to_string();
         let inc_debug_id = inc_id.to_string();
 
-        let mut container = div().flex().flex_col().gap_1();
+        let mut container = div().flex().flex_col().gap(crate::design::px_to_rems(design.spacing.grid_unit));
 
         // Label (cached in the entity, updated only when the prop changes)
         if let Some(label) = &self.label {
@@ -729,8 +729,8 @@ impl Render for NumberInputEntity {
             .flex()
             .items_center()
             .h(height)
-            .rounded_md()
-            .border_1()
+            .rounded(crate::design::control_radius(&design))
+            .border(crate::design::border_width(&design))
             .border_color(if editing {
                 theme.border_focus
             } else {
@@ -843,7 +843,9 @@ impl Render for NumberInputEntity {
             value_field = value_field.bg(bg);
         }
 
-        value_field = value_field.text_size(props.size.font_size_rems());
+        value_field = value_field
+            .text_size(props.size.font_size_rems())
+            .font_features(crate::design::tabular_numerals());
 
         if !disabled {
             value_field = value_field

@@ -10,6 +10,8 @@ pub struct Column<T> {
     pub sortable: bool,
     pub filterable: bool,
     pub resizable: bool,
+    /// When `true`, cells right-align and enable OpenType tabular numerals (`tnum`).
+    pub numeric: bool,
     pub cell_render: Box<dyn Fn(&T, usize, &mut Window, &mut App) -> AnyElement>,
     pub header_render: Option<Box<dyn Fn(&mut Window, &mut App) -> AnyElement>>,
     pub footer_render: Option<Box<dyn Fn(&mut Window, &mut App) -> AnyElement>>,
@@ -26,6 +28,7 @@ impl<T> Column<T> {
             sortable: true,
             filterable: false,
             resizable: true,
+            numeric: false,
             cell_render: Box::new(|_, _, _, _| div().into_any_element()),
             header_render: None,
             footer_render: None,
@@ -59,6 +62,12 @@ impl<T> Column<T> {
     /// Set if column is resizable
     pub fn resizable(mut self, resizable: bool) -> Self {
         self.resizable = resizable;
+        self
+    }
+
+    /// Mark column as numeric: enables OpenType tabular numerals (`tnum`) and right alignment.
+    pub fn numeric(mut self, numeric: bool) -> Self {
+        self.numeric = numeric;
         self
     }
 

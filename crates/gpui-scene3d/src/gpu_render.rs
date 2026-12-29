@@ -5085,7 +5085,7 @@ mod tests {
         // 3. MARCHING_TETS_WGSL GPU compute + draw_indexed_indirect on a unit cube of tets.
         let vol = DataSet::structured_grid("tet_cube", [2, 2, 2], [-1.0; 3], [1.0; 3])
             .unwrap()
-            .with_field(Field::scalar("p", (0..8).map(|i| i as f64).collect::<Vec<_>>()));
+            .with_field(Field::scalar("p", (0..8).map(f64::from).collect::<Vec<_>>()));
         let slice = renderer
             .upload_marching_tets_volume(&vol, "p", 64, &TransferFunction::viridis([-1.0, 8.0]))
             .unwrap();
@@ -5151,8 +5151,12 @@ mod tests {
         assert!(max_diff < 1e-4, "GPU LIC diverged from CPU parity: {max_diff}");
 
         // 5. RadiationBalloon3D GPU [freq, angle] R32Float storage texture.
-        let thetas: Vec<f64> = (0..=6).map(|i| i as f64 * std::f64::consts::PI / 6.0).collect();
-        let phis: Vec<f64> = (0..12).map(|i| i as f64 * std::f64::consts::TAU / 12.0).collect();
+        let thetas: Vec<f64> = (0..=6)
+            .map(|i| f64::from(i) * std::f64::consts::PI / 6.0)
+            .collect();
+        let phis: Vec<f64> = (0..12)
+            .map(|i| f64::from(i) * std::f64::consts::TAU / 12.0)
+            .collect();
         let n_ang = thetas.len() * phis.len();
         let mut spl_table = Vec::with_capacity(2 * n_ang);
         for f in [50.0, 90.0] {

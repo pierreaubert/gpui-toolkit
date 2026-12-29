@@ -20,7 +20,9 @@ use gpui::prelude::{InteractiveElement, IntoElement, ParentElement, RenderOnce, 
 use gpui::{
     AnyElement, App, Div, ElementId, MouseButton, Rgba, SharedString, Stateful, Window, div, px,
 };
+use gpui_design::DesignSystem;
 use std::rc::Rc;
+use std::sync::Arc;
 
 /// Theme colors for search bar styling
 #[derive(Debug, Clone, ComponentTheme)]
@@ -78,6 +80,7 @@ pub struct SearchBar {
     on_escape: Option<Rc<dyn Fn(&mut Window, &mut App) + 'static>>,
     aria_label: Option<SharedString>,
     aria_role: Option<AriaRole>,
+    design: Option<Arc<DesignSystem>>,
 }
 
 impl SearchBar {
@@ -96,7 +99,14 @@ impl SearchBar {
             on_escape: None,
             aria_label: None,
             aria_role: None,
+            design: None,
         }
+    }
+
+    /// Set the design system (falls back to the app-global design when unset)
+    pub fn design(mut self, design: impl Into<Arc<DesignSystem>>) -> Self {
+        self.design = Some(design.into());
+        self
     }
 
     /// Set the current value
@@ -165,12 +175,25 @@ impl SearchBar {
         self
     }
 
-    /// Build the search bar with theme.
+    /// Build the search bar with theme (uses neutral design fallback).
     ///
     /// This renders the visual container. The actual text editing is delegated
     /// to the Input component — callers should compose `SearchBar` with Input
     /// or handle text input in their own way.
     pub fn build_with_theme(self, theme: &SearchBarTheme) -> Stateful<Div> {
+        let design = self
+            .design
+            .clone()
+            .unwrap_or_else(crate::design::neutral_design);
+        self.build_with_theme_and_design(theme, &design)
+    }
+
+    /// Build the search bar with explicit theme and design system.
+    pub fn build_with_theme_and_design(
+        self,
+        theme: &SearchBarTheme,
+        design: &DesignSystem,
+    ) -> Stateful<Div> {
         let clear_id = ElementId::from((self.id.clone(), "search-clear"));
         let input_size = match self.size {
             SearchBarSize::Sm => InputSize::Sm,
@@ -181,23 +204,36 @@ impl SearchBar {
         let on_change = self.on_change.clone();
         let on_submit = self.on_submit.clone();
         let on_escape = self.on_escape.clone();
+        let icon_pad = crate::design::control_gap_rems(design);
 
         let mut container = div()
             .id((self.id.clone(), "container"))
             .flex()
             .items_center()
-            .gap_2()
+            .gap(px(design.spacing.grid_unit))
             .bg(theme.background)
-            .border_1()
+            .border(crate::design::border_width(design))
             .border_color(theme.border)
-            .rounded(px(6.0));
+            .rounded(crate::design::control_radius(design));
 
-        // Search icon
+        // Search icon (symmetric left inset for both custom and default icons)
         if self.show_icon {
             container = if let Some(icon) = self.custom_icon {
-                container.child(div().flex_shrink_0().pl(px(8.0)).child(icon))
+                container.child(div().flex_shrink_0().pl(icon_pad).child(icon))
             } else {
-                container.child(div().text_color(theme.icon).text_sm().child("⌕"))
+                container.child(
+                    div()
+                        .flex_shrink_0()
+                        .pl(icon_pad)
+                        .text_color(theme.icon)
+                        .child(
+                            crate::ThemedIcon::new(crate::IconName::Search)
+                                .size(px(design.typography.md_size()))
+                                .color(theme.icon)
+                                .glass(false)
+                                .build_with_design(design, false),
+                        ),
+                )
             };
         }
 
@@ -238,11 +274,21 @@ impl SearchBar {
             let mut clear_btn = div()
                 .id(clear_id)
                 .debug_selector(move || clear_debug_id.to_string())
+                .flex_shrink_0()
+                .mr(px(design.spacing.grid_unit))
+                .p(px(design.spacing.grid_unit))
+                .rounded(crate::design::small_radius(design))
                 .cursor_pointer()
                 .text_xs()
                 .text_color(clear_color)
                 .hover(move |s| s.text_color(clear_hover))
-                .child("×");
+                .child(
+                    crate::ThemedIcon::new(crate::IconName::Close)
+                        .size(px(design.typography.sm_size()))
+                        .inherit_color()
+                        .glass(false)
+                        .build_with_design(design, false),
+                );
 
             if let Some(handler_rc) = on_change {
                 clear_btn = clear_btn.on_mouse_up(MouseButton::Left, move |_event, window, cx| {
@@ -269,8 +315,9 @@ impl RenderOnce for SearchBar {
             props: AriaProps::with_role(self.aria_role.unwrap_or(AriaRole::Search)),
         });
 
+        let design = crate::design::resolve_design(self.design.clone(), cx);
         let global_theme = cx.theme();
         let theme = SearchBarTheme::from(global_theme);
-        self.build_with_theme(&theme)
+        self.build_with_theme_and_design(&theme, &design)
     }
 }

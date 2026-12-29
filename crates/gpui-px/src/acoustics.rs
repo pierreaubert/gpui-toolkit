@@ -174,6 +174,10 @@ pub struct BodePlot {
     pub cursor: Option<SimulationCursor>,
     /// Optional callback invoked when the user clicks or drags the frequency hairline.
     #[cfg(feature = "gpui")]
+    #[allow(
+        clippy::type_complexity,
+        reason = "optional GPUI frequency cursor callback"
+    )]
     pub on_cursor_change: Option<Rc<dyn Fn(f64, &mut gpui::Window, &mut gpui::App)>>,
 }
 
@@ -1384,6 +1388,10 @@ pub struct DirectivitySonogram {
     pub cursor_hz: Option<f64>,
     /// Optional pointer click/drag callback updating frequency in Hz.
     #[cfg(feature = "gpui")]
+    #[allow(
+        clippy::type_complexity,
+        reason = "optional GPUI frequency cursor callback"
+    )]
     pub on_cursor_change: Option<Rc<dyn Fn(f64, &mut gpui::Window, &mut gpui::App)>>,
     /// Plot width in pixels.
     pub width: f32,

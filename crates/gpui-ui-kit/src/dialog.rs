@@ -35,7 +35,7 @@ use gpui::prelude::{
 };
 use gpui::{
     AnyElement, App, Div, ElementId, FocusHandle, FontWeight, KeyDownEvent, MouseButton,
-    MouseDownEvent, Rems, Rgba, ScrollWheelEvent, SharedString, Window, div, px, rems,
+    MouseDownEvent, Rems, Rgba, ScrollWheelEvent, SharedString, Window, div,
 };
 use gpui_design::DesignSystem;
 use std::rc::Rc;
@@ -330,8 +330,9 @@ impl Dialog {
     /// Build the dialog into elements with explicit theme and design system
     pub fn build_with_theme_and_design(self, theme: &DialogTheme, design: &DesignSystem) -> Div {
         let width = self.size.width();
-        let pad_x = rems(design.spacing.scaled_card_padding() / 16.0);
-        let chrome_py = rems((design.spacing.scaled_control_padding_y() * 1.25).max(8.0) / 16.0);
+        let pad_x = crate::design::card_padding_rems(design);
+        let chrome_py = crate::design::chrome_padding_y_rems(design);
+        let border_w = crate::design::border_width(design);
         let title_size = crate::text::TextSize::Lg.to_rems_for_design(design);
         let close_on_backdrop = self.close_on_backdrop;
         let focus_handle = self.focus_handle.clone();
@@ -375,9 +376,10 @@ impl Dialog {
                     .map_or(gpui::Length::from(Rems(45.0)), gpui::Length::from),
             )
             .bg(theme.background)
-            .border_1()
-            .border_color(theme.border)
-            .rounded(px(design.corners.lg))
+            .border(border_w)
+            // Use the neutral frame border so accent stays reserved for interactive signifiers.
+            .border_color(theme.header_border)
+            .rounded(crate::design::container_radius(design))
             .shadow_lg()
             .overflow_hidden()
             .flex()
@@ -462,7 +464,7 @@ impl Dialog {
                 .justify_between()
                 .px(pad_x)
                 .py(chrome_py)
-                .border_b_1()
+                .border_b(border_w)
                 .border_color(theme.header_border);
 
             if let Some(title) = self.title {
@@ -487,9 +489,8 @@ impl Dialog {
                 header = header.child(
                     div()
                         .id((close_btn_id, "close"))
-                        .px(rems(design.spacing.scaled_control_gap() / 16.0))
-                        .py(rems((design.spacing.grid_unit * 0.75) / 16.0))
-                        .rounded(px(design.corners.sm))
+                        .p(crate::design::px_to_rems(design.spacing.grid_unit))
+                        .rounded(crate::design::small_radius(design))
                         .cursor_pointer()
                         .text_color(close_color)
                         .hover(move |s| s.bg(close_hover_bg).text_color(close_hover))
@@ -499,7 +500,13 @@ impl Dialog {
                             }
                             handler(window, cx);
                         })
-                        .child("×"),
+                        .child(
+                            crate::ThemedIcon::new(crate::IconName::Close)
+                                .size(gpui::px(design.typography.lg_size()))
+                                .inherit_color()
+                                .glass(false)
+                                .build_with_design(design, false),
+                        ),
                 );
             }
 
@@ -525,7 +532,7 @@ impl Dialog {
                 div()
                     .px(pad_x)
                     .py(chrome_py)
-                    .border_t_1()
+                    .border_t(border_w)
                     .border_color(theme.header_border)
                     .child(footer),
             );

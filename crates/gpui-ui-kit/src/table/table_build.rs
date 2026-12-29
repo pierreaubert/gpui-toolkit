@@ -111,10 +111,10 @@ pub(super) fn build_header_row<T: 'static>(
             }
 
             // Sort icon
-            let icon_char = match direction {
-                Some(SortDirection::Ascending) => "↑",
-                Some(SortDirection::Descending) => "↓",
-                None => "↕",
+            let icon_name = match direction {
+                Some(SortDirection::Ascending) => crate::IconName::ArrowUp,
+                Some(SortDirection::Descending) => crate::IconName::ArrowDown,
+                None => crate::IconName::ArrowUpDown,
             };
 
             let icon_color = if is_sorted {
@@ -123,15 +123,20 @@ pub(super) fn build_header_row<T: 'static>(
                 crate::color_tokens::with_alpha(theme.header_text, 0.3)
             };
 
-            header_cell = header_cell.child(div().text_color(icon_color).child(icon_char));
+            header_cell = header_cell.child(
+                crate::ThemedIcon::new(icon_name)
+                    .size(px(14.0))
+                    .color(icon_color)
+                    .glass(false),
+            );
         }
 
         if column.filterable {
             header_cell = header_cell.child(
-                div()
-                    .text_xs()
-                    .text_color(crate::color_tokens::with_alpha(theme.header_text, 0.3))
-                    .child("🔍"),
+                crate::ThemedIcon::new(crate::IconName::Filter)
+                    .size(px(12.0))
+                    .color(crate::color_tokens::with_alpha(theme.header_text, 0.3))
+                    .glass(false),
             );
         }
 
@@ -340,6 +345,12 @@ fn build_single_row<T: 'static>(
 
         if let Some(min_width) = column.min_width {
             cell = cell.min_w(min_width);
+        }
+
+        if column.numeric {
+            cell = cell
+                .justify_end()
+                .font_features(crate::design::tabular_numerals());
         }
 
         cell = cell.child((column.cell_render)(row_data, row_idx, window, cx));

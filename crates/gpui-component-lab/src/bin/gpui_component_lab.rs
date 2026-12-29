@@ -589,14 +589,12 @@ fn parse_child_command(command: &str) -> Result<(String, Vec<String>)> {
 }
 
 fn missing_stories_dir_warning(explicit: bool, stories_dir: &Path) -> Option<String> {
-    if explicit && !stories_dir.exists() {
-        Some(format!(
+    (explicit && !stories_dir.exists()).then(|| {
+        format!(
             "warning: --stories-dir '{}' does not exist; using built-in stories only",
             stories_dir.display()
-        ))
-    } else {
-        None
-    }
+        )
+    })
 }
 
 #[cfg(test)]

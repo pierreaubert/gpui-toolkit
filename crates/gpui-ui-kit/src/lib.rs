@@ -37,6 +37,7 @@ pub mod context_menu;
 pub mod dialog;
 pub mod focus;
 pub mod hover_card;
+pub mod icon;
 pub mod icon_button;
 pub mod layer;
 pub mod lightbox;
@@ -61,6 +62,7 @@ pub mod field_status;
 pub mod file_input;
 pub mod input;
 pub mod number_input;
+pub mod param_slider;
 pub mod radio_group;
 pub mod select;
 pub mod slider;
@@ -219,6 +221,7 @@ pub use number_input::{
     NumberInput, NumberInputSize, NumberInputTheme, cleanup_number_input_state,
     is_number_input_editing,
 };
+pub use param_slider::{ParamSlider, ParamSliderTheme};
 pub use radio_group::{
     RadioGroup, RadioGroupOrientation, RadioGroupSize, RadioGroupTheme, RadioOption,
 };
@@ -330,6 +333,8 @@ pub use color_tokens::{
     desaturate, lighten, saturate, with_alpha,
 };
 pub use gpui_design::{DesignExt, DesignSystem, DesignSystemState};
+pub use gpui_icons::{Icon, IconName};
+pub use icon::{IconRole, IconSize, ThemedIcon};
 pub use i18n::{I18nExt, I18nState, Language, LayoutDirection, TranslationKey, Translations};
 pub use theme::{Theme, ThemeExt, ThemeState, ThemeVariant, glow_shadow};
 // Builder/layout solver integration

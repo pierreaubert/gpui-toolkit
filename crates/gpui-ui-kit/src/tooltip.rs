@@ -9,7 +9,9 @@ use gpui::prelude::{
     Styled,
 };
 use gpui::{AnyElement, App, AppContext, Div, ElementId, SharedString, Stateful, Window, div, px};
+use gpui_design::DesignSystem;
 use std::hash::{Hash, Hasher};
+use std::sync::Arc;
 use std::time::Duration;
 
 /// Tooltip placement
@@ -37,6 +39,7 @@ pub struct Tooltip {
     delay_ms: u32,
     aria_label: Option<SharedString>,
     aria_role: Option<AriaRole>,
+    design: Option<Arc<DesignSystem>>,
 }
 
 impl Tooltip {
@@ -48,7 +51,14 @@ impl Tooltip {
             delay_ms: 200,
             aria_label: None,
             aria_role: None,
+            design: None,
         }
+    }
+
+    /// Set the design system (falls back to the app-global design when unset)
+    pub fn design(mut self, design: impl Into<Arc<DesignSystem>>) -> Self {
+        self.design = Some(design.into());
+        self
     }
 
     /// Set placement
@@ -75,34 +85,44 @@ impl Tooltip {
         self
     }
 
-    /// Build the tooltip element with theme (to be positioned by parent)
+    /// Build the tooltip element with theme (uses neutral design fallback)
     pub fn build_with_theme(self, theme: &Theme) -> Div {
+        let design = self
+            .design
+            .clone()
+            .unwrap_or_else(crate::design::neutral_design);
+        self.build_with_theme_and_design(theme, &design)
+    }
+
+    /// Build the tooltip element with explicit theme and design system
+    pub fn build_with_theme_and_design(self, theme: &Theme, design: &DesignSystem) -> Div {
+        let offset = px(design.spacing.grid_unit);
         let mut tooltip = div()
             .absolute()
-            .px_2()
-            .py_1()
+            .px(crate::design::control_gap_rems(design))
+            .py(crate::design::px_to_rems(design.spacing.grid_unit))
             .bg(theme.background)
-            .border_1()
+            .border(crate::design::border_width(design))
             .border_color(theme.border)
-            .rounded(px(4.0))
+            .rounded(crate::design::small_radius(design))
             .shadow_lg()
-            .text_xs()
+            .text_size(crate::text::TextSize::Xs.to_rems_for_design(design))
             .text_color(theme.text_primary)
             .whitespace_nowrap();
 
         // Position based on placement
         match self.placement {
             TooltipPlacement::Top => {
-                tooltip = tooltip.bottom_full().left_0().mb_1();
+                tooltip = tooltip.bottom_full().left_0().mb(offset);
             }
             TooltipPlacement::Bottom => {
-                tooltip = tooltip.top_full().left_0().mt_1();
+                tooltip = tooltip.top_full().left_0().mt(offset);
             }
             TooltipPlacement::Left => {
-                tooltip = tooltip.right_full().top_0().mr_1();
+                tooltip = tooltip.right_full().top_0().mr(offset);
             }
             TooltipPlacement::Right => {
-                tooltip = tooltip.left_full().top_0().ml_1();
+                tooltip = tooltip.left_full().top_0().ml(offset);
             }
         }
 
@@ -122,8 +142,9 @@ impl RenderOnce for Tooltip {
             props: AriaProps::with_role(self.aria_role.unwrap_or(AriaRole::Tooltip)),
         });
 
+        let design = crate::design::resolve_design(self.design.clone(), cx);
         let theme = cx.theme();
-        self.build_with_theme(&theme)
+        self.build_with_theme_and_design(&theme, &design)
     }
 }
 
@@ -236,10 +257,11 @@ impl Render for TooltipView {
             props: AriaProps::with_role(AriaRole::Tooltip),
         });
 
+        let design = crate::design::resolve_design(None, cx);
         let theme = cx.theme();
         Tooltip::new(self.content.clone())
             .placement(self.placement)
-            .build_with_theme(&theme)
+            .build_with_theme_and_design(&theme, &design)
     }
 }
 

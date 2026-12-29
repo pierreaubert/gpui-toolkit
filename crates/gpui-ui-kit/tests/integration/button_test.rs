@@ -297,6 +297,8 @@ async fn test_button_custom_theme(cx: &mut TestAppContext) {
                 text_on_accent: gpui::rgba(0xffffffff),
                 error: gpui::rgba(0xcc3333ff),
                 error_hover: gpui::rgba(0xe64545ff),
+                warning: gpui::rgba(0xf59e0bff),
+                warning_hover: gpui::rgba(0xfbbf24ff),
                 border: gpui::rgba(0x555555ff),
                 transparent: gpui::rgba(0x00000000),
             };

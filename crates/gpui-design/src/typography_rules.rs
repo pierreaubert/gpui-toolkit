@@ -1,5 +1,9 @@
 use serde::{Deserialize, Serialize};
 
+fn default_line_height() -> f32 {
+    1.45
+}
+
 /// Typography rules.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TypographyRules {
@@ -13,6 +17,9 @@ pub struct TypographyRules {
     pub small_size: f32,
     /// Large text size in px (headers, titles).
     pub large_size: f32,
+    /// Unitless body line-height ratio (e.g. 1.45).
+    #[serde(default = "default_line_height")]
+    pub line_height: f32,
     /// Fluid-type lower bound in px (`clamp()` min).
     pub fluid_min_size: f32,
     /// Fluid-type upper bound in px (`clamp()` max).
@@ -36,6 +43,7 @@ impl TypographyRules {
             base_size,
             small_size,
             large_size,
+            line_height: default_line_height(),
             fluid_min_size: small_size.min(base_size),
             fluid_max_size: large_size.max(base_size),
         }
@@ -49,36 +57,41 @@ impl TypographyRules {
         )
     }
 
-    /// Extra-small / caption font size in px (`small_size`).
+    /// Extra-small / caption font size in whole px (`small_size`).
     pub fn xs_size(&self) -> f32 {
-        self.small_size
+        self.small_size.round()
     }
 
-    /// Small / inline label font size in px, one step below `base_size`.
+    /// Small / inline label font size in whole px on a modular step below `base_size`.
     pub fn sm_size(&self) -> f32 {
-        (self.base_size - 1.0).max(self.small_size)
+        let base = self.base_size.round();
+        let stepped = if base <= 13.0 {
+            base - 1.0
+        } else {
+            (base * 0.875).round()
+        };
+        stepped.max(self.xs_size())
     }
 
-    /// Default body font size in px (`base_size`).
+    /// Default body font size in whole px (`base_size`).
     pub fn md_size(&self) -> f32 {
-        self.base_size
+        self.base_size.round()
     }
 
-    /// Section / screen title font size in px, interpolated cleanly between
-    /// `base_size` and `large_size`.
+    /// Section / screen title font size in whole px (`~1.15x base_size`, at least `+2 px`).
     pub fn lg_size(&self) -> f32 {
-        let span = (self.large_size - self.base_size).max(0.0);
-        ((self.base_size + span * 0.35) * 2.0).round() * 0.5
+        let md = self.md_size();
+        (md * 1.15).round().max(md + 2.0)
     }
 
-    /// Secondary display heading font size in px.
+    /// Secondary display heading font size in whole px (`~1.4x base_size`, at least `+4 px` over `lg`).
     pub fn xl_size(&self) -> f32 {
-        let span = (self.large_size - self.base_size).max(0.0);
-        ((self.base_size + span * 0.65) * 2.0).round() * 0.5
+        let lg = self.lg_size();
+        (self.md_size() * 1.4).round().max(lg + 2.0)
     }
 
-    /// Primary display heading font size in px (`large_size`).
+    /// Primary display heading font size in whole px (`large_size`, at least `+2 px` over `xl`).
     pub fn xxl_size(&self) -> f32 {
-        self.large_size
+        self.large_size.round().max(self.xl_size() + 2.0)
     }
 }

@@ -155,15 +155,17 @@ impl Badge {
 
         // Apply text size
         badge = match self.size {
-            BadgeSize::Sm | BadgeSize::Md => badge.text_size(px(design.typography.small_size)),
-            BadgeSize::Lg => badge.text_size(px(design.typography.base_size)),
+            BadgeSize::Sm | BadgeSize::Md => {
+                badge.text_size(crate::text::TextSize::Xs.to_rems_for_design(design))
+            }
+            BadgeSize::Lg => badge.text_size(crate::text::TextSize::Md.to_rems_for_design(design)),
         };
 
         // Apply rounding
         if self.rounded {
             badge = badge.rounded_full();
         } else {
-            badge = badge.rounded(px(design.corners.sm * 0.75));
+            badge = badge.rounded(crate::design::badge_radius(design));
         }
 
         // Icon

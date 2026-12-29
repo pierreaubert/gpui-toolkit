@@ -28,12 +28,12 @@ pub enum ToastVariant {
 }
 
 impl ToastVariant {
-    fn icon(&self) -> &'static str {
+    fn icon(&self) -> crate::IconName {
         match self {
-            ToastVariant::Info => "i",
-            ToastVariant::Success => "v",
-            ToastVariant::Warning => "!",
-            ToastVariant::Error => "x",
+            ToastVariant::Info => crate::IconName::Info,
+            ToastVariant::Success => crate::IconName::Check,
+            ToastVariant::Warning => crate::IconName::Warning,
+            ToastVariant::Error => crate::IconName::Error,
         }
     }
 
@@ -194,22 +194,27 @@ impl Toast {
             .w(px(320.0))
             .flex()
             .items_start()
-            .gap(px(design.spacing.control_gap * 1.5))
-            .px(px(design.spacing.section_gap))
-            .py(px(design.spacing.control_gap * 1.5))
+            .gap(px(design.spacing.scaled_control_gap() * 1.5))
+            .px(px(design.spacing.scaled_section_gap()))
+            .py(px(design.spacing.scaled_control_gap() * 1.5))
             .bg(bg)
-            .border_1()
+            .border(crate::design::border_width(design))
             .border_color(border)
-            .rounded(px(design.corners.md))
+            .rounded(crate::design::control_radius(design))
             .shadow_lg();
 
         // Icon
         toast = toast.child(
             div()
-                .text_size(px(design.typography.large_size))
-                .text_color(icon_color)
                 .mt(px(design.spacing.grid_unit * 0.5))
-                .child(icon),
+                .child(
+                    crate::ThemedIcon::new(icon)
+                        .size(px(design.typography.lg_size()))
+                        .color(icon_color)
+                        .duotone(true)
+                        .glass(false)
+                        .build_with_theme_and_design(theme, design, false),
+                ),
         );
 
         // Content area
@@ -222,7 +227,7 @@ impl Toast {
         if let Some(title) = self.title {
             content = content.child(
                 div()
-                    .text_size(px(design.typography.base_size))
+                    .text_size(crate::text::TextSize::Md.to_rems_for_design(design))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(theme.text_primary)
                     .child(title),
@@ -231,7 +236,7 @@ impl Toast {
 
         content = content.child(
             div()
-                .text_size(px(design.typography.base_size))
+                .text_size(crate::text::TextSize::Md.to_rems_for_design(design))
                 .text_color(theme.text_secondary)
                 .child(self.message),
         );
@@ -242,6 +247,7 @@ impl Toast {
         if self.closeable {
             let text_muted = theme.text_muted;
             let text_primary = theme.text_primary;
+            let hover_bg = theme.surface_hover;
             if let Some(handler) = self.on_close {
                 let handler_rc = std::rc::Rc::new(handler);
                 let close_el_id = ElementId::from((close_btn_id, "close"));
@@ -250,14 +256,21 @@ impl Toast {
                     div()
                         .id(close_el_id)
                         .debug_selector(move || close_debug_id.to_string())
-                        .text_size(px(design.typography.base_size))
+                        .p(px(design.spacing.grid_unit))
+                        .rounded(crate::design::small_radius(design))
                         .text_color(text_muted)
                         .cursor_pointer()
-                        .hover(move |s| s.text_color(text_primary))
+                        .hover(move |s| s.bg(hover_bg).text_color(text_primary))
                         .on_click(move |_event, window, cx| {
                             handler_rc(window, cx);
                         })
-                        .child("x"),
+                        .child(
+                            crate::ThemedIcon::new(crate::IconName::Close)
+                                .size(px(design.typography.md_size()))
+                                .inherit_color()
+                                .glass(false)
+                                .build_with_theme_and_design(theme, design, false),
+                        ),
                 );
             }
         }
@@ -341,8 +354,8 @@ impl ToastContainer {
             .absolute()
             .flex()
             .flex_col()
-            .gap(px(design.spacing.control_gap))
-            .p(px(design.spacing.section_gap));
+            .gap(px(design.spacing.scaled_control_gap()))
+            .p(px(design.spacing.scaled_section_gap()));
 
         // Position the container
         match self.position {

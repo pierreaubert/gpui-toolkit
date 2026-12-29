@@ -14,6 +14,7 @@
 //! ```
 
 use crate::ComponentTheme;
+use crate::accessibility::{AccessibilityExt, AccessibilityNode, AriaLive, AriaProps, AriaRole};
 use crate::theme::ThemeExt;
 use gpui::prelude::{
     InteractiveElement, IntoElement, ParentElement, RenderOnce, StatefulInteractiveElement, Styled,
@@ -21,6 +22,8 @@ use gpui::prelude::{
 use gpui::{
     App, Div, ElementId, FontWeight, Rgba, SharedString, Stateful, Window, div, px,
 };
+use gpui_design::DesignSystem;
+use std::sync::Arc;
 
 /// Notification variant
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -86,6 +89,7 @@ pub struct Notification {
     on_dismiss: Option<Box<dyn Fn(&mut Window, &mut App) + 'static>>,
     action_label: Option<SharedString>,
     action_handler: Option<Box<dyn Fn(&mut Window, &mut App) + 'static>>,
+    design: Option<Arc<DesignSystem>>,
 }
 
 impl Notification {
@@ -101,7 +105,14 @@ impl Notification {
             on_dismiss: None,
             action_label: None,
             action_handler: None,
+            design: None,
         }
+    }
+
+    /// Set the design system (falls back to the app-global design when unset)
+    pub fn design(mut self, design: impl Into<Arc<DesignSystem>>) -> Self {
+        self.design = Some(design.into());
+        self
     }
 
     /// Set variant
@@ -145,8 +156,21 @@ impl Notification {
         self
     }
 
-    /// Build with theme
+    /// Build with theme (uses neutral design fallback)
     pub fn build_with_theme(self, theme: &NotificationTheme) -> Stateful<Div> {
+        let design = self
+            .design
+            .clone()
+            .unwrap_or_else(crate::design::neutral_design);
+        self.build_with_theme_and_design(theme, &design)
+    }
+
+    /// Build with explicit theme and design system
+    pub fn build_with_theme_and_design(
+        self,
+        theme: &NotificationTheme,
+        design: &DesignSystem,
+    ) -> Stateful<Div> {
         let (bg, accent) = match self.variant {
             NotificationVariant::Info => (theme.info_bg, theme.info_accent),
             NotificationVariant::Success => (theme.success_bg, theme.success_accent),
@@ -155,10 +179,10 @@ impl Notification {
         };
 
         let default_icon = match self.variant {
-            NotificationVariant::Info => "i",
-            NotificationVariant::Success => "v",
-            NotificationVariant::Warning => "!",
-            NotificationVariant::Error => "x",
+            NotificationVariant::Info => crate::IconName::Info,
+            NotificationVariant::Success => crate::IconName::Check,
+            NotificationVariant::Warning => crate::IconName::Warning,
+            NotificationVariant::Error => crate::IconName::Error,
         };
 
         let dismiss_id = (self.id.clone(), "dismiss");
@@ -169,33 +193,52 @@ impl Notification {
             .w_full()
             .flex()
             .items_center()
-            .gap_3()
-            .px_4()
-            .py_3()
+            .gap(px(design.spacing.scaled_control_gap() * 1.5))
+            .px(px(design.spacing.scaled_section_gap()))
+            .py(px(design.spacing.scaled_control_gap() * 1.5))
             .bg(bg)
-            .border_l_4()
+            .border_l(crate::design::accent_bar_width(design))
             .border_color(accent);
 
         // Icon
-        let icon_text = self.icon.unwrap_or_else(|| default_icon.into());
-        banner = banner.child(
-            div()
-                .text_color(accent)
-                .font_weight(FontWeight::BOLD)
-                .child(icon_text),
-        );
+        if let Some(icon_text) = self.icon {
+            banner = banner.child(
+                div()
+                    .text_color(accent)
+                    .font_weight(FontWeight::BOLD)
+                    .child(icon_text),
+            );
+        } else {
+            banner = banner.child(
+                crate::ThemedIcon::new(default_icon)
+                    .size(px(design.typography.lg_size()))
+                    .color(accent)
+                    .duotone(true)
+                    .glass(false)
+                    .build_with_design(design, false),
+            );
+        }
 
         // Content
-        let mut content = div().flex_1().flex().flex_col().gap(px(2.0));
+        let mut content = div()
+            .flex_1()
+            .flex()
+            .flex_col()
+            .gap(px(design.spacing.grid_unit * 0.5));
         content = content.child(
             div()
-                .text_sm()
+                .text_size(crate::text::TextSize::Sm.to_rems_for_design(design))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(theme.text)
                 .child(self.title),
         );
         if let Some(desc) = self.description {
-            content = content.child(div().text_xs().text_color(theme.text_secondary).child(desc));
+            content = content.child(
+                div()
+                    .text_size(crate::text::TextSize::Xs.to_rems_for_design(design))
+                    .text_color(theme.text_secondary)
+                    .child(desc),
+            );
         }
         banner = banner.child(content);
 
@@ -203,14 +246,14 @@ impl Notification {
         if let Some(label) = self.action_label {
             let mut action_btn = div()
                 .id(action_id)
-                .px_3()
-                .py_1()
-                .rounded(px(4.0))
-                .text_xs()
+                .px(px(design.spacing.scaled_control_padding_x()))
+                .py(px(design.spacing.grid_unit))
+                .rounded(crate::design::control_radius(design))
+                .text_size(crate::text::TextSize::Xs.to_rems_for_design(design))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(accent)
                 .cursor_pointer()
-                .border_1()
+                .border(crate::design::border_width(design))
                 .border_color(accent);
 
             if let Some(handler) = self.action_handler {
@@ -230,11 +273,17 @@ impl Notification {
             let mut dismiss_btn = div()
                 .id(dismiss_id)
                 .cursor_pointer()
-                .p_1()
-                .rounded(px(4.0))
+                .p(px(design.spacing.grid_unit))
+                .rounded(crate::design::small_radius(design))
                 .text_color(theme.text_secondary)
                 .hover(move |s| s.bg(dismiss_hover))
-                .child("\u{2715}"); // ✕
+                .child(
+                    crate::ThemedIcon::new(crate::IconName::Close)
+                        .size(px(design.typography.md_size()))
+                        .inherit_color()
+                        .glass(false)
+                        .build_with_design(design, false),
+                );
 
             if let Some(handler) = self.on_dismiss {
                 dismiss_btn =
@@ -251,8 +300,22 @@ impl Notification {
 
 impl RenderOnce for Notification {
     fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let (default_role, live) = match self.variant {
+            NotificationVariant::Error => (AriaRole::Alert, AriaLive::Assertive),
+            NotificationVariant::Warning => (AriaRole::Alert, AriaLive::Polite),
+            NotificationVariant::Info | NotificationVariant::Success => {
+                (AriaRole::Status, AriaLive::Polite)
+            }
+        };
+        cx.register_accessible(AccessibilityNode {
+            element_id: self.id.clone(),
+            label: self.title.clone(),
+            props: AriaProps::with_role(default_role).live(live),
+        });
+
+        let design = crate::design::resolve_design(self.design.clone(), cx);
         let global_theme = cx.theme();
         let theme = NotificationTheme::from(global_theme);
-        self.build_with_theme(&theme)
+        self.build_with_theme_and_design(&theme, &design)
     }
 }

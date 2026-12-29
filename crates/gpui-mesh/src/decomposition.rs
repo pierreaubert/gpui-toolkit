@@ -301,8 +301,8 @@ pub fn subdivide_curvilinear_surface(
         match kind {
             CellType::Tri6 => {
                 let mut grid = vec![vec![0u32; n_sub + 1]; n_sub + 1];
-                for i in 0..=n_sub {
-                    for j in 0..=(n_sub - i) {
+                for (i, row) in grid.iter_mut().enumerate().take(n_sub + 1) {
+                    for (j, cell_node) in row.iter_mut().enumerate().take((n_sub - i) + 1) {
                         let xi = i as f64 / n_sub as f64;
                         let eta = j as f64 / n_sub as f64;
                         let l0 = 1.0 - xi - eta;
@@ -314,7 +314,7 @@ pub fn subdivide_curvilinear_surface(
                             4.0 * xi * eta,
                             4.0 * eta * l0,
                         ];
-                        grid[i][j] = append_interpolated(
+                        *cell_node = append_interpolated(
                             &w,
                             nodes,
                             &mut positions,
@@ -343,9 +343,9 @@ pub fn subdivide_curvilinear_surface(
             CellType::Quad8 | CellType::Quad9 => {
                 let is_quad9 = kind == CellType::Quad9;
                 let mut grid = vec![vec![0u32; n_sub + 1]; n_sub + 1];
-                for i in 0..=n_sub {
+                for (i, row) in grid.iter_mut().enumerate().take(n_sub + 1) {
                     let xi = -1.0 + 2.0 * (i as f64 / n_sub as f64);
-                    for j in 0..=n_sub {
+                    for (j, cell_node) in row.iter_mut().enumerate().take(n_sub + 1) {
                         let eta = -1.0 + 2.0 * (j as f64 / n_sub as f64);
                         let w = if is_quad9 {
                             let lx = [0.5 * xi * (xi - 1.0), 1.0 - xi * xi, 0.5 * xi * (xi + 1.0)];
@@ -369,12 +369,12 @@ pub fn subdivide_curvilinear_surface(
                                 0.25 * (1.0 + xi) * (1.0 + eta) * (xi + eta - 1.0),
                                 0.25 * (1.0 - xi) * (1.0 + eta) * (-xi + eta - 1.0),
                                 0.5 * (1.0 - xi * xi) * (1.0 - eta),
-                                0.5 * (1.0 + xi) * (1.0 - eta * eta),
+                                f64::midpoint(1.0, xi) * (1.0 - eta * eta),
                                 0.5 * (1.0 - xi * xi) * (1.0 + eta),
                                 0.5 * (1.0 - xi) * (1.0 - eta * eta),
                             ]
                         };
-                        grid[i][j] = append_interpolated(
+                        *cell_node = append_interpolated(
                             &w,
                             nodes,
                             &mut positions,
@@ -413,27 +413,27 @@ pub fn subdivide_curvilinear_surface(
             FieldData::Scalar(_) => Field::scalar(orig_field.name.clone(), point_buffers[fi].clone()),
             FieldData::Vector(_) => {
                 let vecs: Vec<[f64; 3]> = point_buffers[fi]
-                    .chunks_exact(3)
-                    .map(|c| [c[0], c[1], c[2]])
-                    .collect();
+                    .as_chunks::<3>()
+                    .0
+                    .to_vec();
                 Field::vector(orig_field.name.clone(), vecs)
             }
             FieldData::Tensor(_) => {
                 let mats: Vec<[f64; 6]> = point_buffers[fi]
-                    .chunks_exact(6)
-                    .map(|c| [c[0], c[1], c[2], c[3], c[4], c[5]])
-                    .collect();
+                    .as_chunks::<6>()
+                    .0
+                    .to_vec();
                 Field::tensor(orig_field.name.clone(), mats)
             }
             FieldData::Complex(_) => {
                 let cplx: Vec<[f64; 2]> = point_buffers[fi]
-                    .chunks_exact(2)
-                    .map(|c| [c[0], c[1]])
-                    .collect();
+                    .as_chunks::<2>()
+                    .0
+                    .to_vec();
                 Field::complex(orig_field.name.clone(), cplx)
             }
         };
-        f.unit = orig_field.unit.clone();
+        f.unit.clone_from(&orig_field.unit);
         f.label = orig_field.label.clone();
         f.valid = point_valid_buffers[fi].take().map(Into::into);
         out = out.with_field(f);
@@ -460,7 +460,7 @@ fn remap_cell_field(field: &Field, parent_cells: &[usize]) -> Field {
         }
     }
     .on_cells();
-    remapped.unit = field.unit.clone();
+    remapped.unit.clone_from(&field.unit);
     remapped.label = field.label.clone();
     remapped.valid = field
         .valid

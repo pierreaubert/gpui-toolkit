@@ -1031,8 +1031,8 @@ fn from_json_rejects_oversized_inputs_and_unknown_nested_fields() {
     use super::misc::MAX_THEME_JSON_BYTES;
 
     let oversized = " ".repeat(MAX_THEME_JSON_BYTES + 1);
-    assert!(EditorTheme::from_json(&oversized).is_err());
-    assert!(CommunityThemeBundle::from_json(&oversized).is_err());
+    EditorTheme::from_json(&oversized).unwrap_err();
+    CommunityThemeBundle::from_json(&oversized).unwrap_err();
 
     let base = serde_json::to_value(EditorTheme::dark()).unwrap();
     for nested_field in [
@@ -1061,16 +1061,14 @@ fn from_json_rejects_oversized_inputs_and_unknown_nested_fields() {
         .as_object_mut()
         .unwrap()
         .insert("extra_top".into(), serde_json::json!(1));
-    assert!(CommunityThemeBundle::from_json(&serde_json::to_string(&bad_bundle).unwrap()).is_err());
+    CommunityThemeBundle::from_json(&serde_json::to_string(&bad_bundle).unwrap()).unwrap_err();
 
     let mut bad_manifest = bundle_base;
     bad_manifest["manifest"]
         .as_object_mut()
         .unwrap()
         .insert("extra_manifest".into(), serde_json::json!(1));
-    assert!(
-        CommunityThemeBundle::from_json(&serde_json::to_string(&bad_manifest).unwrap()).is_err()
-    );
+    CommunityThemeBundle::from_json(&serde_json::to_string(&bad_manifest).unwrap()).unwrap_err();
 
     serde_json::from_str::<TimeOfDay>(r#"{"hour": 12, "minute": 30, "extra": 1}"#).unwrap_err();
 }

@@ -17,6 +17,10 @@ use std::cell::Cell;
 use std::path::Path;
 use std::rc::Rc;
 
+#[allow(
+    clippy::struct_field_names,
+    reason = "test counters clearly identify each control"
+)]
 struct SharedAudioControlsView {
     pot_changes: Rc<Cell<usize>>,
     slider_changes: Rc<Cell<usize>>,

@@ -18,6 +18,7 @@ pub mod meter;
 pub mod scale;
 pub mod spectrum;
 pub mod ticks;
+pub mod vu_meter;
 
 pub use audio::potentiometer::{
     Potentiometer, PotentiometerScale, PotentiometerSize, PotentiometerTheme,
@@ -60,6 +61,7 @@ pub use spectrum::{
     spectrum_db_axis_labels, spectrum_frequency_axis_labels,
 };
 pub use ticks::{ScaleType, TickConfig, TickMark, render_tick_row};
+pub use vu_meter::{VuMeter, VuMeterTheme, vu_db_to_normalized, vu_needle_angle};
 
 pub use gpui_ui_kit::{ComponentBuilder, ComponentSize, ComponentTheme};
 

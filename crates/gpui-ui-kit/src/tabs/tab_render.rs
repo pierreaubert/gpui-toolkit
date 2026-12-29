@@ -136,7 +136,13 @@ pub(super) fn render_close_button(
             }),
         );
 
-    close_btn.child("×")
+    close_btn.child(
+        crate::ThemedIcon::new(crate::IconName::Close)
+            .size(px(design.typography.xs_size()))
+            .inherit_color()
+            .glass(false)
+            .build_with_design(design, false),
+    )
 }
 
 /// Hover bookkeeping shared by every tab: row hover plus close hover.

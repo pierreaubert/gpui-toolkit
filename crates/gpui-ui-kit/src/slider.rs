@@ -63,6 +63,7 @@ pub struct Slider {
     size: SliderSize,
     disabled: bool,
     show_value: bool,
+    bipolar: bool,
     scroll_requires_alt: bool,
     label: Option<SharedString>,
     width: f32,
@@ -92,6 +93,7 @@ impl Slider {
             size: SliderSize::default(),
             disabled: false,
             show_value: false,
+            bipolar: false,
             scroll_requires_alt: false,
             label: None,
             width: 200.0,
@@ -118,6 +120,12 @@ impl Slider {
     /// Override the default ARIA role (Slider)
     pub fn aria_role(mut self, role: AriaRole) -> Self {
         self.aria_role = Some(role);
+        self
+    }
+
+    /// Draw the active fill from zero toward the current value when `min < 0 < max`.
+    pub fn bipolar(mut self, bipolar: bool) -> Self {
+        self.bipolar = bipolar;
         self
     }
 
@@ -312,6 +320,7 @@ impl Slider {
             size: self.size,
             disabled: self.disabled,
             show_value: self.show_value,
+            bipolar: self.bipolar,
             scroll_requires_alt: self.scroll_requires_alt,
             label: self.label.clone(),
             width: self.width,
@@ -405,7 +414,15 @@ impl RenderOnce for Slider {
             f64::from(self.max),
         ) as f32;
 
-        let fill_width = (width * progress).clamp(0.0, width);
+        let is_bipolar = self.bipolar && self.min < 0.0 && self.max > 0.0;
+        let zero_progress = if is_bipolar {
+            self.effective_scale()
+                .value_to_normalized(0.0, f64::from(self.min), f64::from(self.max))
+                as f32
+        } else {
+            0.0
+        };
+        let (fill_left, fill_width) = bipolar_fill_span(width, progress, zero_progress, is_bipolar);
         let max_thumb_left = (width - thumb_size).max(0.0);
         let thumb_left = ((width * progress) - (thumb_size / 2.0)).clamp(0.0, max_thumb_left);
         let thumb_id = ElementId::from((self.id.clone(), "thumb"));
@@ -475,7 +492,7 @@ impl RenderOnce for Slider {
             .child(
                 div()
                     .absolute()
-                    .left_0()
+                    .left(px(fill_left))
                     .w(px(fill_width))
                     .h(px(track_height))
                     .rounded(px(track_height / 2.0))
@@ -485,6 +502,14 @@ impl RenderOnce for Slider {
                         fill_color
                     }),
             )
+            .children(is_bipolar.then(|| {
+                div()
+                    .absolute()
+                    .left(px((width * zero_progress - 0.5).clamp(0.0, width)))
+                    .w(px(1.0))
+                    .h(px((track_height + 4.0).min(thumb_size)))
+                    .bg(label_color)
+            }))
             .child({
                 let mut thumb = div()
                     .id(thumb_id)
@@ -782,6 +807,16 @@ impl Validate for Slider {
     }
 }
 
+fn bipolar_fill_span(width: f32, progress: f32, zero_progress: f32, bipolar: bool) -> (f32, f32) {
+    if bipolar {
+        let start = (width * progress.min(zero_progress)).clamp(0.0, width);
+        let end = (width * progress.max(zero_progress)).clamp(0.0, width);
+        (start, (end - start).max(0.0))
+    } else {
+        (0.0, (width * progress).clamp(0.0, width))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -838,5 +873,20 @@ mod tests {
         let errors = slider.validate().expect_err("value is out of range");
         assert_eq!(errors.len(), 1);
         assert_eq!(errors[0].field.as_ref(), "value");
+    }
+
+    #[test]
+    fn bipolar_fill_originates_at_zero() {
+        let (left_neg, width_neg) = super::bipolar_fill_span(200.0, 0.25, 0.5, true);
+        assert!((left_neg - 50.0).abs() < 1e-4);
+        assert!((width_neg - 50.0).abs() < 1e-4);
+
+        let (left_pos, width_pos) = super::bipolar_fill_span(200.0, 0.8, 0.5, true);
+        assert!((left_pos - 100.0).abs() < 1e-4);
+        assert!((width_pos - 60.0).abs() < 1e-4);
+
+        let (left_uni, width_uni) = super::bipolar_fill_span(200.0, 0.25, 0.0, false);
+        assert_eq!(left_uni, 0.0);
+        assert!((width_uni - 50.0).abs() < 1e-4);
     }
 }

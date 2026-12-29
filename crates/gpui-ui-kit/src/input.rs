@@ -1643,10 +1643,10 @@ impl Render for InputEntity {
         let design = crate::design::resolve_design(props.design.clone(), cx);
         let min_height = crate::ComponentSize::from(props.size).control_height_rems(&design);
         let py = match props.size {
-            InputSize::Xs => gpui::rems(design.spacing.control_padding_y * 0.25 / 16.0),
-            InputSize::Sm => gpui::rems(design.spacing.control_padding_y * 0.35 / 16.0),
-            InputSize::Md => gpui::rems(design.spacing.control_padding_y * 0.5 / 16.0),
-            InputSize::Lg => gpui::rems(design.spacing.control_padding_y * 0.75 / 16.0),
+            InputSize::Xs => gpui::rems(design.spacing.scaled_control_padding_y() * 0.25 / 16.0),
+            InputSize::Sm => gpui::rems(design.spacing.scaled_control_padding_y() * 0.35 / 16.0),
+            InputSize::Md => gpui::rems(design.spacing.scaled_control_padding_y() * 0.5 / 16.0),
+            InputSize::Lg => gpui::rems(design.spacing.scaled_control_padding_y() * 0.75 / 16.0),
         };
 
         let effective_error = props.effective_error();
@@ -1678,7 +1678,7 @@ impl Render for InputEntity {
             props.border_color.unwrap_or(theme.border)
         };
 
-        let mut container = div().flex().flex_col().gap_1();
+        let mut container = div().flex().flex_col().gap(crate::design::px_to_rems(design.spacing.grid_unit));
 
         // Label
         if let Some(label) = &props.label {
@@ -1703,12 +1703,14 @@ impl Render for InputEntity {
             .track_focus_element(&self.focus_handle)
             .flex()
             .items_center()
-            .gap_2()
+            .gap(crate::design::control_gap_rems(&design))
             .min_h(min_height)
-            .px(props.horizontal_padding.unwrap_or(gpui::rems(0.75)))
+            .px(props
+                .horizontal_padding
+                .unwrap_or_else(|| crate::design::control_padding_x_rems(&design)))
             .py(py)
-            .rounded_md()
-            .border_1()
+            .rounded(crate::design::control_radius(&design))
+            .border(crate::design::border_width(&design))
             .border_color(border_color)
             .focusable();
 

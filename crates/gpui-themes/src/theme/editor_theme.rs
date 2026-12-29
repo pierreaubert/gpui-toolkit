@@ -959,7 +959,7 @@ impl EditorTheme {
 
     /// Native macOS dark theme from `AppKit` semantic colors.
     ///
-    /// UI chrome mirrors [`gpui_ui_kit::Theme::macos_dark`]; audio and
+    /// UI chrome mirrors `gpui_ui_kit::Theme::macos_dark`; audio and
     /// visualization palettes are inherited from [`Self::dark`].
     pub fn macos_dark() -> Self {
         let mut theme = Self::dark();
@@ -996,7 +996,7 @@ impl EditorTheme {
 
     /// Native macOS light theme from `AppKit` semantic colors.
     ///
-    /// UI chrome mirrors [`gpui_ui_kit::Theme::macos_light`]; audio and
+    /// UI chrome mirrors `gpui_ui_kit::Theme::macos_light`; audio and
     /// visualization palettes are inherited from [`Self::light`].
     pub fn macos_light() -> Self {
         let mut theme = Self::light();
@@ -1033,7 +1033,7 @@ impl EditorTheme {
 
     /// Native Windows 11 dark theme from Fluent theme resources.
     ///
-    /// UI chrome mirrors [`gpui_ui_kit::Theme::fluent_dark`]; audio and
+    /// UI chrome mirrors `gpui_ui_kit::Theme::fluent_dark`; audio and
     /// visualization palettes are inherited from [`Self::dark`].
     pub fn fluent_dark() -> Self {
         let mut theme = Self::dark();
@@ -1072,7 +1072,7 @@ impl EditorTheme {
 
     /// Native Windows 11 light theme from Fluent theme resources.
     ///
-    /// UI chrome mirrors [`gpui_ui_kit::Theme::fluent_light`]; audio and
+    /// UI chrome mirrors `gpui_ui_kit::Theme::fluent_light`; audio and
     /// visualization palettes are inherited from [`Self::light`].
     pub fn fluent_light() -> Self {
         let mut theme = Self::light();
@@ -1406,6 +1406,8 @@ pub fn {}() -> EditorTheme {{
     pub fn to_button_theme(&self) -> gpui_ui_kit::ButtonTheme {
         let mut error_hover = self.error.to_rgba();
         error_hover.a = 0.8;
+        let mut warning_hover = self.warning.to_rgba();
+        warning_hover.a = 0.85;
 
         gpui_ui_kit::ButtonTheme {
             accent: self.accent.to_rgba(),
@@ -1418,6 +1420,8 @@ pub fn {}() -> EditorTheme {{
             text_on_accent: self.text_on_accent.to_rgba(),
             error: self.error.to_rgba(),
             error_hover,
+            warning: self.warning.to_rgba(),
+            warning_hover,
             border: self.border.to_rgba(),
             transparent: gpui::Rgba {
                 r: 0.0,

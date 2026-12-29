@@ -7952,6 +7952,10 @@ pub struct PythonIrShowcase {
     legacy_table_id_counter: u64,
     table_column_widths: Rc<RefCell<HashMap<(String, String), f32>>>,
     table_resize: Rc<RefCell<Option<TableResize>>>,
+    #[allow(
+        clippy::type_complexity,
+        reason = "per-resizable optional width/height overrides keyed by node id"
+    )]
     resizable_sizes: Rc<RefCell<HashMap<String, (Option<f32>, Option<f32>)>>>,
     job_log_scrolls: HashMap<String, UniformListScrollHandle>,
     superseded_requests: BoundedRequestSet,
@@ -9970,8 +9974,7 @@ impl PythonIrShowcase {
                 .id
                 .as_deref()
                 .filter(|id| !id.is_empty())
-                .map(str::to_owned)
-                .unwrap_or_else(|| node.label.clone());
+                .map_or_else(|| node.label.clone(), str::to_owned);
             let key_sink = sink.clone();
             let key_node_id = node_id.clone();
             let key_action = action.clone();

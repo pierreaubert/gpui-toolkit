@@ -376,15 +376,18 @@ impl Select {
             .items_center()
             .justify_between()
             .min_h(min_height)
-            .px_3()
-            .when(self.width.is_some(), gpui::Styled::px_1)
+            .px(if self.width.is_some() {
+                crate::design::px_to_rems((design.spacing.scaled_control_padding_x() * 0.5).max(design.spacing.grid_unit))
+            } else {
+                crate::design::control_padding_x_rems(&design)
+            })
             .py(py)
             .min_w(px(self.width.unwrap_or(120.0)))
             .when_some(self.width, |trigger, width| trigger.w(px(width)))
             .bg(theme.trigger_bg)
-            .border_1()
+            .border(crate::design::border_width(&design))
             .border_color(border_color)
-            .rounded_md()
+            .rounded(crate::design::control_radius(&design))
             .cursor_pointer()
             .focusable();
 
@@ -731,15 +734,15 @@ impl Select {
                 .left_0()
                 .min_w_full(); // Ensure dropdown is at least as wide as trigger
             dropdown = if open_up {
-                dropdown.bottom_full().mb_1()
+                dropdown.bottom_full().mb(px(design.spacing.grid_unit))
             } else {
-                dropdown.top_full().mt_1()
+                dropdown.top_full().mt(px(design.spacing.grid_unit))
             };
             let mut dropdown = dropdown
                 .bg(theme.dropdown_bg)
-                .border_1()
+                .border(crate::design::border_width(&design))
                 .border_color(theme.dropdown_border)
-                .rounded_md()
+                .rounded(crate::design::control_radius(&design))
                 .shadow_lg()
                 .overflow_hidden()
                 .child(

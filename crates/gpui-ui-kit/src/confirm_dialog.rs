@@ -25,7 +25,9 @@ use gpui::{
     App, Div, ElementId, FocusHandle, FontWeight, KeyDownEvent, MouseButton, Rems, Rgba,
     SharedString, Window, div,
 };
+use gpui_design::DesignSystem;
 use std::rc::Rc;
+use std::sync::Arc;
 
 /// Confirm dialog variant
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -84,6 +86,7 @@ pub struct ConfirmDialog {
     on_cancel: Option<Box<dyn Fn(&mut Window, &mut App) + 'static>>,
     aria_label: Option<SharedString>,
     aria_role: Option<AriaRole>,
+    design: Option<Arc<DesignSystem>>,
 }
 
 impl ConfirmDialog {
@@ -104,7 +107,14 @@ impl ConfirmDialog {
             on_cancel: None,
             aria_label: None,
             aria_role: None,
+            design: None,
         }
+    }
+
+    /// Set the design system (falls back to the app-global design when unset)
+    pub fn design(mut self, design: impl Into<Arc<DesignSystem>>) -> Self {
+        self.design = Some(design.into());
+        self
     }
 
     /// Set the title
@@ -196,8 +206,25 @@ impl ConfirmDialog {
         self
     }
 
-    /// Build the confirm dialog with theme
+    /// Build the confirm dialog with theme (uses neutral design fallback)
     pub fn build_with_theme(self, theme: &ConfirmDialogTheme) -> Div {
+        let design = self
+            .design
+            .clone()
+            .unwrap_or_else(crate::design::neutral_design);
+        self.build_with_theme_and_design(theme, &design)
+    }
+
+    /// Build the confirm dialog with explicit theme and design system
+    pub fn build_with_theme_and_design(
+        self,
+        theme: &ConfirmDialogTheme,
+        design: &DesignSystem,
+    ) -> Div {
+        let pad_x = crate::design::card_padding_rems(design);
+        let chrome_py = crate::design::chrome_padding_y_rems(design);
+        let gap = crate::design::control_gap_rems(design);
+        let border_w = crate::design::border_width(design);
         let focus_handle = self.focus_handle.clone();
         let restore_focus_to = self.restore_focus_to.clone();
         let on_confirm_rc: Option<Rc<dyn Fn(&mut Window, &mut App)>> =
@@ -239,9 +266,9 @@ impl ConfirmDialog {
             .id(self.id.clone())
             .w(Rems(26.0))
             .bg(theme.background)
-            .border_1()
+            .border(border_w)
             .border_color(accent_border)
-            .rounded_lg()
+            .rounded(crate::design::container_radius(design))
             .shadow_lg()
             .flex()
             .flex_col()
@@ -279,9 +306,11 @@ impl ConfirmDialog {
                     let Some(handler) = handler.as_ref() else {
                         return;
                     };
+                    // `contains_focused`, not `is_focused`: Escape must also
+                    // dismiss when a footer button (Cancel/Confirm) has focus.
                     if crate::interaction::overlay_key_action(
                         event.keystroke.key.as_str(),
-                        handle.is_focused(window),
+                        handle.contains_focused(window, cx),
                     ) != Some(crate::interaction::OverlayKeyAction::Dismiss)
                     {
                         return;
@@ -300,10 +329,10 @@ impl ConfirmDialog {
         if let Some(title) = self.title {
             dialog = dialog.child(
                 div()
-                    .px_4()
-                    .pt_4()
-                    .pb_2()
-                    .text_base()
+                    .px(pad_x)
+                    .pt(pad_x)
+                    .pb(gap)
+                    .text_size(crate::text::TextSize::Lg.to_rems_for_design(design))
                     .font_weight(FontWeight::BOLD)
                     .text_color(theme.title)
                     .child(title),
@@ -313,9 +342,10 @@ impl ConfirmDialog {
         // Message
         dialog = dialog.child(
             div()
-                .px_4()
-                .py_2()
-                .text_sm()
+                .px(pad_x)
+                .pb(pad_x)
+                .pt(gap)
+                .text_size(crate::text::TextSize::Md.to_rems_for_design(design))
                 .text_color(theme.message)
                 .child(self.message),
         );
@@ -324,7 +354,7 @@ impl ConfirmDialog {
         let confirm_variant = match self.variant {
             ConfirmDialogVariant::Default => ButtonVariant::Primary,
             ConfirmDialogVariant::Destructive => ButtonVariant::Destructive,
-            ConfirmDialogVariant::Warning => ButtonVariant::Primary,
+            ConfirmDialogVariant::Warning => ButtonVariant::Warning,
         };
 
         let mut cancel_btn = Button::new((self.id.clone(), "cancel"), self.cancel_label)
@@ -360,10 +390,10 @@ impl ConfirmDialog {
                 .flex()
                 .items_center()
                 .justify_end()
-                .gap_2()
-                .px_4()
-                .py_3()
-                .border_t_1()
+                .gap(gap)
+                .px(pad_x)
+                .py(chrome_py)
+                .border_t(border_w)
                 .border_color(theme.border)
                 .child(cancel_btn)
                 .child(confirm_btn),
@@ -374,7 +404,16 @@ impl ConfirmDialog {
 }
 
 impl RenderOnce for ConfirmDialog {
-    fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
+    fn render(mut self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        if self.focus_handle.is_none() {
+            let handle = window
+                .use_keyed_state((self.id.clone(), "confirm-dialog-focus"), cx, |_, cx| {
+                    cx.focus_handle()
+                })
+                .read(cx)
+                .clone();
+            self.focus_handle = Some(handle);
+        }
         // Register in accessibility tree
         let effective_label = self
             .aria_label
@@ -387,9 +426,10 @@ impl RenderOnce for ConfirmDialog {
             props: AriaProps::with_role(self.aria_role.unwrap_or(AriaRole::Alertdialog)),
         });
 
+        let design = crate::design::resolve_design(self.design.clone(), cx);
         let global_theme = cx.theme();
         let theme = ConfirmDialogTheme::from(global_theme);
-        self.build_with_theme(&theme)
+        self.build_with_theme_and_design(&theme, &design)
     }
 }
 

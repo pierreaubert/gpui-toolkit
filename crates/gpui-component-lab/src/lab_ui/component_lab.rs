@@ -4902,7 +4902,7 @@ impl ComponentLab {
         let fill = bool_prop(story, "fill", true);
         let (min_width, min_height) = self.chart_minimum(scope);
         let values: Vec<f64> = (0..48)
-            .map(|i| ((i as f64 * 0.37).sin() + (i as f64 * 0.13).cos()) * 10.0)
+            .map(|i| ((f64::from(i) * 0.37).sin() + (f64::from(i) * 0.13).cos()) * 10.0)
             .collect();
         let mut chart = histogram(&values)
             .title("Distribution Histogram")
@@ -4932,9 +4932,9 @@ impl ComponentLab {
         let (min_width, min_height) = self.chart_minimum(scope);
         let categories = ["Low", "Mid", "High"];
         let groups = vec![
-            (0..24).map(|i| (i as f64 * 0.4).sin() * 2.0 + 3.0).collect(),
-            (0..24).map(|i| (i as f64 * 0.3).cos() * 2.5 + 5.0).collect(),
-            (0..24).map(|i| (i as f64 * 0.5).sin() * 1.8 + 7.0).collect(),
+            (0..24).map(|i| (f64::from(i) * 0.4).sin() * 2.0 + 3.0).collect(),
+            (0..24).map(|i| (f64::from(i) * 0.3).cos() * 2.5 + 5.0).collect(),
+            (0..24).map(|i| (f64::from(i) * 0.5).sin() * 1.8 + 7.0).collect(),
         ];
         let mut chart = violin(&categories, &groups)
             .title("Group Density")
@@ -4962,9 +4962,9 @@ impl ComponentLab {
         let (min_width, min_height) = self.chart_minimum(scope);
         let labels = ["Band A", "Band B", "Band C"];
         let series = vec![
-            (0..24).map(|i| (i as f64 * 0.35).sin() * 1.5 + 2.0).collect(),
-            (0..24).map(|i| (i as f64 * 0.42).cos() * 1.8 + 4.5).collect(),
-            (0..24).map(|i| (i as f64 * 0.28).sin() * 2.0 + 6.5).collect(),
+            (0..24).map(|i| (f64::from(i) * 0.35).sin() * 1.5 + 2.0).collect(),
+            (0..24).map(|i| (f64::from(i) * 0.42).cos() * 1.8 + 4.5).collect(),
+            (0..24).map(|i| (f64::from(i) * 0.28).sin() * 2.0 + 6.5).collect(),
         ];
         let mut chart = ridgeline(&labels, &series)
             .title("Ridgeline Density")
@@ -5291,7 +5291,7 @@ impl ComponentLab {
         let theme = cx.theme();
         let fill = bool_prop(story, "fill", true);
         let (min_width, min_height) = self.chart_minimum(scope);
-        let angles: Vec<f64> = (0..37).map(|i| i as f64 * 10.0).collect();
+        let angles: Vec<f64> = (0..37).map(|i| f64::from(i) * 10.0).collect();
         let radii: Vec<f64> = angles
             .iter()
             .map(|deg| 0.55 + 0.45 * deg.to_radians().cos())
@@ -5418,7 +5418,7 @@ impl ComponentLab {
         let (min_width, min_height) = self.chart_minimum(scope);
         let (x, y, z): (Vec<f64>, Vec<f64>, Vec<f64>) = (0..48)
             .map(|i| {
-                let t = i as f64 * 0.25;
+                let t = f64::from(i) * 0.25;
                 (t.cos(), t.sin(), t * 0.1)
             })
             .fold((Vec::new(), Vec::new(), Vec::new()), |mut acc, p| {
@@ -5534,7 +5534,7 @@ impl ComponentLab {
         let theme = cx.theme();
         let (min_width, min_height) = self.chart_minimum(scope);
         let freqs: Vec<f64> = (0..32)
-            .map(|i| 20.0 * (1000.0_f64).powf(i as f64 / 31.0))
+            .map(|i| 20.0 * (1000.0_f64).powf(f64::from(i) / 31.0))
             .collect();
         let mags: Vec<f64> = freqs
             .iter()
@@ -5557,7 +5557,7 @@ impl ComponentLab {
         let theme = cx.theme();
         let (min_width, min_height) = self.chart_minimum(scope);
         let freqs: Vec<f64> = (0..24)
-            .map(|i| 100.0 * (100.0_f64).powf(i as f64 / 23.0))
+            .map(|i| 100.0 * (100.0_f64).powf(f64::from(i) / 23.0))
             .collect();
         let slice_times_ms = vec![0.0, 1.5, 3.0, 4.5];
         let slices_db = slice_times_ms
@@ -5587,9 +5587,9 @@ impl ComponentLab {
     ) -> AnyElement {
         let theme = cx.theme();
         let (min_width, min_height) = self.chart_minimum(scope);
-        let times_ms: Vec<f64> = (0..12).map(|i| i as f64 * 2.0).collect();
+        let times_ms: Vec<f64> = (0..12).map(|i| f64::from(i) * 2.0).collect();
         let frequencies_hz: Vec<f64> = (0..10)
-            .map(|i| 50.0 * (200.0_f64).powf(i as f64 / 9.0))
+            .map(|i| 50.0 * (200.0_f64).powf(f64::from(i) / 9.0))
             .collect();
         let mut mags_db = Vec::with_capacity(times_ms.len() * frequencies_hz.len());
         for &f in &frequencies_hz {
@@ -5614,8 +5614,8 @@ impl ComponentLab {
     ) -> AnyElement {
         let theme = cx.theme();
         let (min_width, min_height) = self.chart_minimum(scope);
-        let rpms: Vec<f64> = (0..12).map(|i| 600.0 + i as f64 * 300.0).collect();
-        let frequencies_hz: Vec<f64> = (0..12).map(|i| 20.0 + i as f64 * 40.0).collect();
+        let rpms: Vec<f64> = (0..12).map(|i| 600.0 + f64::from(i) * 300.0).collect();
+        let frequencies_hz: Vec<f64> = (0..12).map(|i| 20.0 + f64::from(i) * 40.0).collect();
         let mut mags_db = Vec::with_capacity(rpms.len() * frequencies_hz.len());
         for &f in &frequencies_hz {
             for &r in &rpms {
@@ -5642,9 +5642,9 @@ impl ComponentLab {
     ) -> AnyElement {
         let (min_width, min_height) = self.chart_minimum(scope);
         let freq: Vec<f64> = (0..12)
-            .map(|i| 100.0 * (100.0_f64).powf(i as f64 / 11.0))
+            .map(|i| 100.0 * (100.0_f64).powf(f64::from(i) / 11.0))
             .collect();
-        let angles: Vec<f64> = (-9..=9).map(|i| i as f64 * 10.0).collect();
+        let angles: Vec<f64> = (-9..=9).map(|i| f64::from(i) * 10.0).collect();
         let mut spl = Vec::with_capacity(freq.len() * angles.len());
         for &angle in &angles {
             for &f in &freq {
@@ -5681,7 +5681,7 @@ impl ComponentLab {
         let theme = cx.theme();
         let (min_width, min_height) = self.chart_minimum(scope);
         let freqs: Vec<f64> = (0..24)
-            .map(|i| 20.0 * (1000.0_f64).powf(i as f64 / 23.0))
+            .map(|i| 20.0 * (1000.0_f64).powf(f64::from(i) / 23.0))
             .collect();
         let ref_spl: Vec<f64> = freqs
             .iter()

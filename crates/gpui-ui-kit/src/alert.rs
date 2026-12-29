@@ -36,12 +36,12 @@ impl AlertVariant {
         }
     }
 
-    fn icon(&self) -> &'static str {
+    fn icon(&self) -> crate::IconName {
         match self {
-            AlertVariant::Info => "i",
-            AlertVariant::Success => "v",
-            AlertVariant::Warning => "!",
-            AlertVariant::Error => "x",
+            AlertVariant::Info => crate::IconName::Info,
+            AlertVariant::Success => crate::IconName::Check,
+            AlertVariant::Warning => crate::IconName::Warning,
+            AlertVariant::Error => crate::IconName::Error,
         }
     }
 }
@@ -153,21 +153,30 @@ impl Alert {
             .font_family(theme.font_family.clone())
             .flex()
             .items_start()
-            .gap(px(design.spacing.control_gap * 1.5))
-            .p(px(design.spacing.section_gap))
+            .gap(px(design.spacing.scaled_control_gap() * 1.5))
+            .p(px(design.spacing.scaled_section_gap()))
             .bg(bg)
-            .border_1()
+            .border(crate::design::border_width(design))
             .border_color(border)
-            .rounded(px(design.corners.md));
+            .rounded(crate::design::control_radius(design));
 
         // Icon
-        let icon = self.icon.unwrap_or_else(|| default_icon.into());
-        alert = alert.child(
+        let icon_el: gpui::AnyElement = if let Some(icon) = self.icon {
             div()
-                .text_size(px(design.typography.large_size))
+                .text_size(crate::text::TextSize::Lg.to_rems_for_design(design))
                 .text_color(icon_color)
-                .child(icon),
-        );
+                .child(icon)
+                .into_any_element()
+        } else {
+            crate::ThemedIcon::new(default_icon)
+                .size(px(design.typography.lg_size()))
+                .color(icon_color)
+                .duotone(true)
+                .glass(false)
+                .build_with_theme_and_design(theme, design, false)
+                .into_any_element()
+        };
+        alert = alert.child(icon_el);
 
         // Content
         let mut content = div()
@@ -180,7 +189,7 @@ impl Alert {
         if let Some(title) = self.title {
             content = content.child(
                 div()
-                    .text_size(px(design.typography.base_size))
+                    .text_size(crate::text::TextSize::Md.to_rems_for_design(design))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(theme.text_primary)
                     .child(title),
@@ -189,7 +198,7 @@ impl Alert {
 
         content = content.child(
             div()
-                .text_size(px(design.typography.base_size))
+                .text_size(crate::text::TextSize::Md.to_rems_for_design(design))
                 .text_color(theme.text_secondary)
                 .child(self.message),
         );
@@ -200,15 +209,17 @@ impl Alert {
         if self.closeable {
             let text_muted = theme.text_muted;
             let text_primary = theme.text_primary;
+            let hover_bg = theme.surface_hover;
             let close_el_id = ElementId::from((close_btn_id, "close"));
             let close_debug_id = close_el_id.clone();
             let mut close_btn = div()
                 .id(close_el_id)
                 .debug_selector(move || close_debug_id.to_string())
-                .text_size(px(design.typography.base_size))
+                .p(px(design.spacing.grid_unit))
+                .rounded(crate::design::small_radius(design))
                 .text_color(text_muted)
                 .cursor_pointer()
-                .hover(move |s| s.text_color(text_primary));
+                .hover(move |s| s.bg(hover_bg).text_color(text_primary));
 
             if let Some(handler) = self.on_close {
                 let handler_rc = std::rc::Rc::new(handler);
@@ -217,7 +228,15 @@ impl Alert {
                 });
             }
 
-            alert = alert.child(close_btn.child("x"));
+            alert = alert.child(
+                close_btn.child(
+                    crate::ThemedIcon::new(crate::IconName::Close)
+                        .size(px(design.typography.md_size()))
+                        .inherit_color()
+                        .glass(false)
+                        .build_with_theme_and_design(theme, design, false),
+                ),
+            );
         }
 
         alert
@@ -293,10 +312,17 @@ impl InlineAlert {
             .font_family(theme.font_family.clone())
             .flex()
             .items_center()
-            .gap(px(design.spacing.control_gap))
-            .text_size(px(design.typography.base_size))
+            .gap(px(design.spacing.scaled_control_gap()))
+            .text_size(crate::text::TextSize::Md.to_rems_for_design(design))
             .text_color(icon_color)
-            .child(div().child(icon))
+            .child(
+                crate::ThemedIcon::new(icon)
+                    .size(px(design.typography.md_size()))
+                    .color(icon_color)
+                    .duotone(true)
+                    .glass(false)
+                    .build_with_theme_and_design(theme, design, false),
+            )
             .child(self.message)
     }
 }

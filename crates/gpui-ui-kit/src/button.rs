@@ -11,7 +11,7 @@ use gpui::prelude::{
 };
 use gpui::{
     AnyElement, App, ClickEvent, Div, ElementId, FocusHandle, KeyDownEvent, KeyboardClickEvent,
-    Rems, Rgba, ScrollAnchor, SharedString, Stateful, Window, WindowId, div, px, rems,
+    Rems, Rgba, ScrollAnchor, SharedString, Stateful, Window, WindowId, div, rems,
 };
 use gpui_design::DesignSystem;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -336,6 +336,16 @@ impl Button {
                     theme.text_on_accent,
                     theme.error,
                 ),
+                ButtonVariant::Warning => {
+                    let luminance =
+                        0.299 * theme.warning.r + 0.587 * theme.warning.g + 0.114 * theme.warning.b;
+                    let text = if luminance > 0.55 {
+                        gpui::rgb(0x111827)
+                    } else {
+                        theme.text_on_accent
+                    };
+                    (theme.warning, theme.warning_hover, text, theme.warning)
+                }
                 ButtonVariant::Ghost => (
                     theme.transparent,
                     theme.surface_hover,
@@ -421,10 +431,10 @@ impl Button {
             .min_h(min_height)
             .px(px_val)
             .py(py_val)
-            .rounded(px(design.corners.md))
+            .rounded(crate::design::control_radius(design))
             .bg(bg)
             .text_color(text_color)
-            .border_1()
+            .border(crate::design::border_width(design))
             .border_color(border_color);
 
         el = if self.align_left {
@@ -562,17 +572,19 @@ impl RenderOnce for Button {
             .min_h(min_height)
             .px(px_val)
             .py(py_val)
-            .rounded(px(design.corners.md))
+            .rounded(crate::design::control_radius(&design))
             .bg(bg)
             .text_color(text_color)
-            .border_1()
+            .border(crate::design::border_width(&design))
             .border_color(border_color)
             .cursor_pointer()
             // CSS `:focus-visible` analogue — only renders when the user
             // arrived at the button via keyboard (Tab), not via mouse click.
-            // Layered on top of the base border, so a focused button has a
-            // 2px focus ring distinct from both its normal border and fill.
-            .focus_visible(|style| style.border_2().border_color(focus_ring_color));
+            // Uses the active design system's focus-ring width token.
+            .focus_visible({
+                let focus_width = crate::design::focus_ring_width(&design);
+                move |style| style.border(focus_width).border_color(focus_ring_color)
+            });
 
         if let Some(anchor) = self.scroll_anchor {
             el = el.anchor_scroll(Some(anchor));

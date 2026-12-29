@@ -483,7 +483,7 @@ fn style_dictionary_export_is_serializable_and_complete() {
         export
             .presets
             .iter()
-            .all(|preset| preset.tokens.len() == 65)
+            .all(|preset| preset.tokens.len() == 74)
     );
 }
 
@@ -633,7 +633,40 @@ fn typography_step_sizes_are_monotonic_across_all_presets() {
     assert_eq!(mac.xs_size(), 11.0);
     assert_eq!(mac.sm_size(), 12.0);
     assert_eq!(mac.md_size(), 13.0);
-    assert_eq!(mac.xxl_size(), 22.0);
+    assert_eq!(mac.xxl_size(), 24.0);
+
+    for (preset_id, system) in all_design_presets() {
+        let s = &system.spacing;
+        for (name, val) in [
+            ("control_padding_x", s.control_padding_x),
+            ("control_padding_y", s.control_padding_y),
+            ("control_gap", s.control_gap),
+            ("section_gap", s.section_gap),
+            ("card_padding", s.card_padding),
+        ] {
+            let ratio = val / s.grid_unit;
+            assert!(
+                (ratio - ratio.round()).abs() < 1e-4,
+                "{preset_id}.{name} ({val}) must be a multiple of grid_unit ({})",
+                s.grid_unit
+            );
+        }
+        let t = &system.typography;
+        for (name, val) in [
+            ("xs", t.xs_size()),
+            ("sm", t.sm_size()),
+            ("md", t.md_size()),
+            ("lg", t.lg_size()),
+            ("xl", t.xl_size()),
+            ("xxl", t.xxl_size()),
+        ] {
+            assert_eq!(
+                val,
+                val.round(),
+                "{preset_id}.typography.{name} ({val}) must be a whole pixel"
+            );
+        }
+    }
 }
 
 #[test]
@@ -643,7 +676,7 @@ fn fluid_type_tokens_and_clamp() {
     assert_eq!(ds.typography.fluid_max_size, ds.typography.large_size);
     assert_eq!(
         ds.typography.fluid_clamp_css(),
-        "clamp(11px, 14px + 1vw, 18px)"
+        "clamp(11px, 14px + 1vw, 24px)"
     );
     for (_, system) in all_design_presets() {
         assert!(system.typography.fluid_min_size <= system.typography.base_size);
@@ -746,8 +779,37 @@ fn token_export_json_round_trips_all_presets() {
     let presets = value["presets"].as_array().unwrap();
     assert_eq!(presets.len(), all_design_presets().len());
     for preset in presets {
-        assert_eq!(preset["tokens"].as_array().unwrap().len(), 65);
+        assert_eq!(preset["tokens"].as_array().unwrap().len(), 74);
     }
+}
+
+#[test]
+fn icon_rules_vary_per_platform_and_validate() {
+    use crate::{IconActiveStyle, IconLineCap, IconSurfaceTreatment};
+    let mac = DesignSystem::macos();
+    assert_eq!(mac.icons.surface_treatment, IconSurfaceTreatment::Glass);
+    assert_eq!(mac.icons.active_style, IconActiveStyle::Glass);
+    assert_eq!(mac.icons.stroke_width, 1.5);
+    assert_eq!(DesignSystem::carbon().icons.line_cap, IconLineCap::Square);
+    assert_eq!(
+        DesignSystem::material3().icons.active_style,
+        IconActiveStyle::Filled
+    );
+    assert_eq!(
+        DesignSystem::material3().icons.surface_treatment,
+        IconSurfaceTreatment::TonalPill
+    );
+    let mut bad = DesignSystem::neutral();
+    bad.icons.stroke_width = 0.0;
+    bad.icons.glass_opacity = 1.5;
+    let ids: Vec<_> = bad
+        .conformance_report(false)
+        .findings
+        .iter()
+        .map(|f| f.id)
+        .collect();
+    assert!(ids.contains(&"icon.stroke_width"));
+    assert!(ids.contains(&"icon.glass_opacity"));
 }
 
 #[test]

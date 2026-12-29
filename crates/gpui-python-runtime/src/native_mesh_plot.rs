@@ -1515,6 +1515,17 @@ fn apply_camera(state: &mut MeshPlotState, camera: ParsedCamera) {
     state.orbit.update_camera(&mut state.camera);
 }
 
+fn twilight_d3_color(t: f64) -> d3rs::color::D3Color {
+    let tf = gpui_scene3d::TransferFunction::twilight([0.0, 1.0]);
+    let rgba = tf.map(t.clamp(0.0, 1.0));
+    d3rs::color::D3Color::from_rgba_f32(
+        rgba[0].clamp(0.0, 1.0),
+        rgba[1].clamp(0.0, 1.0),
+        rgba[2].clamp(0.0, 1.0),
+        rgba[3].clamp(0.0, 1.0),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1952,15 +1963,4 @@ mod tests {
             assert!(c.borrow().distance > 0.0);
         }
     }
-}
-
-fn twilight_d3_color(t: f64) -> d3rs::color::D3Color {
-    let tf = gpui_scene3d::TransferFunction::twilight([0.0, 1.0]);
-    let rgba = tf.map(t.clamp(0.0, 1.0));
-    d3rs::color::D3Color::from_rgba_f32(
-        rgba[0].clamp(0.0, 1.0),
-        rgba[1].clamp(0.0, 1.0),
-        rgba[2].clamp(0.0, 1.0),
-        rgba[3].clamp(0.0, 1.0),
-    )
 }

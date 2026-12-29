@@ -13,11 +13,14 @@
 //! ```
 
 use crate::ComponentTheme;
+use crate::accessibility::{AccessibilityExt, AccessibilityNode, AriaProps, AriaRole};
 use crate::theme::ThemeExt;
 use gpui::prelude::{InteractiveElement, IntoElement, ParentElement, RenderOnce, Styled};
 use gpui::{
     App, Div, ElementId, FontWeight, MouseButton, Rgba, SharedString, Stateful, Window, div, px,
 };
+use gpui_design::DesignSystem;
+use std::sync::Arc;
 
 /// Tag variant
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -101,6 +104,8 @@ pub struct Tag {
     removable: bool,
     on_click: Option<Box<dyn Fn(&mut Window, &mut App) + 'static>>,
     on_remove: Option<Box<dyn Fn(&mut Window, &mut App) + 'static>>,
+    aria_label: Option<SharedString>,
+    design: Option<Arc<DesignSystem>>,
 }
 
 impl Tag {
@@ -115,7 +120,21 @@ impl Tag {
             removable: false,
             on_click: None,
             on_remove: None,
+            aria_label: None,
+            design: None,
         }
+    }
+
+    /// Set the design system (falls back to the app-global design when unset)
+    pub fn design(mut self, design: impl Into<Arc<DesignSystem>>) -> Self {
+        self.design = Some(design.into());
+        self
+    }
+
+    /// Set an explicit ARIA label (overrides the tag's label)
+    pub fn aria_label(mut self, label: impl Into<SharedString>) -> Self {
+        self.aria_label = Some(label.into());
+        self
     }
 
     /// Set variant
@@ -154,8 +173,17 @@ impl Tag {
         self
     }
 
-    /// Build the tag with theme
+    /// Build the tag with theme (uses neutral design fallback)
     pub fn build_with_theme(self, theme: &TagTheme) -> Stateful<Div> {
+        let design = self
+            .design
+            .clone()
+            .unwrap_or_else(crate::design::neutral_design);
+        self.build_with_theme_and_design(theme, &design)
+    }
+
+    /// Build the tag with explicit theme and design system
+    pub fn build_with_theme_and_design(self, theme: &TagTheme, design: &DesignSystem) -> Stateful<Div> {
         let (bg, text_color, border) = match self.variant {
             TagVariant::Default => (Some(theme.default_bg), theme.default_text, None),
             TagVariant::Primary => (Some(theme.primary_bg), theme.primary_text, None),
@@ -166,20 +194,30 @@ impl Tag {
         };
 
         let remove_id = (self.id.clone(), "remove");
+        let grid = design.spacing.grid_unit;
 
         let mut tag = div()
             .id(self.id)
             .flex()
             .items_center()
-            .gap_1()
-            .rounded(px(4.0))
+            .gap(px(grid))
+            .rounded(crate::design::badge_radius(design))
             .text_color(text_color);
 
-        // Size-specific padding and font
+        // Size-specific padding aligned with Badge tokens
         tag = match self.size {
-            TagSize::Sm => tag.px_1p5().py(px(1.0)).text_xs(),
-            TagSize::Md => tag.px_2().py(px(2.0)).text_xs(),
-            TagSize::Lg => tag.px_3().py_1().text_sm(),
+            TagSize::Sm => tag
+                .px(px(grid * 1.5))
+                .py(px(grid * 0.5))
+                .text_size(crate::text::TextSize::Xs.to_rems_for_design(design)),
+            TagSize::Md => tag
+                .px(px(design.spacing.scaled_control_gap()))
+                .py(px(grid * 0.75))
+                .text_size(crate::text::TextSize::Xs.to_rems_for_design(design)),
+            TagSize::Lg => tag
+                .px(px(design.spacing.scaled_control_padding_x()))
+                .py(px(grid))
+                .text_size(crate::text::TextSize::Sm.to_rems_for_design(design)),
         };
 
         if let Some(bg) = bg {
@@ -187,7 +225,9 @@ impl Tag {
         }
 
         if let Some(border_color) = border {
-            tag = tag.border_1().border_color(border_color);
+            tag = tag
+                .border(crate::design::border_width(design))
+                .border_color(border_color);
         }
 
         if let Some(handler) = self.on_click {
@@ -211,11 +251,18 @@ impl Tag {
             let remove_hover = theme.remove_hover;
             let mut remove_btn = div()
                 .id(remove_id)
-                .ml_1()
+                .ml(px(grid * 0.5))
+                .px(px(grid * 0.5))
                 .cursor_pointer()
-                .rounded(px(2.0))
+                .rounded(crate::design::nested_radius(design.corners.badge, 2.0))
                 .hover(move |s| s.bg(remove_hover))
-                .child("\u{2715}"); // ✕
+                .child(
+                    crate::ThemedIcon::new(crate::IconName::Close)
+                        .size(px(design.typography.xs_size()))
+                        .inherit_color()
+                        .glass(false)
+                        .build_with_design(design, false),
+                );
 
             if let Some(handler) = self.on_remove {
                 remove_btn =
@@ -232,8 +279,24 @@ impl Tag {
 
 impl RenderOnce for Tag {
     fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let effective_label = self
+            .aria_label
+            .clone()
+            .unwrap_or_else(|| self.label.clone());
+        let role = if self.on_click.is_some() {
+            AriaRole::Button
+        } else {
+            AriaRole::Status
+        };
+        cx.register_accessible(AccessibilityNode {
+            element_id: self.id.clone(),
+            label: effective_label,
+            props: AriaProps::with_role(role),
+        });
+
+        let design = crate::design::resolve_design(self.design.clone(), cx);
         let global_theme = cx.theme();
         let theme = TagTheme::from(global_theme);
-        self.build_with_theme(&theme)
+        self.build_with_theme_and_design(&theme, &design)
     }
 }

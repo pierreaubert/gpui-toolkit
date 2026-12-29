@@ -403,7 +403,9 @@ impl IconButton {
         }
 
         if let Some(border_color) = border {
-            el = el.border_1().border_color(border_color);
+            el = el
+                .border(crate::design::border_width(design))
+                .border_color(border_color);
         }
 
         if self.disabled {
@@ -471,13 +473,13 @@ impl RenderOnce for IconButton {
             .theme
             .as_ref()
             .map_or(icon_theme.focus_ring, |theme| theme.focus_ring);
+        let focus_width = crate::design::focus_ring_width(&design);
         let mut el = this
             .build_with_theme_and_design(global_theme.as_ref(), &icon_theme, &design)
             .track_focus_element(&focus_handle)
             // CSS `:focus-visible` analogue — only renders when reached via
-            // keyboard. Layered 2px focus border on top of the (optional)
-            // 1px outline-variant border.
-            .focus_visible(move |style| style.border_2().border_color(focus_ring_color));
+            // keyboard. Uses the active design system's focus-ring width token.
+            .focus_visible(move |style| style.border(focus_width).border_color(focus_ring_color));
 
         // Keyboard activation — Enter and Space mirror the click handler
         // with a synthesized `ClickEvent::Keyboard` payload. Required for

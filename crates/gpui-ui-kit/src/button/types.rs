@@ -11,6 +11,8 @@ pub enum ButtonVariant {
     Secondary,
     /// Destructive action (red)
     Destructive,
+    /// Warning / caution action (amber)
+    Warning,
     /// Ghost button (transparent until hover)
     Ghost,
     /// Outline button (border only)
@@ -43,6 +45,12 @@ pub struct ButtonTheme {
     /// Error hover color (for destructive button hover)
     #[theme(default = 0xe64545, from = error)]
     pub error_hover: Rgba,
+    /// Warning background color (for warning button)
+    #[theme(default = 0xf59e0b, from = warning)]
+    pub warning: Rgba,
+    /// Warning hover color (for warning button hover)
+    #[theme(default = 0xfbbf24, from = warning)]
+    pub warning_hover: Rgba,
     #[theme(default = 0x555555, from = border)]
     pub border: Rgba,
     /// Transparent color (for ghost/outline backgrounds)

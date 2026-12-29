@@ -30,6 +30,7 @@ pub struct Text {
     color: Option<Rgba>,
     muted: bool,
     truncate: bool,
+    tabular: bool,
     theme: Option<Theme>,
     design: Option<Arc<DesignSystem>>,
 }
@@ -44,19 +45,19 @@ impl Text {
             color: None,
             muted: false,
             truncate: false,
+            tabular: false,
             theme: None,
             design: None,
         }
     }
 
-    /// Eyebrow label — small, bold, uppercase-convention accent text used above
-    /// cards and sections (e.g. "RECORDING NAME", "SAVE LOCATION").
+    /// Eyebrow label — small, bold, sentence-case accent text used above
+    /// cards and sections (e.g. "Recording name", "Save location").
     ///
     /// Produces `Xs + Bold`. Callers typically pair it with
-    /// `.color(theme.accent)` and pass content in uppercase. Having a single
-    /// constructor prevents the eyebrow pattern from drifting into
-    /// compressed-header territory (where similar `Xs + Bold` usage should
-    /// instead be `section_header`).
+    /// `.color(theme.accent)`. Having a single constructor prevents the
+    /// eyebrow pattern from drifting into compressed-header territory (where
+    /// similar `Xs + Bold` usage should instead be `section_header`).
     pub fn eyebrow(content: impl Into<SharedString>) -> Self {
         Self::new(content)
             .size(TextSize::Xs)
@@ -64,15 +65,25 @@ impl Text {
     }
 
     /// Section header inside a panel, card, or dialog — the standard
-    /// body-prominence heading one level below a screen/dialog title.
+    /// prominence heading one level below a screen/dialog title.
     ///
-    /// Produces `Md + Semibold`. Use this instead of building the same
-    /// combination by hand so the whole app stays aligned if the convention
-    /// later shifts (e.g. to `Lg`).
+    /// Produces `Lg + Semibold` so section headers stand apart from body text
+    /// by both size and weight.
     pub fn section_header(content: impl Into<SharedString>) -> Self {
         Self::new(content)
-            .size(TextSize::Md)
+            .size(TextSize::Lg)
             .weight(TextWeight::Semibold)
+    }
+
+    /// Numeric readout with OpenType tabular figures (`tnum`) so live values
+    /// (`dB`, `Hz`, `ms`, timestamps) do not jitter horizontally.
+    ///
+    /// Produces `Sm + Medium + tabular`.
+    pub fn numeric(content: impl Into<SharedString>) -> Self {
+        Self::new(content)
+            .size(TextSize::Sm)
+            .weight(TextWeight::Medium)
+            .tabular(true)
     }
 
     /// Body text — the default paragraph / description size.
@@ -167,6 +178,17 @@ impl Text {
         self
     }
 
+    /// Enable OpenType tabular numerals (`tnum`) for stable numeric columns.
+    pub fn tabular(mut self, tabular: bool) -> Self {
+        self.tabular = tabular;
+        self
+    }
+
+    /// Whether tabular numerals (`tnum`) are enabled.
+    pub fn is_tabular(&self) -> bool {
+        self.tabular
+    }
+
     /// Read-only view of the current size / weight / muted flag.
     ///
     /// Intended primarily for tests that pin the state produced by the
@@ -225,6 +247,9 @@ impl Text {
 
         if self.truncate {
             text = text.overflow_hidden().whitespace_nowrap();
+        }
+        if self.tabular {
+            text = text.font_features(crate::design::tabular_numerals());
         }
 
         text.child(self.content)

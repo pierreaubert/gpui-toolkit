@@ -130,7 +130,7 @@ mod tests {
                     .len(),
                 1
             );
-        }
+        };
 
         #[cfg(all(not(feature = "bundled-fonts"), feature = "minimal-font"))]
         {

@@ -2785,14 +2785,12 @@ for line in sys.stdin:
 
     #[test]
     fn host_cli_arg_parsing_rejects_empty_and_forwards_trailing_args() {
-        assert!(parse_host_cli_args(Vec::<OsString>::new()).is_err());
+        parse_host_cli_args(Vec::<OsString>::new()).unwrap_err();
         assert_eq!(
             parse_host_cli_args([OsString::from("--gpui-serve")]),
             Ok(HostCliTarget::ServeStdio)
         );
-        assert!(
-            parse_host_cli_args([OsString::from("--gpui-serve"), OsString::from("extra")]).is_err()
-        );
+        parse_host_cli_args([OsString::from("--gpui-serve"), OsString::from("extra")]).unwrap_err();
         assert_eq!(
             parse_host_cli_args([
                 OsString::from("my_app.py"),

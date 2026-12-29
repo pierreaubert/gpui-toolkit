@@ -19,9 +19,11 @@ use gpui::prelude::{
 };
 use gpui::{
     AnyElement, App, Div, ElementId, FocusHandle, KeyDownEvent, MouseButton, Pixels, Rgba,
-    SharedString, Window, div,
+    SharedString, Window, div, px,
 };
+use gpui_design::DesignSystem;
 use std::rc::Rc;
+use std::sync::Arc;
 
 /// Popover placement relative to the anchor
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -76,6 +78,7 @@ pub struct Popover {
     on_close: Option<Box<dyn Fn(&mut Window, &mut App) + 'static>>,
     aria_label: Option<SharedString>,
     aria_role: Option<AriaRole>,
+    design: Option<Arc<DesignSystem>>,
 }
 
 impl Popover {
@@ -93,7 +96,14 @@ impl Popover {
             on_close: None,
             aria_label: None,
             aria_role: None,
+            design: None,
         }
+    }
+
+    /// Set the design system (falls back to the app-global design when unset)
+    pub fn design(mut self, design: impl Into<Arc<DesignSystem>>) -> Self {
+        self.design = Some(design.into());
+        self
     }
 
     /// Set placement
@@ -159,13 +169,23 @@ impl Popover {
         self
     }
 
-    /// Build the popover with theme.
+    /// Build the popover with theme (uses neutral design fallback).
     ///
     /// Returns a relatively-positioned container. The caller should place this
     /// as a child of the anchor element (which must also be `relative`).
     pub fn build_with_theme(self, theme: &PopoverTheme) -> Div {
+        let design = self
+            .design
+            .clone()
+            .unwrap_or_else(crate::design::neutral_design);
+        self.build_with_theme_and_design(theme, &design)
+    }
+
+    /// Build the popover with explicit theme and design system.
+    pub fn build_with_theme_and_design(self, theme: &PopoverTheme, design: &DesignSystem) -> Div {
         let focus_handle = self.focus_handle.clone();
         let restore_focus_to = self.restore_focus_to.clone();
+        let offset = px(design.spacing.grid_unit);
         let on_close_rc: Option<Rc<dyn Fn(&mut Window, &mut App)>> =
             self.on_close.map(|f| Rc::from(f));
 
@@ -176,9 +196,9 @@ impl Popover {
             .id(self.id)
             .absolute()
             .bg(theme.background)
-            .border_1()
+            .border(crate::design::border_width(design))
             .border_color(theme.border)
-            .rounded_lg()
+            .rounded(crate::design::container_radius(design))
             .shadow_lg()
             .overflow_hidden()
             // Prevent click-through to the dismissing backdrop.
@@ -196,14 +216,14 @@ impl Popover {
 
         // Position based on placement
         panel = match self.placement {
-            PopoverPlacement::Top => panel.bottom_full().left_0().mb_1(),
-            PopoverPlacement::Bottom => panel.top_full().left_0().mt_1(),
-            PopoverPlacement::Left => panel.right_full().top_0().mr_1(),
-            PopoverPlacement::Right => panel.left_full().top_0().ml_1(),
-            PopoverPlacement::TopStart => panel.bottom_full().left_0().mb_1(),
-            PopoverPlacement::TopEnd => panel.bottom_full().right_0().mb_1(),
-            PopoverPlacement::BottomStart => panel.top_full().left_0().mt_1(),
-            PopoverPlacement::BottomEnd => panel.top_full().right_0().mt_1(),
+            PopoverPlacement::Top => panel.bottom_full().left_0().mb(offset),
+            PopoverPlacement::Bottom => panel.top_full().left_0().mt(offset),
+            PopoverPlacement::Left => panel.right_full().top_0().mr(offset),
+            PopoverPlacement::Right => panel.left_full().top_0().ml(offset),
+            PopoverPlacement::TopStart => panel.bottom_full().left_0().mb(offset),
+            PopoverPlacement::TopEnd => panel.bottom_full().right_0().mb(offset),
+            PopoverPlacement::BottomStart => panel.top_full().left_0().mt(offset),
+            PopoverPlacement::BottomEnd => panel.top_full().right_0().mt(offset),
         };
 
         if let Some(content) = content_element {
@@ -216,9 +236,11 @@ impl Popover {
             let restore_focus_to = restore_focus_to.clone();
             panel = panel.on_key_down(
                 move |event: &KeyDownEvent, window: &mut Window, cx: &mut App| {
+                    // `contains_focused`, not `is_focused`: Escape must also
+                    // dismiss when a control inside the popover holds focus.
                     if crate::interaction::overlay_key_action(
                         event.keystroke.key.as_str(),
-                        handle.is_focused(window),
+                        handle.contains_focused(window, cx),
                     ) != Some(crate::interaction::OverlayKeyAction::Dismiss)
                     {
                         return;
@@ -270,9 +292,10 @@ impl RenderOnce for Popover {
             props: AriaProps::with_role(self.aria_role.unwrap_or(AriaRole::Dialog)),
         });
 
+        let design = crate::design::resolve_design(self.design.clone(), cx);
         let global_theme = cx.theme();
         let theme = PopoverTheme::from(global_theme);
-        self.build_with_theme(&theme)
+        self.build_with_theme_and_design(&theme, &design)
     }
 }
 

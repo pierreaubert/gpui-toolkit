@@ -343,8 +343,12 @@ mod tests {
 
     #[test]
     fn radiation_balloon_and_lic_produce_valid_outputs() {
-        let thetas: Vec<f64> = (0..=8).map(|i| i as f64 * std::f64::consts::PI / 8.0).collect();
-        let phis: Vec<f64> = (0..16).map(|i| i as f64 * std::f64::consts::TAU / 16.0).collect();
+        let thetas: Vec<f64> = (0..=8)
+            .map(|i| f64::from(i) * std::f64::consts::PI / 8.0)
+            .collect();
+        let phis: Vec<f64> = (0..16)
+            .map(|i| f64::from(i) * std::f64::consts::TAU / 16.0)
+            .collect();
         let spl: Vec<f64> = thetas
             .iter()
             .flat_map(|&t| phis.iter().map(move |_| 80.0 + 10.0 * t.cos()))

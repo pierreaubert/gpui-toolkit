@@ -102,12 +102,22 @@ fn test_text_eyebrow_is_xs_bold() {
 }
 
 #[test]
-fn test_text_section_header_is_md_semibold() {
+fn test_text_section_header_is_lg_semibold() {
     let t = Text::section_header("Playback");
     assert_eq!(
         t.preset_style(),
-        (TextSize::Md, TextWeight::Semibold, false)
+        (TextSize::Lg, TextWeight::Semibold, false)
     );
+}
+
+#[test]
+fn test_text_numeric_enables_tabular_flag() {
+    let t = Text::numeric("-12.5 dB");
+    assert_eq!(
+        t.preset_style(),
+        (TextSize::Sm, TextWeight::Medium, false)
+    );
+    assert!(t.is_tabular());
 }
 
 #[test]
@@ -149,7 +159,15 @@ fn test_text_size_to_rems_for_design_follows_preset_typography() {
     assert_eq!(TextSize::Xs.to_rems_for_design(&mac), rems(11.0 / 16.0));
     assert_eq!(TextSize::Sm.to_rems_for_design(&mac), rems(12.0 / 16.0));
     assert_eq!(TextSize::Md.to_rems_for_design(&mac), rems(13.0 / 16.0));
-    assert_eq!(TextSize::Xxl.to_rems_for_design(&mac), rems(22.0 / 16.0));
+    assert_eq!(TextSize::Xxl.to_rems_for_design(&mac), rems(24.0 / 16.0));
+
+    let neutral = gpui_design::DesignSystem::neutral();
+    assert_eq!(TextSize::Xs.to_rems_for_design(&neutral), rems(11.0 / 16.0));
+    assert_eq!(TextSize::Sm.to_rems_for_design(&neutral), rems(12.0 / 16.0));
+    assert_eq!(TextSize::Md.to_rems_for_design(&neutral), rems(14.0 / 16.0));
+    assert_eq!(TextSize::Lg.to_rems_for_design(&neutral), rems(16.0 / 16.0));
+    assert_eq!(TextSize::Xl.to_rems_for_design(&neutral), rems(20.0 / 16.0));
+    assert_eq!(TextSize::Xxl.to_rems_for_design(&neutral), rems(24.0 / 16.0));
 
     let ios = gpui_design::DesignSystem::apple_hig();
     assert!(TextSize::Md.to_rems_for_design(&ios).0 > TextSize::Md.to_rems_for_design(&mac).0);

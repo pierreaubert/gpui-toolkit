@@ -63,7 +63,10 @@ fn load_case(file: &std::path::Path) -> UiCase {
 }
 
 fn expand(case: &UiCase) -> String {
-    let tokens: proc_macro2::TokenStream = case.source.parse().expect("fixture parses as tokens");
+    let tokens: proc_macro2::TokenStream = case
+        .source
+        .parse()
+        .unwrap_or_else(|err| panic!("{}: fixture parses as tokens: {err:?}", case.file));
     match case.derive {
         "ComponentTheme" => derive_component_theme_impl(tokens).to_string(),
         "ComponentBuilder" | "FormField" => derive_component_builder_impl(tokens).to_string(),

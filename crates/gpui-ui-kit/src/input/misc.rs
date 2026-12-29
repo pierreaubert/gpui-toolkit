@@ -183,7 +183,7 @@ mod tests {
                     Rc::downgrade(&live_state),
                 );
             });
-        }
+        };
 
         let evicted = trim_active_inputs_preserving(None);
         assert_eq!(evicted, 1);

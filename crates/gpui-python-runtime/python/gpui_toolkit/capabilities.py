@@ -490,6 +490,7 @@ _ENTRIES = (
     ('gpui-ui-kit.accessibility-and-focus', 'declarative', 'gpui_toolkit.accessibility.AriaProps'),
     ('gpui-ui-kit.i18n', 'declarative', 'gpui_toolkit.i18n.TranslationCatalog'),
     ('gpui-hello-web.wasm-demo', 'non-consumer', 'gpui_toolkit.platform'),
+    ('gpui-icons.svg-catalog', 'non-consumer', 'gpui_toolkit.platform'),
     ('gpui-px.color-scale-computation', 'direct', 'gpui_toolkit.px.ColorScale'),
     ('gpui-px.color-range-computation', 'direct', 'gpui_toolkit.px.ColorRange'),
     ('gpui-px.resource-color-configuration', 'declarative', 'gpui_toolkit.px.ChartBuilder.color_scale'),

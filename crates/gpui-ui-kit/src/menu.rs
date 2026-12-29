@@ -341,11 +341,16 @@ impl Menu {
 
                 // Checkbox indicator
                 if is_checkbox {
-                    row = row.child(div().w(px(16.0)).text_xs().child(if checked {
-                        "✓"
-                    } else {
-                        " "
-                    }));
+                    let mut box_el = div().w(px(16.0)).flex().items_center().justify_center();
+                    if checked {
+                        box_el = box_el.child(
+                            crate::ThemedIcon::new(crate::IconName::Check)
+                                .size(px(12.0))
+                                .inherit_color()
+                                .glass(false),
+                        );
+                    }
+                    row = row.child(box_el);
                 }
 
                 // Icon
