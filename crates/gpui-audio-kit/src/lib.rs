@@ -18,6 +18,7 @@ pub mod meter;
 pub mod scale;
 pub mod spectrum;
 pub mod ticks;
+pub mod transfer_curve;
 pub mod vu_meter;
 
 pub use audio::potentiometer::{
@@ -57,10 +58,14 @@ pub use scale::Scale as AudioScale;
 pub use spectrum::{
     MeterData, MeterFifo, SpectrumAxisLabel, SpectrumAxisTheme, SpectrumColors,
     SpectrumDbAxisLabel, SpectrumElement, format_spectrum_frequency_label,
-    logarithmic_frequency_position, render_spectrum_db_axis, render_spectrum_frequency_axis,
-    spectrum_db_axis_labels, spectrum_frequency_axis_labels,
+    logarithmic_frequency_position, render_spectrum_db_axis, render_spectrum_db_axis_zoom_safe,
+    render_spectrum_frequency_axis, spectrum_db_axis_labels, spectrum_frequency_axis_labels,
+    spectrum_zoom_safe_db_axis_labels,
 };
 pub use ticks::{ScaleType, TickConfig, TickMark, render_tick_row};
+pub use transfer_curve::{
+    TransferCurveElement, TransferCurveTheme, compute_transfer_db, curve_endpoints,
+};
 pub use vu_meter::{VuMeter, VuMeterTheme, vu_db_to_normalized, vu_needle_angle};
 
 pub use gpui_ui_kit::{ComponentBuilder, ComponentSize, ComponentTheme};

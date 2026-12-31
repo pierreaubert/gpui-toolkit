@@ -1,6 +1,7 @@
 use super::spectrum_axis_theme::SpectrumAxisTheme;
 use super::spectrum_db_axis_labels;
 use super::spectrum_frequency_axis_labels;
+use super::spectrum_zoom_safe_db_axis_labels;
 use gpui::prelude::*;
 use gpui::*;
 
@@ -59,6 +60,11 @@ pub fn render_spectrum_db_axis(theme: SpectrumAxisTheme) -> impl IntoElement {
     let axis_width = theme.db_axis_width;
     let padding_right = theme.db_axis_padding_right;
     let label_offset_y = theme.db_label_offset_y;
+    let labels = if theme.show_headroom_ceiling {
+        spectrum_zoom_safe_db_axis_labels()
+    } else {
+        spectrum_db_axis_labels()
+    };
 
     div()
         .w(px(axis_width))
@@ -66,7 +72,7 @@ pub fn render_spectrum_db_axis(theme: SpectrumAxisTheme) -> impl IntoElement {
         .flex()
         .flex_col()
         .relative()
-        .children(spectrum_db_axis_labels().iter().map(move |label| {
+        .children(labels.iter().map(move |label| {
             div()
                 .absolute()
                 .top(relative(label.position))
@@ -75,7 +81,7 @@ pub fn render_spectrum_db_axis(theme: SpectrumAxisTheme) -> impl IntoElement {
                 .h(px(1.0))
                 .bg(tick_color)
         }))
-        .children(spectrum_db_axis_labels().iter().map(move |label| {
+        .children(labels.iter().map(move |label| {
             div()
                 .absolute()
                 .top(relative(label.position))
@@ -83,6 +89,13 @@ pub fn render_spectrum_db_axis(theme: SpectrumAxisTheme) -> impl IntoElement {
                 .text_size(text_size)
                 .text_color(text_color)
                 .pr(padding_right)
+                .whitespace_nowrap()
                 .child(div().mt(px(label_offset_y)).child(label.label))
         }))
+}
+
+/// Render a vertical dB axis configured for accessible text scaling (`>= 64px`
+/// axis width and non-overlapping `+3 / -20 / -40 / -60` ticks).
+pub fn render_spectrum_db_axis_zoom_safe(theme: SpectrumAxisTheme) -> impl IntoElement {
+    render_spectrum_db_axis(theme.zoom_safe())
 }

@@ -26,7 +26,7 @@ use misc::valid_frequency_range;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::Arc;
-use types::SPECTRUM_DB_AXIS_LABELS;
+use types::{SPECTRUM_DB_AXIS_LABELS, SPECTRUM_ZOOM_SAFE_DB_AXIS_LABELS};
 
 thread_local! {
     static FREQUENCY_AXIS_LABEL_CACHE: RefCell<HashMap<(u32, u32), Arc<[SpectrumAxisLabel]>>> =
@@ -95,4 +95,10 @@ pub fn spectrum_frequency_axis_labels(min_freq: f32, max_freq: f32) -> Arc<[Spec
 /// Fixed dB-axis labels used by spectrum analyzer views.
 pub fn spectrum_db_axis_labels() -> &'static [SpectrumDbAxisLabel] {
     &SPECTRUM_DB_AXIS_LABELS
+}
+
+/// Zoom-safe dB-axis labels (`+3`, `-20`, `-40`, `-60`) that preserve the `+3 dB`
+/// ceiling without colliding with `0 dB` under accessible text scaling.
+pub fn spectrum_zoom_safe_db_axis_labels() -> &'static [SpectrumDbAxisLabel] {
+    &SPECTRUM_ZOOM_SAFE_DB_AXIS_LABELS
 }

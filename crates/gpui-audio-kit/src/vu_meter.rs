@@ -8,7 +8,7 @@ use gpui::*;
 use std::f32::consts::PI;
 
 /// Visual palette for [`VuMeter`].
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct VuMeterTheme {
     pub bezel: Rgba,
     pub face: Rgba,
@@ -24,6 +24,12 @@ impl Default for VuMeterTheme {
     }
 }
 
+impl From<&crate::theme::Theme> for VuMeterTheme {
+    fn from(theme: &crate::theme::Theme) -> Self {
+        Self::from_theme(theme)
+    }
+}
+
 impl VuMeterTheme {
     /// Classic warm amber-cream analog VU meter face.
     #[must_use]
@@ -35,6 +41,39 @@ impl VuMeterTheme {
             red_zone: rgb(0xb8291e),
             needle: rgb(0x1f1914),
             label: rgb(0x52463a),
+        }
+    }
+
+    /// Construct a VU meter palette from a `gpui-ui-kit` theme.
+    #[must_use]
+    pub fn from_theme(theme: &crate::theme::Theme) -> Self {
+        Self::from_semantic_colors(
+            theme.background,
+            theme.surface,
+            theme.text_primary,
+            theme.error,
+            theme.accent,
+            theme.text_secondary,
+        )
+    }
+
+    /// Construct a VU meter palette from semantic UI colors.
+    #[must_use]
+    pub fn from_semantic_colors(
+        bezel: Rgba,
+        face: Rgba,
+        ink: Rgba,
+        red_zone: Rgba,
+        needle: Rgba,
+        label: Rgba,
+    ) -> Self {
+        Self {
+            bezel,
+            face,
+            ink,
+            red_zone,
+            needle,
+            label,
         }
     }
 }
@@ -279,7 +318,9 @@ impl RenderOnce for VuMeter {
 
 #[cfg(test)]
 mod tests {
-    use super::{vu_db_to_normalized, vu_needle_angle};
+    use super::{VuMeterTheme, vu_db_to_normalized, vu_needle_angle};
+    use crate::theme::Theme;
+    use gpui::rgb;
 
     #[test]
     fn vu_scale_is_monotonic_and_places_zero_near_three_quarters() {
@@ -306,5 +347,30 @@ mod tests {
         let right = vu_needle_angle(1.0);
         assert!(left < center && center.abs() < 1e-5 && right > center);
         assert!((left + right).abs() < 1e-5);
+    }
+
+    #[test]
+    fn vu_meter_theme_maps_from_ui_theme_and_semantic_colors() {
+        let ui_theme = Theme::dark();
+        let from_method = VuMeterTheme::from_theme(&ui_theme);
+        let from_trait: VuMeterTheme = (&ui_theme).into();
+        assert_eq!(from_method, from_trait);
+        assert_eq!(from_method.bezel, ui_theme.background);
+        assert_eq!(from_method.face, ui_theme.surface);
+        assert_eq!(from_method.ink, ui_theme.text_primary);
+        assert_eq!(from_method.red_zone, ui_theme.error);
+        assert_eq!(from_method.needle, ui_theme.accent);
+        assert_eq!(from_method.label, ui_theme.text_secondary);
+
+        let custom = VuMeterTheme::from_semantic_colors(
+            rgb(0x111111),
+            rgb(0x222222),
+            rgb(0x333333),
+            rgb(0x444444),
+            rgb(0x555555),
+            rgb(0x666666),
+        );
+        assert_eq!(custom.bezel, rgb(0x111111));
+        assert_eq!(custom.needle, rgb(0x555555));
     }
 }
