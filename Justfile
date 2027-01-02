@@ -185,6 +185,8 @@ qa-release-evidence: qa
 qa-scripts:
 	@PY=python3; if [ -x .venv/bin/python3 ]; then PY=.venv/bin/python3; fi; GIT_CONFIG_GLOBAL=/dev/null PYTHONPATH=scripts "$PY" -m unittest discover -s scripts/tests -p 'test_*.py'
 	python3 scripts/qa_unsafe_policy.py
+	python3 scripts/qa_design_tokens.py --self-test
+	python3 scripts/qa_design_tokens.py --repo-root .
 	python3 scripts/qa_wasm_clock.py
 	python3 scripts/qa_embedded_assets.py
 	bash -n scripts/run_linux_native_ui_smoke.sh

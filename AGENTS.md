@@ -98,15 +98,24 @@ Form components are in `gpui-ui-kit`. The main form modules are:
 **Pattern for forms:**
 
 ```rust
-use gpui_ui_kit::{Input, Checkbox, Slider};
+use gpui_ui_kit::{Checkbox, Input, InputSize, Slider};
 
-// Each component takes a GPUI context and returns an element
 div()
-    .child(Input::new(cx).placeholder("Enter text..."))
-    .child(Slider::new(cx).min(0.0).max(100.0))
+    .child(
+        Input::new("search-query")
+            .size(InputSize::Sm)
+            .placeholder("Enter text..."),
+    )
+    .child(
+        Slider::new("gain-db")
+            .min(-24.0)
+            .max(24.0)
+            .aria_label("Gain"),
+    )
+    .child(Checkbox::new("bypass-toggle").label("Bypass"))
 ```
 
-**State management:** Form components typically use `global_mut(cx)` for state persistence across renders.
+**State and identity:** Every stateful widget and `gpui-px` chart (`bar`, `line`, `heatmap`, `contour`) instantiated in a loop or multi-instance helper MUST pass a unique key-interpolated `ElementId` (e.g. `.id(format!("hist-{key}"))`).
 
 **Reference:** See `gpui-ui-kit/src/lib.rs` lines 36-45 for the complete form module list.
 
@@ -188,9 +197,9 @@ my_element
 
 **Building elements:** Always chain `.child()` or use `div().children(vec![])`
 
-**Theming:** Access via `cx.global::<ThemeState>().active_theme(cx)`
+**Theming:** Access colors via `cx.theme()` (`gpui_ui_kit::theme::ThemeExt`) and geometry/typography tokens via `cx.design()` (`gpui_design::DesignExt`).
 
-**Sizing:** Use `gpui::px()` for pixel values, `gpui::rem()` for relative units
+**Sizing:** Express scalable spacing and text sizes in `gpui::rems(...)` (e.g. `rems(ds.spacing.card_padding / 16.0)`) so layouts scale cleanly with font zoom; reserve `gpui::px(...)` for crisp corner radii, hairline borders, and shadows. Avoid Tailwind spacing/text utility bypasses (`.p_4()`, `.gap_2()`, `.text_sm()`).
 
 **Error handling:** Form validation returns `Result<(), ValidationError>`
 
@@ -241,7 +250,7 @@ toolkit code paths still assume native time APIs.
 
 - [GPUI Documentation](https://github.com/zed-industries/zed/tree/main/crates/gpui)
 - [D3.js Reference](https://d3js.org/) (for understanding gpui-d3rs concepts)
-- [GPUI Toolkit Skill](gpui-skill.md) and [Architecture Map](SPECS.md) for workspace GPUI conventions
+- [GPUI Toolkit Skill](.agents/skills/gpui-toolkit/SKILL.md), [UX Guidelines Skill](.agents/skills/ux-guidelines/SKILL.md), and [Architecture Map](SPECS.md) for workspace GPUI and UX conventions
 
 <!-- SPECKIT START -->
 For additional context about technologies to be used, project structure,

@@ -343,13 +343,12 @@ impl CommandPalette {
             return (0..count).collect::<Vec<usize>>().into();
         }
 
-        let query_lower: SharedString = if self.query.bytes().all(|b| !b.is_ascii_uppercase())
-            && self.query.is_ascii()
-        {
-            self.query.clone()
-        } else {
-            self.query.to_lowercase().into()
-        };
+        let query_lower: SharedString =
+            if self.query.bytes().all(|b| !b.is_ascii_uppercase()) && self.query.is_ascii() {
+                self.query.clone()
+            } else {
+                self.query.to_lowercase().into()
+            };
 
         let (identity, shared_arc) = if let Some(revision) = self.items_revision {
             (
@@ -763,7 +762,10 @@ impl RenderOnce for CommandPalette {
 #[cfg(test)]
 mod tests {
     use super::{CommandItem, CommandPalette};
-    use gpui::{Context, FocusHandle, IntoElement, ParentElement, Render, Styled, TestAppContext, VisualTestContext, Window, div, px};
+    use gpui::{
+        Context, FocusHandle, IntoElement, ParentElement, Render, Styled, TestAppContext,
+        VisualTestContext, Window, div, px,
+    };
     use std::cell::RefCell;
     use std::rc::Rc;
 
@@ -855,9 +857,7 @@ mod tests {
     /// `on_select`. Pairs with the negative test so a broken focus/dispatch
     /// harness cannot make the negative test pass vacuously.
     #[gpui::test]
-    fn enter_activates_the_selected_item_when_it_survives_the_filter(
-        cx: &mut TestAppContext,
-    ) {
+    fn enter_activates_the_selected_item_when_it_survives_the_filter(cx: &mut TestAppContext) {
         let selected = palette_enter_selection(cx, 1);
         assert_eq!(
             selected.borrow().as_slice(),
@@ -909,9 +909,11 @@ mod tests {
 
         let (hashes_before, misses_before) =
             FILTERED_INDICES_CACHE.with(|c| (c.borrow().content_hashes, c.borrow().misses));
-        let p1 = CommandPalette::from_shared("shared-cache-test", Arc::clone(&shared)).query("file");
+        let p1 =
+            CommandPalette::from_shared("shared-cache-test", Arc::clone(&shared)).query("file");
         let idx1 = p1.filtered_indices();
-        let p2 = CommandPalette::from_shared("shared-cache-test", Arc::clone(&shared)).query("file");
+        let p2 =
+            CommandPalette::from_shared("shared-cache-test", Arc::clone(&shared)).query("file");
         let idx2 = p2.filtered_indices();
         let (hashes_after, misses_after) =
             FILTERED_INDICES_CACHE.with(|c| (c.borrow().content_hashes, c.borrow().misses));
@@ -920,7 +922,11 @@ mod tests {
         assert_eq!(idx2.as_ref(), &[0, 1]);
         assert!(Rc::ptr_eq(&idx1, &idx2));
         assert_eq!(hashes_after, hashes_before, "Arc slice must not hash items");
-        assert_eq!(misses_after, misses_before + 1, "second call must hit cache");
+        assert_eq!(
+            misses_after,
+            misses_before + 1,
+            "second call must hit cache"
+        );
 
         let rev_hashes_before = FILTERED_INDICES_CACHE.with(|c| c.borrow().content_hashes);
         let r1 = CommandPalette::new(

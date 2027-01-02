@@ -168,8 +168,12 @@ pub(super) fn build_header_row<T: 'static>(
                         .on_mouse_down(MouseButton::Left, move |event, _window, cx| {
                             cx.stop_propagation();
                             resize_for_down.update(cx, |state, _| {
-                                state.active =
-                                    Some((col_id.clone(), event.position.x, initial_width, min_width));
+                                state.active = Some((
+                                    col_id.clone(),
+                                    event.position.x,
+                                    initial_width,
+                                    min_width,
+                                ));
                             });
                         })
                         .on_mouse_up(MouseButton::Left, move |_event, _window, cx| {

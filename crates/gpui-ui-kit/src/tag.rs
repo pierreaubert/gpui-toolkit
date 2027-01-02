@@ -183,7 +183,11 @@ impl Tag {
     }
 
     /// Build the tag with explicit theme and design system
-    pub fn build_with_theme_and_design(self, theme: &TagTheme, design: &DesignSystem) -> Stateful<Div> {
+    pub fn build_with_theme_and_design(
+        self,
+        theme: &TagTheme,
+        design: &DesignSystem,
+    ) -> Stateful<Div> {
         let (bg, text_color, border) = match self.variant {
             TagVariant::Default => (Some(theme.default_bg), theme.default_text, None),
             TagVariant::Primary => (Some(theme.primary_bg), theme.primary_text, None),

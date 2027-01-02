@@ -37,7 +37,11 @@ pub(crate) fn port_world_position(
         node.position.y + effective_height / 2.0
     } else {
         let spacing = available / count as f32;
-        node.position.y + border_world + header_height + padding + spacing * (port_index as f32 + 0.5)
+        node.position.y
+            + border_world
+            + header_height
+            + padding
+            + spacing * (port_index as f32 + 0.5)
     };
     let x = if is_input {
         node.position.x + border_world

@@ -41,8 +41,7 @@ impl CompletionItem {
 }
 
 /// Synchronous completion callback invoked with `(rope, cursor_byte_offset)`.
-pub type CompletionProvider =
-    Arc<dyn Fn(&TextRope, usize) -> Vec<CompletionItem> + Send + Sync>;
+pub type CompletionProvider = Arc<dyn Fn(&TextRope, usize) -> Vec<CompletionItem> + Send + Sync>;
 
 /// Active completion popup state owned by [`super::TextEditorState`].
 #[derive(Debug, Clone, Default)]

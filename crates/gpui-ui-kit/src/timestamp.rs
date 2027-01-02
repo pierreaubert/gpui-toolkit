@@ -139,9 +139,15 @@ impl Timestamp {
             .font_features(crate::design::tabular_numerals())
             .child(self.text);
         label = match self.size {
-            TimestampSize::Sm => label.text_size(crate::text::TextSize::Xs.to_rems_for_design(design)),
-            TimestampSize::Md => label.text_size(crate::text::TextSize::Sm.to_rems_for_design(design)),
-            TimestampSize::Lg => label.text_size(crate::text::TextSize::Lg.to_rems_for_design(design)),
+            TimestampSize::Sm => {
+                label.text_size(crate::text::TextSize::Xs.to_rems_for_design(design))
+            }
+            TimestampSize::Md => {
+                label.text_size(crate::text::TextSize::Sm.to_rems_for_design(design))
+            }
+            TimestampSize::Lg => {
+                label.text_size(crate::text::TextSize::Lg.to_rems_for_design(design))
+            }
         };
         label
     }

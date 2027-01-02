@@ -167,7 +167,8 @@ impl Element for TextEditorSurface {
             size(text_width, bounds.size.height),
         );
 
-        let wrap_budget = (f32::from(text_width) - TEXT_LEFT_PAD_PX - V_SCROLLBAR_WIDTH_PX).max(48.0);
+        let wrap_budget =
+            (f32::from(text_width) - TEXT_LEFT_PAD_PX - V_SCROLLBAR_WIDTH_PX).max(48.0);
         // Sync soft-wrap geometry only if mode != None and viewport width changed.
         if self.state.read(cx).wrap_mode() != WrapMode::None {
             self.state.update(cx, |s, _| {
@@ -471,7 +472,10 @@ impl Element for TextEditorSurface {
                         let is_active = active_match_range.as_ref() == Some(m);
                         let box_bounds = Bounds::new(
                             point(origin_x, row_y + px(1.0)),
-                            size((x1 - x0).max(px(4.0)), (self.line_height - px(2.0)).max(px(2.0))),
+                            size(
+                                (x1 - x0).max(px(4.0)),
+                                (self.line_height - px(2.0)).max(px(2.0)),
+                            ),
                         );
                         if is_active {
                             window.paint_quad(quad(
@@ -511,8 +515,7 @@ impl Element for TextEditorSurface {
                     if touches_newline {
                         x1 += prepaint.cell_width * 0.6;
                     }
-                    let row_y =
-                        text_area.origin.y + px(row.display_row as f32 * line_h - scroll_y);
+                    let row_y = text_area.origin.y + px(row.display_row as f32 * line_h - scroll_y);
                     let origin_x = text_area.origin.x + px(TEXT_LEFT_PAD_PX - scroll_x) + x0;
                     window.paint_quad(fill(
                         Bounds::new(
@@ -534,8 +537,8 @@ impl Element for TextEditorSurface {
                             let rel = target_b - seg_abs.start;
                             let x0 = x_for_seg_byte(&row.shaped, rel, prepaint.cell_width);
                             let x1 = x_for_seg_byte(&row.shaped, rel + 1, prepaint.cell_width);
-                            let row_y = text_area.origin.y
-                                + px(row.display_row as f32 * line_h - scroll_y);
+                            let row_y =
+                                text_area.origin.y + px(row.display_row as f32 * line_h - scroll_y);
                             let origin_x =
                                 text_area.origin.x + px(TEXT_LEFT_PAD_PX - scroll_x) + x0;
                             window.paint_quad(quad(
@@ -579,7 +582,10 @@ impl Element for TextEditorSurface {
                         .text_system()
                         .shape_line(first_line, self.font_size, &[run], None);
                 let _ = shaped.paint(
-                    point(text_area.origin.x + px(TEXT_LEFT_PAD_PX), text_area.origin.y),
+                    point(
+                        text_area.origin.x + px(TEXT_LEFT_PAD_PX),
+                        text_area.origin.y,
+                    ),
                     self.line_height,
                     TextAlign::Left,
                     None,
@@ -591,14 +597,9 @@ impl Element for TextEditorSurface {
             for row in &prepaint.visible_rows {
                 let row_y = text_area.origin.y + px(row.display_row as f32 * line_h - scroll_y);
                 let origin = point(text_area.origin.x + px(TEXT_LEFT_PAD_PX - scroll_x), row_y);
-                let _ = row.shaped.paint(
-                    origin,
-                    self.line_height,
-                    TextAlign::Left,
-                    None,
-                    window,
-                    cx,
-                );
+                let _ =
+                    row.shaped
+                        .paint(origin, self.line_height, TextAlign::Left, None, window, cx);
 
                 // Folded ellipsis pill `⋯` after folded header line.
                 if row.is_folded && row.sub_row == 0 {
@@ -629,7 +630,8 @@ impl Element for TextEditorSurface {
                     let prim_idx = selections.primary_index();
                     for (idx, sel) in selections.iter().enumerate() {
                         let pt = rope.byte_to_point(sel.head);
-                        let (sub_row, _) = state_ref.wrap_map().sub_row_for_column(pt.row, pt.column);
+                        let (sub_row, _) =
+                            state_ref.wrap_map().sub_row_for_column(pt.row, pt.column);
                         if let Some(vrow) = prepaint
                             .visible_rows
                             .iter()
@@ -667,63 +669,72 @@ impl Element for TextEditorSurface {
             window.paint_quad(fill(gutter_bounds, self.theme.gutter_background));
             window.paint_quad(fill(
                 Bounds::new(
-                    point(bounds.origin.x + prepaint.gutter_width - px(1.0), bounds.origin.y),
+                    point(
+                        bounds.origin.x + prepaint.gutter_width - px(1.0),
+                        bounds.origin.y,
+                    ),
                     size(px(1.0), bounds.size.height),
                 ),
                 self.theme.border,
             ));
 
-            window.with_content_mask(Some(ContentMask { bounds: gutter_bounds }), |window| {
-                let fold_col_w = if self.folding { 14.0 } else { 0.0 };
+            window.with_content_mask(
+                Some(ContentMask {
+                    bounds: gutter_bounds,
+                }),
+                |window| {
+                    let fold_col_w = if self.folding { 14.0 } else { 0.0 };
 
-                for row in &prepaint.visible_rows {
-                    if row.sub_row == 0
-                        && let Some(sev) = row.worst_diag
-                    {
-                        let dot_color = severity_color(sev, &self.theme);
-                        let row_y =
-                            bounds.origin.y + px(row.display_row as f32 * line_h - scroll_y);
-                        let dot_y = row_y + (self.line_height - px(6.0)) * 0.5;
-                        window.paint_quad(quad(
-                            Bounds::new(
-                                point(bounds.origin.x + px(4.0), dot_y),
-                                size(px(6.0), px(6.0)),
-                            ),
-                            Corners::all(px(3.0)),
-                            dot_color,
-                            gpui::Edges::default(),
-                            rgba(0x00000000),
-                            gpui::BorderStyle::Solid,
-                        ));
+                    for row in &prepaint.visible_rows {
+                        if row.sub_row == 0
+                            && let Some(sev) = row.worst_diag
+                        {
+                            let dot_color = severity_color(sev, &self.theme);
+                            let row_y =
+                                bounds.origin.y + px(row.display_row as f32 * line_h - scroll_y);
+                            let dot_y = row_y + (self.line_height - px(6.0)) * 0.5;
+                            window.paint_quad(quad(
+                                Bounds::new(
+                                    point(bounds.origin.x + px(4.0), dot_y),
+                                    size(px(6.0), px(6.0)),
+                                ),
+                                Corners::all(px(3.0)),
+                                dot_color,
+                                gpui::Edges::default(),
+                                rgba(0x00000000),
+                                gpui::BorderStyle::Solid,
+                            ));
+                        }
                     }
-                }
 
-                for (disp_row, num_shaped, _is_active) in &prepaint.gutter_numbers {
-                    let row_y = bounds.origin.y + px(*disp_row as f32 * line_h - scroll_y);
-                    let right_edge =
-                        bounds.origin.x + prepaint.gutter_width - px(fold_col_w + 6.0);
-                    let num_x = (right_edge - num_shaped.width()).max(bounds.origin.x + px(2.0));
-                    let _ = num_shaped.paint(
-                        point(num_x, row_y),
-                        self.line_height,
-                        TextAlign::Left,
-                        None,
-                        window,
-                        cx,
-                    );
-                }
+                    for (disp_row, num_shaped, _is_active) in &prepaint.gutter_numbers {
+                        let row_y = bounds.origin.y + px(*disp_row as f32 * line_h - scroll_y);
+                        let right_edge =
+                            bounds.origin.x + prepaint.gutter_width - px(fold_col_w + 6.0);
+                        let num_x =
+                            (right_edge - num_shaped.width()).max(bounds.origin.x + px(2.0));
+                        let _ = num_shaped.paint(
+                            point(num_x, row_y),
+                            self.line_height,
+                            TextAlign::Left,
+                            None,
+                            window,
+                            cx,
+                        );
+                    }
 
-                for (_buf_row, chev_bounds, chev_shaped) in &prepaint.fold_chevrons {
-                    let _ = chev_shaped.paint(
-                        point(chev_bounds.origin.x + px(2.0), chev_bounds.origin.y),
-                        self.line_height,
-                        TextAlign::Left,
-                        None,
-                        window,
-                        cx,
-                    );
-                }
-            });
+                    for (_buf_row, chev_bounds, chev_shaped) in &prepaint.fold_chevrons {
+                        let _ = chev_shaped.paint(
+                            point(chev_bounds.origin.x + px(2.0), chev_bounds.origin.y),
+                            self.line_height,
+                            TextAlign::Left,
+                            None,
+                            window,
+                            cx,
+                        );
+                    }
+                },
+            );
         }
 
         // 4. Optional Minimap.
@@ -825,12 +836,7 @@ impl Element for TextEditorSurface {
             style.color = self.theme.text.into();
             let msg = diag.message;
             let run = style.to_run(msg.len());
-            let shaped = window.text_system().shape_line(
-                msg,
-                px(12.0),
-                &[run],
-                None,
-            );
+            let shaped = window.text_system().shape_line(msg, px(12.0), &[run], None);
             let tip_w = (shaped.width() + px(16.0)).min(bounds.size.width - px(16.0));
             let tip_h = px(24.0);
             let tip_x = hover_pt
@@ -867,14 +873,18 @@ impl Element for TextEditorSurface {
                 .read(cx)
                 .wrap_map()
                 .sub_row_for_column(pt.row, pt.column);
-            let disp_row = self.state.read(cx).wrap_map().buffer_row_to_display_row(pt.row) + sub_row;
+            let disp_row = self
+                .state
+                .read(cx)
+                .wrap_map()
+                .buffer_row_to_display_row(pt.row)
+                + sub_row;
             let popup_x = (text_area.origin.x
                 + px(TEXT_LEFT_PAD_PX - scroll_x)
                 + prepaint.cell_width * (pt.column.min(40) as f32))
                 .min(bounds.origin.x + bounds.size.width - px(220.0))
                 .max(text_area.origin.x);
-            let popup_y =
-                text_area.origin.y + px((disp_row + 1) as f32 * line_h - scroll_y + 2.0);
+            let popup_y = text_area.origin.y + px((disp_row + 1) as f32 * line_h - scroll_y + 2.0);
             let max_items = comp.items.len().min(6);
             let item_h = 22.0f32;
             let popup_bounds = Bounds::new(
@@ -895,10 +905,7 @@ impl Element for TextEditorSurface {
                 let row_y = popup_y + px(2.0 + idx as f32 * item_h);
                 if idx == comp.selected_index {
                     window.paint_quad(fill(
-                        Bounds::new(
-                            point(popup_x + px(2.0), row_y),
-                            size(px(216.0), px(item_h)),
-                        ),
+                        Bounds::new(point(popup_x + px(2.0), row_y), size(px(216.0), px(item_h))),
                         self.theme.selection_bg,
                     ));
                 }
@@ -993,7 +1000,7 @@ fn build_segment_text_runs(
     base_font: &Font,
     default_color: Hsla,
     syntax_hl: &[(Range<usize>, gpui::HighlightStyle)],
-    diagnostics: &[ super::diagnostics::EditorDiagnostic],
+    diagnostics: &[super::diagnostics::EditorDiagnostic],
     marked_range: Option<&Range<usize>>,
     theme: &TextEditorTheme,
 ) -> SmallVec<[TextRun; 8]> {
@@ -1470,9 +1477,12 @@ impl RenderOnce for TextEditor {
                 .on_mouse_move(move |event: &MouseMoveEvent, window, cx| {
                     handle_editor_mouse_move(&state_for_move, event, window, cx);
                 })
-                .on_mouse_up(MouseButton::Left, move |_event: &MouseUpEvent, _window, cx| {
-                    state_for_up.update(cx, |s, _| s.set_drag_mode(DragMode::None));
-                })
+                .on_mouse_up(
+                    MouseButton::Left,
+                    move |_event: &MouseUpEvent, _window, cx| {
+                        state_for_up.update(cx, |s, _| s.set_drag_mode(DragMode::None));
+                    },
+                )
                 .on_scroll_wheel(move |event: &ScrollWheelEvent, _window, cx| {
                     let delta = event.delta.pixel_delta(line_height_px);
                     state_for_wheel.update(cx, |s, cx| {
@@ -1520,9 +1530,13 @@ fn handle_editor_mouse_down(
     if event.position.x < snap.text_area_bounds.origin.x {
         let line_h = f32::from(snap.line_height).max(1.0);
         let (_, scroll_y) = state.read(cx).scroll_offset();
-        let rel_y = (f32::from(event.position.y - snap.surface_bounds.origin.y) + scroll_y).max(0.0);
+        let rel_y =
+            (f32::from(event.position.y - snap.surface_bounds.origin.y) + scroll_y).max(0.0);
         let disp_row = (rel_y / line_h).floor() as usize;
-        let (buf_row, sub_row) = state.read(cx).wrap_map().display_row_to_buffer_row(disp_row);
+        let (buf_row, sub_row) = state
+            .read(cx)
+            .wrap_map()
+            .display_row_to_buffer_row(disp_row);
         if folding_enabled
             && sub_row == 0
             && event.position.x >= snap.text_area_bounds.origin.x - px(18.0)
@@ -1543,7 +1557,9 @@ fn handle_editor_mouse_down(
     // Check vertical scrollbar thumb drag.
     let sb_left = snap.text_area_bounds.origin.x + snap.text_area_bounds.size.width
         - px(V_SCROLLBAR_WIDTH_PX);
-    if event.position.x >= sb_left && event.position.x <= snap.text_area_bounds.origin.x + snap.text_area_bounds.size.width {
+    if event.position.x >= sb_left
+        && event.position.x <= snap.text_area_bounds.origin.x + snap.text_area_bounds.size.width
+    {
         let (_, scroll_y) = state.read(cx).scroll_offset();
         state.update(cx, |s, _| {
             s.set_drag_mode(DragMode::VerticalScrollbar {
@@ -1940,8 +1956,7 @@ fn handle_editor_key_down(
             state.update(cx, |s, cx| {
                 if s.find().is_open {
                     s.close_find(cx);
-                } else if s.selections().is_multi_cursor() || !s.selections().primary().is_empty()
-                {
+                } else if s.selections().is_multi_cursor() || !s.selections().primary().is_empty() {
                     let mut sels = s.selections().clone();
                     sels.collapse_to_primary();
                     let head = sels.primary().head;
@@ -2070,7 +2085,12 @@ fn render_find_bar(
                 });
             }),
         )
-        .child(div().px_1().text_color(theme.line_number).child(match_status))
+        .child(
+            div()
+                .px_1()
+                .text_color(theme.line_number)
+                .child(match_status),
+        )
         .child(
             mini_bar_button(
                 ElementId::from((editor_id.clone(), "find-prev")),
@@ -2198,7 +2218,13 @@ fn render_status_bar(
     let read_only = s.is_read_only();
 
     let pos_text: SharedString = if cursor_count > 1 {
-        format!("Ln {}, Col {} ({} cursors)", pt.row + 1, char_col, cursor_count).into()
+        format!(
+            "Ln {}, Col {} ({} cursors)",
+            pt.row + 1,
+            char_col,
+            cursor_count
+        )
+        .into()
     } else {
         format!("Ln {}, Col {}", pt.row + 1, char_col).into()
     };
@@ -2215,9 +2241,20 @@ fn render_status_bar(
         .font_family(theme.font_family_prose.clone())
         .text_xs()
         .text_color(theme.line_number)
-        .child(div().flex().items_center().gap_3().child(pos_text).when(read_only, |d| {
-            d.child(div().text_color(theme.diagnostic_warning).child("Read-Only"))
-        }))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap_3()
+                .child(pos_text)
+                .when(read_only, |d| {
+                    d.child(
+                        div()
+                            .text_color(theme.diagnostic_warning)
+                            .child("Read-Only"),
+                    )
+                }),
+        )
         .child(
             div()
                 .flex()

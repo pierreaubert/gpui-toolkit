@@ -416,9 +416,11 @@ impl RenderOnce for Slider {
 
         let is_bipolar = self.bipolar && self.min < 0.0 && self.max > 0.0;
         let zero_progress = if is_bipolar {
-            self.effective_scale()
-                .value_to_normalized(0.0, f64::from(self.min), f64::from(self.max))
-                as f32
+            self.effective_scale().value_to_normalized(
+                0.0,
+                f64::from(self.min),
+                f64::from(self.max),
+            ) as f32
         } else {
             0.0
         };

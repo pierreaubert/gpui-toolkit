@@ -95,6 +95,7 @@ pub fn line(x: &[f64], y: &[f64]) -> LineChart {
         y_tick_format: None,
         tick_count: None,
         annotations: Vec::new(),
+        chart_id: None,
         primary_data_cache: None,
     }
 }

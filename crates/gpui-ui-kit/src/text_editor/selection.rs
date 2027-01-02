@@ -310,9 +310,15 @@ impl SelectionSet {
             return;
         }
         let (origin_sel, edge_sel) = if delta_rows < 0 {
-            (self.selections[self.selections.len() - 1], self.selections[0])
+            (
+                self.selections[self.selections.len() - 1],
+                self.selections[0],
+            )
         } else {
-            (self.selections[0], self.selections[self.selections.len() - 1])
+            (
+                self.selections[0],
+                self.selections[self.selections.len() - 1],
+            )
         };
         let origin_pt = rope.byte_to_point(origin_sel.head);
         let origin_line = rope.line_text(origin_pt.row);
@@ -367,7 +373,9 @@ impl SelectionSet {
             find_unselected_occurrence(
                 &haystack,
                 &needle,
-                0..search_from.saturating_add(needle.len() - 1).min(haystack.len()),
+                0..search_from
+                    .saturating_add(needle.len() - 1)
+                    .min(haystack.len()),
                 &self.selections,
             )
         });
@@ -862,11 +870,10 @@ pub fn line_bidi_levels(line: &str) -> Option<(Vec<usize>, Vec<i8>)> {
     if line.is_empty() || line.is_ascii() {
         return None;
     }
-    let seg_starts: Vec<usize> = unicode_segmentation::UnicodeSegmentation::grapheme_indices(
-        line, true,
-    )
-    .map(|(i, _)| i)
-    .collect();
+    let seg_starts: Vec<usize> =
+        unicode_segmentation::UnicodeSegmentation::grapheme_indices(line, true)
+            .map(|(i, _)| i)
+            .collect();
     let levels = gpui_pretext::bidi::compute_segment_levels(line, &seg_starts)?;
     Some((seg_starts, levels))
 }

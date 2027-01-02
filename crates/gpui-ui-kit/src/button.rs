@@ -374,7 +374,11 @@ impl Button {
         (rems(hx / 16.0), rems(hy / 16.0))
     }
 
-    fn apply_text_size(el: Stateful<Div>, size: ButtonSize, design: &DesignSystem) -> Stateful<Div> {
+    fn apply_text_size(
+        el: Stateful<Div>,
+        size: ButtonSize,
+        design: &DesignSystem,
+    ) -> Stateful<Div> {
         let text_size = match size {
             ButtonSize::Xs | ButtonSize::Sm => crate::text::TextSize::Xs,
             ButtonSize::Md => crate::text::TextSize::Sm,
@@ -568,7 +572,9 @@ impl RenderOnce for Button {
             .font_family(global_theme.font_family.clone())
             .flex()
             .items_center()
-            .gap(rems((design.spacing.scaled_control_gap() * 0.75).max(4.0) / 16.0))
+            .gap(rems(
+                (design.spacing.scaled_control_gap() * 0.75).max(4.0) / 16.0,
+            ))
             .min_h(min_height)
             .px(px_val)
             .py(py_val)

@@ -1,0 +1,14 @@
+{
+  "schema_version": 2,
+  "workspace": "gpui-toolkit",
+  "rules": {
+    "px": 458,
+    "text_builder": 26,
+    "color": 97,
+    "button_build": 2,
+    "icon_button_custom": 1,
+    "tailwind": 386,
+    "mixed_padding": 1,
+    "layout_constants": 7
+  }
+}

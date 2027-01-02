@@ -20,6 +20,7 @@ pub mod color_tokens;
 pub mod design;
 pub mod i18n;
 pub mod interaction;
+pub mod layout_oracle;
 pub mod mobile;
 pub mod scale;
 pub mod scene2d;
@@ -252,8 +253,8 @@ pub use keyboard_shortcut_label::{KeyboardShortcutLabel, KeyboardShortcutSize};
 pub use list::{List, ListItem, ListSize, ListTheme};
 pub use markdown::{
     CustomFenceRenderer, LinkClickCallback, Markdown, MarkdownBlock, MarkdownDocument,
-    MarkdownImagePolicy, MarkdownSize, MarkdownStreamBuffer, MarkdownTheme, MarkdownView,
-    MathNode, MatrixKind, MdAlertKind, MdBlock, MdColumnAlign, MdFootnote, MdListItem, MdTable,
+    MarkdownImagePolicy, MarkdownSize, MarkdownStreamBuffer, MarkdownTheme, MarkdownView, MathNode,
+    MatrixKind, MdAlertKind, MdBlock, MdColumnAlign, MdFootnote, MdListItem, MdTable,
     MermaidDiagram, MermaidError, MermaidPalette, TaskToggleCallback, TocEntry, parse_markdown,
     parse_math, parse_mermaid, render_mermaid_scene, toggle_markdown_task,
 };
@@ -312,8 +313,9 @@ pub use accessibility::{
     AccessibilityReadinessReport, AccessibilityReadinessStatus, AccessibilityScope,
     AccessibilityTree, AriaLive, AriaProps, AriaRole, AriaState, NativeAccessibilityAction,
     NativeAccessibilityAdapterError, NativeAccessibilityAdapterNode,
-    NativeAccessibilityAdapterPayload, NativeAccessibilityTarget, accessibility_node_key, accessibility_readiness_entries, accessibility_readiness_report,
-    apply_native_accessibility, diff_accessibility_nodes,
+    NativeAccessibilityAdapterPayload, NativeAccessibilityTarget, accessibility_node_key,
+    accessibility_readiness_entries, accessibility_readiness_report, apply_native_accessibility,
+    diff_accessibility_nodes,
 };
 pub use behavior_matrix::{
     BehaviorStatus, COMPONENT_BEHAVIOR_REPORT_TYPE, COMPONENT_BEHAVIOR_SCHEMA_VERSION,
@@ -334,8 +336,8 @@ pub use color_tokens::{
 };
 pub use gpui_design::{DesignExt, DesignSystem, DesignSystemState};
 pub use gpui_icons::{Icon, IconName};
-pub use icon::{IconRole, IconSize, ThemedIcon};
 pub use i18n::{I18nExt, I18nState, Language, LayoutDirection, TranslationKey, Translations};
+pub use icon::{IconRole, IconSize, ThemedIcon};
 pub use theme::{Theme, ThemeExt, ThemeState, ThemeVariant, glow_shadow};
 // Builder/layout solver integration
 pub mod layout_builder {

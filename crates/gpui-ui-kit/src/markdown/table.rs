@@ -1,8 +1,8 @@
 //! Aligned natural-width GFM tables powered by `gpui-pretext` character metrics.
 
-use super::{MarkdownTheme, indexed_md_id, indexed_md_id2};
 use super::inline::{InlineLinkHandlers, InlineRuns, InlineRunsView};
 use super::parser::{MdColumnAlign, MdTable};
+use super::{MarkdownTheme, indexed_md_id, indexed_md_id2};
 use crate::accessibility::{
     AccessibilityExt, AccessibilityNode, AriaProps, AriaRole, apply_native_accessibility,
 };
@@ -108,7 +108,12 @@ fn is_wide_unicode(ch: char) -> bool {
 }
 
 /// Estimate wrapped height of `text` within `max_width_px` using `gpui_pretext`.
-pub fn estimate_text_block_height(text: &str, font_px: f32, line_height_px: f32, max_width_px: f32) -> f32 {
+pub fn estimate_text_block_height(
+    text: &str,
+    font_px: f32,
+    line_height_px: f32,
+    max_width_px: f32,
+) -> f32 {
     if text.trim().is_empty() {
         return line_height_px;
     }
@@ -154,7 +159,11 @@ pub fn estimate_text_block_height(text: &str, font_px: f32, line_height_px: f32,
     })
 }
 
-fn measure_inline_runs_px(runs: &InlineRuns, measure: &MarkdownTextMeasure, bold_boost: f64) -> f64 {
+fn measure_inline_runs_px(
+    runs: &InlineRuns,
+    measure: &MarkdownTextMeasure,
+    bold_boost: f64,
+) -> f64 {
     if runs.is_empty() {
         return 0.0;
     }
@@ -203,10 +212,7 @@ fn measure_inline_runs_px(runs: &InlineRuns, measure: &MarkdownTextMeasure, bold
 }
 
 /// Compute natural per-column widths in `[80px, 420px]` from header and body cell runs.
-pub fn compute_natural_column_widths(
-    headers: &[InlineRuns],
-    rows: &[Vec<InlineRuns>],
-) -> Vec<f32> {
+pub fn compute_natural_column_widths(headers: &[InlineRuns], rows: &[Vec<InlineRuns>]) -> Vec<f32> {
     let col_count = headers
         .len()
         .max(rows.iter().map(Vec::len).max().unwrap_or(0));
@@ -344,11 +350,7 @@ pub fn render_gfm_table(
     let row_count = table.rows.len();
     for (r_idx, row) in table.rows.iter().enumerate() {
         let row_id = indexed_md_id(&id, "md-tr", r_idx);
-        let mut tr = div()
-            .id(row_id)
-            .flex()
-            .flex_row()
-            .text_color(theme.body);
+        let mut tr = div().id(row_id).flex().flex_row().text_color(theme.body);
         if r_idx % 2 == 1 {
             tr = tr.bg(zebra_bg);
         }

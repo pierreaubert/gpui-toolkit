@@ -968,16 +968,19 @@ impl EditState {
         self.coalesce_insert_cursor = None;
         let prev_cursor = self.cursor;
         let prev_sel = self.selection_anchor;
-        let (new_cursor_base, start_byte, end_byte) =
-            if let Some((start, end)) = self.selection_range()
-                && start != end
-            {
-                (start, self.char_index_to_byte(start), self.char_index_to_byte(end))
-            } else {
-                let (clamped_cursor, byte_pos) =
-                    self.char_index_to_clamped_char_and_byte(self.cursor);
-                (clamped_cursor, byte_pos, byte_pos)
-            };
+        let (new_cursor_base, start_byte, end_byte) = if let Some((start, end)) =
+            self.selection_range()
+            && start != end
+        {
+            (
+                start,
+                self.char_index_to_byte(start),
+                self.char_index_to_byte(end),
+            )
+        } else {
+            let (clamped_cursor, byte_pos) = self.char_index_to_clamped_char_and_byte(self.cursor);
+            (clamped_cursor, byte_pos, byte_pos)
+        };
         self.record_delta_range(start_byte, end_byte, char_text, prev_cursor, prev_sel);
         self.text.replace_range(start_byte..end_byte, char_text);
         self.clear_selection();
@@ -996,15 +999,16 @@ impl EditState {
     pub fn insert_char(&mut self, ch: char) {
         let prev_cursor = self.cursor;
         let prev_sel = self.selection_anchor;
-        let sel = self
-            .selection_range()
-            .filter(|(start, end)| start != end);
+        let sel = self.selection_range().filter(|(start, end)| start != end);
         let has_sel = sel.is_some();
         let (new_cursor_base, start_byte, end_byte) = if let Some((start, end)) = sel {
-            (start, self.char_index_to_byte(start), self.char_index_to_byte(end))
+            (
+                start,
+                self.char_index_to_byte(start),
+                self.char_index_to_byte(end),
+            )
         } else {
-            let (clamped_cursor, byte_pos) =
-                self.char_index_to_clamped_char_and_byte(self.cursor);
+            let (clamped_cursor, byte_pos) = self.char_index_to_clamped_char_and_byte(self.cursor);
             (clamped_cursor, byte_pos, byte_pos)
         };
 

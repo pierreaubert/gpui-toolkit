@@ -618,7 +618,9 @@ impl Combobox {
                     .option_ids
                     .get(*option_index)
                     .cloned()
-                    .unwrap_or_else(|| ElementId::named_usize(fallback_base.clone(), *option_index));
+                    .unwrap_or_else(|| {
+                        ElementId::named_usize(fallback_base.clone(), *option_index)
+                    });
 
                 let mut option_el = div()
                     .id(option_id)
@@ -887,10 +889,7 @@ mod tests {
         assert_eq!(combobox_next_highlighted(&disabled, None, true), Some(1));
         assert_eq!(combobox_next_highlighted(&disabled, Some(1), true), Some(3));
         assert_eq!(combobox_next_highlighted(&disabled, Some(3), true), Some(3));
-        assert_eq!(
-            combobox_next_highlighted(&disabled, None, false),
-            Some(3)
-        );
+        assert_eq!(combobox_next_highlighted(&disabled, None, false), Some(3));
         assert_eq!(
             combobox_next_highlighted(&disabled, Some(3), false),
             Some(1)

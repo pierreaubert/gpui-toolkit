@@ -27,9 +27,9 @@ fn ensure_window_cleanup_hook(window_id: WindowId, cx: &mut App) {
                     hooks.borrow_mut().remove(&closed_id);
                 });
                 ACTIVE_NUMBER_INPUTS.with(|inputs| {
-                    inputs
-                        .borrow_mut()
-                        .retain(|(wid, _), weak| *wid != Some(closed_id) && weak.strong_count() > 0);
+                    inputs.borrow_mut().retain(|(wid, _), weak| {
+                        *wid != Some(closed_id) && weak.strong_count() > 0
+                    });
                 });
             }
         }));
@@ -56,12 +56,14 @@ fn trim_number_input_storage_preserving(preserve: Option<&ActiveNumberInputKey>)
             let candidate = inputs
                 .iter()
                 .find(|(k, weak)| {
-                    Some(*k) != preserve
-                        && weak
-                            .upgrade()
-                            .is_none_or(|rc| !rc.borrow().editing)
+                    Some(*k) != preserve && weak.upgrade().is_none_or(|rc| !rc.borrow().editing)
                 })
-                .or_else(|| inputs.keys().find(|k| Some(*k) != preserve).map(|k| (k, &inputs[k])))
+                .or_else(|| {
+                    inputs
+                        .keys()
+                        .find(|k| Some(*k) != preserve)
+                        .map(|k| (k, &inputs[k]))
+                })
                 .map(|(k, _)| k.clone());
             match candidate {
                 Some(key) => {
@@ -190,10 +192,9 @@ mod tests {
         let id = ElementId::Name(SharedString::from("cleanup-test"));
         let state = Rc::new(RefCell::new(NumberEditState::default()));
         ACTIVE_NUMBER_INPUTS.with(|inputs| {
-            inputs.borrow_mut().insert(
-                (Some(WindowId::from(1)), id.clone()),
-                Rc::downgrade(&state),
-            );
+            inputs
+                .borrow_mut()
+                .insert((Some(WindowId::from(1)), id.clone()), Rc::downgrade(&state));
         });
 
         cleanup_number_input_state(&id);
@@ -246,7 +247,9 @@ mod tests {
             );
             let state = Rc::new(RefCell::new(NumberEditState::default()));
             ACTIVE_NUMBER_INPUTS.with(|inputs| {
-                inputs.borrow_mut().insert(key.clone(), Rc::downgrade(&state));
+                inputs
+                    .borrow_mut()
+                    .insert(key.clone(), Rc::downgrade(&state));
             });
             live_states.push(state);
             trim_number_input_storage_preserving(Some(&key));

@@ -1,20 +1,19 @@
 # GPUI Toolkit constitution
 
 * **Author:** Pierre F. Aubert and contributors
-* **Date:** 2026-12-27
-* **Version:** 1.1.0
+* **Date:** 2026-12-31
+* **Version:** 1.2.0
 * **Ratified:** 2026-12-27
-* **Last amended:** 2026-12-27
+* **Last amended:** 2026-12-31
 
 <!--
 Sync Impact Report
-- Version change: 1.0.0 -> 1.1.0
-- Modified principles: clarified Principle 5 and CONST-09 (Track D.1) so the {apiVersion, type, data} + ERR_* + manifest --json envelope applies strictly to gpui-toolkit-cli while standalone sibling binaries document their own versioned schemas
-- Added sections: none
+- Version change: 1.1.0 -> 1.2.0
+- Modified principles: added CONST-13 UI contract, qa_design_tokens.py, and LayoutOracle conformance gate for visual component, chart, and showcase specifications (specs/011+)
+- Added sections: CONST-13 in Annex A
 - Removed sections: none
 - Templates updated:
-  - ✅ .specify/templates/overrides/plan-template.md
-  - ✅ .specify/templates/plan-template.md
+  - ✅ .specify/templates/ui-contract-template.md
 - Deferred items: none
 -->
 
@@ -82,6 +81,7 @@ Constitutional amendments require a documented rationale, updates to synchronize
 | `CONST-10` | Parsers, scene IR decoders, and mesh/theme readers `MUST` enforce explicit size, recursion-depth, and allocation caps before materializing untrusted inputs. | `just qa-fuzz` and `just qa-prop` |
 | `CONST-11` | Steady-state UI and visualization hot paths `MUST` meet `gpui_profiler::AllocationBudget` limits and host-matched Criterion baselines. | `just qa-perf` |
 | `CONST-12` | Consumer-facing Rust capabilities `MUST` carry an explicit disposition in `python-surface.toml` and `MUST` validate retained IR payloads before host execution. | `just qa-api` and `cargo test -p gpui-python-runtime` |
+| `CONST-13` | Visual component, audio-widget, chart, and showcase specifications (`specs/011+`) `MUST` include `contracts/ui-contract.md`, pass `scripts/qa_design_tokens.py` with scoped exemptions and unique loop/chart `ElementId` values, and pass `gpui_ui_kit::layout_oracle` conformance checks. | `python3 scripts/qa_design_tokens.py --repo-root .` and `just qa-gpui-conformance` |
 
 ## Annex B: Glossary and acronyms { #annex-b-glossary-and-acronyms }
 

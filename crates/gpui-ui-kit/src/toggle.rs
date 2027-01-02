@@ -166,7 +166,9 @@ impl Toggle {
                 ToggleStyle::Pill => this.build_track(theme, design, ToggleStyle::Pill),
             },
             None => match style {
-                ToggleStyle::Sliding => this.build_track(global_theme, design, ToggleStyle::Sliding),
+                ToggleStyle::Sliding => {
+                    this.build_track(global_theme, design, ToggleStyle::Sliding)
+                }
                 ToggleStyle::ThumbOnTrack => {
                     this.build_track(global_theme, design, ToggleStyle::ThumbOnTrack)
                 }
@@ -226,9 +228,7 @@ impl Toggle {
 
         // Apply selection styling without shifting box geometry.
         container = if selected {
-            container
-                .bg(theme.accent_muted)
-                .border_color(theme.accent)
+            container.bg(theme.accent_muted).border_color(theme.accent)
         } else {
             container.border_color(transparent)
         };
@@ -371,9 +371,7 @@ impl Toggle {
             .cursor_pointer();
 
         container = if selected {
-            container
-                .bg(theme.accent_muted)
-                .border_color(theme.accent)
+            container.bg(theme.accent_muted).border_color(theme.accent)
         } else {
             container.border_color(transparent)
         };

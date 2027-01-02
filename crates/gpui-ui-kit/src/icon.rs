@@ -11,7 +11,9 @@ use crate::i18n::I18nState;
 use crate::theme::{Theme, ThemeExt};
 use gpui::prelude::{IntoElement, ParentElement, RenderOnce, Styled};
 use gpui::{AnyElement, App, Div, Pixels, Rgba, Window, div, px, svg};
-use gpui_design::{DesignSystem, IconActiveStyle, IconLineCap as DesignLineCap, IconSurfaceTreatment};
+use gpui_design::{
+    DesignSystem, IconActiveStyle, IconLineCap as DesignLineCap, IconSurfaceTreatment,
+};
 use gpui_icons::{Icon, IconLineCap, IconName};
 use std::sync::Arc;
 
@@ -305,15 +307,13 @@ impl ThemedIcon {
         is_rtl: bool,
     ) -> Div {
         let rules = &design.icons;
-        let effective_color = self
-            .color_override
-            .unwrap_or_else(|| {
-                if self.active && matches!(self.role, IconRole::Muted | IconRole::Secondary) {
-                    theme.accent
-                } else {
-                    self.role.resolve(theme)
-                }
-            });
+        let effective_color = self.color_override.unwrap_or_else(|| {
+            if self.active && matches!(self.role, IconRole::Muted | IconRole::Secondary) {
+                theme.accent
+            } else {
+                self.role.resolve(theme)
+            }
+        });
         let icon_size = self
             .size_override
             .unwrap_or_else(|| self.size_tier.to_px(design));

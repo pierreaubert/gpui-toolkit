@@ -118,7 +118,11 @@ fn scene_for_frame(
                 && !scratch.is_empty()
             {
                 let path = BezPath::from_vec(scratch.clone());
-                scene.stroke_path(path, Stroke::new(prev_w), Brush::Solid(Color::new(prev_rgba)));
+                scene.stroke_path(
+                    path,
+                    Stroke::new(prev_w),
+                    Brush::Solid(Color::new(prev_rgba)),
+                );
                 scratch.clear();
             }
             active_line_style = Some((style_key.0, style_key.1, line.w, rgba));

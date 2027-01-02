@@ -298,17 +298,19 @@ impl DragList {
         {
             let idx = offset;
             let is_dragging_source = active_drag.is_some_and(|(src, _)| src == idx);
-            let show_drop_before = active_drag.is_some_and(|(src, hover)| {
-                hover == Some(idx) && src != idx && idx < src
-            });
-            let show_drop_after = active_drag.is_some_and(|(src, hover)| {
-                hover == Some(idx) && src != idx && idx > src
-            });
+            let show_drop_before = active_drag
+                .is_some_and(|(src, hover)| hover == Some(idx) && src != idx && idx < src);
+            let show_drop_after = active_drag
+                .is_some_and(|(src, hover)| hover == Some(idx) && src != idx && idx > src);
 
             if show_drop_before {
                 container = container.child(match orientation {
-                    DragListOrientation::Vertical => div().w_full().h(px(2.0)).bg(theme.drop_indicator),
-                    DragListOrientation::Horizontal => div().h_full().w(px(2.0)).bg(theme.drop_indicator),
+                    DragListOrientation::Vertical => {
+                        div().w_full().h(px(2.0)).bg(theme.drop_indicator)
+                    }
+                    DragListOrientation::Horizontal => {
+                        div().h_full().w(px(2.0)).bg(theme.drop_indicator)
+                    }
                 });
             }
 
@@ -381,8 +383,12 @@ impl DragList {
 
             if show_drop_after {
                 container = container.child(match orientation {
-                    DragListOrientation::Vertical => div().w_full().h(px(2.0)).bg(theme.drop_indicator),
-                    DragListOrientation::Horizontal => div().h_full().w(px(2.0)).bg(theme.drop_indicator),
+                    DragListOrientation::Vertical => {
+                        div().w_full().h(px(2.0)).bg(theme.drop_indicator)
+                    }
+                    DragListOrientation::Horizontal => {
+                        div().h_full().w(px(2.0)).bg(theme.drop_indicator)
+                    }
                 });
             }
         }
@@ -422,7 +428,11 @@ impl RenderOnce for DragList {
         let active_drag = state_entity.read(cx).drag;
         let global_theme = cx.theme();
         let theme = DragListTheme::from(global_theme);
-        self.build_inner(&theme, DragListDragBackend::Keyed(state_entity), active_drag)
+        self.build_inner(
+            &theme,
+            DragListDragBackend::Keyed(state_entity),
+            active_drag,
+        )
     }
 }
 

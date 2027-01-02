@@ -212,11 +212,7 @@ pub fn render_code_block(
         .border_color(border_color)
         .text_xs()
         .text_color(theme.quote)
-        .child(
-            div()
-                .font_weight(FontWeight::MEDIUM)
-                .child(badge_label),
-        )
+        .child(div().font_weight(FontWeight::MEDIUM).child(badge_label))
         .child(copy_button);
 
     let highlights = highlight_code_spans_cached(language, code.as_ref(), syntax_theme);

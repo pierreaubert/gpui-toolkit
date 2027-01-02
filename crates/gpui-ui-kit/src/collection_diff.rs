@@ -89,7 +89,8 @@ where
     }
 
     // Collect surviving `(old_index, new_index)` pairs in `new` order and find their LIS.
-    let mut survivor_old_indices: Vec<usize> = Vec::with_capacity(new_keys.len().min(old_keys.len()));
+    let mut survivor_old_indices: Vec<usize> =
+        Vec::with_capacity(new_keys.len().min(old_keys.len()));
     let mut new_to_survivor_slot: Vec<Option<usize>> = vec![None; new_keys.len()];
     for (new_index, new_key) in new_keys.iter().enumerate() {
         if let Some(&old_index) = old_index_by_key.get(new_key) {
@@ -106,8 +107,8 @@ where
                 index: new_index,
             }),
             Some(&old_index) => {
-                let is_stationary = new_to_survivor_slot[new_index]
-                    .is_some_and(|slot| stationary[slot]);
+                let is_stationary =
+                    new_to_survivor_slot[new_index].is_some_and(|slot| stationary[slot]);
                 if !is_stationary {
                     patches.push(CollectionPatch::Move {
                         key: new_key.clone(),
@@ -189,7 +190,10 @@ mod tests {
             Row { id: 3, title: "c" },
         ];
         let new = [
-            Row { id: 99, title: "new" },
+            Row {
+                id: 99,
+                title: "new",
+            },
             Row { id: 1, title: "a" },
             Row { id: 2, title: "b" },
             Row { id: 3, title: "c" },

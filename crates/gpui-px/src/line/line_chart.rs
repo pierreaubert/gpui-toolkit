@@ -115,12 +115,20 @@ fn refill_line_points_if_reusable(
     Ok(true)
 }
 
-/// Element id scope tags distinguishing the primary line from each axis'
-/// series. Every series rendered from the plot-area loop needs a distinct id:
-/// the Vello element's default `#[track_caller]` identity is otherwise
-/// identical for all series and retained backend state collides.
-fn line_series_element_id(axis_tag: &'static str, index: usize) -> ElementId {
-    ElementId::from((axis_tag, index))
+/// Element id scope tags distinguishing charts, the primary line, and each
+/// axis' series. Every series rendered from the plot-area loop needs a distinct
+/// id across all charts in the frame: the Vello element's default
+/// `#[track_caller]` identity is otherwise identical and retained backend state
+/// collides.
+fn line_series_element_id(chart_scope: u64, axis_tag: &'static str, index: usize) -> ElementId {
+    ElementId::NamedInteger(format!("{axis_tag}-{chart_scope:016x}").into(), index as u64)
+}
+
+fn legend_item_element_id(chart_scope: u64, series_idx: usize) -> ElementId {
+    ElementId::NamedInteger(
+        format!("legend-item-{chart_scope:016x}").into(),
+        series_idx as u64,
+    )
 }
 
 fn render_line_selected<XS, YS>(
@@ -183,22 +191,56 @@ mod streaming_cache_tests {
     fn series_element_ids_are_distinct_per_axis_and_index() {
         // Regression guard: identical element ids across series collapse
         // retained Vello backend state so only one series paints.
+        let scope = 0x1234_5678_9abc_def0;
         assert_ne!(
-            line_series_element_id("px-line-series", 0),
-            line_series_element_id("px-line-series", 1)
+            line_series_element_id(scope, "px-line-series", 0),
+            line_series_element_id(scope, "px-line-series", 1)
         );
         assert_ne!(
-            line_series_element_id("px-line-series", 0),
-            line_series_element_id("px-line-series-y2", 0)
+            line_series_element_id(scope, "px-line-series", 0),
+            line_series_element_id(scope, "px-line-series-y2", 0)
         );
         assert_ne!(
-            line_series_element_id("px-line-series", 0),
-            line_series_element_id("px-line-primary", 0)
+            line_series_element_id(scope, "px-line-series", 0),
+            line_series_element_id(scope, "px-line-primary", 0)
         );
         assert_eq!(
-            line_series_element_id("px-line-series", 2),
-            line_series_element_id("px-line-series", 2)
+            line_series_element_id(scope, "px-line-series", 2),
+            line_series_element_id(scope, "px-line-series", 2)
         );
+    }
+
+    #[test]
+    fn series_and_legend_element_ids_are_distinct_across_charts() {
+        let chart_a = crate::line(&[1.0, 2.0], &[3.0, 4.0]).id("cea2034-orig");
+        let chart_b = crate::line(&[1.0, 2.0], &[3.0, 4.0]).id("cea2034-eq");
+        let scope_a = chart_a.chart_scope();
+        let scope_b = chart_b.chart_scope();
+
+        assert_ne!(scope_a, scope_b);
+        assert_eq!(scope_a, chart_a.chart_scope());
+        assert_ne!(
+            line_series_element_id(scope_a, "px-line-primary", 0),
+            line_series_element_id(scope_b, "px-line-primary", 0)
+        );
+        assert_ne!(
+            line_series_element_id(scope_a, "px-line-series", 0),
+            line_series_element_id(scope_b, "px-line-series", 0)
+        );
+        assert_ne!(
+            line_series_element_id(scope_a, "px-line-series-y2", 0),
+            line_series_element_id(scope_b, "px-line-series-y2", 0)
+        );
+        assert_ne!(
+            legend_item_element_id(scope_a, 0),
+            legend_item_element_id(scope_b, 0)
+        );
+
+        // Fallback scope without explicit .id() distinguishes charts by metadata.
+        let unlabeled_a = crate::line(&[1.0, 2.0], &[3.0, 4.0]).title("Chart A");
+        let unlabeled_b = crate::line(&[1.0, 2.0], &[3.0, 4.0]).title("Chart B");
+        assert_ne!(unlabeled_a.chart_scope(), unlabeled_b.chart_scope());
+        assert_eq!(unlabeled_a.chart_scope(), unlabeled_a.chart_scope());
     }
 
     #[test]
@@ -278,6 +320,9 @@ pub struct LineChart {
     pub(super) tick_count: Option<usize>,
     /// Annotations rendered over the plot area and exposed for QA/host integrations.
     pub(super) annotations: Vec<ChartAnnotation>,
+    /// Optional explicit element scope identifier so multiple charts in the
+    /// same view do not collide on retained Vello state or legend item IDs.
+    pub(super) chart_id: Option<ElementId>,
     /// Cache of mapped primary points keyed by source `(x, y)` `Arc` pointer equality.
     pub(super) primary_data_cache: LineDataCache,
 }
@@ -295,6 +340,49 @@ impl std::fmt::Debug for LineChart {
 }
 
 impl LineChart {
+    /// Set an explicit element identifier scope for this chart.
+    ///
+    /// When multiple line charts render in the same view, give each chart a
+    /// distinct identifier so retained backend series state and interactive
+    /// legend items stay isolated per chart.
+    pub fn id(mut self, id: impl Into<ElementId>) -> Self {
+        self.chart_id = Some(id.into());
+        self
+    }
+
+    fn chart_scope(&self) -> u64 {
+        use std::collections::hash_map::DefaultHasher;
+        use std::hash::{Hash, Hasher};
+
+        let mut hasher = DefaultHasher::new();
+        if let Some(id) = &self.chart_id {
+            "id".hash(&mut hasher);
+            format!("{id:?}").hash(&mut hasher);
+        } else {
+            "auto".hash(&mut hasher);
+            self.title.hash(&mut hasher);
+            self.x_label.hash(&mut hasher);
+            self.y_label.hash(&mut hasher);
+            self.y2_label.hash(&mut hasher);
+            self.label.hash(&mut hasher);
+            self.color.hash(&mut hasher);
+            self.x.len().hash(&mut hasher);
+            self.series.len().hash(&mut hasher);
+            for s in &self.series {
+                s.label.hash(&mut hasher);
+                s.color.hash(&mut hasher);
+                s.use_secondary_axis.hash(&mut hasher);
+                s.y.len().hash(&mut hasher);
+            }
+            self.width.to_bits().hash(&mut hasher);
+            self.height.to_bits().hash(&mut hasher);
+            self.x.first().copied().map(f64::to_bits).hash(&mut hasher);
+            self.y.first().copied().map(f64::to_bits).hash(&mut hasher);
+            self.y.last().copied().map(f64::to_bits).hash(&mut hasher);
+        }
+        hasher.finish()
+    }
+
     /// Set right-side plot padding when no secondary axis is present.
     ///
     /// Defaults to 20 pixels. Non-finite and negative values resolve to zero.
@@ -1186,7 +1274,9 @@ impl LineChart {
         secondary_series_data_configs: &[(Arc<[LinePoint]>, LineConfig)],
         has_secondary_axis: bool,
     ) -> AnyElement {
+        let chart_scope = self.chart_scope();
         let mut plot_area = div()
+            .id(ElementId::Name(format!("px-plot-{chart_scope:016x}").into()))
             .w(px(plot_width as f32))
             .h(px(plot_height as f32))
             .relative()
@@ -1242,7 +1332,7 @@ impl LineChart {
                 series_config,
                 self.renderer_2d,
                 self.vello_backend,
-                line_series_element_id("px-line-series", index),
+                line_series_element_id(chart_scope, "px-line-series", index),
             ));
         }
 
@@ -1254,7 +1344,7 @@ impl LineChart {
                 primary_config,
                 self.renderer_2d,
                 self.vello_backend,
-                line_series_element_id("px-line-primary", 0),
+                line_series_element_id(chart_scope, "px-line-primary", 0),
             ));
         }
 
@@ -1268,7 +1358,7 @@ impl LineChart {
                 series_config,
                 self.renderer_2d,
                 self.vello_backend,
-                line_series_element_id("px-line-series-y2", index),
+                line_series_element_id(chart_scope, "px-line-series-y2", index),
             ));
         }
 
@@ -1389,7 +1479,11 @@ impl LineChart {
         let margin_bottom = 30.0 + if self.x_label.is_some() { 18.0 } else { 0.0 };
         let margin_top = 10.0;
         let margin_right = if has_secondary_axis {
-            60.0
+            let mut axis = d3rs::axis::AxisConfig::right().with_design(&design);
+            if self.y2_label.is_some() {
+                axis = axis.with_title(String::new());
+            }
+            f64::from(axis.total_size())
         } else {
             self.right_margin.unwrap_or(20.0)
         };
@@ -1718,16 +1812,14 @@ impl LineChart {
             let on_click = self.on_legend_click.clone();
             let legend_text_color = self.theme.legend_text_color;
 
+            let chart_scope = self.chart_scope();
             let build_legend_item = move |series_idx: usize, color: u32, label: String| {
                 let is_hidden = hidden_series.contains(&series_idx);
                 let callback = on_click.clone();
 
                 // Base item div with ID for click handling
                 let mut item = div()
-                    .id(ElementId::NamedInteger(
-                        "legend-item".into(),
-                        series_idx as u64,
-                    ))
+                    .id(legend_item_element_id(chart_scope, series_idx))
                     .flex()
                     .items_center()
                     .gap_2()

@@ -260,7 +260,13 @@ impl TextEditorState {
 
     /// Construct a code-oriented [`TextEditorState`] with `language` syntax highlighting.
     pub fn code(text: impl AsRef<str>, language: SyntaxLanguage, cx: &mut Context<Self>) -> Self {
-        Self::build(text.as_ref(), EditorMode::Code, language, WrapMode::None, cx)
+        Self::build(
+            text.as_ref(),
+            EditorMode::Code,
+            language,
+            WrapMode::None,
+            cx,
+        )
     }
 
     fn build(
@@ -344,7 +350,8 @@ impl TextEditorState {
         self.completion.close();
         self.selections.clamp_to_rope(&self.rope);
         self.fold_map.rebuild_candidates(&self.rope);
-        self.wrap_map.recompute_all(&self.rope, Some(&self.fold_map));
+        self.wrap_map
+            .recompute_all(&self.rope, Some(&self.fold_map));
         let line_count = self.rope.line_count();
         self.syntax_states.clear();
         self.syntax_states.resize(line_count, UNLEXED_LINE_STATE);
@@ -474,11 +481,18 @@ impl TextEditorState {
     }
 
     /// Replace diagnostics and trigger a repaint.
-    pub fn set_diagnostics(&mut self, mut diagnostics: Vec<EditorDiagnostic>, cx: &mut Context<Self>) {
+    pub fn set_diagnostics(
+        &mut self,
+        mut diagnostics: Vec<EditorDiagnostic>,
+        cx: &mut Context<Self>,
+    ) {
         let len = self.rope.len();
         for d in &mut diagnostics {
             let s = self.rope.snap_byte_to_char_boundary(d.range.start.min(len));
-            let e = self.rope.snap_byte_to_char_boundary(d.range.end.min(len)).max(s);
+            let e = self
+                .rope
+                .snap_byte_to_char_boundary(d.range.end.min(len))
+                .max(s);
             d.range = s..e;
         }
         diagnostics.sort_by_key(|d| (d.range.start, d.severity));
@@ -501,7 +515,10 @@ impl TextEditorState {
     /// Return the $O(\log D)$ slice of diagnostics that may intersect `line_byte_range`
     /// under the gutter-dot predicate (`ds <= line_end && de > line_start`).
     #[inline]
-    pub(crate) fn diagnostics_for_line(&self, line_byte_range: Range<usize>) -> &[EditorDiagnostic] {
+    pub(crate) fn diagnostics_for_line(
+        &self,
+        line_byte_range: Range<usize>,
+    ) -> &[EditorDiagnostic] {
         if self.diagnostics.is_empty() {
             return &[];
         }
@@ -582,7 +599,8 @@ impl TextEditorState {
         }
         #[cfg(test)]
         let () = { cache.misses += 1 };
-        let (_, hl) = LineStateLexer::highlights_for_line(language, start_state, line, syntax_theme);
+        let (_, hl) =
+            LineStateLexer::highlights_for_line(language, start_state, line, syntax_theme);
         let hl: Rc<[(Range<usize>, HighlightStyle)]> = hl.into();
         while cache.entries.len() >= MAX_LINE_SYNTAX_CACHE_ENTRIES {
             let Some(evict) = cache.order.pop_front() else {
@@ -745,7 +763,8 @@ impl TextEditorState {
         let snap = self.layout_snapshot.get();
         let line_h = f32::from(snap.line_height).max(1.0);
         let view_h = f32::from(snap.text_area_bounds.size.height).max(line_h);
-        let max_y = ((self.wrap_map.total_display_rows() as f32) * line_h - view_h + line_h).max(0.0);
+        let max_y =
+            ((self.wrap_map.total_display_rows() as f32) * line_h - view_h + line_h).max(0.0);
         self.scroll_y = scroll_y.clamp(0.0, max_y);
         if self.wrap_mode == WrapMode::None {
             let view_w = f32::from(snap.text_area_bounds.size.width).max(40.0);
@@ -1035,7 +1054,8 @@ impl TextEditorState {
                 .min(max_len)
                 .max(diag.range.start);
         }
-        self.diagnostics.sort_by_key(|d| (d.range.start, d.severity));
+        self.diagnostics
+            .sort_by_key(|d| (d.range.start, d.severity));
         self.rebuild_diag_prefix_max_end();
     }
 
@@ -1354,7 +1374,9 @@ impl TextEditorState {
         let above_content = self.rope.line_text(above_row).into_owned();
         let block_content_start = self.rope.line_byte_range(start_row).start;
         let block_content_end = self.rope.line_byte_range(end_row).end;
-        let block_text = self.rope.slice_to_string(block_content_start..block_content_end);
+        let block_text = self
+            .rope
+            .slice_to_string(block_content_start..block_content_end);
 
         let full_start = self.rope.line_byte_range(above_row).start;
         let full_end = self.rope.line_byte_range(end_row).end;
@@ -1477,8 +1499,11 @@ impl TextEditorState {
             .selections
             .iter()
             .map(|s| {
-                EditorSelection::new(rebase_offset(s.anchor, deltas), rebase_offset(s.head, deltas))
-                    .with_goal_x(s.goal_x)
+                EditorSelection::new(
+                    rebase_offset(s.anchor, deltas),
+                    rebase_offset(s.head, deltas),
+                )
+                .with_goal_x(s.goal_x)
             })
             .collect();
         SelectionSet::from_selections(mapped, self.selections.primary_index())
@@ -1498,21 +1523,25 @@ impl TextEditorState {
             let range = sel.range();
             let pt = self.rope.byte_to_point(range.start);
             let line = self.rope.line_text(pt.row);
-            let base_indent: String = line.chars().take_while(|c| *c == ' ' || *c == '\t').collect();
+            let base_indent: String = line
+                .chars()
+                .take_while(|c| *c == ' ' || *c == '\t')
+                .collect();
             let nl = self.detect_newline_at_row(pt.row);
 
             let before_trim = line[..pt.column.min(line.len())].trim_end();
-            let opens_indent = self.mode == EditorMode::Code
-                && before_trim.ends_with(['{', '(', '[', ':']);
+            let opens_indent =
+                self.mode == EditorMode::Code && before_trim.ends_with(['{', '(', '[', ':']);
 
             let next_byte = self.rope.byte_at(range.end);
-            let prev_byte = range.start.checked_sub(1).and_then(|i| self.rope.byte_at(i));
+            let prev_byte = range
+                .start
+                .checked_sub(1)
+                .and_then(|i| self.rope.byte_at(i));
             let between_pair = self.mode == EditorMode::Code
                 && matches!(
                     (prev_byte, next_byte),
-                    (Some(b'{'), Some(b'}'))
-                        | (Some(b'('), Some(b')'))
-                        | (Some(b'['), Some(b']'))
+                    (Some(b'{'), Some(b'}')) | (Some(b'('), Some(b')')) | (Some(b'['), Some(b']'))
                 );
 
             let (inserted, caret_offset_in_ins) = if between_pair {
@@ -1798,7 +1827,12 @@ impl TextEditorState {
         let new_caret = start + inserted.len();
         let mut deltas = SmallVec::new();
         deltas.push(EditDelta::new(start..caret, deleted, inserted));
-        self.apply_deltas(deltas, SelectionSet::caret(new_caret), EditKind::Command, cx);
+        self.apply_deltas(
+            deltas,
+            SelectionSet::caret(new_caret),
+            EditKind::Command,
+            cx,
+        );
         true
     }
 
@@ -1808,7 +1842,10 @@ impl TextEditorState {
         for sel in &self.selections {
             if sel.is_empty() {
                 let row = self.rope.byte_to_point(sel.head).row;
-                parts.push(self.rope.slice_to_string(self.rope.line_full_byte_range(row)));
+                parts.push(
+                    self.rope
+                        .slice_to_string(self.rope.line_full_byte_range(row)),
+                );
             } else {
                 parts.push(self.rope.slice_to_string(sel.range()));
             }
@@ -1836,7 +1873,12 @@ impl TextEditorState {
             let deleted = self.rope.slice_to_string(full.clone());
             let mut deltas = SmallVec::new();
             deltas.push(EditDelta::new(full.clone(), deleted, ""));
-            self.apply_deltas(deltas, SelectionSet::caret(full.start), EditKind::Delete, cx);
+            self.apply_deltas(
+                deltas,
+                SelectionSet::caret(full.start),
+                EditKind::Delete,
+                cx,
+            );
         } else {
             self.backspace(false, cx);
         }
@@ -1917,7 +1959,12 @@ impl TextEditorState {
 
     /// Move all cursors vertically by `delta_display_rows` (`Up`/`Down`/`PageUp`/`PageDown`),
     /// preserving sticky `goal_x` across short lines.
-    pub fn move_vertical(&mut self, delta_display_rows: isize, extend: bool, cx: &mut Context<Self>) {
+    pub fn move_vertical(
+        &mut self,
+        delta_display_rows: isize,
+        extend: bool,
+        cx: &mut Context<Self>,
+    ) {
         if delta_display_rows == 0 {
             return;
         }
@@ -2098,11 +2145,7 @@ impl TextEditorState {
     }
 
     /// Map a window `Point<Pixels>` to a buffer UTF-8 byte offset using shaped line metrics.
-    pub fn byte_offset_for_window_point(
-        &mut self,
-        point: Point<Pixels>,
-        window: &Window,
-    ) -> usize {
+    pub fn byte_offset_for_window_point(&mut self, point: Point<Pixels>, window: &Window) -> usize {
         let snap = self.layout_snapshot.get();
         let line_h = f32::from(snap.line_height).max(1.0);
         let rel_y = (f32::from(point.y - snap.text_area_bounds.origin.y) + self.scroll_y).max(0.0);
@@ -2196,8 +2239,7 @@ impl TextEditorState {
                     self.selections
                         .select_column_box(&self.rope, anchor_pt, head_pt);
                 } else {
-                    self.selections =
-                        SelectionSet::single(EditorSelection::new(anchor_byte, byte));
+                    self.selections = SelectionSet::single(EditorSelection::new(anchor_byte, byte));
                 }
             }
             DragMode::Word {
@@ -2261,8 +2303,7 @@ impl EntityInputHandler for TextEditorState {
     ) -> Option<String> {
         let b_start = self.rope.utf16_to_byte(range.start);
         let b_end = self.rope.utf16_to_byte(range.end).max(b_start);
-        *adjusted_range =
-            Some(self.rope.byte_to_utf16(b_start)..self.rope.byte_to_utf16(b_end));
+        *adjusted_range = Some(self.rope.byte_to_utf16(b_start)..self.rope.byte_to_utf16(b_end));
         Some(self.rope.slice_to_string(b_start..b_end))
     }
 
@@ -2406,7 +2447,10 @@ impl EntityInputHandler for TextEditorState {
         let seg_text = &line[seg_range.clone()];
         let shaped = shape_plain_segment(seg_text, snap.font_size, window);
 
-        let local_start = pt_start.column.saturating_sub(seg_range.start).min(seg_text.len());
+        let local_start = pt_start
+            .column
+            .saturating_sub(seg_range.start)
+            .min(seg_text.len());
         let x0 = if shaped.width() > px(0.0) {
             shaped.x_for_index(local_start)
         } else {
@@ -2415,7 +2459,10 @@ impl EntityInputHandler for TextEditorState {
 
         let pt_end = self.rope.byte_to_point(b_end);
         let x1 = if pt_end.row == pt_start.row && pt_end.column <= seg_range.end {
-            let local_end = pt_end.column.saturating_sub(seg_range.start).min(seg_text.len());
+            let local_end = pt_end
+                .column
+                .saturating_sub(seg_range.start)
+                .min(seg_text.len());
             if shaped.width() > px(0.0) {
                 shaped.x_for_index(local_end)
             } else {
@@ -2426,7 +2473,8 @@ impl EntityInputHandler for TextEditorState {
         };
 
         let screen_x = area.origin.x + px(6.0) + x0 - px(self.scroll_x);
-        let screen_y = area.origin.y + px(disp_row as f32 * f32::from(snap.line_height) - self.scroll_y);
+        let screen_y =
+            area.origin.y + px(disp_row as f32 * f32::from(snap.line_height) - self.scroll_y);
         let width = (x1 - x0).max(px(1.5));
         Some(Bounds::new(
             point(screen_x, screen_y),
@@ -2459,7 +2507,11 @@ impl EntityInputHandler for TextEditorState {
         cx.notify();
     }
 
-    fn text_length_utf16(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> Option<usize> {
+    fn text_length_utf16(
+        &mut self,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<usize> {
         Some(self.rope.summary().utf16_cu)
     }
 
@@ -2493,9 +2545,12 @@ impl EntityInputHandler for TextEditorState {
 fn shape_plain_segment(seg_text: &str, font_size: Pixels, window: &Window) -> gpui::ShapedLine {
     let style = window.text_style();
     let run = style.to_run(seg_text.len());
-    window
-        .text_system()
-        .shape_line(SharedString::from(seg_text.to_string()), font_size, &[run], None)
+    window.text_system().shape_line(
+        SharedString::from(seg_text.to_string()),
+        font_size,
+        &[run],
+        None,
+    )
 }
 
 fn str_utf16_to_byte(s: &str, u16_target: usize) -> usize {

@@ -82,8 +82,8 @@ mod types;
 pub use cleanup::{cleanup_input_state, cleanup_stale_input_states};
 use edit_state::EditState;
 pub use input_size::InputSize;
-use misc::{keystroke_to_char, register_active_input, unregister_active_input};
 pub use misc::{clear_all_input_states, input_state_count, is_input_editing};
+use misc::{keystroke_to_char, register_active_input, unregister_active_input};
 pub use types::{InputTheme, InputVariant};
 
 /// The current native text selection, expressed in Unicode scalar indices.
@@ -1472,10 +1472,7 @@ impl EntityInputHandler for InputEntity {
         let end_x = self.single_line_x_for_char(&text, end, window, cx);
         Some(Bounds {
             origin: gpui::point(origin_x + start_x, element_bounds.origin.y),
-            size: gpui::size(
-                (end_x - start_x).max(px(1.5)),
-                element_bounds.size.height,
-            ),
+            size: gpui::size((end_x - start_x).max(px(1.5)), element_bounds.size.height),
         })
     }
 
@@ -1678,7 +1675,10 @@ impl Render for InputEntity {
             props.border_color.unwrap_or(theme.border)
         };
 
-        let mut container = div().flex().flex_col().gap(crate::design::px_to_rems(design.spacing.grid_unit));
+        let mut container = div()
+            .flex()
+            .flex_col()
+            .gap(crate::design::px_to_rems(design.spacing.grid_unit));
 
         // Label
         if let Some(label) = &props.label {
@@ -1974,11 +1974,7 @@ pub struct InputEntity {
 
 impl Drop for InputEntity {
     fn drop(&mut self) {
-        unregister_active_input(
-            self.registered_window_id,
-            &self.props.id,
-            &self.edit_state,
-        );
+        unregister_active_input(self.registered_window_id, &self.props.id, &self.edit_state);
     }
 }
 
@@ -1999,8 +1995,7 @@ impl RenderOnce for Input {
                     cx.clear_accessible_entity(entity_id);
                 })
                 .detach();
-                let focus_handle = init_focus
-                    .unwrap_or_else(|| cx.focus_handle().tab_stop(true));
+                let focus_handle = init_focus.unwrap_or_else(|| cx.focus_handle().tab_stop(true));
                 InputEntity {
                     multiline_layout: None,
                     single_line_cache: None,

@@ -377,7 +377,9 @@ impl Select {
             .justify_between()
             .min_h(min_height)
             .px(if self.width.is_some() {
-                crate::design::px_to_rems((design.spacing.scaled_control_padding_x() * 0.5).max(design.spacing.grid_unit))
+                crate::design::px_to_rems(
+                    (design.spacing.scaled_control_padding_x() * 0.5).max(design.spacing.grid_unit),
+                )
             } else {
                 crate::design::control_padding_x_rems(&design)
             })

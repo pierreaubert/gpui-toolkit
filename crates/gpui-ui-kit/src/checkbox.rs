@@ -16,8 +16,8 @@ use gpui::prelude::{
     InteractiveElement, IntoElement, ParentElement, RenderOnce, StatefulInteractiveElement, Styled,
 };
 use gpui::{
-    App, Div, ElementId, FocusHandle, MouseButton, Pixels, Rgba, SharedString,
-    Stateful, Window, div, px,
+    App, Div, ElementId, FocusHandle, MouseButton, Pixels, Rgba, SharedString, Stateful, Window,
+    div, px,
 };
 use gpui_design::DesignSystem;
 use std::sync::Arc;

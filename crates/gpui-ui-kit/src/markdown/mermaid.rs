@@ -18,7 +18,9 @@ use crate::scene2d::{
     Scene2DTextAlign, Scene2DTransform, ScenePoint, SceneRect,
 };
 use gpui::prelude::{InteractiveElement, ParentElement, StatefulInteractiveElement, Styled};
-use gpui::{App, ClipboardItem, ElementId, FontWeight, MouseButton, Rgba, SharedString, Window, div, px};
+use gpui::{
+    App, ClipboardItem, ElementId, FontWeight, MouseButton, Rgba, SharedString, Window, div, px,
+};
 use rustc_hash::{FxHashMap, FxHashSet, FxHasher};
 use std::cell::RefCell;
 use std::collections::VecDeque;
@@ -102,7 +104,13 @@ impl MermaidPalette {
 }
 
 fn rgba_to_scene(c: Rgba) -> Scene2DColor {
-    let clamp = |v: f32| if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 };
+    let clamp = |v: f32| {
+        if v.is_finite() {
+            v.clamp(0.0, 1.0)
+        } else {
+            0.0
+        }
+    };
     Scene2DColor::rgba(clamp(c.r), clamp(c.g), clamp(c.b), clamp(c.a))
 }
 
@@ -259,9 +267,7 @@ const MAX_MERMAID_EDGES: usize = 8_192;
 pub fn parse_mermaid(source: &str) -> Result<MermaidDiagram, MermaidError> {
     if source.len() > MAX_MERMAID_SOURCE_BYTES {
         return Err(MermaidError {
-            message: format!(
-                "Mermaid diagram exceeds maximum of {MAX_MERMAID_SOURCE_BYTES} bytes"
-            ),
+            message: format!("Mermaid diagram exceeds maximum of {MAX_MERMAID_SOURCE_BYTES} bytes"),
         });
     }
     let cleaned = strip_comments_and_frontmatter(source);
@@ -280,9 +286,7 @@ pub fn parse_mermaid(source: &str) -> Result<MermaidDiagram, MermaidError> {
     let rest: Vec<&str> = lines.collect();
     if rest.len() > MAX_MERMAID_LINES {
         return Err(MermaidError {
-            message: format!(
-                "Mermaid diagram exceeds maximum of {MAX_MERMAID_LINES} lines"
-            ),
+            message: format!("Mermaid diagram exceeds maximum of {MAX_MERMAID_LINES} lines"),
         });
     }
 
@@ -327,8 +331,12 @@ pub fn build_mermaid_scene(
     palette: &MermaidPalette,
 ) -> Result<Scene2DScene, MermaidError> {
     let mut scene = match diagram {
-        MermaidDiagram::Flowchart(layout) => build_layered_graph_scene(layout, palette, "Flowchart"),
-        MermaidDiagram::State(layout) => build_layered_graph_scene(layout, palette, "State diagram"),
+        MermaidDiagram::Flowchart(layout) => {
+            build_layered_graph_scene(layout, palette, "Flowchart")
+        }
+        MermaidDiagram::State(layout) => {
+            build_layered_graph_scene(layout, palette, "State diagram")
+        }
         MermaidDiagram::Sequence(seq) => build_sequence_scene(seq, palette),
         MermaidDiagram::XyChart(xy) => build_xychart_scene(xy, palette),
     };
@@ -576,13 +584,19 @@ fn consume_node_token(s: &str) -> Option<((String, Option<(String, FlowNodeShape
     // Check multi-char delimiters first: `([ ... ])`, `(( ... ))`, `[[ ... ]]`, `{{ ... }}`
     if let Some((inner, tail)) = consume_wrapped(rest, "([", "])") {
         return Some((
-            (id, Some((clean_mermaid_label(inner), FlowNodeShape::Stadium))),
+            (
+                id,
+                Some((clean_mermaid_label(inner), FlowNodeShape::Stadium)),
+            ),
             tail,
         ));
     }
     if let Some((inner, tail)) = consume_wrapped(rest, "((", "))") {
         return Some((
-            (id, Some((clean_mermaid_label(inner), FlowNodeShape::Circle))),
+            (
+                id,
+                Some((clean_mermaid_label(inner), FlowNodeShape::Circle)),
+            ),
             tail,
         ));
     }
@@ -594,7 +608,10 @@ fn consume_node_token(s: &str) -> Option<((String, Option<(String, FlowNodeShape
     }
     if let Some((inner, tail)) = consume_wrapped(rest, "{{", "}}") {
         return Some((
-            (id, Some((clean_mermaid_label(inner), FlowNodeShape::Diamond))),
+            (
+                id,
+                Some((clean_mermaid_label(inner), FlowNodeShape::Diamond)),
+            ),
             tail,
         ));
     }
@@ -606,13 +623,19 @@ fn consume_node_token(s: &str) -> Option<((String, Option<(String, FlowNodeShape
     }
     if let Some((inner, tail)) = consume_wrapped(rest, "(", ")") {
         return Some((
-            (id, Some((clean_mermaid_label(inner), FlowNodeShape::Rounded))),
+            (
+                id,
+                Some((clean_mermaid_label(inner), FlowNodeShape::Rounded)),
+            ),
             tail,
         ));
     }
     if let Some((inner, tail)) = consume_wrapped(rest, "{", "}") {
         return Some((
-            (id, Some((clean_mermaid_label(inner), FlowNodeShape::Diamond))),
+            (
+                id,
+                Some((clean_mermaid_label(inner), FlowNodeShape::Diamond)),
+            ),
             tail,
         ));
     }
@@ -685,10 +708,7 @@ fn consume_pipe_label(s: &str) -> (Option<String>, &str) {
         && let Some(end) = after_pipe.find('|')
     {
         let label = clean_mermaid_label(&after_pipe[..end]);
-        return (
-            (!label.is_empty()).then_some(label),
-            &after_pipe[end + 1..],
-        );
+        return ((!label.is_empty()).then_some(label), &after_pipe[end + 1..]);
     }
     (None, s)
 }
@@ -920,7 +940,10 @@ fn layout_sugiyama(
     }
 
     let max_layer = layers.iter().copied().max().unwrap_or(0);
-    if matches!(direction, FlowDirection::BottomTop | FlowDirection::RightLeft) {
+    if matches!(
+        direction,
+        FlowDirection::BottomTop | FlowDirection::RightLeft
+    ) {
         for l in &mut layers {
             *l = max_layer - *l;
         }
@@ -953,7 +976,14 @@ fn layout_sugiyama(
             }
         } else {
             for l in (0..num_layers.saturating_sub(1)).rev() {
-                sort_by_barycenter(&mut layer_nodes[l], l + 1, &dag_in, &dag_out, &layers, &pos_in_layer);
+                sort_by_barycenter(
+                    &mut layer_nodes[l],
+                    l + 1,
+                    &dag_in,
+                    &dag_out,
+                    &layers,
+                    &pos_in_layer,
+                );
                 for (rank, &u) in layer_nodes[l].iter().enumerate() {
                     pos_in_layer[u] = rank;
                 }
@@ -985,7 +1015,10 @@ fn layout_sugiyama(
         n
     ];
 
-    let horizontal = matches!(direction, FlowDirection::LeftRight | FlowDirection::RightLeft);
+    let horizontal = matches!(
+        direction,
+        FlowDirection::LeftRight | FlowDirection::RightLeft
+    );
     let (total_w, total_h) = if horizontal {
         let layer_heights: Vec<f32> = layer_nodes
             .iter()
@@ -1481,11 +1514,10 @@ fn parse_xychart(lines: &[&str]) -> Result<XyChartDiagram, MermaidError> {
             continue;
         }
         let lower = stmt.to_ascii_lowercase();
-        if let Some(rest) = stmt.strip_prefix("title ").or_else(|| {
-            lower
-                .starts_with("title ")
-                .then(|| &stmt["title ".len()..])
-        }) {
+        if let Some(rest) = stmt
+            .strip_prefix("title ")
+            .or_else(|| lower.starts_with("title ").then(|| &stmt["title ".len()..]))
+        {
             title = Some(clean_mermaid_label(rest));
         } else if lower.starts_with("x-axis") {
             let rest = stmt["x-axis".len()..].trim();
@@ -2461,10 +2493,7 @@ fn build_xychart_scene(xy: &XyChartDiagram, palette: &MermaidPalette) -> Scene2D
                 Scene2DNodeKind::Path {
                     commands: cmds,
                     fill: None,
-                    stroke: Some(Scene2DStroke {
-                        width: 2.2,
-                        color,
-                    }),
+                    stroke: Some(Scene2DStroke { width: 2.2, color }),
                 },
             ));
         }

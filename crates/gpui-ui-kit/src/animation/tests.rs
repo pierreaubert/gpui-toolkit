@@ -146,7 +146,10 @@ fn test_spring_large_dt_analytical_stability() {
         (pos, vel) = stiff.step(pos, 100.0, vel, 0.25);
         assert!(pos.is_finite() && vel.is_finite());
     }
-    assert!((pos - 100.0).abs() < 1e-3, "expected convergence, got {pos}");
+    assert!(
+        (pos - 100.0).abs() < 1e-3,
+        "expected convergence, got {pos}"
+    );
     assert!(vel.abs() < 1e-3, "expected zero velocity, got {vel}");
 
     // Test critical and overdamped regimes via with_damping_ratio

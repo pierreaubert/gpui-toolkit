@@ -384,9 +384,8 @@ impl MarkdownStreamBuffer {
         toc.extend(tail_parsed.toc);
 
         let mut plain_text = self.sealed_plain_text.clone();
-        let mut block_plain_ranges = Vec::with_capacity(
-            self.sealed_plain_ranges.len() + (blocks.len() - sealed_blocks_len),
-        );
+        let mut block_plain_ranges =
+            Vec::with_capacity(self.sealed_plain_ranges.len() + (blocks.len() - sealed_blocks_len));
         block_plain_ranges.extend(self.sealed_plain_ranges.iter().cloned());
 
         for block in &blocks[sealed_blocks_len..] {
@@ -567,7 +566,10 @@ fn detect_opening_fence(trimmed: &str) -> Option<(u8, usize)> {
 
 fn is_closing_fence(trimmed: &str, fence_char: u8, min_len: usize) -> bool {
     let count = trimmed.bytes().take_while(|&b| b == fence_char).count();
-    count >= min_len && trimmed[count..].bytes().all(|b| b == b' ' || b == b'\t' || b == b'\r')
+    count >= min_len
+        && trimmed[count..]
+            .bytes()
+            .all(|b| b == b' ' || b == b'\t' || b == b'\r')
 }
 
 /// Toggle the `task_index`-th GFM task list item (`- [ ]` <-> `- [x]`) in `source`
@@ -621,7 +623,8 @@ pub fn toggle_markdown_task(source: &str, task_index: usize, checked: bool) -> S
             }
             seen_tasks += 1;
         } else {
-            in_list_context = is_any_list_item(line_no_nl) || (in_list_context && leading_spaces >= 2);
+            in_list_context =
+                is_any_list_item(line_no_nl) || (in_list_context && leading_spaces >= 2);
         }
 
         line_start += raw_line.len();
@@ -690,7 +693,7 @@ fn find_task_marker_in_line(line: &str) -> Option<usize> {
         {
             digits + 2
         } else {
-            return None
+            return None;
         }
     };
 

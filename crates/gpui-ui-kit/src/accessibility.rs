@@ -1783,8 +1783,8 @@ impl AccessibilityExt for App {
     }
 
     fn end_accessibility_frame(&mut self) {
-        let active = accessibility_write_shadow(self)
-            .is_some_and(|shadow| shadow.borrow().frame_active);
+        let active =
+            accessibility_write_shadow(self).is_some_and(|shadow| shadow.borrow().frame_active);
         if active {
             self.global_mut::<AccessibilityTree>().end_frame();
         }
@@ -1806,8 +1806,11 @@ impl AccessibilityExt for App {
     }
 
     fn register_accessible_for_entity(&mut self, entity_id: EntityId, node: AccessibilityNode) {
-        let needs = accessibility_write_shadow(self)
-            .is_some_and(|shadow| shadow.borrow().prepare_register_for_entity(entity_id, &node));
+        let needs = accessibility_write_shadow(self).is_some_and(|shadow| {
+            shadow
+                .borrow()
+                .prepare_register_for_entity(entity_id, &node)
+        });
         if needs {
             self.global_mut::<AccessibilityTree>()
                 .register_for_entity(entity_id, node);
@@ -2372,9 +2375,7 @@ mod tests {
         tree.register_for_entity(entity_frame, node("keep"));
         tree.end_frame();
         assert_eq!(
-            tree.entity_partitions
-                .get(&entity_frame)
-                .map(Vec::as_slice),
+            tree.entity_partitions.get(&entity_frame).map(Vec::as_slice),
             Some(&[ElementId::Name("keep".into())][..])
         );
 

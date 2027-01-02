@@ -1,11 +1,11 @@
 //! Main workflow canvas component
 
-mod draw;
 #[cfg(test)]
 mod drag_release_tests;
+mod draw;
+mod misc;
 #[cfg(test)]
 mod paste_center_tests;
-mod misc;
 mod types;
 mod workflow_canvas;
 

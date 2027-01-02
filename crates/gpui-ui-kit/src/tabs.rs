@@ -309,22 +309,21 @@ impl RenderOnce for Tabs {
             .unwrap_or_else(|| cx.focus_handle());
         let tab_count = self.items.len();
 
-        let entity: Entity<TabsEntity> =
-            window.use_keyed_state(id.clone(), cx, |_, cx| {
-                let entity_id = cx.entity_id();
-                cx.on_release(move |_, cx| {
-                    cx.clear_accessible_entity(entity_id);
-                })
-                .detach();
-                TabsEntity {
-                    props: Tabs::new(id.clone()),
-                    focus_handle: focus_handle.clone(),
-                    tab_count,
-                    hovered_tab: None,
-                    hovered_close: None,
-                    tab_ids: Vec::new(),
-                }
-            });
+        let entity: Entity<TabsEntity> = window.use_keyed_state(id.clone(), cx, |_, cx| {
+            let entity_id = cx.entity_id();
+            cx.on_release(move |_, cx| {
+                cx.clear_accessible_entity(entity_id);
+            })
+            .detach();
+            TabsEntity {
+                props: Tabs::new(id.clone()),
+                focus_handle: focus_handle.clone(),
+                tab_count,
+                hovered_tab: None,
+                hovered_close: None,
+                tab_ids: Vec::new(),
+            }
+        });
         entity.update(cx, |model, _cx| {
             model.tab_count = tab_count;
             model.tab_ids = self.items.iter().map(|tab| tab.id.clone()).collect();

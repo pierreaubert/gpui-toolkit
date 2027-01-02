@@ -70,8 +70,7 @@ impl MarkdownImagePolicy {
         }
         let is_remote = lower.starts_with("https://") || lower.starts_with("http://");
         let is_data_img = lower.starts_with("data:image/");
-        let has_other_scheme =
-            !is_remote && !is_data_img && lower.contains("://");
+        let has_other_scheme = !is_remote && !is_data_img && lower.contains("://");
 
         if has_other_scheme {
             return false;
@@ -437,9 +436,10 @@ impl RenderOnce for MarkdownView {
             props: root_props.clone(),
         });
 
-        let lightbox_state = window.use_keyed_state((self.id.clone(), "md-lightbox"), cx, |_, _| {
-            None::<ActiveLightboxImage>
-        });
+        let lightbox_state =
+            window.use_keyed_state((self.id.clone(), "md-lightbox"), cx, |_, _| {
+                None::<ActiveLightboxImage>
+            });
 
         let selection_state = self.selectable.then(|| {
             window.use_keyed_state((self.id.clone(), "md-selection"), cx, |_, _| {
@@ -459,10 +459,8 @@ impl RenderOnce for MarkdownView {
             let item_count = doc.blocks.len() + usize::from(!doc.footnotes.is_empty());
             let follow_tail = self.follow_tail;
             let source_len = doc.source_len;
-            let state_entity = window.use_keyed_state(
-                (self.id.clone(), "md-virt-list"),
-                cx,
-                |_, _| {
+            let state_entity =
+                window.use_keyed_state((self.id.clone(), "md-virt-list"), cx, |_, _| {
                     let align = if follow_tail {
                         ListAlignment::Bottom
                     } else {
@@ -474,8 +472,7 @@ impl RenderOnce for MarkdownView {
                         last_source_len: source_len,
                         user_scrolled_up: false,
                     }
-                },
-            );
+                });
             state_entity.update(cx, |tracker, _| {
                 if tracker.last_item_count != item_count {
                     tracker
@@ -494,9 +491,7 @@ impl RenderOnce for MarkdownView {
                     tracker.last_item_count = item_count;
                 } else if tracker.last_source_len != source_len && item_count > 0 {
                     // Active streaming tail block grew in height
-                    tracker
-                        .list_state
-                        .splice((item_count - 1)..item_count, 1);
+                    tracker.list_state.splice((item_count - 1)..item_count, 1);
                 }
                 tracker.last_source_len = source_len;
                 if follow_tail && !tracker.user_scrolled_up && item_count > 0 {
@@ -573,11 +568,10 @@ impl RenderOnce for MarkdownView {
 
         // Keyboard Copy (`Cmd/Ctrl+C`) and Select-All (`Cmd/Ctrl+A`) when selectable
         if self.selectable {
-            let focus_state = window.use_keyed_state(
-                (self.id.clone(), "md-doc-focus"),
-                cx,
-                |_, cx| cx.focus_handle().tab_stop(false),
-            );
+            let focus_state =
+                window.use_keyed_state((self.id.clone(), "md-doc-focus"), cx, |_, cx| {
+                    cx.focus_handle().tab_stop(false)
+                });
             let doc_focus = focus_state.read(cx).clone();
             let doc_for_keys = doc.clone();
             let sel_for_keys = selection_state.clone();
@@ -593,9 +587,7 @@ impl RenderOnce for MarkdownView {
                         "c" => {
                             let text_to_copy = sel_for_keys
                                 .as_ref()
-                                .and_then(|s| {
-                                    s.read(cx).selected_range(doc_for_keys.blocks.len())
-                                })
+                                .and_then(|s| s.read(cx).selected_range(doc_for_keys.blocks.len()))
                                 .map(|r| doc_for_keys.plain_text_for_blocks(r).to_string())
                                 .filter(|s| !s.is_empty())
                                 .unwrap_or_else(|| doc_for_keys.plain_text.clone());
@@ -772,22 +764,20 @@ fn render_toc_panel(
         let slug = entry.slug.clone();
         let jump = on_anchor_jump.clone();
         let item_id = indexed_md_id(root_id, "md-toc-item", idx);
-        nav = nav.child(
-            apply_native_accessibility(
-                div()
-                    .id(item_id)
-                    .pl(px(indent_px))
-                    .text_xs()
-                    .text_color(global_theme.accent)
-                    .cursor_pointer()
-                    .on_mouse_down(MouseButton::Left, move |_, window, cx| {
-                        jump(slug.as_ref(), window, cx);
-                    })
-                    .child(entry.title.clone()),
-                entry.title.clone(),
-                &AriaProps::with_role(AriaRole::Link),
-            ),
-        );
+        nav = nav.child(apply_native_accessibility(
+            div()
+                .id(item_id)
+                .pl(px(indent_px))
+                .text_xs()
+                .text_color(global_theme.accent)
+                .cursor_pointer()
+                .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                    jump(slug.as_ref(), window, cx);
+                })
+                .child(entry.title.clone()),
+            entry.title.clone(),
+            &AriaProps::with_role(AriaRole::Link),
+        ));
     }
 
     apply_native_accessibility(
@@ -932,11 +922,12 @@ fn render_md_block(
                     .unwrap_or("")
                     .to_ascii_lowercase();
                 if let Some(custom_fn) = env.custom_fences.get(&first_tok) {
-                    return div()
-                        .id(id)
-                        .w_full()
-                        .min_w_0()
-                        .child(custom_fn(code.as_ref(), &env.theme, window, cx));
+                    return div().id(id).w_full().min_w_0().child(custom_fn(
+                        code.as_ref(),
+                        &env.theme,
+                        window,
+                        cx,
+                    ));
                 }
             }
 
@@ -953,16 +944,15 @@ fn render_md_block(
                 cx,
             )
         }
-        MdBlock::MathBlock { latex, ast } => {
-            render_display_math(id, latex, ast, &env.theme, cx)
-        }
+        MdBlock::MathBlock { latex, ast } => render_display_math(id, latex, ast, &env.theme, cx),
         MdBlock::Mermaid { source, diagram } => {
             if let Some(custom_fn) = env.custom_fences.get("mermaid") {
-                return div()
-                    .id(id)
-                    .w_full()
-                    .min_w_0()
-                    .child(custom_fn(source.as_ref(), &env.theme, window, cx));
+                return div().id(id).w_full().min_w_0().child(custom_fn(
+                    source.as_ref(),
+                    &env.theme,
+                    window,
+                    cx,
+                ));
             }
             render_mermaid_block(
                 id,
@@ -998,17 +988,10 @@ fn render_md_block(
                 .min_w_0()
                 .flex()
                 .gap(px(env.design.spacing.control_gap))
-                .child(
-                    div()
-                        .w(px(3.0))
-                        .rounded(px(2.0))
-                        .bg(env.theme.quote),
-                )
+                .child(div().w(px(3.0)).rounded(px(2.0)).bg(env.theme.quote))
                 .child(col)
         }
-        MdBlock::Alert { kind, blocks } => {
-            render_alert_block(id, *kind, blocks, env, window, cx)
-        }
+        MdBlock::Alert { kind, blocks } => render_alert_block(id, *kind, blocks, env, window, cx),
         MdBlock::Table(table) => render_gfm_table(
             id,
             table,
@@ -1230,7 +1213,9 @@ fn render_image_block(
     let lb_state = env.lightbox_state.clone();
     let lb_src = url.clone();
     let lb_alt = label.clone();
-    let lb_cap = title.cloned().or_else(|| (!alt.is_empty()).then(|| alt.clone()));
+    let lb_cap = title
+        .cloned()
+        .or_else(|| (!alt.is_empty()).then(|| alt.clone()));
     let view_id = ElementId::from((id.clone(), "img-view"));
 
     let image_el = ImageView::new(view_id)
@@ -1252,7 +1237,13 @@ fn render_image_block(
         })
         .build_with_theme(&img_theme);
 
-    let mut figure = div().id(id).w_full().flex().flex_col().gap_1().child(image_el);
+    let mut figure = div()
+        .id(id)
+        .w_full()
+        .flex()
+        .flex_col()
+        .gap_1()
+        .child(image_el);
     if let Some(caption) = title {
         figure = figure.child(
             div()
@@ -1274,9 +1265,8 @@ fn render_details_block(
     window: &mut Window,
     cx: &mut App,
 ) -> Stateful<Div> {
-    let open_state = window.use_keyed_state((id.clone(), "details-open"), cx, |_, _| {
-        open_by_default
-    });
+    let open_state =
+        window.use_keyed_state((id.clone(), "details-open"), cx, |_, _| open_by_default);
     let is_open = *open_state.read(cx);
 
     let props = AriaProps::with_role(AriaRole::Group).state(AriaState::Expanded(is_open));

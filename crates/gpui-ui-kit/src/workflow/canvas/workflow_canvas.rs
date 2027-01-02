@@ -1000,7 +1000,11 @@ impl WorkflowCanvas {
     fn snapshot_inputs(
         &self,
         zoom: f32,
-    ) -> (Arc<[ConnectionRenderData]>, Arc<[(NodeId, ObstacleRect)]>, f32) {
+    ) -> (
+        Arc<[ConnectionRenderData]>,
+        Arc<[(NodeId, ObstacleRect)]>,
+        f32,
+    ) {
         let connections: Arc<[ConnectionRenderData]> = Arc::from(
             self.state
                 .graph
@@ -1565,11 +1569,26 @@ mod culling_tests {
     fn render_node_elements_frustum_culls_offscreen_nodes(cx: &mut TestAppContext) {
         let canvas = cx.new(WorkflowCanvas::new);
         canvas.update(cx, |canvas, _| {
-            canvas.add_node(WorkflowNodeData::new("Visible", Position::new(100.0, 100.0)));
-            canvas.add_node(WorkflowNodeData::new("EdgeOverlap", Position::new(-50.0, 50.0)));
-            canvas.add_node(WorkflowNodeData::new("FarLeft", Position::new(-5000.0, 100.0)));
-            canvas.add_node(WorkflowNodeData::new("FarRight", Position::new(5000.0, 100.0)));
-            canvas.add_node(WorkflowNodeData::new("FarBelow", Position::new(100.0, 5000.0)));
+            canvas.add_node(WorkflowNodeData::new(
+                "Visible",
+                Position::new(100.0, 100.0),
+            ));
+            canvas.add_node(WorkflowNodeData::new(
+                "EdgeOverlap",
+                Position::new(-50.0, 50.0),
+            ));
+            canvas.add_node(WorkflowNodeData::new(
+                "FarLeft",
+                Position::new(-5000.0, 100.0),
+            ));
+            canvas.add_node(WorkflowNodeData::new(
+                "FarRight",
+                Position::new(5000.0, 100.0),
+            ));
+            canvas.add_node(WorkflowNodeData::new(
+                "FarBelow",
+                Position::new(100.0, 5000.0),
+            ));
 
             let viewport = ViewportState {
                 offset: Position::new(0.0, 0.0),

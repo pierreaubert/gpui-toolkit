@@ -19,8 +19,8 @@ pub fn cleanup_stale_input_states<S: std::hash::BuildHasher>(
     retained_ids: &std::collections::HashSet<ElementId, S>,
 ) {
     ACTIVE_INPUTS.with(|inputs| {
-        inputs
-            .borrow_mut()
-            .retain(|(_, entry_id), weak| retained_ids.contains(entry_id) && weak.strong_count() > 0);
+        inputs.borrow_mut().retain(|(_, entry_id), weak| {
+            retained_ids.contains(entry_id) && weak.strong_count() > 0
+        });
     });
 }

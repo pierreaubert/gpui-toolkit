@@ -109,7 +109,10 @@ fn drag_has_moved_scoped(window_id: Option<WindowId>, element_key: &ElementId) -
     DRAG_MOVED_STATES.with(|states| states.borrow().contains(&key))
 }
 
-fn get_drag_state_scoped(window_id: Option<WindowId>, element_key: &ElementId) -> Option<DragState> {
+fn get_drag_state_scoped(
+    window_id: Option<WindowId>,
+    element_key: &ElementId,
+) -> Option<DragState> {
     let key = (window_id, element_key.clone());
     DRAG_STATES.with(|states| states.borrow().get(&key).copied())
 }
@@ -168,7 +171,10 @@ pub fn get_drag_state(element_key: &ElementId) -> Option<DragState> {
 }
 
 /// Get drag state for a window-scoped element (call on `mouse_move`)
-pub fn get_drag_state_for_window(window_id: WindowId, element_key: &ElementId) -> Option<DragState> {
+pub fn get_drag_state_for_window(
+    window_id: WindowId,
+    element_key: &ElementId,
+) -> Option<DragState> {
     get_drag_state_scoped(Some(window_id), element_key)
 }
 

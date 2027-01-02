@@ -19,9 +19,7 @@ use crate::theme::ThemeExt;
 use gpui::prelude::{
     InteractiveElement, IntoElement, ParentElement, RenderOnce, StatefulInteractiveElement, Styled,
 };
-use gpui::{
-    App, Div, ElementId, FontWeight, Rgba, SharedString, Stateful, Window, div, px,
-};
+use gpui::{App, Div, ElementId, FontWeight, Rgba, SharedString, Stateful, Window, div, px};
 use gpui_design::DesignSystem;
 use std::sync::Arc;
 
@@ -257,10 +255,9 @@ impl Notification {
                 .border_color(accent);
 
             if let Some(handler) = self.action_handler {
-                action_btn =
-                    action_btn.on_click(move |_event, window, cx| {
-                        handler(window, cx);
-                    });
+                action_btn = action_btn.on_click(move |_event, window, cx| {
+                    handler(window, cx);
+                });
             }
 
             action_btn = action_btn.child(label);
@@ -286,10 +283,9 @@ impl Notification {
                 );
 
             if let Some(handler) = self.on_dismiss {
-                dismiss_btn =
-                    dismiss_btn.on_click(move |_event, window, cx| {
-                        handler(window, cx);
-                    });
+                dismiss_btn = dismiss_btn.on_click(move |_event, window, cx| {
+                    handler(window, cx);
+                });
             }
             banner = banner.child(dismiss_btn);
         }

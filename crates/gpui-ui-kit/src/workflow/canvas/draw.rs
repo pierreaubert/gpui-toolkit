@@ -124,10 +124,7 @@ fn filter_corridor_obstacles(
     let max_y = from.y.max(to.y) + pad;
     obstacles
         .filter(|obs| {
-            obs.x + obs.w >= min_x
-                && obs.x <= max_x
-                && obs.y + obs.h >= min_y
-                && obs.y <= max_y
+            obs.x + obs.w >= min_x && obs.x <= max_x && obs.y + obs.h >= min_y && obs.y <= max_y
         })
         .collect()
 }
@@ -182,9 +179,7 @@ fn cached_connection_path(
     margin: f32,
     tolerance: f32,
 ) -> Arc<[Position]> {
-    Arc::clone(
-        cached_connection_path_with_bounds(from, to, obstacles, margin, tolerance).path(),
-    )
+    Arc::clone(cached_connection_path_with_bounds(from, to, obstacles, margin, tolerance).path())
 }
 
 /// Draw a connection line whose endpoints and obstacles are in world/canvas coordinates,
@@ -221,10 +216,7 @@ pub(super) fn draw_connection(
         from.x + nx * world_port_radius,
         from.y + ny * world_port_radius,
     );
-    let shortened_to = Position::new(
-        to.x - nx * world_port_radius,
-        to.y - ny * world_port_radius,
-    );
+    let shortened_to = Position::new(to.x - nx * world_port_radius, to.y - ny * world_port_radius);
 
     let world_tolerance = CONNECTION_FLATTEN_TOLERANCE / viewport.zoom.max(0.25);
     let path_points = cached_connection_path(

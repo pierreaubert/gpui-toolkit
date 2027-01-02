@@ -104,13 +104,8 @@ fn paste_centers_on_real_canvas_center(cx: &mut TestAppContext) {
     vcx.simulate_keystrokes("cmd-v");
 
     let (count, center) = canvas.update(cx, |canvas, _| {
-        let pasted = canvas
-            .graph()
-            .nodes
-            .values()
-            .find(|n| n.id != original_id);
-        let center =
-            pasted.map(|n| (n.position.x + n.width / 2.0, n.position.y + n.height / 2.0));
+        let pasted = canvas.graph().nodes.values().find(|n| n.id != original_id);
+        let center = pasted.map(|n| (n.position.x + n.width / 2.0, n.position.y + n.height / 2.0));
         let count = canvas.graph().nodes.len();
         (count, center)
     });

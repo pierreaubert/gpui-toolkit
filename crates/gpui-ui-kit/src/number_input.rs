@@ -43,8 +43,8 @@ use gpui::prelude::{
     StatefulInteractiveElement, Styled,
 };
 use gpui::{
-    AnyElement, App, Bounds, ClipboardItem, Context, DispatchPhase, Element, ElementId,
-    Entity, FocusHandle, FontWeight, GlobalElementId, InspectorElementId, KeyDownEvent, LayoutId,
+    AnyElement, App, Bounds, ClipboardItem, Context, DispatchPhase, Element, ElementId, Entity,
+    FocusHandle, FontWeight, GlobalElementId, InspectorElementId, KeyDownEvent, LayoutId,
     MouseButton, MouseDownEvent, MouseUpEvent, Pixels, Render, ScrollDelta, ScrollWheelEvent,
     SharedString, Subscription, Window, WindowId, div, px,
 };
@@ -58,8 +58,8 @@ mod number_edit_state;
 mod number_input_size;
 mod types;
 
-use misc::{keystroke_to_char, register_active_number_input, unregister_active_number_input};
 pub use misc::{cleanup_number_input_state, is_number_input_editing};
+use misc::{keystroke_to_char, register_active_number_input, unregister_active_number_input};
 use number_edit_state::NumberEditState;
 pub use number_input_size::NumberInputSize;
 pub use types::NumberInputTheme;
@@ -709,7 +709,10 @@ impl Render for NumberInputEntity {
         let value_debug_id = value_id.to_string();
         let inc_debug_id = inc_id.to_string();
 
-        let mut container = div().flex().flex_col().gap(crate::design::px_to_rems(design.spacing.grid_unit));
+        let mut container = div()
+            .flex()
+            .flex_col()
+            .gap(crate::design::px_to_rems(design.spacing.grid_unit));
 
         // Label (cached in the entity, updated only when the prop changes)
         if let Some(label) = &self.label {
@@ -921,11 +924,7 @@ pub struct NumberInputEntity {
 
 impl Drop for NumberInputEntity {
     fn drop(&mut self) {
-        unregister_active_number_input(
-            self.registered_window_id,
-            &self.props.id,
-            &self.edit_state,
-        );
+        unregister_active_number_input(self.registered_window_id, &self.props.id, &self.edit_state);
     }
 }
 
@@ -980,8 +979,7 @@ impl Element for NumberInputElement {
         window: &mut Window,
         cx: &mut App,
     ) {
-        if self.focus_handle.is_focused(window)
-            || self.entity.read(cx).edit_state.borrow().editing
+        if self.focus_handle.is_focused(window) || self.entity.read(cx).edit_state.borrow().editing
         {
             let entity = self.entity.clone();
             let focus_handle = self.focus_handle.clone();

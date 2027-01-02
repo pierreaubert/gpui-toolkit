@@ -95,7 +95,7 @@ impl BarChart {
         crate::resolved_chart_element_id(
             self.id.as_ref(),
             self.caller,
-            self.title.as_deref(),
+            self.title.as_deref().or(self.label.as_deref()),
             "px-bars",
             0,
         )
@@ -782,6 +782,17 @@ impl BarChart {
         }
 
         let is_horizontal = self.orientation == BarOrientation::Horizontal;
+        let val_axis_len = if is_horizontal {
+            plot_width
+        } else {
+            plot_height
+        };
+        let auto_ticks = ((val_axis_len / 24.0).floor() as usize).clamp(3, 8);
+        if is_horizontal {
+            x_axis_config = x_axis_config.with_ticks(auto_ticks);
+        } else {
+            y_axis_config = y_axis_config.with_ticks(auto_ticks);
+        }
         let cat_axis_len = if is_horizontal {
             plot_height
         } else {
@@ -815,7 +826,7 @@ impl BarChart {
         let bars_elem_id = crate::resolved_chart_element_id(
             self.id.as_ref(),
             self.caller,
-            self.title.as_deref(),
+            self.title.as_deref().or(self.label.as_deref()),
             "px-bars",
             0,
         );
@@ -1627,6 +1638,21 @@ mod tests {
                 field: "categories"
             })
         ));
+    }
+
+    #[test]
+    fn bar_helper_call_site_uses_label_or_explicit_id_to_avoid_vello_collision() {
+        fn make_hist(label: &str) -> BarChart {
+            bar(&["0-0.5", "0.5-1"], &[10.0, 5.0]).label(label)
+        }
+        let on = make_hist("ON Original");
+        let lw = make_hist("LW Original");
+        let er = make_hist("ER Original");
+        let sp = make_hist("SP Original");
+        assert_ne!(on.resolved_vello_id(), lw.resolved_vello_id());
+        assert_ne!(lw.resolved_vello_id(), er.resolved_vello_id());
+        assert_ne!(er.resolved_vello_id(), sp.resolved_vello_id());
+        assert_eq!(on.resolved_vello_id(), make_hist("ON Original").resolved_vello_id());
     }
 
     #[test]

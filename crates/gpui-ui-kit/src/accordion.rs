@@ -200,11 +200,7 @@ impl Accordion {
     }
 
     /// Build into element with explicit theme and design system
-    pub fn build_with_theme_and_design(
-        self,
-        theme: &AccordionTheme,
-        design: &DesignSystem,
-    ) -> Div {
+    pub fn build_with_theme_and_design(self, theme: &AccordionTheme, design: &DesignSystem) -> Div {
         // Use self.theme if provided, otherwise clone the passed theme
         let theme = self.theme.unwrap_or_else(|| theme.clone());
 
@@ -778,11 +774,10 @@ impl RenderOnce for Accordion {
         // and Enter/Space can toggle them across re-renders.
         let mut this = self;
         let ids: Vec<SharedString> = this.items.iter().map(|item| item.id.clone()).collect();
-        let focus_map = window.use_keyed_state(
-            ElementId::Name("accordion-focus".into()),
-            cx,
-            |_, _| FxHashMap::<SharedString, FocusHandle>::default(),
-        );
+        let focus_map =
+            window.use_keyed_state(ElementId::Name("accordion-focus".into()), cx, |_, _| {
+                FxHashMap::<SharedString, FocusHandle>::default()
+            });
         focus_map.update(cx, |map, cx| {
             for id in ids {
                 let handle = map

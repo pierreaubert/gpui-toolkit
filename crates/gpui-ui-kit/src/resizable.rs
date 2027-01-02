@@ -629,9 +629,7 @@ mod tests {
     /// release occurs off-window) must not cause resizing on plain hover.
     /// Pins the `pressed_button` guard on the move path.
     #[gpui::test]
-    fn hover_without_pressed_button_does_not_resize_after_stuck_drag(
-        cx: &mut TestAppContext,
-    ) {
+    fn hover_without_pressed_button_does_not_resize_after_stuck_drag(cx: &mut TestAppContext) {
         let resize_calls = Rc::new(Cell::new(0usize));
         let last_width = Rc::new(Cell::new(None));
         let counter = resize_calls.clone();
@@ -670,9 +668,7 @@ mod tests {
     /// outside. The drag state must be cleared and a later move must not
     /// resize. Pins `on_mouse_up_out` and the user-visible symptom.
     #[gpui::test]
-    fn release_outside_panel_clears_drag_state_and_stops_hover_resize(
-        cx: &mut TestAppContext,
-    ) {
+    fn release_outside_panel_clears_drag_state_and_stops_hover_resize(cx: &mut TestAppContext) {
         let resize_calls = Rc::new(Cell::new(0usize));
         let last_width = Rc::new(Cell::new(None));
         let counter = resize_calls.clone();

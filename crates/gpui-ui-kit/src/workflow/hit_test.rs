@@ -225,10 +225,9 @@ impl HitTester {
                 continue;
             }
             let path_points = entry.path();
-            if path_points
-                .windows(2)
-                .any(|seg| point_to_segment_distance(&world_point, &seg[0], &seg[1]) <= world_hit_tol)
-            {
+            if path_points.windows(2).any(|seg| {
+                point_to_segment_distance(&world_point, &seg[0], &seg[1]) <= world_hit_tol
+            }) {
                 return HitTestResult::Connection(conn.id);
             }
         }
@@ -597,7 +596,8 @@ mod tests {
         // Shared cache: repeated lookups return the identical entry whose
         // stored box contains the detour and rejects far-away points.
         let first = cached_connection_path_with_bounds(from, to, [obstacle].into_iter(), 15.0, 2.0);
-        let second = cached_connection_path_with_bounds(from, to, [obstacle].into_iter(), 15.0, 2.0);
+        let second =
+            cached_connection_path_with_bounds(from, to, [obstacle].into_iter(), 15.0, 2.0);
         assert!(Arc::ptr_eq(&first, &second));
         assert!(first.contains_with_pad(detour.x, detour.y, 5.0));
         assert!(!first.contains_with_pad(-500.0, -500.0, 5.0));

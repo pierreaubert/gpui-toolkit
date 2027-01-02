@@ -567,14 +567,12 @@ impl RenderOnce for InlineRunsView {
             });
 
         let click_handlers = self.handlers;
-        container.child(
-            InteractiveText::new((self.id, "text"), text).on_click(
-                ranges,
-                move |index, window, cx| {
-                    click_handlers.activate(&urls[index], window, cx);
-                },
-            ),
-        )
+        container.child(InteractiveText::new((self.id, "text"), text).on_click(
+            ranges,
+            move |index, window, cx| {
+                click_handlers.activate(&urls[index], window, cx);
+            },
+        ))
     }
 }
 

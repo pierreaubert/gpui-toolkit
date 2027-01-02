@@ -3149,6 +3149,7 @@ impl ComponentLab {
         let scoped = |name: &str| lab_id(&[name, scope]);
         match story_id {
             "ui-kit.accordion-component" => Accordion::new()
+                .aria_label("Accordion showcase")
                 .items(vec![
                     AccordionItem::new("one", label).content(Text::new("Expanded content")),
                     AccordionItem::new("two", "Details").content(Text::new("Second panel")),

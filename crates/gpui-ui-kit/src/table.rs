@@ -430,7 +430,8 @@ impl<T: 'static> Table<T> {
                 .on_mouse_move(move |event, window, cx| {
                     let active = resize_for_move.read(cx).active.clone();
                     if let Some((col_id, start_x, initial_width, min_width)) = active {
-                        let new_width = (initial_width + (event.position.x - start_x)).max(min_width);
+                        let new_width =
+                            (initial_width + (event.position.x - start_x)).max(min_width);
                         on_resize_for_move(&col_id, new_width, window, cx);
                     }
                 })

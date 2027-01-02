@@ -898,7 +898,8 @@ fn lex_code_line(
                 }
                 SyntaxLanguage::Rust => {
                     if i + 1 < len
-                        && (bytes[i + 1] == b'[' || (bytes[i + 1] == b'!' && bytes.get(i + 2) == Some(&b'[')))
+                        && (bytes[i + 1] == b'['
+                            || (bytes[i + 1] == b'!' && bytes.get(i + 2) == Some(&b'[')))
                     {
                         let start = i;
                         let mut bracket_depth = 0usize;
@@ -1037,7 +1038,11 @@ fn lex_code_line(
         }
 
         // JS/TS template literal `...`
-        if matches!(lang, SyntaxLanguage::JavaScript | SyntaxLanguage::TypeScript) && b == b'`' {
+        if matches!(
+            lang,
+            SyntaxLanguage::JavaScript | SyntaxLanguage::TypeScript
+        ) && b == b'`'
+        {
             let start = i;
             i += 1;
             let mut closed = false;
@@ -1180,10 +1185,7 @@ fn lex_code_line(
                 while i < len && (bytes[i].is_ascii_digit() || bytes[i] == b'_') {
                     i += 1;
                 }
-                if i < len
-                    && bytes[i] == b'.'
-                    && bytes.get(i + 1).is_none_or(u8::is_ascii_digit)
-                {
+                if i < len && bytes[i] == b'.' && bytes.get(i + 1).is_none_or(u8::is_ascii_digit) {
                     i += 1;
                     while i < len && (bytes[i].is_ascii_digit() || bytes[i] == b'_') {
                         i += 1;
@@ -1216,8 +1218,10 @@ fn lex_code_line(
                 let ch = line[i..].chars().next().unwrap_or('\0');
                 if ch.is_alphanumeric()
                     || ch == '_'
-                    || (matches!(lang, SyntaxLanguage::Toml | SyntaxLanguage::Yaml | SyntaxLanguage::Css)
-                        && ch == '-')
+                    || (matches!(
+                        lang,
+                        SyntaxLanguage::Toml | SyntaxLanguage::Yaml | SyntaxLanguage::Css
+                    ) && ch == '-')
                 {
                     i += ch.len_utf8();
                 } else {
@@ -1258,7 +1262,12 @@ fn lex_code_line(
                 (lang, ident),
                 (SyntaxLanguage::Rust | SyntaxLanguage::Wgsl, "fn")
                     | (SyntaxLanguage::Python, "def")
-                    | (SyntaxLanguage::JavaScript | SyntaxLanguage::TypeScript | SyntaxLanguage::Shell, "function")
+                    | (
+                        SyntaxLanguage::JavaScript
+                            | SyntaxLanguage::TypeScript
+                            | SyntaxLanguage::Shell,
+                        "function"
+                    )
             );
             push_span(&mut spans, start..i, tok);
             continue;
@@ -1267,8 +1276,19 @@ fn lex_code_line(
         // Operators vs Punctuation
         if matches!(
             b,
-            b'+' | b'-' | b'*' | b'/' | b'%' | b'=' | b'!' | b'<' | b'>' | b'&' | b'|' | b'^'
-                | b'~' | b'?'
+            b'+' | b'-'
+                | b'*'
+                | b'/'
+                | b'%'
+                | b'='
+                | b'!'
+                | b'<'
+                | b'>'
+                | b'&'
+                | b'|'
+                | b'^'
+                | b'~'
+                | b'?'
         ) {
             let start = i;
             while i < len
@@ -1337,11 +1357,7 @@ fn classify_identifier(
         return HighlightToken::Constant;
     }
     // UpperCamelCase type heuristic
-    if ident
-        .bytes()
-        .next()
-        .is_some_and(|b| b.is_ascii_uppercase())
-    {
+    if ident.bytes().next().is_some_and(|b| b.is_ascii_uppercase()) {
         return HighlightToken::Type;
     }
     HighlightToken::Plain
@@ -1349,13 +1365,25 @@ fn classify_identifier(
 
 fn is_constant_keyword(lang: SyntaxLanguage, ident: &str) -> bool {
     match lang {
-        SyntaxLanguage::Sql => ident.eq_ignore_ascii_case("true")
-            || ident.eq_ignore_ascii_case("false")
-            || ident.eq_ignore_ascii_case("null"),
+        SyntaxLanguage::Sql => {
+            ident.eq_ignore_ascii_case("true")
+                || ident.eq_ignore_ascii_case("false")
+                || ident.eq_ignore_ascii_case("null")
+        }
         SyntaxLanguage::Python => matches!(ident, "True" | "False" | "None"),
         _ => matches!(
             ident,
-            "true" | "false" | "null" | "nullptr" | "undefined" | "NaN" | "Infinity" | "None" | "Some" | "Ok" | "Err"
+            "true"
+                | "false"
+                | "null"
+                | "nullptr"
+                | "undefined"
+                | "NaN"
+                | "Infinity"
+                | "None"
+                | "Some"
+                | "Ok"
+                | "Err"
         ),
     }
 }
@@ -1364,29 +1392,92 @@ fn is_control_keyword(lang: SyntaxLanguage, ident: &str) -> bool {
     match lang {
         SyntaxLanguage::Rust => matches!(
             ident,
-            "if" | "else" | "match" | "for" | "while" | "loop" | "break" | "continue" | "return"
-                | "await" | "yield" | "try"
+            "if" | "else"
+                | "match"
+                | "for"
+                | "while"
+                | "loop"
+                | "break"
+                | "continue"
+                | "return"
+                | "await"
+                | "yield"
+                | "try"
         ),
         SyntaxLanguage::Python => matches!(
             ident,
-            "if" | "elif" | "else" | "match" | "case" | "for" | "while" | "break" | "continue"
-                | "return" | "yield" | "raise" | "try" | "except" | "finally" | "with" | "await"
-                | "pass" | "assert"
+            "if" | "elif"
+                | "else"
+                | "match"
+                | "case"
+                | "for"
+                | "while"
+                | "break"
+                | "continue"
+                | "return"
+                | "yield"
+                | "raise"
+                | "try"
+                | "except"
+                | "finally"
+                | "with"
+                | "await"
+                | "pass"
+                | "assert"
         ),
         SyntaxLanguage::JavaScript | SyntaxLanguage::TypeScript => matches!(
             ident,
-            "if" | "else" | "switch" | "case" | "default" | "for" | "while" | "do" | "break"
-                | "continue" | "return" | "throw" | "try" | "catch" | "finally" | "await" | "yield"
+            "if" | "else"
+                | "switch"
+                | "case"
+                | "default"
+                | "for"
+                | "while"
+                | "do"
+                | "break"
+                | "continue"
+                | "return"
+                | "throw"
+                | "try"
+                | "catch"
+                | "finally"
+                | "await"
+                | "yield"
         ),
         SyntaxLanguage::Wgsl | SyntaxLanguage::Cpp => matches!(
             ident,
-            "if" | "else" | "switch" | "case" | "default" | "for" | "while" | "do" | "break"
-                | "continue" | "return" | "discard" | "goto" | "co_await" | "co_return" | "co_yield"
+            "if" | "else"
+                | "switch"
+                | "case"
+                | "default"
+                | "for"
+                | "while"
+                | "do"
+                | "break"
+                | "continue"
+                | "return"
+                | "discard"
+                | "goto"
+                | "co_await"
+                | "co_return"
+                | "co_yield"
         ),
         SyntaxLanguage::Shell => matches!(
             ident,
-            "if" | "then" | "elif" | "else" | "fi" | "case" | "esac" | "for" | "while" | "until"
-                | "do" | "done" | "in" | "return" | "exit"
+            "if" | "then"
+                | "elif"
+                | "else"
+                | "fi"
+                | "case"
+                | "esac"
+                | "for"
+                | "while"
+                | "until"
+                | "do"
+                | "done"
+                | "in"
+                | "return"
+                | "exit"
         ),
         SyntaxLanguage::Sql => {
             matches!(
@@ -1402,40 +1493,145 @@ fn is_declaration_keyword(lang: SyntaxLanguage, ident: &str) -> bool {
     match lang {
         SyntaxLanguage::Rust => matches!(
             ident,
-            "fn" | "let" | "mut" | "const" | "static" | "struct" | "enum" | "trait" | "impl"
-                | "type" | "mod" | "use" | "pub" | "crate" | "where" | "async" | "unsafe"
-                | "extern" | "ref" | "move" | "dyn" | "as" | "in"
+            "fn" | "let"
+                | "mut"
+                | "const"
+                | "static"
+                | "struct"
+                | "enum"
+                | "trait"
+                | "impl"
+                | "type"
+                | "mod"
+                | "use"
+                | "pub"
+                | "crate"
+                | "where"
+                | "async"
+                | "unsafe"
+                | "extern"
+                | "ref"
+                | "move"
+                | "dyn"
+                | "as"
+                | "in"
         ),
         SyntaxLanguage::Python => matches!(
             ident,
-            "def" | "class" | "async" | "lambda" | "import" | "from" | "as" | "global"
-                | "nonlocal" | "del" | "in" | "is" | "and" | "or" | "not"
+            "def"
+                | "class"
+                | "async"
+                | "lambda"
+                | "import"
+                | "from"
+                | "as"
+                | "global"
+                | "nonlocal"
+                | "del"
+                | "in"
+                | "is"
+                | "and"
+                | "or"
+                | "not"
         ),
         SyntaxLanguage::JavaScript | SyntaxLanguage::TypeScript => matches!(
             ident,
-            "function" | "const" | "let" | "var" | "class" | "extends" | "implements"
-                | "interface" | "type" | "enum" | "namespace" | "import" | "export" | "from"
-                | "as" | "async" | "new" | "typeof" | "instanceof" | "keyof" | "readonly"
-                | "public" | "private" | "protected" | "static" | "get" | "set" | "in" | "of"
+            "function"
+                | "const"
+                | "let"
+                | "var"
+                | "class"
+                | "extends"
+                | "implements"
+                | "interface"
+                | "type"
+                | "enum"
+                | "namespace"
+                | "import"
+                | "export"
+                | "from"
+                | "as"
+                | "async"
+                | "new"
+                | "typeof"
+                | "instanceof"
+                | "keyof"
+                | "readonly"
+                | "public"
+                | "private"
+                | "protected"
+                | "static"
+                | "get"
+                | "set"
+                | "in"
+                | "of"
         ),
         SyntaxLanguage::Wgsl => matches!(
             ident,
-            "fn" | "let" | "var" | "const" | "override" | "struct" | "alias" | "enable"
-                | "Uniform" | "storage" | "uniform" | "workgroup" | "private" | "function"
-                | "read" | "write" | "read_write"
+            "fn" | "let"
+                | "var"
+                | "const"
+                | "override"
+                | "struct"
+                | "alias"
+                | "enable"
+                | "Uniform"
+                | "storage"
+                | "uniform"
+                | "workgroup"
+                | "private"
+                | "function"
+                | "read"
+                | "write"
+                | "read_write"
         ),
         SyntaxLanguage::Cpp => matches!(
             ident,
-            "auto" | "const" | "constexpr" | "consteval" | "static" | "extern" | "inline"
-                | "virtual" | "override" | "final" | "struct" | "class" | "enum" | "union"
-                | "namespace" | "using" | "typedef" | "template" | "typename" | "concept"
-                | "requires" | "public" | "private" | "protected" | "friend" | "new" | "delete"
-                | "sizeof" | "alignof" | "noexcept" | "operator" | "explicit" | "mutable"
+            "auto"
+                | "const"
+                | "constexpr"
+                | "consteval"
+                | "static"
+                | "extern"
+                | "inline"
+                | "virtual"
+                | "override"
+                | "final"
+                | "struct"
+                | "class"
+                | "enum"
+                | "union"
+                | "namespace"
+                | "using"
+                | "typedef"
+                | "template"
+                | "typename"
+                | "concept"
+                | "requires"
+                | "public"
+                | "private"
+                | "protected"
+                | "friend"
+                | "new"
+                | "delete"
+                | "sizeof"
+                | "alignof"
+                | "noexcept"
+                | "operator"
+                | "explicit"
+                | "mutable"
         ),
         SyntaxLanguage::Shell => matches!(
             ident,
-            "function" | "local" | "export" | "readonly" | "declare" | "typeset" | "source"
-                | "unset" | "set"
+            "function"
+                | "local"
+                | "export"
+                | "readonly"
+                | "declare"
+                | "typeset"
+                | "source"
+                | "unset"
+                | "set"
         ),
         SyntaxLanguage::Sql => matches!(
             ident.to_ascii_uppercase().as_str(),
@@ -1496,13 +1692,35 @@ fn is_builtin_type(lang: SyntaxLanguage, ident: &str) -> bool {
     match lang {
         SyntaxLanguage::Rust => matches!(
             ident,
-            "u8" | "u16" | "u32" | "u64" | "u128" | "usize" | "i8" | "i16" | "i32" | "i64"
-                | "i128" | "isize" | "f32" | "f64" | "bool" | "char" | "str"
+            "u8" | "u16"
+                | "u32"
+                | "u64"
+                | "u128"
+                | "usize"
+                | "i8"
+                | "i16"
+                | "i32"
+                | "i64"
+                | "i128"
+                | "isize"
+                | "f32"
+                | "f64"
+                | "bool"
+                | "char"
+                | "str"
         ),
         SyntaxLanguage::TypeScript => matches!(
             ident,
-            "string" | "number" | "boolean" | "bigint" | "symbol" | "any" | "unknown" | "never"
-                | "void" | "object"
+            "string"
+                | "number"
+                | "boolean"
+                | "bigint"
+                | "symbol"
+                | "any"
+                | "unknown"
+                | "never"
+                | "void"
+                | "object"
         ),
         SyntaxLanguage::Python => matches!(
             ident,
@@ -1510,16 +1728,59 @@ fn is_builtin_type(lang: SyntaxLanguage, ident: &str) -> bool {
         ),
         SyntaxLanguage::Wgsl => matches!(
             ident,
-            "f16" | "f32" | "i32" | "u32" | "bool" | "vec2" | "vec3" | "vec4" | "vec2f" | "vec3f"
-                | "vec4f" | "vec2u" | "vec3u" | "vec4u" | "vec2i" | "vec3i" | "vec4i" | "mat2x2"
-                | "mat3x3" | "mat4x4" | "mat3x3f" | "mat4x4f" | "array" | "atomic" | "ptr"
-                | "sampler" | "texture_2d" | "texture_3d" | "texture_storage_2d"
+            "f16"
+                | "f32"
+                | "i32"
+                | "u32"
+                | "bool"
+                | "vec2"
+                | "vec3"
+                | "vec4"
+                | "vec2f"
+                | "vec3f"
+                | "vec4f"
+                | "vec2u"
+                | "vec3u"
+                | "vec4u"
+                | "vec2i"
+                | "vec3i"
+                | "vec4i"
+                | "mat2x2"
+                | "mat3x3"
+                | "mat4x4"
+                | "mat3x3f"
+                | "mat4x4f"
+                | "array"
+                | "atomic"
+                | "ptr"
+                | "sampler"
+                | "texture_2d"
+                | "texture_3d"
+                | "texture_storage_2d"
         ),
         SyntaxLanguage::Cpp => matches!(
             ident,
-            "void" | "bool" | "char" | "short" | "int" | "long" | "float" | "double" | "signed"
-                | "unsigned" | "size_t" | "ssize_t" | "int8_t" | "int16_t" | "int32_t" | "int64_t"
-                | "uint8_t" | "uint16_t" | "uint32_t" | "uint64_t" | "uintptr_t"
+            "void"
+                | "bool"
+                | "char"
+                | "short"
+                | "int"
+                | "long"
+                | "float"
+                | "double"
+                | "signed"
+                | "unsigned"
+                | "size_t"
+                | "ssize_t"
+                | "int8_t"
+                | "int16_t"
+                | "int32_t"
+                | "int64_t"
+                | "uint8_t"
+                | "uint16_t"
+                | "uint32_t"
+                | "uint64_t"
+                | "uintptr_t"
         ),
         _ => false,
     }
@@ -1543,9 +1804,15 @@ mod tests {
 
     #[test]
     fn language_detection_covers_fences_and_extensions() {
-        assert_eq!(SyntaxLanguage::from_fence("rust,no_run"), SyntaxLanguage::Rust);
+        assert_eq!(
+            SyntaxLanguage::from_fence("rust,no_run"),
+            SyntaxLanguage::Rust
+        );
         assert_eq!(SyntaxLanguage::from_fence("py"), SyntaxLanguage::Python);
-        assert_eq!(SyntaxLanguage::from_extension(".tsx"), SyntaxLanguage::TypeScript);
+        assert_eq!(
+            SyntaxLanguage::from_extension(".tsx"),
+            SyntaxLanguage::TypeScript
+        );
         assert_eq!(SyntaxLanguage::from_extension("wgsl"), SyntaxLanguage::Wgsl);
         assert_eq!(SyntaxLanguage::Rust.line_comment_prefix(), Some("//"));
     }

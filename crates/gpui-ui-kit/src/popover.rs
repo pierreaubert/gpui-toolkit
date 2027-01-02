@@ -285,10 +285,7 @@ impl RenderOnce for Popover {
     fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
         cx.register_accessible(AccessibilityNode {
             element_id: self.id.clone(),
-            label: self
-                .aria_label
-                .clone()
-                .unwrap_or_else(|| "Popover".into()),
+            label: self.aria_label.clone().unwrap_or_else(|| "Popover".into()),
             props: AriaProps::with_role(self.aria_role.unwrap_or(AriaRole::Dialog)),
         });
 

@@ -105,4 +105,3 @@ pub struct TextEditorTheme {
 
 #[cfg(test)]
 mod tests;
-

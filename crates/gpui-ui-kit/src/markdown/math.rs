@@ -1023,8 +1023,7 @@ fn try_unicode_subscript(s: &str) -> Option<String> {
 fn is_spaced_operator(sym: &str) -> bool {
     matches!(
         sym,
-        "+"
-            | "−"
+        "+" | "−"
             | "="
             | "±"
             | "∓"
@@ -1064,7 +1063,10 @@ fn is_spaced_operator(sym: &str) -> bool {
 fn write_inline(node: &MathNode, out: &mut String) {
     match node {
         MathNode::Symbol(s) => {
-            if is_spaced_operator(s) && !out.is_empty() && !out.ends_with(' ') && !out.ends_with('(')
+            if is_spaced_operator(s)
+                && !out.is_empty()
+                && !out.ends_with(' ')
+                && !out.ends_with('(')
             {
                 out.push(' ');
                 out.push_str(s);
@@ -1220,11 +1222,19 @@ pub fn render_math_node(node: &MathNode, color: Rgba, compact: bool) -> Div {
             if !compact && base.is_big_operator() {
                 let mut col = div().flex().flex_col().items_center().px_1();
                 if let Some(sup_node) = sup {
-                    col = col.child(div().text_xs().child(render_math_node(sup_node, color, true)));
+                    col = col.child(
+                        div()
+                            .text_xs()
+                            .child(render_math_node(sup_node, color, true)),
+                    );
                 }
                 col = col.child(div().text_lg().child(render_math_node(base, color, false)));
                 if let Some(sub_node) = sub {
-                    col = col.child(div().text_xs().child(render_math_node(sub_node, color, true)));
+                    col = col.child(
+                        div()
+                            .text_xs()
+                            .child(render_math_node(sub_node, color, true)),
+                    );
                 }
                 return col;
             }
@@ -1349,11 +1359,7 @@ mod tests {
         let _ = parse_math(&deep);
         let _ = format_inline_math(&deep);
 
-        let nested_frac = format!(
-            "{}{}",
-            r"\frac{".repeat(500),
-            "}".repeat(1_000)
-        );
+        let nested_frac = format!("{}{}", r"\frac{".repeat(500), "}".repeat(1_000));
         let _ = parse_math(&nested_frac);
 
         let nested_script = format!("x{}", "^{".repeat(500));

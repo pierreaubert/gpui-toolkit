@@ -277,8 +277,7 @@ impl IncrementalSourceHasher {
         self.total_len += bytes.len();
         if self.pending_len > 0 {
             let take = (8 - self.pending_len).min(bytes.len());
-            self.pending[self.pending_len..self.pending_len + take]
-                .copy_from_slice(&bytes[..take]);
+            self.pending[self.pending_len..self.pending_len + take].copy_from_slice(&bytes[..take]);
             self.pending_len += take;
             bytes = &bytes[take..];
             if self.pending_len == 8 {
@@ -458,7 +457,10 @@ pub(crate) fn append_block_plain_text(block: &MdBlock, out: &mut String) {
                 }
             }
         }
-        MdBlock::BlockQuote(children) | MdBlock::Alert { blocks: children, .. } => {
+        MdBlock::BlockQuote(children)
+        | MdBlock::Alert {
+            blocks: children, ..
+        } => {
             for (i, child) in children.iter().enumerate() {
                 if i > 0 {
                     out.push('\n');
@@ -625,32 +627,31 @@ pub(crate) fn parse_slice_with_state_and_base_slugs(
         }
     };
 
-    let current_top_block_index =
-        |containers: &[ContainerFrame], top_blocks_len: usize, block_index_offset: usize| -> usize {
-            let _ = containers;
-            block_index_offset + top_blocks_len
-        };
+    let current_top_block_index = |containers: &[ContainerFrame],
+                                   top_blocks_len: usize,
+                                   block_index_offset: usize|
+     -> usize {
+        let _ = containers;
+        block_index_offset + top_blocks_len
+    };
 
-    let flush_tight_item_inline = |inline_builder: &mut InlineBuilder,
-                                   para_images: &mut Vec<(
-        SharedString,
-        SharedString,
-        Option<SharedString>,
-    )>,
-                                   containers: &mut Vec<ContainerFrame>| {
-        if matches!(containers.last(), Some(ContainerFrame::ListItem { .. })) {
-            let has_text = !inline_builder.text().trim().is_empty();
-            let runs = std::mem::take(inline_builder).finish();
-            if let Some(ContainerFrame::ListItem { blocks, .. }) = containers.last_mut() {
-                if has_text {
-                    blocks.push(MdBlock::Paragraph(runs));
-                }
-                for (url, alt, title) in para_images.drain(..) {
-                    blocks.push(MdBlock::Image { url, alt, title });
+    let flush_tight_item_inline =
+        |inline_builder: &mut InlineBuilder,
+         para_images: &mut Vec<(SharedString, SharedString, Option<SharedString>)>,
+         containers: &mut Vec<ContainerFrame>| {
+            if matches!(containers.last(), Some(ContainerFrame::ListItem { .. })) {
+                let has_text = !inline_builder.text().trim().is_empty();
+                let runs = std::mem::take(inline_builder).finish();
+                if let Some(ContainerFrame::ListItem { blocks, .. }) = containers.last_mut() {
+                    if has_text {
+                        blocks.push(MdBlock::Paragraph(runs));
+                    }
+                    for (url, alt, title) in para_images.drain(..) {
+                        blocks.push(MdBlock::Image { url, alt, title });
+                    }
                 }
             }
-        }
-    };
+        };
 
     let parser = Parser::new_ext(source, markdown_parser_options()).into_offset_iter();
 
@@ -867,7 +868,10 @@ pub(crate) fn parse_slice_with_state_and_base_slugs(
                     flush_tight_item_inline(&mut inline_builder, &mut para_images, &mut containers);
                     let name = label.to_string();
                     let next_num = state.footnote_numbers.len() + 1;
-                    state.footnote_numbers.entry(name.clone()).or_insert(next_num);
+                    state
+                        .footnote_numbers
+                        .entry(name.clone())
+                        .or_insert(next_num);
                     containers.push(ContainerFrame::Footnote {
                         name,
                         blocks: Vec::new(),
@@ -1188,7 +1192,10 @@ pub(crate) fn parse_slice_with_state_and_base_slugs(
             Event::FootnoteReference(name) => {
                 let key = name.to_string();
                 let next_num = state.footnote_numbers.len() + 1;
-                let num = *state.footnote_numbers.entry(key.clone()).or_insert(next_num);
+                let num = *state
+                    .footnote_numbers
+                    .entry(key.clone())
+                    .or_insert(next_num);
                 let mut fn_style = inline_style.clone();
                 fn_style.superscript = true;
                 fn_style.link = Some(SharedString::from(format!("#fn-{key}")));
@@ -1345,7 +1352,9 @@ fn process_html_block(
     // Standalone `<summary>...</summary>` inside an open `<details>` frame
     if lower.starts_with("<summary")
         && let Some((sum_text, after_sum)) = extract_summary_tag(trimmed)
-        && let Some(ContainerFrame::Details { summary, blocks, .. }) = containers.last_mut()
+        && let Some(ContainerFrame::Details {
+            summary, blocks, ..
+        }) = containers.last_mut()
     {
         *summary = parse_inline_runs(sum_text.trim());
         let trailing = after_sum.trim();
@@ -1548,7 +1557,11 @@ fn extract_fallback_alert(blocks: &mut Vec<MdBlock>) -> Option<MdAlertKind> {
         ("[!CAUTION]", MdAlertKind::Caution),
     ];
 
-    let upper_prefix = text.chars().take(14).collect::<String>().to_ascii_uppercase();
+    let upper_prefix = text
+        .chars()
+        .take(14)
+        .collect::<String>()
+        .to_ascii_uppercase();
     for (marker, kind) in prefixes {
         if upper_prefix.starts_with(marker) {
             let after = &text[marker.len()..];
@@ -1615,11 +1628,9 @@ fn dedup_slug(
     base_counts: Option<&HashMap<String, usize>>,
     counts: &mut HashMap<String, usize>,
 ) -> String {
-    let count = counts.entry(base.clone()).or_insert_with(|| {
-        base_counts
-            .and_then(|b| b.get(&base).copied())
-            .unwrap_or(0)
-    });
+    let count = counts
+        .entry(base.clone())
+        .or_insert_with(|| base_counts.and_then(|b| b.get(&base).copied()).unwrap_or(0));
     let result = if *count == 0 {
         base
     } else {

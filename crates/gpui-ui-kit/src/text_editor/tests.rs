@@ -149,8 +149,7 @@ fn rope_multibyte_crlf_and_coordinate_roundtrips() {
         assert_eq!(rope.utf16_to_byte(expected_utf16_idx), byte_idx);
 
         // Unless `byte_idx` is the `\n` half of `\r\n`, `point_to_byte(byte_to_point(b))` round-trips.
-        let is_lf_after_cr =
-            ch == '\n' && byte_idx > 0 && bytes[byte_idx - 1] == b'\r';
+        let is_lf_after_cr = ch == '\n' && byte_idx > 0 && bytes[byte_idx - 1] == b'\r';
         let pt = rope.byte_to_point(byte_idx);
         if !is_lf_after_cr {
             assert_eq!(rope.point_to_byte(pt), byte_idx);
@@ -223,15 +222,10 @@ fn history_coalesces_typing_within_400ms_and_restores_multi_cursor() {
     let t0 = Instant::now();
 
     // Multi-cursor typing 'x' then 'y' within 100ms coalesces into ONE undo step!
-    let before = SelectionSet::from_selections(
-        [EditorSelection::caret(1), EditorSelection::caret(3)],
-        1,
-    );
+    let before =
+        SelectionSet::from_selections([EditorSelection::caret(1), EditorSelection::caret(3)], 1);
     let tx1 = Transaction {
-        deltas: smallvec![
-            EditDelta::new(1..1, "", "x"),
-            EditDelta::new(3..3, "", "x"),
-        ],
+        deltas: smallvec![EditDelta::new(1..1, "", "x"), EditDelta::new(3..3, "", "x"),],
         before: before.clone(),
         after: SelectionSet::from_selections(
             [EditorSelection::caret(2), EditorSelection::caret(5)],
@@ -245,10 +239,7 @@ fn history_coalesces_typing_within_400ms_and_restores_multi_cursor() {
     assert_eq!(rope.to_string(), "ax\nbx");
 
     let tx2 = Transaction {
-        deltas: smallvec![
-            EditDelta::new(2..2, "", "y"),
-            EditDelta::new(5..5, "", "y"),
-        ],
+        deltas: smallvec![EditDelta::new(2..2, "", "y"), EditDelta::new(5..5, "", "y"),],
         before: SelectionSet::from_selections(
             [EditorSelection::caret(2), EditorSelection::caret(5)],
             1,
@@ -263,14 +254,15 @@ fn history_coalesces_typing_within_400ms_and_restores_multi_cursor() {
     tx2.apply(&mut rope);
     history.record(tx2);
     assert_eq!(rope.to_string(), "axy\nbxy");
-    assert_eq!(history.undo_len(), 1, "consecutive typing within 400ms must coalesce");
+    assert_eq!(
+        history.undo_len(),
+        1,
+        "consecutive typing within 400ms must coalesce"
+    );
 
     // Typing after >400ms starts a second undo step.
     let tx3 = Transaction {
-        deltas: smallvec![
-            EditDelta::new(3..3, "", "z"),
-            EditDelta::new(7..7, "", "z"),
-        ],
+        deltas: smallvec![EditDelta::new(3..3, "", "z"), EditDelta::new(7..7, "", "z"),],
         before: SelectionSet::from_selections(
             [EditorSelection::caret(3), EditorSelection::caret(7)],
             1,

@@ -7,9 +7,7 @@ use crate::theme::{Theme, ThemeExt};
 use gpui::prelude::{
     InteractiveElement, IntoElement, ParentElement, RenderOnce, StatefulInteractiveElement, Styled,
 };
-use gpui::{
-    App, Div, ElementId, FontWeight, Rgba, SharedString, Stateful, Window, div, px,
-};
+use gpui::{App, Div, ElementId, FontWeight, Rgba, SharedString, Stateful, Window, div, px};
 use gpui_design::DesignSystem;
 use std::sync::Arc;
 
@@ -205,16 +203,14 @@ impl Toast {
 
         // Icon
         toast = toast.child(
-            div()
-                .mt(px(design.spacing.grid_unit * 0.5))
-                .child(
-                    crate::ThemedIcon::new(icon)
-                        .size(px(design.typography.lg_size()))
-                        .color(icon_color)
-                        .duotone(true)
-                        .glass(false)
-                        .build_with_theme_and_design(theme, design, false),
-                ),
+            div().mt(px(design.spacing.grid_unit * 0.5)).child(
+                crate::ThemedIcon::new(icon)
+                    .size(px(design.typography.lg_size()))
+                    .color(icon_color)
+                    .duotone(true)
+                    .glass(false)
+                    .build_with_theme_and_design(theme, design, false),
+            ),
         );
 
         // Content area

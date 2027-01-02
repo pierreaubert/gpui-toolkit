@@ -157,7 +157,11 @@ impl TextSummary {
             (0, 0) => (bytes, bytes, bytes),
             (0, _) => {
                 let first = self.bytes + other.first_line_bytes;
-                (first, other.last_line_bytes, first.max(other.max_line_bytes))
+                (
+                    first,
+                    other.last_line_bytes,
+                    first.max(other.max_line_bytes),
+                )
             }
             (_, 0) => {
                 let last = self.last_line_bytes + other.bytes;
@@ -333,8 +337,8 @@ fn merge_or_split_two_leaves(left: &str, right: &str) -> SmallVec<[Arc<Node>; 2]
     if total == 0 {
         return out;
     }
-    let crlf_across = left.as_bytes().last() == Some(&b'\r')
-        && right.as_bytes().first() == Some(&b'\n');
+    let crlf_across =
+        left.as_bytes().last() == Some(&b'\r') && right.as_bytes().first() == Some(&b'\n');
 
     if total <= MAX_LEAF_BYTES {
         let mut combined = String::with_capacity(total);
@@ -362,9 +366,7 @@ fn merge_or_split_two_leaves(left: &str, right: &str) -> SmallVec<[Arc<Node>; 2]
 }
 
 /// Merge two internal child arrays of identical child-height into 1 or 2 internal nodes.
-fn pack_children(
-    mut children: SmallVec<[Arc<Node>; 16]>,
-) -> SmallVec<[Arc<Node>; 2]> {
+fn pack_children(mut children: SmallVec<[Arc<Node>; 16]>) -> SmallVec<[Arc<Node>; 2]> {
     let mut out = SmallVec::<[Arc<Node>; 2]>::new();
     let len = children.len();
     if len <= MAX_CHILDREN {
@@ -446,7 +448,9 @@ fn pop_last_leaf(node: &Arc<Node>) -> (Option<Arc<Node>>, Box<str>) {
             }
             if let Some(rem) = rem_last {
                 // `rem` might be 1 height shorter if its root collapsed; `join_step` restores equal height!
-                let prev = next_children.pop().expect("internal node has >= 2 children");
+                let prev = next_children
+                    .pop()
+                    .expect("internal node has >= 2 children");
                 for merged in join_step(prev, rem) {
                     next_children.push(merged);
                 }
@@ -663,7 +667,9 @@ impl TextRope {
     /// Aggregate [`TextSummary`] of the entire rope in $O(1)$.
     #[inline]
     pub fn summary(&self) -> TextSummary {
-        self.root.as_ref().map_or(TextSummary::EMPTY, |r| r.summary())
+        self.root
+            .as_ref()
+            .map_or(TextSummary::EMPTY, |r| r.summary())
     }
 
     /// Total UTF-8 byte length in $O(1)$.
@@ -811,9 +817,12 @@ impl TextRope {
         };
         let end = if row + 1 < total_lines {
             self.nth_newline_info(row)
-                .map_or(self.len(), |(nl_byte, has_cr)| {
-                    if has_cr { nl_byte - 1 } else { nl_byte }
-                })
+                .map_or(
+                    self.len(),
+                    |(nl_byte, has_cr)| {
+                        if has_cr { nl_byte - 1 } else { nl_byte }
+                    },
+                )
         } else {
             self.len()
         };
@@ -918,7 +927,9 @@ impl TextRope {
                     for (i, child) in children.iter().enumerate() {
                         let cs = child.summary();
                         let is_last = i + 1 == children.len();
-                        if target < acc_bytes + cs.bytes || (is_last && target <= acc_bytes + cs.bytes) {
+                        if target < acc_bytes + cs.bytes
+                            || (is_last && target <= acc_bytes + cs.bytes)
+                        {
                             chosen = Some(child.as_ref());
                             break;
                         }
@@ -970,7 +981,9 @@ impl TextRope {
                     for (i, child) in children.iter().enumerate() {
                         let cs = child.summary();
                         let is_last = i + 1 == children.len();
-                        if target < acc_bytes + cs.bytes || (is_last && target <= acc_bytes + cs.bytes) {
+                        if target < acc_bytes + cs.bytes
+                            || (is_last && target <= acc_bytes + cs.bytes)
+                        {
                             chosen = Some(child.as_ref());
                             break;
                         }
@@ -1059,7 +1072,9 @@ impl TextRope {
                     for (i, child) in children.iter().enumerate() {
                         let cs = child.summary();
                         let is_last = i + 1 == children.len();
-                        if target < acc_bytes + cs.bytes || (is_last && target <= acc_bytes + cs.bytes) {
+                        if target < acc_bytes + cs.bytes
+                            || (is_last && target <= acc_bytes + cs.bytes)
+                        {
                             chosen = Some(child.as_ref());
                             break;
                         }
@@ -1103,7 +1118,9 @@ impl TextRope {
                     for (i, child) in children.iter().enumerate() {
                         let cs = child.summary();
                         let is_last = i + 1 == children.len();
-                        if target < acc_chars + cs.chars || (is_last && target <= acc_chars + cs.chars) {
+                        if target < acc_chars + cs.chars
+                            || (is_last && target <= acc_chars + cs.chars)
+                        {
                             chosen = Some(child.as_ref());
                             break;
                         }
@@ -1153,7 +1170,10 @@ impl TextRope {
         fn check(node: &Node) -> (u8, TextSummary, Option<u8>, Option<u8>) {
             match node {
                 Node::Leaf { summary, text } => {
-                    assert!(!text.is_empty(), "non-empty rope must not contain empty leaf");
+                    assert!(
+                        !text.is_empty(),
+                        "non-empty rope must not contain empty leaf"
+                    );
                     assert!(
                         text.len() <= MAX_LEAF_BYTES,
                         "leaf exceeded MAX_LEAF_BYTES: {}",

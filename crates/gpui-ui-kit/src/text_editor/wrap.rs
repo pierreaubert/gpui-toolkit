@@ -495,10 +495,10 @@ impl WrapMap {
     fn effective_budget_px(&self) -> f64 {
         match self.mode {
             WrapMode::None => f64::INFINITY,
-            WrapMode::SoftWrap => f64::from(self.wrap_width_px).max(f64::from(self.cell_width_px) * 4.0),
-            WrapMode::BoundedColumns(cols) => {
-                cols.max(1) as f64 * f64::from(self.cell_width_px)
+            WrapMode::SoftWrap => {
+                f64::from(self.wrap_width_px).max(f64::from(self.cell_width_px) * 4.0)
             }
+            WrapMode::BoundedColumns(cols) => cols.max(1) as f64 * f64::from(self.cell_width_px),
         }
     }
 
